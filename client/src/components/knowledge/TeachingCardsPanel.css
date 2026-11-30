@@ -160,12 +160,26 @@
 @container (max-width: 680px) {
   .teaching-columns {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(320px, 1fr);
+    grid-template-rows: auto auto;
+    align-content: start;
     gap: 12px;
-    overflow-y: auto;
+    overflow: auto;
   }
 
   .teaching-sidebar {
     max-height: min(220px, 35dvh);
+  }
+
+  .teaching-editor-body {
+    flex: none;
+    overflow: visible;
+  }
+
+  .teaching-answer-insert {
+    max-width: 100%;
+    min-height: 32px;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }

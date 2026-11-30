@@ -7,6 +7,18 @@ export interface LectureReference {
   value: string;
 }
 
+export function normalizeReferenceLatex(value: string) {
+  // Older formula cards can have one trailing slash between simple population-vector rows.
+  return value.replace(
+    /\\begin\{([bp]?matrix)\}[\s\S]*?\\end\{\1\}/g,
+    (matrix) =>
+      matrix.replace(
+        /(\b[A-Za-z]\(t\)[ \t]*)\\(?=[ \t]*\r?\n[ \t]*[A-Za-z]\(t\))/g,
+        '$1\\\\',
+      ),
+  );
+}
+
 export function readLectureReferences(
   payload: Record<string, unknown>,
 ): LectureReference[] {
@@ -39,16 +51,10 @@ export function readLectureReferences(
       throw new Error('invalid lecture reference');
     ids.add(object.id);
     if (object.kind === 'latex') {
-      // Older formula cards can have one trailing slash between simple population-vector rows.
-      const value = object.value.replace(
-        /\\begin\{([bp]?matrix)\}[\s\S]*?\\end\{\1\}/g,
-        (matrix) =>
-          matrix.replace(
-            /(\b[A-Za-z]\(t\)[ \t]*)\\(?=[ \t]*\r?\n[ \t]*[A-Za-z]\(t\))/g,
-            '$1\\\\',
-          ),
-      );
-      return { ...object, value } as LectureReference;
+      return {
+        ...object,
+        value: normalizeReferenceLatex(object.value),
+      } as LectureReference;
     }
     return object as LectureReference;
   });

@@ -1,4 +1,15 @@
 import type { PrismaService } from '../prisma/prisma.service';
+import {
+  Document,
+  HeadingLevel,
+  Math as WordMath,
+  MathFraction,
+  MathRun,
+  Packer,
+  Paragraph,
+} from 'docx';
+import { FilesService } from '../files/files.service';
+import { referenceWordMath } from './reference-card-content';
 import { TeachingCardsService } from './teaching-cards.service';
 
 const draft = {
@@ -12,7 +23,7 @@ const draft = {
     refObjects: [{ kind: 'latex', value: 'x+y' }],
   },
 };
-function setup() {
+function setup(files?: FilesService) {
   const tx = {
     $executeRaw: jest.fn(),
     course: { findUnique: jest.fn().mockResolvedValue({ id: 'c' }) },
@@ -24,13 +35,144 @@ function setup() {
     },
     knowledgeImageAsset: { findFirst: jest.fn().mockResolvedValue(null) },
   };
-  const service = new TeachingCardsService({
-    $transaction: (fn: (client: typeof tx) => unknown) => fn(tx),
-  } as unknown as PrismaService);
+  const service = new TeachingCardsService(
+    {
+      $transaction: (fn: (client: typeof tx) => unknown) => fn(tx),
+    } as unknown as PrismaService,
+    files,
+  );
   return { service, tx };
 }
 
 describe('reference document import', () => {
+  it('retains the staged Word equation through save and name edits and removes it when the formula changes', async () => {
+    const files = new FilesService(
+      {} as never,
+      {
+        course: { findUniqueOrThrow: () => Promise.resolve({ id: 'c' }) },
+      } as never,
+    );
+    const { service, tx } = setup(files);
+    const buffer = await Packer.toBuffer(
+      new Document({
+        sections: [
+          {
+            children: [
+              new Paragraph({
+                heading: HeadingLevel.HEADING_3,
+                text: 'L1-F01',
+              }),
+              new Paragraph('Name: Fraction'),
+              new Paragraph('Explanation: Numerator and denominator.'),
+              new Paragraph('Formula:'),
+              new Paragraph({
+                children: [
+                  new WordMath({
+                    children: [
+                      new MathFraction({
+                        numerator: [new MathRun('1')],
+                        denominator: [new MathRun('2')],
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          },
+        ],
+      }),
+    );
+    const preview = await files.previewReferenceDocument(
+      { buffer, originalname: 'word.docx' } as Express.Multer.File,
+      'c',
+      'latex',
+      'editor',
+    );
+    expect(preview.rows?.[0]).toMatchObject({
+      value: '\\frac{1}{2}',
+      wordMathId: 0,
+    });
+    const payload = {
+      code: 'L1-F01',
+      name: 'Fraction',
+      explanation: 'Numerator and denominator.',
+      kind: 'latex',
+      value: '\\frac{1}{2}',
+    };
+    const item = {
+      draft: { type: 'ref_obj', approvedPayload: payload },
+      wordMath: { token: preview.token, index: 0 },
+    };
+    await expect(
+      service.importReferences('c', [item], false, 'other-editor'),
+    ).rejects.toMatchObject({
+      issues: [{ code: 'wordPreviewExpired', reference: 'L1-F01' }],
+    });
+    await expect(
+      service.importReferences(
+        'c',
+        [
+          {
+            ...item,
+            draft: {
+              ...item.draft,
+              approvedPayload: { ...payload, value: '1/3' },
+            },
+          },
+        ],
+        false,
+        'editor',
+      ),
+    ).rejects.toMatchObject({ issues: [{ code: 'wordPreviewExpired' }] });
+    expect(tx.tutorTeachingCard.create).not.toHaveBeenCalled();
+    await service.importReferences('c', [item], false, 'editor');
+    const [created] = tx.tutorTeachingCard.create.mock.calls[0] as [
+      { data: { draft: unknown } },
+    ];
+    const math = referenceWordMath(created.data.draft);
+    expect(math?.xml).toContain('<m:f>');
+    tx.tutorTeachingCard.findFirst.mockResolvedValue({
+      id: 'existing',
+      revision: 1,
+      draft: created.data.draft,
+    });
+    const update = {
+      id: 'existing',
+      revision: 1,
+      draft: {
+        ...item.draft,
+        approvedPayload: { ...payload, name: 'Updated name' },
+      },
+    };
+    await service.importReferences('c', [update], true, 'editor');
+    const [renamed] = tx.tutorTeachingCard.update.mock.calls[0] as [
+      { data: { draft: unknown } },
+    ];
+    expect(referenceWordMath(renamed.data.draft)).toEqual(math);
+    await service.importReferences(
+      'c',
+      [
+        {
+          ...update,
+          draft: {
+            ...update.draft,
+            approvedPayload: { ...payload, value: '1/3' },
+          },
+        },
+      ],
+      true,
+      'editor',
+    );
+    const [edited] = tx.tutorTeachingCard.update.mock.calls[1] as [
+      { data: { draft: unknown } },
+    ];
+    expect(referenceWordMath(edited.data.draft)).toBeUndefined();
+    await files.finishReferencePreview('c', preview.token!, 'editor');
+    expect(() =>
+      files.previewWordMath('c', 'editor', preview.token!, 0, payload.value),
+    ).toThrow('TEACHING_REFERENCE_DOCUMENT_INVALID');
+  });
+
   it('creates up to 500 formulas using one active-reference lookup and rejects oversized batches', async () => {
     const { service, tx } = setup();
     const items = Array.from({ length: 500 }, (_, i) => ({

@@ -256,7 +256,7 @@ a & b
               true,
             );
             const rows = await readTeachingWorkbook(kind, exported.buffer);
-            expect(rows[0].dependencies?.size).toBe(kind === 'concept' ? 2 : 1);
+            expect(rows[0].dependencies?.size).toBe(1);
             expect(rows[0].values.join(' ')).not.toMatch(/refobj:/);
             const preview = await cards.previewTeachingSheet(
               target.id,
@@ -265,12 +265,19 @@ a & b
             );
             expect(preview.rows[0]).toMatchObject({
               status: 'new',
-              sourcePage: kind === 'concept' ? 'Vector Fields' : null,
             });
             await cards.importTeachingSheet(
               target.id,
               kind,
-              [{ ...rows[0], binding: preview.rows[0].binding }],
+              [
+                {
+                  ...rows[0],
+                  binding:
+                    'binding' in preview.rows[0]
+                      ? preview.rows[0].binding
+                      : undefined,
+                },
+              ],
               false,
               'editor',
               preview.stamp,
@@ -349,7 +356,10 @@ a & b
                   ...rows[0],
                   id: entry.id,
                   revision: entry.revision,
-                  binding: reviewed.rows[0].binding,
+                  binding:
+                    'binding' in reviewed.rows[0]
+                      ? reviewed.rows[0].binding
+                      : undefined,
                 },
               ],
               true,

@@ -1,31 +1,30 @@
 import { useState } from 'react'
 import { Modal } from '../ui'
-import { teachingSheetNames, type TeachingImportKind, type TeachingSheetKind, type TeachingTransferKind } from '../../api/teachingCards'
+import { teachingSheetNames, type TeachingSheetKind } from '../../api/teachingCards'
 import { useKText } from './i18n'
 import { TeachingTransferProgress, TeachingTransferSection, TeachingTransferStep } from './TeachingTransferStep'
 import { TeachingSheetImport } from './TeachingSheetImportModal'
-import { ReferenceImport } from './ReferenceImportModal'
 import { TeachingDownload } from './TeachingDownloadModal'
 import './TeachingTransferModal.css'
 
-const kinds = ['workbook', 'latex', 'image'] as const
-const excelKinds = Object.keys(teachingSheetNames) as TeachingSheetKind[]
+const kinds = Object.keys(teachingSheetNames) as TeachingSheetKind[]
 
 type Props = {
   mode: 'import' | 'download'
   courseId: string
   courseTitle: string
   canCreate: boolean
-  entriesFor: (kind: TeachingImportKind) => { id: string; title: string }[]
+  entriesFor: (kind: TeachingSheetKind) => { id: string; title: string }[]
   close: () => void
-  saved: () => void
+  saved: (close?: boolean) => void
 }
 
 export function TeachingTransferModal({ mode, courseId, courseTitle, canCreate, entriesFor, close, saved }: Props) {
   const { text } = useKText()
   const t = (key: string) => text('batchTeaching.' + key)
   const [step, setStep] = useState(0)
-  const [kind, setKind] = useState<TeachingTransferKind | null>(null)
+  const [checked, setChecked] = useState<TeachingSheetKind[]>([])
+  const selected = kinds.filter(kind => checked.includes(kind))
   const [busy, setBusy] = useState(false)
   const importing = mode === 'import'
   const stages = importing
@@ -44,24 +43,22 @@ export function TeachingTransferModal({ mode, courseId, courseTitle, canCreate, 
   return <Modal open centered width={600} title={t(importing ? 'importTitle' : 'downloadTitle')} footer={null}
     keyboard={!busy} closable={!busy} maskClosable={false} onCancel={() => { if (!busy) close() }}>
     <TeachingTransferProgress labels={stages.map(t)} step={step} />
-    <p className="teaching-transfer-course"><strong>{courseTitle}</strong> {t('savedWorkspace')}{step > 0 && kind && <> / {t('kind.' + kind)}</>}</p>
-    {step === 0 && <TeachingTransferStep close={close} action={() => setStep(1)} disabled={!kind} label={t('stepNext')}>
+    <p className="teaching-transfer-course"><strong>{courseTitle}</strong> {t('savedWorkspace')}{step > 0 && <> / {selected.map(kind => t('kind.' + kind)).join(' · ')}</>}</p>
+    {step === 0 && <TeachingTransferStep close={close} action={() => setStep(1)} disabled={!selected.length} label={t('stepNext')}>
       <TeachingTransferSection title={t('entryType')}>
         <fieldset className="teaching-transfer-kinds" aria-label={t('entryType')}>
           {kinds.map(option => <label key={option}>
-            <input type="radio" name="teaching-transfer-kind" value={option} checked={kind === option}
-              onChange={() => setKind(option)} />
+            <input type="checkbox" name="teaching-transfer-kind" aria-label={t('kind.' + option)} value={option} checked={selected.includes(option)}
+              onChange={event => setChecked(current => event.target.checked ? [...current, option] : current.filter(kind => kind !== option))} />
             {t('kind.' + option)}
-            <small>{t(option === 'workbook' ? 'excelFormat' : 'wordFormat')}</small>
+            <small>{t('excelFormat')}</small>
           </label>)}
         </fieldset>
       </TeachingTransferSection>
     </TeachingTransferStep>}
-    {kind && <div key={kind} hidden={step === 0}>
-      {!importing ? <TeachingDownload {...content} kind={kind}
-        groups={(kind === 'workbook' ? excelKinds : [kind]).map(kind => ({ kind, entries: entriesFor(kind) }))} /> :
-        kind === 'workbook' ? <TeachingSheetImport {...content} canCreate={canCreate} saved={saved} /> :
-          <ReferenceImport {...content} kind={kind} canCreate={canCreate} saved={saved} />}
+    {!!selected.length && <div key={selected.join(':')} hidden={step === 0}>
+      {importing ? <TeachingSheetImport {...content} kinds={selected} canCreate={canCreate} saved={saved} /> :
+        <TeachingDownload {...content} groups={selected.map(kind => ({ kind, entries: entriesFor(kind) }))} />}
     </div>}
   </Modal>
 }

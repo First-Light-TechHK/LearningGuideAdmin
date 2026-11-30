@@ -8,6 +8,7 @@ import { serverText } from '../backoffice/lib/i18n/serverText'
 export type AiMode = 'LECTURE' | 'SOCRATIC' | 'ASSESSMENT'
 /** 配置分段项（用于 ConfigPanel 分段控件，含 MAIN=主提示词） */
 export type AiSegmentKey = 'MAIN' | AiMode
+export const AI_CHAT = 'ai-chat'
 
 /** 单配置块的 System Prompt 视图 */
 export interface AiModeView {
@@ -16,7 +17,7 @@ export interface AiModeView {
 }
 
 export interface AiConfigView {
-  runningSolution: 'grounded-jack' | 'dialogue-yong'
+  runningSolution: typeof AI_CHAT
   courseId: string
   /** 「测试所选 Release」id（2026-10-20 按 Release 维度；§5.2） */
   releaseId: string | null
@@ -85,13 +86,8 @@ export const aiApi = {
     systemPrompt?: string
     welcomeMsg?: string
     llmModel: string
-    runningSolution: 'grounded-jack' | 'dialogue-yong'
+    runningSolution: typeof AI_CHAT
   }) => http.put<AiConfigView>('/ai/config', data).then((r) => r.data),
-  /** 重置为默认值（§4.2.4；2026-10-29 新增 MAIN） */
-  resetConfig: (courseId: string, mode: AiSegmentKey) =>
-    http
-      .post<AiConfigView>(`/ai/config/${courseId}/reset`, { mode })
-      .then((r) => r.data),
   /** 设置 Online 状态（§4.2.6，开关即时生效） */
   setOnline: (courseId: string, online: boolean) =>
     http
@@ -107,10 +103,16 @@ export const aiApi = {
     http.get<AiTutorListView[]>('/ai/tutors').then((r) => r.data),
 }
 
+export type ChatHistoryItem = {
+  role: 'user' | 'assistant'
+  content: string
+  lectureTrace?: string
+}
+
 /** SSE 帧回调：delta 增量 / done 结束 / error 错误 */
 export type ChatStreamEvent =
   | { delta: string }
-  | { done: true }
+  | { done: true; lectureTrace?: string }
   | { error: string }
 
 /**
@@ -124,11 +126,11 @@ export async function chatStream(
     expectedReleaseId?: string
     message: string
     mode: AiMode
-    history: Array<{ role: 'user' | 'assistant'; content: string }>
+    history: ChatHistoryItem[]
     releaseId?: string
     model?: string
     useKnowledge?: boolean
-    runningSolution?: 'grounded-jack' | 'dialogue-yong'
+    runningSolution?: typeof AI_CHAT
   },
   onEvent: (e: ChatStreamEvent) => void,
   signal?: AbortSignal,
@@ -172,7 +174,13 @@ export async function chatStream(
       throw new Error(error)
     }
     if ('delta' in event && typeof event.delta === 'string') onEvent({ delta: event.delta })
-    else if ('done' in event && event.done === true) { completed = true; onEvent({ done: true }) }
+    else if ('done' in event && event.done === true) {
+      completed = true
+      const runtime = 'runtime' in event ? event.runtime : undefined
+      const lectureTrace = runtime && typeof runtime === 'object' && 'lectureTrace' in runtime &&
+        typeof runtime.lectureTrace === 'string' ? runtime.lectureTrace : undefined
+      onEvent(lectureTrace ? { done: true, lectureTrace } : { done: true })
+    }
   }
   try {
     signal?.throwIfAborted()

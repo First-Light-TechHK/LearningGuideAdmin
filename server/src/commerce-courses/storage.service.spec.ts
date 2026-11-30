@@ -80,8 +80,20 @@ describe('CourseStorageService.hasStaging — 本地驱动', () => {
       await expect(svc.hasStaging('../escape')).rejects.toThrow(
         /Illegal storage key/,
       );
-      await fs.writeFile(path.join(root, 'not-a-directory'), 'x');
-      await expect(svc.hasStaging('not-a-directory/chunk')).rejects.toMatchObject({code: 'ENOTDIR'});
+      const access = jest
+        .spyOn(fs, 'access')
+        .mockRejectedValueOnce(
+          Object.assign(new Error('Not a directory'), { code: 'ENOTDIR' }),
+        );
+      try {
+        await expect(
+          svc.hasStaging('not-a-directory/chunk'),
+        ).rejects.toMatchObject({
+          code: 'ENOTDIR',
+        });
+      } finally {
+        access.mockRestore();
+      }
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

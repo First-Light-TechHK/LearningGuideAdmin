@@ -7,7 +7,6 @@ import { KnowledgeModule } from '../knowledge/knowledge.module';
 import { LearnerImageController } from './learner-image.controller';
 import { AiChatLogger } from './ai-chat-logger';
 import { AiChatService } from './ai-chat.service';
-import { AiChatYongService } from './ai-chat-yong.service';
 import { AiConfigService } from './ai-config.service';
 import { AiController, UserAiController } from './ai.controller';
 import { CryptoService } from './crypto.service';
@@ -90,8 +89,7 @@ export class AiModule {
         ...(options.adminApi && options.evaluationDb
           ? [options.evaluationDb, EvaluationService]
           : []),
-        { provide: AiChatService, useExisting: AiChatYongService },
-        AiChatYongService,
+        AiChatService,
         options.knowledge,
         ...(helpdesk && options.helpdeskQa
           ? [

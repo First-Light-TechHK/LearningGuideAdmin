@@ -12,6 +12,7 @@ Implemented endpoints:
 
 - Portal: POST `/api/courses/:courseId/lessons/:lessonId/assessments/application/evaluate`, accepting `{clientEventId, expectedVersion, answer, locale}`.
 - Backoffice: POST `/api/user/ai/application-assessment`, accepting ApplicationAssessmentRequest from the authenticated Portal service. Portal resolves the authored question and user identity itself. Browser-supplied question text, model selection, reference and prompt must not be trusted.
+- Backoffice: GET `/api/user/ai/application-assessment/release/:externalCourseId` returns the live release ID to the authenticated Portal service. Portal stores this ID with the submitted attempt and supplies it on retries. The evaluation endpoint accepts up to 4,000 UTF-16 code units in the answer.
 
 The backoffice result is wrapped by the existing global API envelope. Portal returns its own existing `{ok,data}` envelope. Model output contains feedback only. Services attach the exact submitted answer and reference from the existing Release. Public feedback fields map to Response, What you did well, and Area to improve; labels and colours are Portal i18n/UI concerns. The result also contains Your answer and Reference answer. No numerical score is introduced.
 

@@ -115,7 +115,7 @@ test('AI Test preserves Portal answer rendering and keeps the composer aligned a
     const mode = { systemPrompt: null, templateId: null }
     const config = { courseId: 'c1', releaseId: 'r1', releaseTag: 'Modeling Life', isLive: true, online: true,
       hasApiKey: true, hasLiveRelease: true, model: 'fixture-model', llmProvider: 'openrouter',
-      runningSolution: 'grounded-jack', welcomeMsg: welcome, main: mode, lecture: mode, socratic: mode, assessment: mode }
+      runningSolution: 'ai-chat', welcomeMsg: welcome, main: mode, lecture: mode, socratic: mode, assessment: mode }
     await page.route(url => url.pathname.startsWith('/api/'), (route) => {
       const path = new URL(route.request().url()).pathname
       if (path === courseImage) return route.fulfill({ contentType: 'image/png', body: Buffer.from(

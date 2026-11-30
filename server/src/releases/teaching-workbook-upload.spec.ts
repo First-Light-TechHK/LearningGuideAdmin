@@ -1,0 +1,435 @@
+import type { CourseStorageService } from '../commerce-courses/storage.service';
+import type { FilesService } from '../files/files.service';
+import type { PrismaService } from '../prisma/prisma.service';
+import { TeachingCardsService } from './teaching-cards.service';
+import {
+  readTeachingWorkbookSheets,
+  teachingWorkbookSheets,
+  teachingWorkbookExample,
+  writeTeachingTransferWorkbook,
+} from './teaching-import-files';
+import { TeachingWorkbookUploadService } from './teaching-workbook-upload.service';
+import JSZip from 'jszip';
+import sharp from 'sharp';
+import { readXml } from './teaching-xlsx-package';
+import { referenceWordMath } from './reference-card-content';
+
+const kinds = ['concept', 'professor_qa', 'image', 'latex'] as const;
+
+it('matches embedded images by the saved cell after rows move', async () => {
+  const pictures = await Promise.all(
+    ['red', 'blue'].map((background) =>
+      sharp({ create: { width: 4, height: 4, channels: 3, background } })
+        .png()
+        .toBuffer(),
+    ),
+  );
+  const workbook = await writeTeachingTransferWorkbook([
+    {
+      kind: 'image',
+      rows: [
+        ['L3-I01', 'Red', 'A red example', ''],
+        ['L3-I02', 'Blue', 'A blue example', ''],
+      ],
+      images: pictures.map((bytes, row) => ({ row, bytes, extension: 'png' })),
+    },
+  ]);
+  const zip = await JSZip.loadAsync(workbook);
+  const path = 'xl/worksheets/sheet1.xml';
+  const sheet = await zip.file(path)!.async('string');
+  const sorted = sheet.replace(/<row r="[23]"[^>]*>[\s\S]*?<\/row>/g, (row) =>
+    row.replace(
+      /r="([A-D]?)([23])"/g,
+      (_, column: string, line: string) =>
+        'r="' + column + (line === '2' ? '3' : '2') + '"',
+    ),
+  );
+  const reordered = sorted.replace(
+    /<row r="3"[^>]*>[\s\S]*?<\/row><row r="2"[^>]*>[\s\S]*?<\/row>/g,
+    (rows) =>
+      rows
+        .split('</row>')
+        .filter(Boolean)
+        .reverse()
+        .map((row) => row + '</row>')
+        .join(''),
+  );
+  expect(reordered).not.toEqual(sheet);
+  zip.file(path, reordered);
+  const relations = 'xl/richData/_rels/richValueRel.xml.rels';
+  zip.file('/' + relations, await zip.file(relations)!.async('string'));
+  zip.remove(relations);
+  const result = await readTeachingWorkbookSheets(
+    await zip.generateAsync({ type: 'nodebuffer' }),
+    ['image'],
+  );
+  expect(
+    result.sheets[0].rows.map((row) => [row.values[0], row.image?.bytes]),
+  ).toEqual([
+    ['L3-I02', pictures[1]],
+    ['L3-I01', pictures[0]],
+  ]);
+});
+
+it('round-trips the four-sheet example and reports only the selected and missing sheets', async () => {
+  const sample = await teachingWorkbookExample(kinds);
+  const zip = await JSZip.loadAsync(sample);
+  const types = await readXml(zip, '[Content_Types].xml');
+  const metadata = await readXml(zip, 'xl/metadata.xml');
+  const links = await readXml(zip, 'xl/_rels/workbook.xml.rels');
+  const drawing = await zip
+    .file('xl/drawings/teachingFormulas.xml')!
+    .async('string');
+  const formulaSheet = await zip
+    .file('xl/worksheets/sheet4.xml')!
+    .async('string');
+  expect(
+    Array.from(types!.getElementsByTagName('Override')).filter(
+      (entry) => entry.getAttribute('PartName') === '/xl/metadata.xml',
+    ),
+  ).toHaveLength(1);
+  expect(
+    Array.from(links!.getElementsByTagName('Relationship')).filter((entry) =>
+      entry.getAttribute('Type')?.endsWith('/sheetMetadata'),
+    ),
+  ).toHaveLength(1);
+  expect(
+    Array.from(metadata!.getElementsByTagName('metadataType')).map((entry) =>
+      entry.getAttribute('name'),
+    ),
+  ).toEqual(['XLDAPR', 'XLRICHVALUE']);
+  expect(drawing).toContain('<a14:m><m:oMath');
+  expect(drawing).toContain('<m:mr>');
+  expect(drawing).toContain('<m:eqArr>');
+  expect(formulaSheet).not.toContain('bmatrix');
+  const result = await readTeachingWorkbookSheets(sample, kinds);
+  expect(result.sheets.map(({ kind }) => kind)).toEqual(kinds);
+  const image = result.sheets.find(({ kind }) => kind === 'image')?.rows[0];
+  expect(image).toMatchObject({
+    values: [
+      'L3-I01',
+      'State space',
+      'A diagram of the direction of change.',
+      '',
+    ],
+    errors: [],
+    image: { extension: 'png' },
+  });
+  const formula = result.sheets.find(({ kind }) => kind === 'latex')?.rows[0];
+  expect(formula?.values[3]).toBe(
+    'x(t)=\\begin{bmatrix}\nS(t) \\\\\nT(t)\n\\end{bmatrix}',
+  );
+  expect(formula?.wordMath).toContain('<m:mr>');
+  const selected = await readTeachingWorkbookSheets(sample, ['image', 'latex']);
+  expect(selected.sheets.map(({ kind }) => kind)).toEqual(['image', 'latex']);
+  expect(selected.skippedSheets).toEqual(['Definitions', 'Professor Q&A']);
+  const formulaOnly = await writeTeachingTransferWorkbook([
+    { kind: 'latex', rows: [] },
+  ]);
+  const part = (await JSZip.loadAsync(formulaOnly)).file(
+    'xl/worksheets/sheet1.xml',
+  );
+  await expect(part?.async('string')).resolves.toMatch(
+    /<col[^>]*min="4"[^>]*style="\d+"/,
+  );
+  const missing = await readTeachingWorkbookSheets(formulaOnly, [
+    'latex',
+    'image',
+  ]);
+  expect(missing.sheets).toMatchObject([
+    { kind: 'latex', rows: [] },
+    { kind: 'image', invalid: true, issues: [{ code: 'sheetMissing' }] },
+  ]);
+});
+
+it('imports a newly inserted native equation independently of the workbook writer', async () => {
+  const zip = await JSZip.loadAsync(
+    teachingWorkbookSheets([
+      { kind: 'latex', rows: [['L3-F02', 'Quotient', 'Ratio.', '']] },
+    ]),
+  );
+  const path = 'xl/worksheets/sheet1.xml';
+  const drawingNs = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+  const office = 'http://schemas.openxmlformats.org/officeDocument/2006';
+  zip.file(
+    path,
+    (await zip.file(path)!.async('string')).replace(
+      '</worksheet>',
+      '<drawing r:id="rId1"/></worksheet>',
+    ),
+  );
+  zip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${office}/relationships/drawing" Target="/xl/drawings/drawing1.xml"/></Relationships>`,
+  );
+  zip.file(
+    'xl/drawings/drawing1.xml',
+    `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="${drawingNs}" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:m="${office}/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><xdr:oneCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="1100000" cy="500000"/><mc:AlternateContent><mc:Choice Requires="a14"><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="7" name="Equation 1"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr/><xdr:txBody><a:bodyPr/><a:p><a14:m><m:oMathPara><m:oMath><m:f><m:num><m:r><a:rPr><a:latin typeface="Cambria Math"/></a:rPr><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>x</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara></a14:m></a:p></xdr:txBody></xdr:sp></mc:Choice><mc:Fallback/></mc:AlternateContent><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>`,
+  );
+  const { sheets } = await readTeachingWorkbookSheets(
+    await zip.generateAsync({ type: 'nodebuffer' }),
+    ['latex'],
+  );
+  const [row] = sheets[0].rows;
+  expect(row.values[3]).toBe('\\frac{1}{x}');
+  expect(row.wordMath).toContain('typeface="Cambria Math"');
+  const reexport = await writeTeachingTransferWorkbook([
+    {
+      kind: 'latex',
+      rows: [row.values],
+      wordMath: new Map([[0, row.wordMath!]]),
+    },
+  ]);
+  const restored = await readTeachingWorkbookSheets(reexport, ['latex']);
+  expect(restored.sheets[0].rows[0].wordMath).toBe(row.wordMath);
+});
+
+it('tracks native edits and reports moved, duplicated and unsupported formulas by cell', async () => {
+  const workbook = await writeTeachingTransferWorkbook([
+    {
+      kind: 'latex',
+      rows: [
+        ['F1', 'First', 'Example one.', 'x=1'],
+        ['F2', 'Second', 'Example two.', 'x=2'],
+      ],
+    },
+  ]);
+  const zip = await JSZip.loadAsync(workbook);
+  const path = 'xl/drawings/teachingFormulas.xml';
+  const original = await zip.file(path)!.async('string');
+  const inspect = async (drawing: string) => {
+    zip.file(path, drawing);
+    const { sheets } = await readTeachingWorkbookSheets(
+      await zip.generateAsync({ type: 'nodebuffer' }),
+      ['latex'],
+    );
+    return sheets[0];
+  };
+  const edited = await inspect(
+    original.replace('<m:t>x=1</m:t>', '<m:t>x=9</m:t>'),
+  );
+  expect(edited.rows.map((row) => row.values[3])).toEqual(['x=9', 'x=2']);
+  expect(edited.rows[0].nativeSourceMatches).toBeUndefined();
+  const resaved = await inspect(
+    original.replace('<m:t>x=1</m:t>', '<m:t>𝑥=1</m:t>'),
+  );
+  expect(resaved.rows[0]).toMatchObject({
+    values: ['F1', 'First', 'Example one.', 'x=1'],
+    nativeSourceMatches: true,
+  });
+  const moved = await inspect(
+    original.replaceAll('<xdr:row>1</xdr:row>', '<xdr:row>2</xdr:row>'),
+  );
+  expect(moved.rows.map((row) => row.issues?.[0])).toMatchObject([
+    { code: 'formulaPosition', cell: 'D2' },
+    { code: 'formulaPosition', cell: 'D3' },
+  ]);
+  const anchor = original.match(
+    /<xdr:twoCellAnchor[\s\S]*?<\/xdr:twoCellAnchor>/,
+  )![0];
+  const copied = await inspect(
+    original.replace('</xdr:wsDr>', anchor + '</xdr:wsDr>'),
+  );
+  expect(copied.rows[0].issues?.[0]).toMatchObject({
+    code: 'formulaMultiple',
+    cell: 'D2',
+  });
+  const unsupported = await inspect(
+    original.replace(/<m:oMath\b[^>]*>/, '$&<m:unhandled/>'),
+  );
+  expect(unsupported.rows[0].issues?.[0]).toMatchObject({
+    code: 'formulaUnsupported',
+    cell: 'D2',
+    detail: 'unhandled',
+  });
+  expect(unsupported.rows[1].values[3]).toBe('x=2');
+});
+
+it('keeps legacy formulas importable and exports piecewise functions as native equation arrays', async () => {
+  const rows = [
+    [
+      'F1',
+      'Piecewise',
+      'Two branches.',
+      '\\begin{cases}1 & x\\geq 0\\\\0 & x\\lt 0\\end{cases}',
+    ],
+    [
+      'F2',
+      'Array',
+      'Different column alignment.',
+      '\\begin{array}{rl}x&=y\\end{array}',
+    ],
+  ];
+  const current = await writeTeachingTransferWorkbook([
+    { kind: 'latex', rows },
+  ]);
+  const { sheets } = await readTeachingWorkbookSheets(current, ['latex']);
+  expect(sheets[0].rows.map((row) => row.values)).toEqual(rows);
+  expect(sheets[0].rows[0].wordMath).toContain('<m:eqArr>');
+  expect(sheets[0].rows[1].wordMath).toBeUndefined();
+  const legacy = teachingWorkbookSheets([{ kind: 'latex', rows }]);
+  const old = await readTeachingWorkbookSheets(legacy, ['latex']);
+  expect(old.sheets[0].rows.map((row) => row.values)).toEqual(rows);
+  expect(old.sheets[0].rows.every((row) => !row.wordMath)).toBe(true);
+});
+
+it('previews a mixed workbook, requires the referenced row, and saves in one transaction without resending bytes', async () => {
+  const stored = new Map<string, Buffer>();
+  const assets = new Map<string, Buffer>();
+  const storage = {
+    stagingKey: (prefix: string, file: string) => prefix + '/' + file,
+    putStaging: (name: string, bytes: Buffer) =>
+      Promise.resolve(void stored.set(name, bytes)),
+    getStaging: (name: string) => Promise.resolve(stored.get(name)!),
+    removeStaging: (name: string) => Promise.resolve(void stored.delete(name)),
+    clearStagingPrefix: (prefix: string) =>
+      Promise.resolve(
+        void [...stored.keys()]
+          .filter((name) => name.startsWith(prefix + '/'))
+          .forEach((name) => stored.delete(name)),
+      ),
+  } as unknown as CourseStorageService;
+  const files = {
+    getImage: (_: string, asset: string) =>
+      Promise.resolve(
+        assets.has(asset) ? { bytes: assets.get(asset)! } : undefined,
+      ),
+    stageReleaseImage: (_: string, asset: string, bytes: Buffer) =>
+      Promise.resolve(void assets.set(asset, bytes)),
+    discardReleaseImage: (_: string, asset: string) =>
+      Promise.resolve(void assets.delete(asset)),
+  } as unknown as FilesService;
+  const stamp = new Date('2026-11-28T02:00:00Z');
+  type Card = {
+    id: string;
+    revision?: number;
+    draft: { type: string; approvedPayload: { answerMd?: string } };
+    approved: unknown;
+  };
+  const committed: Card[] = [];
+  const transaction = jest.fn(
+    async (work: (tx: unknown) => Promise<unknown>) => {
+      const data: Card[] = [...committed];
+      const tx = {
+        $executeRaw: jest.fn(),
+        $queryRaw: jest.fn(),
+        course: {
+          findUnique: () => Promise.resolve({ updatedAt: stamp }),
+          findUniqueOrThrow: () => Promise.resolve({ updatedAt: stamp }),
+        },
+        tutorTeachingCard: {
+          findMany: ({
+            where,
+          }: {
+            where: { deletedAt?: { not: null } | null; draft?: unknown };
+          }) =>
+            Promise.resolve(
+              where.deletedAt?.not === null
+                ? []
+                : where.draft
+                  ? data.filter((entry) => entry.draft.type === 'ref_obj')
+                  : data,
+            ),
+          create: ({ data: entry }: { data: Card }) =>
+            Promise.resolve(data.push({ ...entry, revision: 1 })),
+        },
+      };
+      const result = await work(tx);
+      committed.splice(0, committed.length, ...data);
+      return result;
+    },
+  );
+  const cards = new TeachingCardsService(
+    { $transaction: transaction } as unknown as PrismaService,
+    files,
+  );
+  const uploads = new TeachingWorkbookUploadService(storage, files, cards);
+  try {
+    const bytes = await teachingWorkbookExample([
+      'professor_qa',
+      'image',
+      'latex',
+    ]);
+    expect(() =>
+      uploads.start('course', 'author', 'old.docx', 10, ['image']),
+    ).toThrow();
+    expect(() =>
+      uploads.start('course', 'author', 'old.md', 10, ['latex']),
+    ).toThrow();
+    const upload = uploads.start(
+      'course',
+      'author',
+      'terms.xlsx',
+      bytes.length,
+      ['professor_qa', 'image', 'latex'],
+    );
+    await uploads.append('course', 'author', upload.id, 0, bytes);
+    await expect(
+      uploads.append('course', 'author', upload.id, 0, bytes),
+    ).resolves.toEqual({ received: 1 });
+    uploads.finish('course', 'author', upload.id);
+    for (
+      let attempt = 0;
+      attempt < 30 &&
+      uploads.status('course', 'author', upload.id).state === 'reading';
+      attempt++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    const status = uploads.status('course', 'author', upload.id);
+    expect(status.state).toBe('ready');
+    expect(() => uploads.status('course', 'other', upload.id)).toThrow();
+    const qa = status.review?.sheets.find(
+      (sheet) => sheet.kind === 'professor_qa',
+    )?.rows[0];
+    expect(qa).toMatchObject({
+      status: 'new',
+      requires: [
+        { key: 'latex:2', code: 'L3-F01' },
+        { key: 'image:2', code: 'L3-I01' },
+      ],
+    });
+    const question = {
+      kind: 'professor_qa',
+      row: 2,
+      binding: qa && 'binding' in qa ? qa.binding : undefined,
+    };
+    const selection = [
+      question,
+      { kind: 'image', row: 2 },
+      { kind: 'latex', row: 2 },
+    ];
+    await expect(
+      uploads.apply('course', 'author', upload.id, [question], false),
+    ).rejects.toMatchObject({
+      issues: [{ code: 'workbookReferenceSelection' }],
+    });
+    await expect(
+      uploads.apply('course', 'author', upload.id, selection, true),
+    ).rejects.toThrow();
+    expect(committed).toHaveLength(0);
+    await expect(
+      uploads.apply('course', 'author', upload.id, selection, false),
+    ).resolves.toEqual({ saved: 3 });
+    await expect(
+      uploads.apply('course', 'author', upload.id, selection, false),
+    ).resolves.toEqual({ saved: 3 });
+    expect(committed.map((row) => row.draft.type)).toEqual([
+      'ref_obj',
+      'ref_obj',
+      'professor_qa',
+    ]);
+    expect(
+      committed.map((row) => referenceWordMath(row.draft)?.xml).filter(Boolean),
+    ).toEqual([expect.stringContaining('<m:mr>')]);
+    expect(committed[2].draft.approvedPayload.answerMd).toContain(
+      'refobj:' + committed[0].id,
+    );
+    expect(committed[2].draft.approvedPayload.answerMd).toContain(
+      'refobj:' + committed[1].id,
+    );
+    expect(assets.size).toBe(1);
+    expect(stored.size).toBe(0);
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});

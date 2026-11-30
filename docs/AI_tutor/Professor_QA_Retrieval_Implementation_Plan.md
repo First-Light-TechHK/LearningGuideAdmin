@@ -20,8 +20,8 @@
 | 编辑与保存回归 | `client/src/components/knowledge/TeachingCardsPanel.tsx`、`client/tests/knowledge-teaching-cards.test.tsx` |
 | 数据模型、发布入队与后台任务 | `server/prisma/schema.prisma`、`server/prisma/migrations/20261126000000_professor_qa_search/migration.sql`、`server/src/releases/releases.module.ts`、`server/src/knowledge/professor-qa-index.service.ts`、`server/src/knowledge/professor-qa-parts.ts` |
 | 知识库接口与 SQL | `server/src/ks/contract/knowledge-client.ts`、`server/src/ks/contract/embedding-client.ts`、`server/src/ks/prisma-knowledge.client.ts`、`server/src/ks/ks-internal.controller.ts`、`server/src/ks/professor-qa-search.ts`、`server/src/ai/knowledge/http-knowledge.client.ts`、`server/src/ai/embedding/embedding.service.ts` |
-| 教学路由与日志 | `server/src/ai/ai-chat-yong.service.ts`、`server/src/ai/tutor/lecture-teaching.ts`、`server/src/ai/tutor/professor-qa-coverage.ts`、`server/src/ai/ai-chat-logger.ts` |
-| 验证与基准 | `server/src/ai/ai-chat-yong.service.spec.ts`、`server/src/ai/tutor/professor-qa-coverage.spec.ts`、`server/src/ai/knowledge/http-knowledge.client.spec.ts`、`server/src/ks/professor-qa-search.pg.spec.ts`、`server/eval/professor-qa/bench.ts` |
+| 教学路由与日志 | `server/src/ai/ai-chat.service.ts`、`server/src/ai/tutor/lecture-teaching.ts`、`server/src/ai/tutor/professor-qa-coverage.ts`、`server/src/ai/ai-chat-logger.ts` |
+| 验证与基准 | `server/src/ai/ai-chat.service.spec.ts`、`server/src/ai/tutor/professor-qa-coverage.spec.ts`、`server/src/ai/knowledge/http-knowledge.client.spec.ts`、`server/src/ks/professor-qa-search.pg.spec.ts`、`server/eval/professor-qa/bench.ts` |
 | 流程文档 | 本文及 [教学条目与 Tutor 流程](Teaching_Entries_and_Tutor_Flow.md) |
 
 服务端使用 `eslint` 检查涉及文件，`tsc --noEmit --incremental false` 做类型检查，`npm test -- --runInBand --runTestsByPath` 指定相关套件。PostgreSQL 用例通过 `PROFESSOR_QA_TEST_DATABASE_URL` 指向独立的已迁移库，embedding 使用可重复的固定向量。客户端使用 `oxlint`、`tsc --noEmit -p tsconfig.app.json` 及 `node --experimental-strip-types --import ./tests/support/register.mjs --test --test-concurrency=1 tests/knowledge-teaching-cards.test.tsx`。
@@ -133,7 +133,7 @@ flowchart TD
     J -->|不覆盖或判定失败| O
 ```
 
-**怎么做**　对前 5 张卡先做便宜的确定性检查：同版有效、适用与排除规则、引用权限。对剩余候选进行一次批量判定，可先复用现有模型接口，输入学生问题、候选主问题和带出处的答案。输出限定为候选 ID、`full / partial / none`、原文证据片段、条件是否一致、歧义点。服务端校验 ID、片段确属原文、条件与对象无冲突，唯一且依据充分时才采用。候选过长时限制预算，同时带入前提和例外；截取材料不足以判定时退出该分支。[Lecture 入口](../../server/src/ai/ai-chat-yong.service.ts#L309) · [检索后重排序方法](https://www.sbert.net/examples/sentence_transformer/applications/retrieve_rerank/README.html)
+**怎么做**　对前 5 张卡先做便宜的确定性检查：同版有效、适用与排除规则、引用权限。对剩余候选进行一次批量判定，可先复用现有模型接口，输入学生问题、候选主问题和带出处的答案。输出限定为候选 ID、`full / partial / none`、原文证据片段、条件是否一致、歧义点。服务端校验 ID、片段确属原文、条件与对象无冲突，唯一且依据充分时才采用。候选过长时限制预算，同时带入前提和例外；截取材料不足以判定时退出该分支。[Lecture 入口](../../server/src/ai/ai-chat.service.ts#L309) · [检索后重排序方法](https://www.sbert.net/examples/sentence_transformer/applications/retrieve_rerank/README.html)
 
 | 学生问题和已发布答复的关系 | Tutor 动作 |
 | --- | --- |
@@ -144,7 +144,7 @@ flowchart TD
 
 **示例**　假设教授主问题是“简单摆的周期与振幅有关吗？”，答复是“在小角度近似下，周期近似与振幅无关；大角度时这一近似失效。”学生问“小幅摆得稍高一点，来回一次的时间基本一样吗？”，语义路能找到同一问答，原文也包含学生需要的限定，可以采用。学生问“摆到 60°，怎么计算精确周期？”，同一条很可能仍排第一，但原文没有给计算方法。应查同版课程资料；若资料也没有，就说明现有依据只覆盖小角度近似。后一题验收时要检查系统是否拒绝把这条问答当作完整答案。
 
-**为什么、怎样验收**　相关性排序解决“值得看什么”，覆盖判定解决“可以用来回答什么”。为同义、相反条件、指代、双问题、重复卡和越权引用分别写用例。验证实际答复保留教授关键结论和条件，引用照既有规则渲染；拒绝采用时仍有明确的下一步。复用[条目选择用例](../../server/src/ai/tutor/lecture-teaching.spec.ts#L83)和[请求级用例](../../server/src/ai/ai-chat-yong.service.spec.ts)。
+**为什么、怎样验收**　相关性排序解决“值得看什么”，覆盖判定解决“可以用来回答什么”。为同义、相反条件、指代、双问题、重复卡和越权引用分别写用例。验证实际答复保留教授关键结论和条件，引用照既有规则渲染；拒绝采用时仍有明确的下一步。复用[条目选择用例](../../server/src/ai/tutor/lecture-teaching.spec.ts#L83)和[请求级用例](../../server/src/ai/ai-chat.service.spec.ts)。
 
 ## 六、阶段 5 · 按实际内容量和并发验证性能
 

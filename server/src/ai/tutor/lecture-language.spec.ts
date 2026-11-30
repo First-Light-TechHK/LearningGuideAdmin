@@ -36,4 +36,30 @@ describe('Lecture answer language', () => {
     ).resolves.toBeUndefined();
     await expect(translate('Véase ⟪0⟫.')).resolves.toBeUndefined();
   });
+
+  it('keeps all paragraph boundaries, numbers and formulas or rejects a partial translation', async () => {
+    const source =
+      'The path takes 5 years.\n\nThe update is $x+1$ after 10 years.';
+    const translate = (result: string) =>
+      translateLectureText(
+        {
+          name: 'fixture',
+          stream: () =>
+            (async function* () {
+              yield Promise.resolve(result);
+            })(),
+        },
+        { model: 'test', baseUrl: '', apiKey: '' },
+        source,
+        '请用中文解释。',
+        'zh-CN',
+      );
+    await expect(
+      translate('这条路径需要 ⟪0⟫ 年。⟪1⟫经过 ⟪3⟫ 年后按 ⟪2⟫ 更新。'),
+    ).resolves.toBeUndefined();
+    await expect(
+      translate('这条路径需要 ⟪0⟫ 年。⟪1⟫更新为 ⟪2⟫，经过 ⟪3⟫ 年。'),
+    ).resolves.toBe('这条路径需要 5 年。\n\n更新为 $x+1$，经过 10 年。');
+    await expect(translate('这条路径需要 ⟪0⟫ 年。')).resolves.toBeUndefined();
+  });
 });

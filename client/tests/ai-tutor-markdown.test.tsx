@@ -6,7 +6,6 @@ import type { ComponentProps, ComponentType } from 'react'
 import { ChatAnswer } from '../src/components/ai/ChatAnswer'
 import { TutorMarkdown } from '../src/components/ai/TutorMarkdown'
 import { tutorAnswerParts } from '../src/components/ai/tutorAnswerParts'
-import { normalizeTutorMarkdown } from '../src/components/ai/normalizeTutorMarkdown'
 
 afterEach(cleanup)
 
@@ -104,13 +103,13 @@ T
   assert.equal(container.querySelector('.katex-error'), null)
 })
 
-test('Jack Lecture 历史方程组和神经元矩阵兼容同行定界符与引用', (Answer) => {
+test('Lecture 历史方程组和神经元矩阵兼容同行定界符与引用', (Answer) => {
   for (const [open, rows, end] of [
     [String.raw`$$\begin{cases}`, [String.raw`T'=4 \\[1.2ex]`, "S'=-1.5"], String.raw`\end{cases}$$ [1]`],
     ['$$\n' + String.raw`x=\begin{pmatrix}`, [String.raw`V \\`, String.raw`[\mathrm{Na}^+] \\`, String.raw`[\mathrm{K}^+] \\`, String.raw`[\mathrm{Ca}^{2+}]`], String.raw`\end{pmatrix}` + '\n$$ [1]'],
   ] as const) {
     const content = [open, ...rows, end, 'Following text.'].join('\n')
-    const { container, unmount } = render(<Answer content={content} jackLecture />)
+    const { container, unmount } = render(<Answer content={content} />)
     assert.equal(container.querySelector('.katex-error'), null)
     const column = container.querySelector('.mtable .vlist')
     assert.equal(Array.from(column?.children ?? []).filter((row) => row.textContent?.trim()).length, rows.length)
@@ -133,13 +132,15 @@ Sources
   assert.equal(container.querySelectorAll('.katex').length, 4)
   assert.match(container.querySelector('.tutor-answer-sources')?.textContent ?? '', /Chapter 1/)
   assert.equal(container.querySelector('code')?.textContent, '[2]')
-  assert.equal(normalizeTutorMarkdown('$x=[1]$'), '$x=[1]$')
+  assert.equal(container.querySelector('.katex')?.textContent?.replace(/[\s\u200b]/g, ''), 'x=[1]')
 })
 
 test('代码块、金额和未闭合公式在增量中保持可读', (Answer) => {
-  const code = '```text\nSources\n[1] $x$ \\(z\\)\n```'
-  assert.equal(normalizeTutorMarkdown(code), code)
-  const { container, rerender } = render(<Answer content={'Price $5 and $10. Also $5, $10. Pending $x='} />)
+  const code = 'Sources\n[1] $x$ \\(z\\)'
+  const { container, rerender } = render(<Answer content={'```text\n' + code + '\n```'} />)
+  assert.equal(container.querySelector('pre code')?.textContent?.trimEnd(), code)
+  assert.equal(container.querySelector('.tutor-answer-sources'), null)
+  rerender(<Answer content={'Price $5 and $10. Also $5, $10. Pending $x='} />)
   assert.equal(container.querySelector('.katex'), null)
   assert.match(container.textContent ?? '', /Price \$5 and \$10/)
   rerender(<Answer content={'Price $5 and $10. Complete $x=2$ and $5 + 10$'} />)

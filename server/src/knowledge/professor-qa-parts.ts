@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto';
 import { answerSections } from '../common/markdown-sections';
 
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
-export const qaGeneration = (model: string) => 'teaching-v4:' + model;
+export const qaGeneration = (model: string) => 'teaching-v6:' + model;
+
+// Older generations remain searchable while new releases use their authored text.
+export const qaGenerations = (model: string) =>
+  [
+    qaGeneration(model),
+    'teaching-v5:' + model,
+    'teaching-v4:' + model,
+    'teaching-v3:' + model,
+  ] as const;
 
 export function qaTerms(text: string): string[] {
   const words = Array.from(segmenter.segment(text.normalize('NFKC')))
@@ -21,6 +30,7 @@ interface SourceCard {
   type: string;
   approvedPayload?: {
     question?: string;
+    similarQuestions?: string[];
     answerMd?: string;
     definitionName?: string;
     code?: string;
@@ -42,6 +52,24 @@ export interface QaPart {
   hash: string;
 }
 
+function similarQuestions(card: SourceCard['approvedPayload']) {
+  return Array.isArray(card?.similarQuestions)
+    ? card.similarQuestions.filter(
+        (text) => typeof text === 'string' && !!text.trim(),
+      )
+    : [];
+}
+
+export function definitionSearchKey(label: string) {
+  const normalized = label
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\.$/u, '');
+  return 'enlabel' + Buffer.from(normalized).toString('hex');
+}
+
 export function qaParts(cards: SourceCard[]): QaPart[] {
   const rows: QaPart[] = [];
   for (const {
@@ -53,9 +81,16 @@ export function qaParts(cards: SourceCard[]): QaPart[] {
   } of cards) {
     const { definitionName, question, answerMd } = approvedPayload ?? {};
     if (type === 'concept' && definitionName?.trim() && answerMd?.trim()) {
-      const titleTerms = qaTerms(definitionName).join(' ');
+      const title = definitionName;
+      const englishLabel = bilingual?.conceptLabel.en.trim();
+      const titleTerms = [
+        ...qaTerms(title),
+        ...(englishLabel && englishLabel !== title
+          ? [...qaTerms(englishLabel), definitionSearchKey(englishLabel)]
+          : []),
+      ].join(' ');
       for (const [index, section] of answerSections(answerMd).entries()) {
-        const text = definitionName + '\n' + section;
+        const text = title + '\n' + section;
         rows.push({
           cardId,
           // Positive teaching parts distinguish full definitions from older teaching rows.
@@ -94,9 +129,12 @@ export function qaParts(cards: SourceCard[]): QaPart[] {
     }
     if (type !== 'professor_qa' || !question?.trim() || !answerMd?.trim())
       continue;
+    const title = question;
+    const aliases = similarQuestions(approvedPayload);
+    const sections = answerSections(answerMd);
     const inputs = [
-      question,
-      ...answerSections(answerMd).map((section) => question + '\n' + section),
+      title,
+      ...sections.map((section) => title + '\n' + section),
     ];
     for (const [part, text] of inputs.entries()) {
       rows.push({
@@ -104,8 +142,12 @@ export function qaParts(cards: SourceCard[]): QaPart[] {
         part,
         text,
         hash: createHash('sha256').update(text).digest('hex'),
-        questionTerms: part === 0 ? qaTerms(question).join(' ') : '',
-        answerTerms: part === 0 ? qaTerms(answerMd).join(' ') : '',
+        questionTerms:
+          part === 0 ? qaTerms([title, ...aliases].join('\n')).join(' ') : '',
+        answerTerms:
+          part === 0
+            ? qaTerms([answerMd, ...sections].join('\n')).join(' ')
+            : '',
       });
     }
   }

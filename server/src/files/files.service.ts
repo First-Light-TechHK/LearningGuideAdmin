@@ -1,11 +1,12 @@
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import JSZip from 'jszip';
 import { MarkItDown } from 'markitdown-ts';
@@ -17,6 +18,7 @@ import { prepareDocxMath } from './docx-math';
 import { CourseStorageService } from '../commerce-courses/storage.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockCourseRow } from '../prisma/course-lock';
+import { TeachingImportError } from '../releases/teaching-import-issues';
 import {
   readReferenceDocument,
   type ReferenceKind,
@@ -71,7 +73,13 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   private cleanupRunning = false;
   private readonly referencePreviews = new Map<
     string,
-    { courseId: string; employeeId: string; assets: string[]; at: number }
+    {
+      courseId: string;
+      employeeId: string;
+      assets: string[];
+      equations: Map<number, { value: string; xml: string }>;
+      at: number;
+    }
   >();
 
   constructor(
@@ -345,7 +353,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     return { title, markdown };
   }
 
-  private async preflightDocx(buffer: Buffer): Promise<JSZip> {
+  private async preflightDocx(
+    buffer: Buffer,
+    checkMediaSize = true,
+  ): Promise<JSZip> {
     const zip = await JSZip.loadAsync(buffer);
     const entries = Object.values(zip.files).filter((entry) => !entry.dir);
     if (entries.length > MAX_DOCX_ENTRIES)
@@ -360,7 +371,8 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
           totalBytes += chunk.length;
           if (
             totalBytes > MAX_DOCX_UNCOMPRESSED_BYTES ||
-            (entry.name.startsWith('word/media/') &&
+            (checkMediaSize &&
+              entry.name.startsWith('word/media/') &&
               entryBytes > MAX_DOCX_IMAGE_BYTES)
           ) {
             stream.destroy();
@@ -390,49 +402,92 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     kind: ReferenceKind,
     employeeId: string,
   ) {
-    if (
-      !/\.docx$/i.test(file.originalname) ||
-      file.buffer.length > referenceTransferLimits[kind].bytes
-    )
-      throw new BadRequestException('TEACHING_REFERENCE_DOCUMENT_INVALID');
+    const invalidDocument = 'TEACHING_REFERENCE_DOCUMENT_INVALID';
+    if (!/\.docx$/i.test(file.originalname))
+      throw new TeachingImportError(
+        [{ code: 'fileType', expected: '.docx' }],
+        invalidDocument,
+      );
+    if (file.buffer.length > referenceTransferLimits[kind].bytes)
+      throw new TeachingImportError(
+        [
+          {
+            code: 'fileSize',
+            limit: referenceTransferLimits[kind].bytes / (1024 * 1024),
+          },
+        ],
+        invalidDocument,
+      );
     await this.prisma.course.findUniqueOrThrow({
       where: { id: courseId },
       select: { id: true },
     });
     const assets: string[] = [];
+    const equations = new Map<number, { value: string; xml: string }>();
     try {
-      const zip = await this.preflightDocx(file.buffer);
-      const portable = await readReferenceDocument(zip);
+      const zip = await this.preflightDocx(file.buffer, false).catch(
+        (error: unknown) => {
+          if (error instanceof BadRequestException)
+            throw new TeachingImportError(
+              [{ code: 'wordArchiveLimit' }],
+              invalidDocument,
+            );
+          throw new TeachingImportError(
+            [{ code: 'wordUnreadable' }],
+            invalidDocument,
+          );
+        },
+      );
+      const portable = await readReferenceDocument(zip, kind);
       if (portable?.some((row) => row.kind !== kind))
         throw new BadRequestException('TEACHING_REFERENCE_WRONG_KIND');
       let markdown: string | undefined;
       let rows;
       if (portable) {
         rows = [];
-        for (const row of portable) {
-          const { bytes, ...details } = row;
-          if (bytes) {
+        for (const [index, row] of portable.entries()) {
+          const { bytes, wordMath, assetParagraph, ...details } = row;
+          if (wordMath && !row.diagnostic && !row.issue)
+            equations.set(index, { value: row.value, xml: wordMath });
+          if (bytes && !row.diagnostic && !row.issue) {
             const format = this.detectImage(bytes);
-            if (!format || bytes.length > MAX_DOCX_IMAGE_BYTES)
-              throw new BadRequestException(
-                'TEACHING_REFERENCE_DOCUMENT_INVALID',
-              );
-            const checked = await prepareKnowledgeImage(bytes);
+            const checked =
+              format && bytes.length <= MAX_DOCX_IMAGE_BYTES
+                ? await prepareKnowledgeImage(bytes).catch((error: unknown) => {
+                    if (error instanceof BadRequestException) return undefined;
+                    throw error;
+                  })
+                : undefined;
             if (
+              !format ||
+              !checked ||
               checked.extension !== format.extension ||
               !bytes.equals(checked.bytes)
-            )
-              throw new BadRequestException(
-                'TEACHING_REFERENCE_DOCUMENT_INVALID',
+            ) {
+              details.diagnostic = {
+                code: 'wordImageInvalid',
+                reference: row.code,
+                field: 'Image',
+                paragraph: assetParagraph ?? row.paragraph,
+              };
+            } else {
+              details.value = await this.savePreviewImage(
+                courseId,
+                bytes,
+                format.extension,
+                assets,
               );
-            details.value = await this.savePreviewImage(
-              courseId,
-              bytes,
-              format.extension,
-              assets,
-            );
+            }
           }
-          rows.push(details);
+          rows.push({
+            ...details,
+            ...(equations.has(index) && {
+              wordMathId: index,
+              wordMathFingerprint: createHash('sha256')
+                .update(wordMath!)
+                .digest('hex'),
+            }),
+          });
         }
       } else {
         markdown = await this.docxToMarkdown(
@@ -442,21 +497,47 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
           zip,
         );
       }
-      const token = assets.length ? randomUUID() : undefined;
+      const token = assets.length || equations.size ? randomUUID() : undefined;
       if (token)
         this.referencePreviews.set(token, {
           courseId,
           employeeId,
           assets,
+          equations,
           at: Date.now(),
         });
       return { markdown, rows, token };
     } catch (error) {
       for (const asset of assets)
         await this.discardReleaseImage(courseId, asset);
-      if (error instanceof BadRequestException) throw error;
-      throw new BadRequestException('TEACHING_REFERENCE_DOCUMENT_INVALID');
+      if (error instanceof HttpException) throw error;
+      throw new TeachingImportError(
+        [{ code: 'wordUnreadable' }],
+        invalidDocument,
+      );
     }
+  }
+
+  previewWordMath(
+    courseId: string,
+    employeeId: string,
+    token: string,
+    index: number,
+    value: unknown,
+  ) {
+    const preview = this.referencePreviews.get(token);
+    const equation = preview?.equations.get(index);
+    if (
+      preview?.courseId !== courseId ||
+      preview.employeeId !== employeeId ||
+      !equation ||
+      equation.value !== value
+    )
+      throw new TeachingImportError(
+        [{ code: 'wordPreviewExpired', field: 'Formula' }],
+        'TEACHING_REFERENCE_DOCUMENT_INVALID',
+      );
+    return equation.xml;
   }
 
   async finishReferencePreview(
@@ -472,6 +553,7 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     )
       return;
     this.referencePreviews.delete(token);
+    if (!preview.assets.length) return;
     await this.prisma.$transaction(
       async (tx) => {
         await lockCourseRow(tx, courseId);
@@ -537,6 +619,8 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       convertImage: mammoth.images.imgElement(async (image) => {
         try {
           const bytes = await image.readAsBuffer();
+          if (bytes.length > MAX_DOCX_IMAGE_BYTES)
+            throw new BadRequestException('DOCX 解压内容超过安全限制');
           if (!this.detectImage(bytes))
             throw new BadRequestException('仅支持 PNG、JPEG、GIF、WebP 图片');
           const index = images.push(bytes) - 1;

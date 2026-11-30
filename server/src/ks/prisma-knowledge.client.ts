@@ -4,6 +4,7 @@ import {
   EMBEDDING_QUERY_CLIENT,
   type EmbeddingQueryClient,
 } from './contract/embedding-client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchProfessorQa } from './professor-qa-search';
 import { mergeRetrievedChunks, retrievalTerms } from './keyword-retrieval';
@@ -35,6 +36,7 @@ const COURSE_FIELDS = {
  */
 @Injectable()
 export class PrismaKnowledgeClient implements KnowledgeClient {
+  private englishProjectionRetryAt = 0;
   constructor(
     private readonly prisma: PrismaService,
     @Inject(EMBEDDING_QUERY_CLIENT)
@@ -198,11 +200,9 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
       );
     };
     const terms = retrievalTerms(query);
-    const [rows, lexical] = await Promise.all([
-      semantic(),
-      terms.length
-        ? this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
-            `
+    const readLexical = (includeEnglish: boolean) =>
+      this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
+        `
         SELECT "pageTitle", "heading", "content",
                0::double precision AS score,
                "tokenCount"
@@ -212,21 +212,39 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
             SELECT 1 FROM unnest($2::text[]) AS term
             WHERE strpos(lower("content"), term) > 0
                OR strpos(lower(COALESCE("heading", '')), term) > 0
+               ${includeEnglish ? 'OR strpos(lower(COALESCE("searchTextEn", \'\')), term) > 0' : ''}
           )
         ORDER BY (
           SELECT SUM(
             CASE WHEN strpos(lower(COALESCE("heading", '')), term) > 0 THEN 2 ELSE 0 END
-            + CASE WHEN strpos(lower("content"), term) > 0 THEN 1 ELSE 0 END
+            + CASE WHEN strpos(lower("content"), term) > 0
+                        ${includeEnglish ? 'OR strpos(lower(COALESCE("searchTextEn", \'\')), term) > 0' : ''} THEN 1 ELSE 0 END
           ) FROM unnest($2::text[]) AS term
         ) DESC, "sortOrder" ASC, "id" ASC
         LIMIT $3
       `,
-            releaseId,
-            terms,
-            topK,
-          )
-        : Promise.resolve([] as RetrievedChunk[]),
-    ]);
+        releaseId,
+        terms,
+        topK,
+      );
+    const lexicalLookup = async () => {
+      if (!terms.length) return [];
+      const includeEnglish = Date.now() >= this.englishProjectionRetryAt;
+      try {
+        return await readLexical(includeEnglish);
+      } catch (err) {
+        if (
+          !includeEnglish ||
+          !(err instanceof Prisma.PrismaClientKnownRequestError) ||
+          err.code !== 'P2010' ||
+          err.meta?.code !== '42703'
+        )
+          throw err;
+        this.englishProjectionRetryAt = Date.now() + 30_000;
+        return readLexical(false);
+      }
+    };
+    const [rows, lexical] = await Promise.all([semantic(), lexicalLookup()]);
 
     return mergeRetrievedChunks(
       rows.filter((r) => r.score >= RETRIEVAL_SCORE_THRESHOLD),

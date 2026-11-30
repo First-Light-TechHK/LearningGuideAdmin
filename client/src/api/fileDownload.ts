@@ -5,10 +5,12 @@ export type FileDownload = { blob: Blob; filename: string }
 
 export class DownloadResponseError extends Error {
   readonly status: number
+  readonly details?: Record<string, unknown>
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, details?: Record<string, unknown>) {
     super(message)
     this.status = status
+    this.details = details
   }
 }
 
@@ -16,8 +18,8 @@ export async function fetchFileDownload(url: string, fallback: string, request?:
   const response = await fetch(url, { ...request, credentials: 'include' })
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) notifySessionChanged()
-    const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
-    throw new DownloadResponseError(serverText(body?.error?.message), response.status)
+    const body = await response.json().catch(() => null) as { error?: { message?: string; details?: Record<string, unknown> } } | null
+    throw new DownloadResponseError(serverText(body?.error?.message), response.status, body?.error?.details)
   }
   const disposition = response.headers.get('Content-Disposition') ?? ''
   const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]

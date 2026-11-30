@@ -4,6 +4,7 @@ import { evaluationText } from './evaluationText'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, App, Button, Input, Modal, Select, Space, Tabs } from '../ui'
 import { http } from '../../api/client'
+import { AI_CHAT } from '../../api/ai'
 import { useAiStore } from '../../stores/aiStore'
 import { useLocale } from '../../backoffice/lib/navigation'
 import { TutorMarkdown } from './TutorMarkdown'
@@ -14,8 +15,8 @@ import { useActionLock } from '../../lib/useActionLock'
 type Mode = 'LECTURE' | 'SOCRATIC'
 type Question = { conversationId: string; turn: number; question: string; notes: string }
 type Result = Question & { mode: Mode; answer: string; status: string; error: string | null; latencyMs: number }
-type Config = { courseId: string; releaseId: string; model: string; runningSolution: 'grounded-jack' | 'dialogue-yong'; modes: Mode[]; kind: 'single' | 'multi' }
-type Task = { id: string; name?: string; status: string; createdAt: string; results: Result[]; config: Config }
+type Config = { courseId: string; releaseId: string; model: string; runningSolution: typeof AI_CHAT; modes: Mode[]; kind: 'single' | 'multi' }
+type Task = { id: string; name?: string; status: string; createdAt: string; results: Result[]; config: Omit<Config, 'runningSolution'> & { runningSolution: typeof AI_CHAT | 'legacy-grounded' } }
 const root = '/ai/evaluation'
 const activeTaskStatuses = new Set(['queued', 'running', 'stopping'])
 
@@ -29,7 +30,7 @@ export function EvaluationPanel({ open, close }: { open: boolean; close: () => v
   const current = useAiStore((s) => s.config)
   const models = useAiStore((s) => s.models)
   const releases = useAiStore((s) => s.releases)
-  const [config, setConfig] = useState<Config>({ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: 'dialogue-yong', modes: ['LECTURE'], kind: 'multi' })
+  const [config, setConfig] = useState<Config>({ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: AI_CHAT, modes: ['LECTURE'], kind: 'multi' })
   const [tab, setTab] = useState('single')
   const [busy, setBusy] = useState(false)
   const [questions, setQuestions] = useState<Question[]>([])
@@ -233,7 +234,7 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
     <div className="ai-testing-shell">
       <Alert type="info" message={L('知识库始终开启。批测全局并发1，最多200份回答，结果保留30天。', 'Knowledge is always enabled. Global batch concurrency: 1. Maximum 200 answers per job. Results retained for 30 days.')} />
       <Tabs className="ai-testing-tabs" activeKey={tab} onChange={(key) => { if (busy) return; setTab(key) }} items={[
-        { key: 'single', label: L('单题对比', 'Tutor comparison'), children: <TutorComparison key={`${owner}:${courseId}`} initial={{ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: 'dialogue-yong', modes: ['LECTURE'], kind: 'multi' }} models={models} releases={releases} en={en} /> },
+        { key: 'single', label: L('单题对比', 'Tutor comparison'), children: <TutorComparison key={`${owner}:${courseId}`} initial={{ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: AI_CHAT, modes: ['LECTURE'], kind: 'multi' }} models={models} releases={releases} en={en} /> },
         { key: 'batch', label: L('Excel 批量测试', 'Excel batch test'), children: <div className="ai-batch-pane">
           <div className="ai-batch-config">
         <Select title={config.model} aria-label={L('模型', 'Model')} disabled={locked} value={config.model} onChange={(model) => patch({ model })} options={models.map((value) => ({ value, label: value.split('/').at(-1) }))}  />
@@ -273,7 +274,7 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
               <span>{L('成功', 'Success')} {successful}/{selected.results.length} · {L('失败', 'Failed')} {selected.results.filter((r) => r.status === 'failed').length}</span>
               {canEdit && <Button size="small" disabled={taskPending} onClick={() => setRename({ id: selected.id, name: selected.name ?? '' })}>{L('重命名', 'Rename')}</Button>}
             </Space>
-            <div>{selected.config.runningSolution} · {selected.config.modes.join(' / ')} · {L('已提交', 'Submitted')} {Math.max(0, Math.floor((Date.now() - Date.parse(selected.createdAt)) / 60000))} {L('分钟', 'minutes ago')}</div>
+            <div>{selected.config.runningSolution === 'legacy-grounded' ? L('旧版', 'Legacy') : 'AI-Chat'} · {selected.config.modes.join(' / ')} · {L('已提交', 'Submitted')} {Math.max(0, Math.floor((Date.now() - Date.parse(selected.createdAt)) / 60000))} {L('分钟', 'minutes ago')}</div>
             <progress value={selected.status === 'stopped' ? successful : selectedDone} max={selected.results.length} style={{ width: '100%' }} />
             <div>{selected.status === 'running' ? estimate === null ? L('预计时间：估算中', 'ETA: estimating') : L(`预计剩余约${estimate}分钟（不含排队等待）`, `About ${estimate} minutes remaining (excluding queue delays)`) : ''}</div>
             <Space wrap>
@@ -291,7 +292,7 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
               <Button href={`/api${root}/tasks/${selected.id}/export?locale=${locale}`}>{L('下载结果 Excel', 'Download results Excel')}</Button>
               <Button href={`/api${root}/tasks/${selected.id}/export?format=json`}>{L('下载数据', 'Download JSON')}</Button>
             </Space>
-            <div className="ai-test-scroll ai-task-results">{selected.results.map((r, i) => <details key={i}><summary>{r.conversationId} · {r.turn} · {r.mode} · {evaluationText(r.status,en)} · {r.question}</summary><div>{evaluationText(r.error ?? '',en)}</div><TutorMarkdown jackLecture={selected.config.runningSolution === 'grounded-jack' && r.mode === 'LECTURE'} content={r.answer} courseId={selected.config.courseId} sourcesLabel={L('来源', 'Sources')} /></details>)}</div>
+            <div className="ai-test-scroll ai-task-results">{selected.results.map((r, i) => <details key={i}><summary>{r.conversationId} · {r.turn} · {r.mode} · {evaluationText(r.status,en)} · {r.question}</summary><div>{evaluationText(r.error ?? '',en)}</div><TutorMarkdown content={r.answer} courseId={selected.config.courseId} sourcesLabel={L('来源', 'Sources')} /></details>)}</div>
           </>}
         </div> },
       ]} />

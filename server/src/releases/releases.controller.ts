@@ -1,16 +1,23 @@
 import {
   Body,
   Controller,
+  type CallHandler,
+  type ExecutionContext,
   Delete,
   Get,
   Header,
   Headers,
   HttpCode,
   HttpStatus,
+  Injectable,
+  Optional,
+  type NestInterceptor,
+  PayloadTooLargeException,
   ParseIntPipe,
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   Res,
@@ -20,6 +27,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { catchError } from 'rxjs';
 import { ReleasePackagesService } from './release-packages.service';
 import { PACKAGE_BYTES } from './release-package';
 import type { Request, Response } from 'express';
@@ -30,20 +38,47 @@ import { TeachingCardsService } from './teaching-cards.service';
 import {
   readTeachingWorkbook,
   readTeachingWorkbookSheets,
-  referenceWordTemplate,
+  isTextSheet,
+  selectedWorkbookKinds,
   sheetKind,
-  TEACHING_SHEET_BYTES,
-  teachingSheetKinds,
+  teachingWorkbookExample,
+  workbookKinds,
   teachingWorkbook,
-  teachingWorkbookSheets,
+  writeTeachingTransferWorkbook,
 } from './teaching-import-files';
 import type { SheetRow } from './teaching-sheet-rows';
 import { FilesService } from '../files/files.service';
-import { referenceTransferLimits } from './teaching-reference-limits';
+import { TeachingImportError } from './teaching-import-issues';
+import {
+  TEACHING_CHUNK_BYTES,
+  TeachingWorkbookUploadService,
+} from './teaching-workbook-upload.service';
+
+const inlineWorkbookBytes = 16 * 1024 * 1024;
+
+@Injectable()
+class TeachingUploadLimit implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler) {
+    const path = context.switchToHttp().getRequest<Request>().path;
+    const chunk = path.includes('/transfer/') && path.includes('/chunks/');
+    return next.handle().pipe(
+      catchError((error: unknown) => {
+        if (error instanceof PayloadTooLargeException) {
+          throw new TeachingImportError(
+            chunk
+              ? [{ code: 'workbookChunkInvalid' }]
+              : [{ code: 'fileSize', limit: 16 }],
+          );
+        }
+        throw error;
+      }),
+    );
+  }
+}
 
 const teachingWorkbookUpload = FileInterceptor('file', {
   limits: {
-    fileSize: TEACHING_SHEET_BYTES + 1,
+    fileSize: inlineWorkbookBytes + 1,
     files: 1,
     fields: 1,
     fieldSize: 256 * 1024,
@@ -60,11 +95,7 @@ function sendTeachingFile(
     "attachment; filename*=UTF-8''" + encodeURIComponent(filename),
   );
   response
-    .type(
-      filename.endsWith('.xlsx')
-        ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    )
+    .type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     .send(buffer);
 }
 
@@ -92,7 +123,9 @@ export class ReleasesController {
     private readonly releasesService: ReleasesService,
     private readonly teachingCards: TeachingCardsService,
     private readonly packages: ReleasePackagesService,
-    private readonly files: FilesService,
+    _files: FilesService,
+    @Optional()
+    private readonly workbookUploads?: TeachingWorkbookUploadService,
   ) {}
 
   @Get('releases/:releaseId/package')
@@ -141,22 +174,23 @@ export class ReleasesController {
     @Param('kind') kind: string,
     @Query('lang') lang: string,
     @Res() response: Response,
+    @Query('kinds') kinds?: string,
   ) {
-    if (kind === 'workbook') {
+    if (kind === 'workbook' || kind === 'example') {
+      const selected =
+        kinds === undefined
+          ? workbookKinds
+          : selectedWorkbookKinds(kinds.split(','));
       sendTeachingFile(
         response,
-        'Teaching Entries.xlsx',
-        teachingWorkbookSheets(
-          teachingSheetKinds.map((kind) => ({ kind, rows: [] })),
-        ),
-      );
-      return;
-    }
-    if (kind === 'latex' || kind === 'image') {
-      sendTeachingFile(
-        response,
-        kind === 'latex' ? 'Formula references.docx' : 'Image references.docx',
-        await referenceWordTemplate(kind),
+        kind === 'example'
+          ? 'Teaching Entries Example.xlsx'
+          : 'Teaching Entries.xlsx',
+        kind === 'example'
+          ? await teachingWorkbookExample(selected)
+          : await writeTeachingTransferWorkbook(
+              selected.map((kind) => ({ kind, rows: [] })),
+            ),
       );
       return;
     }
@@ -183,7 +217,7 @@ export class ReleasesController {
       sendTeachingFile(response, filename, buffer);
       return;
     }
-    const type = kind === 'latex' || kind === 'image' ? kind : sheetKind(kind);
+    const type = sheetKind(kind);
     const { filename, buffer } = await this.teachingCards.download(
       id,
       type,
@@ -193,43 +227,123 @@ export class ReleasesController {
     sendTeachingFile(response, filename, buffer);
   }
 
-  @Post('courses/:id/teaching-cards/reference-documents/:kind/preview')
+  private transfers() {
+    if (!this.workbookUploads)
+      throw new BadRequestException('TEACHING_SHEET_INVALID');
+    return this.workbookUploads;
+  }
+
+  @Post('courses/:id/teaching-cards/transfer')
+  startWorkbook(
+    @Param('id') id: string,
+    @Req() request: TeachingCardRequest,
+    @Body('fileName') name: unknown,
+    @Body('bytes') bytes: unknown,
+    @Body('kinds') kinds: unknown,
+  ) {
+    return this.transfers().start(id, employeeId(request), name, bytes, kinds);
+  }
+
+  @Put('courses/:id/teaching-cards/transfer/:token/chunks/:index')
   @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: referenceTransferLimits.image.bytes + 1, files: 1 },
+    TeachingUploadLimit,
+    FileInterceptor('chunk', {
+      limits: { fileSize: TEACHING_CHUNK_BYTES + 1, files: 1, fields: 0 },
     }),
   )
-  previewReferenceFile(
+  appendWorkbook(
     @Param('id') id: string,
-    @Param('kind') kind: string,
+    @Param('token') token: string,
+    @Param('index', ParseIntPipe) index: number,
     @Req() request: TeachingCardRequest,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    if (!file || (kind !== 'latex' && kind !== 'image'))
-      throw new BadRequestException('TEACHING_REFERENCE_DOCUMENT_INVALID');
-    return this.files.previewReferenceDocument(
-      file,
+    return this.transfers().append(
       id,
-      kind,
       employeeId(request),
+      token,
+      index,
+      file?.buffer,
     );
   }
 
-  @Post('courses/:id/teaching-cards/reference-documents/finish')
-  async finishReferenceFiles(
+  @Post('courses/:id/teaching-cards/transfer/:token/finish')
+  finishWorkbook(
     @Param('id') id: string,
-    @Body('tokens') tokens: unknown,
+    @Param('token') token: string,
     @Req() request: TeachingCardRequest,
   ) {
-    if (
-      !Array.isArray(tokens) ||
-      tokens.length > referenceTransferLimits.latex.rows ||
-      !tokens.every((token: unknown) => typeof token === 'string')
-    )
-      throw new BadRequestException('TEACHING_REFERENCE_DOCUMENT_INVALID');
-    for (const token of tokens)
-      await this.files.finishReferencePreview(id, token, employeeId(request));
-    return { finished: true };
+    return this.transfers().finish(id, employeeId(request), token);
+  }
+
+  @Get('courses/:id/teaching-cards/transfer/:token')
+  workbookStatus(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+  ) {
+    return this.transfers().status(id, employeeId(request), token);
+  }
+
+  @Get('courses/:id/teaching-cards/transfer/:token/images/:row')
+  async workbookImage(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Param('row', ParseIntPipe) row: number,
+    @Req() request: TeachingCardRequest,
+    @Res() response: Response,
+  ) {
+    const { bytes, extension } = await this.transfers().image(
+      id,
+      employeeId(request),
+      token,
+      row,
+    );
+    response
+      .type(extension)
+      .set('Cache-Control', 'private, no-store')
+      .send(bytes);
+  }
+
+  @Post('courses/:id/teaching-cards/transfer/:token/cancel')
+  cancelWorkbook(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+  ) {
+    return this.transfers().cancel(id, employeeId(request), token);
+  }
+
+  @Post('courses/:id/teaching-cards/transfer/:token/apply')
+  applyWorkbook(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+    @Body('selection') selection: unknown,
+  ) {
+    return this.transfers().apply(
+      id,
+      employeeId(request),
+      token,
+      selection,
+      false,
+    );
+  }
+
+  @Patch('courses/:id/teaching-cards/transfer/:token/apply')
+  updateWorkbook(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+    @Body('selection') selection: unknown,
+  ) {
+    return this.transfers().apply(
+      id,
+      employeeId(request),
+      token,
+      selection,
+      true,
+    );
   }
 
   @Get('courses/:id/teaching-cards/:entryId/reference-usage')
@@ -246,7 +360,7 @@ export class ReleasesController {
   }
 
   @Post('courses/:id/teaching-cards/sheets/:kind/preview')
-  @UseInterceptors(teachingWorkbookUpload)
+  @UseInterceptors(TeachingUploadLimit, teachingWorkbookUpload)
   async previewTeachingSheet(
     @Param('id') id: string,
     @Param('kind') kind: string,
@@ -255,9 +369,14 @@ export class ReleasesController {
     if (kind === 'workbook') {
       const { sheets, skippedSheets } = await readTeachingWorkbookSheets(
         this.sheetBuffer(file),
+        undefined,
+        false,
       );
       return {
-        ...(await this.teachingCards.previewTeachingWorkbook(id, sheets)),
+        ...(await this.teachingCards.previewTeachingWorkbook(
+          id,
+          sheets.filter((sheet) => isTextSheet(sheet.kind)),
+        )),
         skippedSheets,
       };
     }
@@ -270,7 +389,7 @@ export class ReleasesController {
   }
 
   @Post('courses/:id/teaching-cards/sheets/:kind/apply')
-  @UseInterceptors(teachingWorkbookUpload)
+  @UseInterceptors(TeachingUploadLimit, teachingWorkbookUpload)
   async applyTeachingSheet(
     @Param('id') id: string,
     @Param('kind') kind: string,
@@ -282,7 +401,7 @@ export class ReleasesController {
   }
 
   @Patch('courses/:id/teaching-cards/sheets/:kind/apply')
-  @UseInterceptors(teachingWorkbookUpload)
+  @UseInterceptors(TeachingUploadLimit, teachingWorkbookUpload)
   async updateTeachingSheet(
     @Param('id') id: string,
     @Param('kind') kind: string,
@@ -307,6 +426,8 @@ export class ReleasesController {
     if (kind === 'workbook') {
       const { sheets } = await readTeachingWorkbookSheets(
         this.sheetBuffer(file),
+        undefined,
+        false,
       );
       const kinds = [...new Set(picks.map((pick) => sheetKind(pick?.kind)))];
       const selections = kinds.map((kind) => {
@@ -367,7 +488,7 @@ export class ReleasesController {
       return {
         row: found.row,
         values: found.values,
-        sourceOmitted: found.sourceOmitted,
+        similarQuestionsOmitted: found.similarQuestionsOmitted,
         id: pick.id,
         revision: pick.revision,
         binding: pick.binding,
@@ -378,36 +499,10 @@ export class ReleasesController {
 
   private sheetBuffer(file?: Express.Multer.File) {
     if (!file || !/\.xlsx$/i.test(file.originalname))
-      throw new BadRequestException('TEACHING_SHEET_INVALID');
+      throw new TeachingImportError([
+        { code: file ? 'fileType' : 'fileMissing', expected: '.xlsx' },
+      ]);
     return file.buffer;
-  }
-
-  @Post('courses/:id/teaching-cards/import/references')
-  importReferences(
-    @Param('id') id: string,
-    @Body('items') items: unknown,
-    @Req() request: TeachingCardRequest,
-  ) {
-    return this.teachingCards.importReferences(
-      id,
-      items,
-      false,
-      employeeId(request),
-    );
-  }
-
-  @Patch('courses/:id/teaching-cards/import/references')
-  updateReferences(
-    @Param('id') id: string,
-    @Body('items') items: unknown,
-    @Req() request: TeachingCardRequest,
-  ) {
-    return this.teachingCards.importReferences(
-      id,
-      items,
-      true,
-      employeeId(request),
-    );
   }
 
   @Post('courses/:id/teaching-cards/deletion-preview')
@@ -468,7 +563,13 @@ export class ReleasesController {
   }
 
   @Post('courses/:id/release')
-  publish(@Param('id') id: string, @Body() dto: CreateReleaseDto) {
+  publish(
+    @Param('id') id: string,
+    @Body() dto: CreateReleaseDto,
+    @Body('teachingPackage') retiredPackage: unknown,
+  ) {
+    if (retiredPackage !== undefined)
+      throw new BadRequestException('创建版本仅支持填写修订说明');
     return this.releasesService.publish(id, dto);
   }
 

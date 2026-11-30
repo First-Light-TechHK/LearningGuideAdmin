@@ -167,13 +167,16 @@ describe('mixed exhibit and source citations', () => {
       undefined,
       false,
       'release',
+      undefined,
+      new Set(['/api/test']),
     );
     const md =
       '范围 $[0, 1]$。 [1, 2] [参考](https://example.com) ![图](/api/test) [末尾]';
+    const output =
+      md + ' ![Other](/api/unverified)![ref][picture][[ref:missing]]';
     expect(
-      [...md].map((char) => stream.write(char, true)).join('') +
-        stream.finish(),
-    ).toBe(md);
+      [...output].map((char) => stream.write(char)).join('') + stream.finish(),
+    ).toBe(md + ' ');
   });
 
   it('emits multiline LaTeX with separate fences and keeps the formula identity for follow-ups', () => {

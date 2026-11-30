@@ -25,7 +25,7 @@ import { tutorAnswerPlainText } from './chatAnswerParts'
 import { useAiStore, type ChatMessage } from '../../stores/aiStore'
 import { useUnsavedGuard } from './useUnsavedGuard'
 import { useAiText } from './i18n'
-import { copyToClipboard, stripMarkdown } from './chatUtils'
+import { copyToClipboard } from './chatUtils'
 import { useLocale } from '../../backoffice/lib/navigation'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState'
 import { tokens } from '../../theme/tokens'
@@ -316,7 +316,7 @@ export function ChatWindow() {
       return
     }
     setInput('')
-    await send(t)
+    await send(t, locale === 'zh-CN' ? 'zh-CN' : 'en-GB')
   }
 
   /**
@@ -402,10 +402,7 @@ export function ChatWindow() {
                 courseId={selectedCourseId}
                 timeFormat={timeFormat}
                 onCopyPlain={async () => {
-                  const plain = m.role === 'user'
-                    ? stripMarkdown(m.content)
-                    : tutorAnswerPlainText(m.content, text('sources'))
-                  const ok = await copyToClipboard(plain)
+                  const ok = await copyToClipboard(tutorAnswerPlainText(m.content, text('sources')))
                   message[ok ? 'success' : 'error'](ok ? text('copied') : text('copyFailed'))
                 }}
                 onCopyMarkdown={async () => {
@@ -413,7 +410,7 @@ export function ChatWindow() {
                   message[ok ? 'success' : 'error'](ok ? text('copied') : text('copyFailed'))
                 }}
                 onRetry={async () => {
-                  const ok = await retryLastUserMessage()
+                  const ok = await retryLastUserMessage(locale === 'zh-CN' ? 'zh-CN' : 'en-GB')
                   if (!ok) message.error(text('retryFailed'))
                 }}
                 onUndo={() => {

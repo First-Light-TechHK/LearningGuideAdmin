@@ -1,4 +1,8 @@
-import { PackageImporter, probeVideoDurationSeconds } from './package-importer';
+import {
+  assertRecoverableLivePointer,
+  PackageImporter,
+  probeVideoDurationSeconds,
+} from './package-importer';
 import type { PackageManifest } from './contracts/manifest';
 
 /** 构造一个不含媒体的最小课程包清单（lessons 为空，便于聚焦冲突/slug 逻辑）。 */
@@ -178,7 +182,6 @@ describe('PackageImporter — 竞态下的冲突策略错误码', () => {
 
 describe('sandbox live pointer recovery', () => {
   it('allows only an existing corrupt pointer and rejects healthy or unpublished courses', async () => {
-    const { assertRecoverableLivePointer } = await import('./package-importer');
     const tx = { $queryRaw: jest.fn(), courseVersion: { findFirst: jest.fn() } };
     tx.$queryRaw.mockResolvedValue([{ liveVersionId: 'v1' }]);
     tx.courseVersion.findFirst.mockResolvedValue(null);

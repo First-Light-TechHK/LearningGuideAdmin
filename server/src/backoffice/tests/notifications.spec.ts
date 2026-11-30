@@ -16,6 +16,7 @@ import {
 import { createNotificationsService } from '../modules/notification/notificationsService';
 import {
   createPortalNotificationsClient,
+  notificationTimeoutMs,
   NotificationsError,
   type PortalNotificationsClient,
 } from '../modules/notification/portalNotificationsClient';
@@ -690,8 +691,7 @@ describe('notification events', () => {
 });
 
 describe('notification broadcast timeouts', () => {
-  it('allows the 20,000-recipient send more time without changing other requests', async () => {
-    const { notificationTimeoutMs } = await import('../modules/notification/portalNotificationsClient');
+  it('allows the 20,000-recipient send more time without changing other requests', () => {
     assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'send'}),120000);
     assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'update'}),8000);
     assert.equal(notificationTimeoutMs('GET','/broadcasts',undefined),8000);

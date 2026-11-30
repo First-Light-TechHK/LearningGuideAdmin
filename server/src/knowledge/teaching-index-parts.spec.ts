@@ -1,4 +1,4 @@
-import { qaParts } from './professor-qa-parts';
+import { definitionSearchKey, qaParts } from './professor-qa-parts';
 
 describe('published teaching card search documents', () => {
   const bilingual = {
@@ -67,5 +67,44 @@ describe('published teaching card search documents', () => {
       ),
     ).toBe(true);
     expect(result.at(-1)?.answerTerms).toContain('咖啡');
+  });
+
+  it('indexes authored names and aliases while preserving the original body', () => {
+    const cards = [
+      {
+        cardId: 'qa-zh',
+        type: 'professor_qa',
+        approvedPayload: {
+          question: '如何更新状态？',
+          similarQuestions: ['状态如何变化？', 'How does the state change?'],
+          answerMd: '使用欧拉法。',
+        },
+      },
+      {
+        cardId: 'def-zh',
+        type: 'concept',
+        bilingual: {
+          conceptLabel: { en: 'State Variable' },
+          summary: { en: '' },
+          triggers: { en: [] },
+        },
+        approvedPayload: {
+          definitionName: '状态变量',
+          answerMd: '用于描述系统状态的可测量量。',
+        },
+      },
+    ];
+    const rows = qaParts(cards);
+    const qa = rows.find(
+      ({ cardId, part }) => cardId === 'qa-zh' && part === 0,
+    );
+    expect(qa?.questionTerms).toContain('change');
+    expect(qa?.answerTerms).toContain('欧');
+    expect(qa?.answerTerms).not.toContain('euler');
+    const definition = rows.find(({ cardId }) => cardId === 'def-zh');
+    expect(definition?.questionTerms).toContain(
+      definitionSearchKey('state variable'),
+    );
+    expect(definition?.text).toContain('用于描述系统状态的可测量量。');
   });
 });

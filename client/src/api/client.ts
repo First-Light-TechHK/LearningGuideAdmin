@@ -16,7 +16,7 @@ export const http = axios.create({
 export interface ApiEnvelope<T> {
   success: boolean
   data: T
-  error: { code: string; message: string } | null
+  error: { code: string; message: string; details?: Record<string, unknown> } | null
   message: string
 }
 
@@ -38,8 +38,10 @@ http.interceptors.response.use(
     if (envelope?.error) {
       const err = new Error(serverText(envelope.error.message)) as Error & {
         code?: string
+        details?: Record<string, unknown>
       }
       err.code = envelope.error.code
+      err.details = envelope.error.details
       return Promise.reject(err)
     }
     // 没有信封（断网、超时、网关错误）：axios 的原文是英文，同样按当前语言显示

@@ -178,6 +178,30 @@ describe('evaluation execution', () => {
     },
   );
 
+  it.each([
+    ['dialogue-yong', 'ai-chat'],
+    ['grounded-jack', 'legacy-grounded'],
+  ] as const)(
+    'returns a neutral historical label for %s and restarts with AI-Chat',
+    async (stored, historical) => {
+      const env = setup();
+      const task = env.get();
+      task.status = 'completed';
+      task.config.runningSolution = stored;
+      env.set(task);
+
+      const current = await env.service.get(task.owner, task.id);
+      expect(current.config.runningSolution).toBe(historical);
+      await env.service.restart(task.owner, task.id);
+      const insert = env.database.query.mock.calls.find(([sql]) =>
+        sql.startsWith('INSERT'),
+      );
+      expect(insert?.[1]?.[3]).toEqual(
+        expect.stringContaining('"runningSolution":"ai-chat"'),
+      );
+    },
+  );
+
   it('allows a small release to use the full snapshot without an index', async () => {
     const env = setup();
     const { config, questions } = env.get();

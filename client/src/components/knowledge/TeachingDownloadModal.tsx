@@ -1,23 +1,21 @@
 import { useState } from 'react'
 import { useActionLock } from '../../lib/useActionLock'
 import { Button, Input, Space, Tabs } from '../ui'
-import { teachingCardsApi, teachingSheetNames, type TeachingImportKind, type TeachingTransferKind } from '../../api/teachingCards'
+import { teachingCardsApi, teachingSheetNames, type TeachingSheetKind } from '../../api/teachingCards'
 import { saveFileDownload } from '../../api/fileDownload'
-import { referenceDownloadParts, referenceTransferLimits } from '../../api/referenceDownload'
 import { useKText } from './i18n'
+import { teachingImportErrors } from './teachingImportMessages'
 import { TEACHING_TRANSFER_PAGE_SIZE, TeachingTransferPagination, TeachingTransferSection, TeachingTransferStep, type TransferContentProps } from './TeachingTransferStep'
 
-type EntryGroup = { kind: TeachingImportKind; entries: { id: string; title: string }[] }
-type Props = TransferContentProps & { courseId: string; kind: TeachingTransferKind; groups: EntryGroup[] }
-type Part = { offset: number; count: number; filename: string }
+type EntryGroup = { kind: TeachingSheetKind; entries: { id: string; title: string }[] }
+type Props = TransferContentProps & { courseId: string; groups: EntryGroup[] }
 
-export function TeachingDownload({ courseId, kind, groups, close, stage, busy, setBusy, back, confirm }: Props) {
+export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy, back, confirm }: Props) {
   const { text, locale } = useKText()
   const entries = groups.flatMap(group => group.entries)
   const [selected, setSelected] = useState(() => new Set(entries.map(entry => entry.id)))
-  const [parts, setParts] = useState<Part[]>([])
   const [error, setError] = useState('')
-  const [activeKind, setActiveKind] = useState<TeachingImportKind | undefined>(() => (groups.find(group => group.entries.length) ?? groups[0])?.kind)
+  const [activeKind, setActiveKind] = useState<TeachingSheetKind | undefined>(() => (groups.find(group => group.entries.length) ?? groups[0])?.kind)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const actions = useActionLock()
@@ -29,15 +27,10 @@ export function TeachingDownload({ courseId, kind, groups, close, stage, busy, s
   const pageCount = Math.max(1, Math.ceil(filtered.length / TEACHING_TRANSFER_PAGE_SIZE))
   const currentPage = Math.min(page, pageCount)
   const visible = filtered.slice((currentPage - 1) * TEACHING_TRANSFER_PAGE_SIZE, currentPage * TEACHING_TRANSFER_PAGE_SIZE)
-  const sheets = groups.flatMap(({ kind, entries }) => {
-    if (kind === 'latex' || kind === 'image') return []
-    const ids = entries.filter(entry => selected.has(entry.id)).map(entry => entry.id)
-    return ids.length ? [{ kind, ids }] : []
-  })
+  const sheets = groups.map(({ kind, entries }) => ({ kind, ids: entries.filter(entry => selected.has(entry.id)).map(entry => entry.id) }))
 
   function resetFiles() {
     setError('')
-    setParts([])
   }
 
   function changeSelection(ids: string[], checked: boolean) {
@@ -58,52 +51,26 @@ export function TeachingDownload({ courseId, kind, groups, close, stage, busy, s
     if (!unlock) return
     setBusy(true)
     setError('')
-    setParts([])
     try {
-      if (kind === 'workbook') {
-        saveFileDownload(await teachingCardsApi.downloadWorkbook(courseId, sheets))
-        close()
-        return
-      }
-      const ids = selectedEntries.map(entry => entry.id)
-      for await (const { offset, count, split, file } of referenceDownloadParts(ids.length, referenceTransferLimits[kind].rows,
-        (offset, count) => teachingCardsApi.download(courseId, kind, ids.slice(offset, offset + count), locale))) {
-        const filename = file.filename
-        saveFileDownload(file)
-        if (split) setParts(current => [...current, { offset, count, filename }])
-        else close()
-      }
+      saveFileDownload(await teachingCardsApi.downloadWorkbook(courseId, sheets))
+      close()
     } catch (cause) {
-      setError((cause as Error).message)
+      setError(teachingImportErrors(text, cause).join('\n'))
     } finally {
       setBusy(false)
       unlock()
     }
   }
 
-  async function downloadPart(part: Part) {
-    if (kind === 'workbook') return
-    const unlock = actions.acquire()
-    if (!unlock) return
-    setBusy(true)
-    setError('')
-    try {
-      const ids = selectedEntries.slice(part.offset, part.offset + part.count).map(entry => entry.id)
-      const file = await teachingCardsApi.download(courseId, kind, ids, locale)
-      if (!file) throw new Error(text('publish.downloadFailed'))
-      saveFileDownload({ ...file, filename: part.filename })
-    } catch (cause) { setError((cause as Error).message) }
-    finally { setBusy(false); unlock() }
-  }
 
-  if (stage === 'prepare') return <TeachingTransferStep back={back} close={close} scrollBody={kind !== 'workbook'}
+  if (stage === 'prepare') return <TeachingTransferStep back={back} close={close} scrollBody={false}
     action={confirm} disabled={!selectedEntries.length} label={text('batchTeaching.stepNext')}>
     <TeachingTransferSection title={text('batchTeaching.downloadableEntries')} actions={entries.length > 0 && <Space wrap>
       <span className="teaching-transfer-muted" role="status">{text('batchTeaching.selectedEntries', { count: selectedEntries.length, total: entries.length })}</span>
       <Button size="small" onClick={() => { setSelected(new Set(entries.map(entry => entry.id))); resetFiles() }}>{text('batchTeaching.selectAll')}</Button>
       <Button size="small" onClick={() => { setSelected(new Set()); resetFiles() }}>{text('refImport.clear')}</Button>
     </Space>}>
-      {entries.length ? kind === 'workbook' ? <Tabs className="teaching-download-tabs" activeKey={activeKind}
+      {entries.length ? <Tabs className="teaching-download-tabs" activeKey={activeKind}
         onChange={key => {
           setActiveKind(groups.find(group => group.kind === key)?.kind)
           setPage(1)
@@ -133,32 +100,22 @@ export function TeachingDownload({ courseId, kind, groups, close, stage, busy, s
               {pageCount > 1 && <TeachingTransferPagination page={currentPage} total={filtered.length} setPage={setPage} />}
             </> : <p className="teaching-transfer-inset">{text('batchTeaching.noSavedEntries')}</p>}
           </>,
-        }))} /> : <fieldset className="teaching-transfer-input" aria-label={text('batchTeaching.downloadableEntries')}>
-          {entries.map(entry => <label key={entry.id} className="teaching-transfer-row teaching-transfer-choice">
-            <input type="checkbox" checked={selected.has(entry.id)} onChange={event => changeSelection([entry.id], event.target.checked)} />
-            <span>{entry.title}</span>
-          </label>)}
-        </fieldset> : <p className="teaching-transfer-inset">{text('batchTeaching.noSavedEntries')}</p>}
+        }))} /> : <p className="teaching-transfer-inset">{text('batchTeaching.noSavedEntries')}</p>}
     </TeachingTransferSection>
   </TeachingTransferStep>
 
-  const format = text(kind === 'image' || kind === 'latex' ? 'batchTeaching.wordFormat' : 'batchTeaching.excelFormat')
-  return <TeachingTransferStep back={back} close={close} busy={busy} action={!parts.length || error ? () => void download() : undefined}
+  return <TeachingTransferStep back={back} close={close} busy={busy} action={() => void download()}
     label={text('batchTeaching.downloadCount', { count: selectedEntries.length })} disabled={!selectedEntries.length}>
     <TeachingTransferSection title={text('batchTeaching.downloadContent')}>
       <dl className="teaching-transfer-inset teaching-transfer-summary">
-        <div><dt className="teaching-transfer-muted">{text('batchTeaching.entryType')}</dt><dd>{text('batchTeaching.kind.' + kind)}</dd></div>
-        <div><dt className="teaching-transfer-muted">{text('batchTeaching.fileFormat')}</dt><dd>{format}</dd></div>
+        <div><dt className="teaching-transfer-muted">{text('batchTeaching.fileFormat')}</dt><dd>{text('batchTeaching.excelFormat')}</dd></div>
         <div><dt className="teaching-transfer-muted">{text('batchTeaching.entryCount')}</dt><dd>{selectedEntries.length}</dd></div>
       </dl>
       {!!sheets.length && <div className="teaching-transfer-inset">
         <p>{text('batchTeaching.workbookFileCount', { count: sheets.length })}</p>
         <ul>{sheets.map(({ kind, ids }) => <li key={kind}>{teachingSheetNames[kind]} · {text('batchTeaching.sheetRows', { count: ids.length })}</li>)}</ul>
       </div>}
-      {error && <p className="teaching-transfer-inset" role="alert">{error}</p>}
-      {!!parts.length && <div className="teaching-transfer-inset"><Space wrap>{parts.map(part => <Button key={part.offset} disabled={busy} onClick={() => void downloadPart(part)}>
-        {part.filename}
-      </Button>)}</Space></div>}
+      {error && <p className="teaching-transfer-inset" role="alert" style={{ whiteSpace: 'pre-line' }}>{error}</p>}
     </TeachingTransferSection>
   </TeachingTransferStep>
 }

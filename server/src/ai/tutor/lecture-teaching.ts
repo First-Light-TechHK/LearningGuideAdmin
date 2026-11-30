@@ -11,6 +11,7 @@ import {
   definitionNamePattern,
   partitionDefinitionRequests,
 } from './definition-request';
+import type { LectureEntries } from './ordered-lecture';
 import type {
   ProfessorAnswer,
   ProfessorEvidence,
@@ -107,6 +108,12 @@ function payload(card: ReviewedTeachingCard | undefined) {
     : {};
 }
 
+function wikiReferences(cards: ReviewedTeachingCard[]) {
+  return cards
+    .filter((card) => card.type === 'ref_obj')
+    .flatMap((card) => readLectureReferences(payload(card)));
+}
+
 export function prepareReviewedLecture(
   release: KnowledgeRelease,
   message: string,
@@ -119,6 +126,7 @@ export function prepareReviewedLecture(
     rankedCards?: string[];
     rankedParts?: ReadonlyMap<string, number>;
     ignoreProfessorQa?: boolean;
+    collectOrdered?: (entries: LectureEntries) => void;
     collect?: (
       cards: ProfessorAnswer[],
       language: string,
@@ -203,6 +211,67 @@ export function prepareReviewedLecture(
       ];
     }),
   );
+  if (semantic?.collectOrdered) {
+    const qa = compatible.flatMap((card) => {
+      if (card.type !== 'professor_qa') return [];
+      const { question, answerMd, similarQuestions } = payload(card);
+      const legacyQuestions =
+        typeof question === 'string' ? [] : triggers(card);
+      return (typeof question === 'string' || legacyQuestions.length) &&
+        typeof answerMd === 'string' &&
+        answerMd.trim()
+        ? [
+            {
+              cardId: card.cardId,
+              question:
+                typeof question === 'string' ? question : legacyQuestions[0],
+              legacyQuestions,
+              answerMd,
+              similarQuestions: Array.isArray(similarQuestions)
+                ? similarQuestions.filter(
+                    (item): item is string =>
+                      typeof item === 'string' && !!item.trim(),
+                  )
+                : [],
+            },
+          ]
+        : [];
+    });
+    const availableDefinitions = compatible.flatMap((card) => {
+      const { answerMd } = payload(card);
+      const name = definitions.get(card.cardId);
+      const names = definitionTerms.get(card.cardId);
+      return name && names && typeof answerMd === 'string' && answerMd.trim()
+        ? [{ cardId: card.cardId, name, names, text: answerMd }]
+        : [];
+    });
+    const matchingDefinitions = availableDefinitions.filter(({ names }) =>
+      names.some((name) => asksForDefinition(message, name)),
+    );
+    semantic.collectOrdered({
+      qa,
+      definitions: availableDefinitions,
+      definition:
+        matchingDefinitions.length === 1 ? matchingDefinitions[0] : undefined,
+      wikiReferences: () => wikiReferences(checked.value.cards),
+      references: (text) => {
+        const ids = new Set(
+          [...text.matchAll(/\]\(refobj:([a-z0-9-]+)\)/g)].map(
+            (match) => match[1],
+          ),
+        );
+        return ids.size
+          ? checked.value.cards
+              .flatMap((card) => readLectureReferences(payload(card)))
+              .filter(
+                (ref) =>
+                  ids.has(ref.id) &&
+                  ref.requires.every((term) => matches(question, term)),
+              )
+          : [];
+      },
+    });
+  }
   const mentionedDefinitions = (text: string) => {
     const mentions = [...definitionTerms].flatMap(([id, names]) =>
       names.flatMap((name) => {
@@ -561,7 +630,48 @@ export function prepareReviewedLecture(
   trace.exhibitCandidateIds = candidates.map((item) => item.ref.id);
   let followUp = false;
   if (!qa && matchesQa.length === 0) {
+    const formulaQuestion = question.replace(/\.+$/u, '').trimEnd();
+    const displayTarget = formulaQuestion.replace(
+      /^(?:(?:please\s+)?(?:(?:can|could) you\s+)?(?:show(?: me)?|display|view|write(?: out)?)\s+|(?:请|帮我)*(?:展示|显示|给我看|看看|写出)\s*)/iu,
+      '',
+    );
+    const target = displayTarget
+      .replace(/^what (?:is|are)\s+/iu, '')
+      .replace(/^the\s+/iu, '');
+    const formulaName = target
+      .replace(/(?:\s+(?:formula|equation)|(?:的)?(?:公式|算式|等式))$/iu, '')
+      .trim();
+    const formulaByName = new Map(
+      displayTarget !== formulaQuestion || formulaName !== target
+        ? checked.value.cards.flatMap((card) => {
+            const items = exhibits.filter(
+              (item) => item.cardId === card.cardId,
+            );
+            if (items.length !== 1) return [];
+            const [item] = items;
+            if (
+              item.ref.kind !== 'latex' ||
+              !item.ref.requires.every((term) => matches(question, term))
+            )
+              return [];
+            const meta = payload(card);
+            const aliases: unknown[] = Array.isArray(meta.aliases)
+              ? meta.aliases
+              : [];
+            const names = [...item.names, meta.displayName, ...aliases];
+            return names.some(
+              (name) =>
+                typeof name === 'string' &&
+                !!normalize(name) &&
+                [target, formulaName].includes(normalize(name)),
+            )
+              ? [[card.cardId, item.ref.id] as const]
+              : [];
+          })
+        : [],
+    );
     const named = checked.value.cards.filter((card) => {
+      if (formulaByName.has(card.cardId)) return true;
       if (!exhibits.some((item) => item.cardId === card.cardId)) return false;
       const meta = payload(card);
       return [
@@ -582,7 +692,9 @@ export function prepareReviewedLecture(
     if (named.length === 1) {
       const card = named[0];
       const references = readLectureReferences(payload(card));
-      const ref = references[0];
+      const ref =
+        references.find((item) => item.id === formulaByName.get(card.cardId)) ??
+        references[0];
       const summary =
         card.bilingual.summary[language === 'zh-CN' ? 'zh' : 'en'] ||
         card.bilingual.summary.en;
@@ -604,9 +716,10 @@ export function prepareReviewedLecture(
       ];
       if (
         ref &&
-        summary &&
-        (showOnly ||
-          codes.some((code) => code && normalize(code) === numberOnly))
+        (formulaByName.has(card.cardId) ||
+          (summary &&
+            (showOnly ||
+              codes.some((code) => code && normalize(code) === numberOnly))))
       )
         return {
           kind: 'reference' as const,
@@ -615,8 +728,9 @@ export function prepareReviewedLecture(
             outcome: 'named_reference',
             selectedCardIds: [card.cardId],
           },
-          directAnswer:
-            summary + '\n\n[' + ref.label + '](refobj:' + ref.id + ')',
+          directAnswer: [summary, '[' + ref.label + '](refobj:' + ref.id + ')']
+            .filter(Boolean)
+            .join('\n\n'),
           references,
         };
       if (ref) candidates = exhibits.filter((item) => item.ref.id === ref.id);
@@ -647,6 +761,7 @@ export function prepareReviewedLecture(
           ...clarify(),
           searchCourse: false,
           topicHints: [],
+          exhibitClarification: true,
           directAnswer:
             language === 'zh-CN'
               ? `你指的是${objectNoun}？可以告诉我名称或课程内编号。`
@@ -666,6 +781,7 @@ export function prepareReviewedLecture(
       return {
         ...clarify(),
         topicHints: [],
+        exhibitClarification: true,
         directAnswer:
           (language === 'zh-CN'
             ? '你想了解其中哪一项？'
@@ -734,9 +850,7 @@ export function prepareReviewedLecture(
         focus,
         followUp,
         mentionedFormulas,
-        wikiReferences: checked.value.cards
-          .filter((card) => card.type === 'ref_obj')
-          .flatMap((card) => readLectureReferences(payload(card))),
+        wikiReferences: wikiReferences(checked.value.cards),
       };
     return clarify();
   }

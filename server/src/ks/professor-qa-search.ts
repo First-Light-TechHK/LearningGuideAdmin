@@ -1,6 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { retrievalTerms } from '../common/retrieval-terms';
-import { qaGeneration, qaTerms } from '../knowledge/professor-qa-parts';
+import {
+  definitionSearchKey,
+  qaGenerations,
+  qaTerms,
+} from '../knowledge/professor-qa-parts';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { EmbeddingQueryClient } from './contract/embedding-client';
 import type { ProfessorQaSearch } from './contract/knowledge-client';
@@ -90,10 +94,7 @@ export async function searchProfessorQa(
   const vector = async () => {
     if (
       !embedding.model ||
-      ![
-        qaGeneration(embedding.model),
-        'teaching-v3:' + embedding.model,
-      ].includes(index.generation)
+      !qaGenerations(embedding.model).includes(index.generation)
     )
       throw new Error('model mismatch');
     const values = await embedding.embedQuery(query, 1800);
@@ -113,10 +114,21 @@ export async function searchProfessorQa(
     SELECT "cardId", kind, part FROM ranked WHERE pos<=20 AND (kind <> 'teaching' OR distance <= 0.55) ORDER BY kind,pos`,
     );
   };
-  const [text, definitions, semantic] = await Promise.allSettled([
+  const exactDefinitions =
+    teachingIds.length && query.length <= 100
+      ? timedRead(
+          db,
+          db.$queryRaw<Hit[]>`
+      SELECT DISTINCT "cardId" FROM "ProfessorQaPart"
+      WHERE ${scope} AND ${teaching} AND part > 0
+      AND terms @@ plainto_tsquery('simple', ${definitionSearchKey(query)})`,
+        )
+      : [];
+  const [text, definitions, semantic, exact] = await Promise.allSettled([
     lexical,
     definitionText,
     vector(),
+    exactDefinitions,
   ]);
   const rows = semantic.status === 'fulfilled' ? semantic.value : [];
   const vectorTeaching = rows.filter((r) => r.kind === 'teaching').slice(0, 5);
@@ -136,6 +148,9 @@ export async function searchProfessorQa(
       semantic.status === 'fulfilled'
         ? 'ready'
         : 'degraded',
+    ...(exact.status === 'fulfilled' && exact.value.length
+      ? { exactTeachingCardIds: exact.value.map(({ cardId }) => cardId) }
+      : {}),
     ...(teachingIds.length
       ? {
           teachingCardIds,

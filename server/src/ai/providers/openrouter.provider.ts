@@ -4,6 +4,8 @@ import {
   LlmProvider,
   LlmStreamEvent,
   LlmStreamOptions,
+  LlmStructuredOptions,
+  LlmStructuredResult,
   LlmTimeoutError,
 } from './llm-provider.interface';
 
@@ -20,6 +22,39 @@ function safeDiagnostic(value: unknown): string | undefined {
   return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,80}$/.test(value)
     ? value
     : undefined;
+}
+
+async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
+  // 只保留上游机器字段；错误正文可能含用户输入或凭据，不写日志。
+  let diagnostic = '';
+  try {
+    const payload = (await res.json()) as {
+      error?: {
+        code?: unknown;
+        type?: unknown;
+        metadata?: Record<string, unknown>;
+      };
+    };
+    const code = payload.error?.code;
+    const fields = {
+      code: safeDiagnostic(
+        typeof code === 'number' || typeof code === 'string'
+          ? String(code)
+          : undefined,
+      ),
+      type: safeDiagnostic(payload.error?.type),
+      limitSource: safeDiagnostic(payload.error?.metadata?.limit_source),
+      errorType: safeDiagnostic(payload.error?.metadata?.error_type),
+      provider: safeDiagnostic(payload.error?.metadata?.provider_name),
+    };
+    diagnostic = Object.entries(fields)
+      .filter((entry): entry is [string, string] => !!entry[1])
+      .map(([name, value]) => `${name}=${value}`)
+      .join(' ');
+  } catch {
+    // 非 JSON 错误仍保留 HTTP 状态，供日志区分。
+  }
+  return new OpenRouterHttpError(res.status, diagnostic);
 }
 
 async function readWithTimeout(
@@ -47,6 +82,54 @@ async function readWithTimeout(
 @Injectable()
 export class OpenRouterProvider implements LlmProvider {
   readonly name = 'openrouter';
+
+  async completeStructured(
+    opts: LlmStructuredOptions,
+  ): Promise<LlmStructuredResult> {
+    const response = await fetch(`${opts.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${opts.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: opts.model,
+        messages: opts.messages,
+        stream: false,
+        max_tokens: opts.maxOutputTokens,
+        provider: { require_parameters: true },
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'application_feedback',
+            strict: true,
+            schema: opts.schema,
+          },
+        },
+      }),
+      signal: opts.signal,
+    });
+    if (!response.ok) throw await openRouterError(response);
+    const payload = (await response.json()) as {
+      error?: unknown;
+      choices?: Array<{
+        error?: unknown;
+        finish_reason?: unknown;
+        message?: { content?: unknown };
+      }>;
+    } | null;
+    const choice = payload?.choices?.[0];
+    if (payload?.error || choice?.error) {
+      throw new OpenRouterHttpError(response.status, 'completion_error');
+    }
+    return {
+      content:
+        typeof choice?.message?.content === 'string'
+          ? choice.message.content
+          : '',
+      finishReason: safeDiagnostic(choice?.finish_reason) ?? null,
+    };
+  }
 
   async *stream(opts: LlmStreamOptions): AsyncGenerator<string> {
     for await (const event of this.streamEvents(opts)) {
@@ -140,36 +223,7 @@ export class OpenRouterProvider implements LlmProvider {
     }
 
     if (!res.ok || !res.body) {
-      // 只保留上游机器字段；错误正文可能含用户输入或凭据，不写日志。
-      let diagnostic = '';
-      try {
-        const payload = (await res.json()) as {
-          error?: {
-            code?: unknown;
-            type?: unknown;
-            metadata?: Record<string, unknown>;
-          };
-        };
-        const code = payload.error?.code;
-        const fields = {
-          code: safeDiagnostic(
-            typeof code === 'number' || typeof code === 'string'
-              ? String(code)
-              : undefined,
-          ),
-          type: safeDiagnostic(payload.error?.type),
-          limitSource: safeDiagnostic(payload.error?.metadata?.limit_source),
-          errorType: safeDiagnostic(payload.error?.metadata?.error_type),
-          provider: safeDiagnostic(payload.error?.metadata?.provider_name),
-        };
-        diagnostic = Object.entries(fields)
-          .filter((entry): entry is [string, string] => !!entry[1])
-          .map(([name, value]) => `${name}=${value}`)
-          .join(' ');
-      } catch {
-        // 非 JSON 错误仍保留 HTTP 状态，供日志区分。
-      }
-      throw new OpenRouterHttpError(res.status, diagnostic);
+      throw await openRouterError(res);
     }
 
     const reader = res.body.getReader();
