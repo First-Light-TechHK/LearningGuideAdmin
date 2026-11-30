@@ -14,5 +14,7 @@ if (gitCommit) {
 }
 if (supplied && gitCommit && (supplied !== gitCommit || dirty)) throw new Error('BUILD_COMMIT must match a clean checked-out commit');
 const buildCommit = supplied || (!dirty && /^[0-9a-f]{40}$/.test(gitCommit || '') ? gitCommit : null);
-fs.mkdirSync('dist', {recursive:true});
+if (!fs.statSync(path.join('dist', 'main.js'), {throwIfNoEntry: false})?.isFile()) {
+  throw new Error('Missing server entrypoint dist/main.js. Check tsconfig.build.json.');
+}
 fs.writeFileSync(path.join('dist','build-info.json'), JSON.stringify({buildCommit})+'\n');
