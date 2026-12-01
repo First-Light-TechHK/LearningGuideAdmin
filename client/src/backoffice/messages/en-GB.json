@@ -474,6 +474,15 @@
       "KNOWLEDGE_EMPTY": "Add at least one question",
       "REFERENCE_ANSWER_MISSING": "Reference answer missing",
       "APPLICATION_MISSING": "Complete the application test",
+      "LESSON_REQUIRED": "Add at least 1 lesson.",
+      "TRIAL_NO_LESSONS": "Add lessons before configuring trial.",
+      "TRIAL_NO_SELECTION": "Select at least the first lesson for trial.",
+      "TRIAL_NOT_CONTIGUOUS": "Trial lessons must start from Lesson 1 and be consecutive.",
+      "TRIAL_NOT_CONSECUTIVE": "Trial lessons must start from Lesson 1 and be consecutive.",
+      "TRIAL_LOCKED": "Trial contains a locked lesson.",
+      "TRIAL_RECONFIRM": "Trial cut-off needs re-confirmation.",
+      "TRIAL_VIDEO_CUTOFF": "Video trial cut-off is required.",
+      "TRIAL_TEXT_CUTOFF": "Text trial cut-off is required.",
       "UNKNOWN": "Something here is not filled in yet"
     },
     "ui": {

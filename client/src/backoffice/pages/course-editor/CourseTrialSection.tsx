@@ -32,7 +32,7 @@ export function CourseTrialSection({
   course: CourseDetail;
   busy: boolean;
   setBusy: (value: boolean) => void;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<CourseDetail | null | void>;
   onNotice: (message: string) => void;
   contentLanguage: string;
   /** REQ-0236：试看与价格属商业配置，只给 Course=Full；其他角色只读。 */
@@ -230,6 +230,7 @@ export function CourseTrialSection({
   return (
     <div
       data-testid="trial-root"
+      tabIndex={-1}
       style={{
         height: '100%',
         minHeight: 0,
@@ -288,15 +289,15 @@ export function CourseTrialSection({
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <tr key={row.lessonId}>
-                    <td><input type="checkbox" checked={row.inTrial} onChange={() => toggleRow(row.lessonId)} /></td>
+                  <tr key={row.lessonId} data-trial-lesson={row.lessonId}>
+                    <td><input type="checkbox" data-issue-field="trial.lessons" checked={row.inTrial} onChange={() => toggleRow(row.lessonId)} /></td>
                     <td>{row.index}. {row.title}</td>
                     <td>{row.videoDurationSeconds ? `${Math.floor(row.videoDurationSeconds / 60)}:${String(Math.round(row.videoDurationSeconds % 60)).padStart(2, '0')}` : '—'}</td>
                     <td>
-                      <TimeInput seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
+                      <TimeInput issueField="trial.cutoff.video" seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
                     </td>
                     <td>
-                      <select value={textCutoffFor(row, activeCutoffLanguage) ?? ''} disabled={!row.inTrial} onChange={(event) => setTextCutoff(row.lessonId, activeCutoffLanguage, event.target.value || null)} style={{ padding: 6, maxWidth: 220 }}>
+                      <select data-issue-field="trial.cutoff.text" value={textCutoffFor(row, activeCutoffLanguage) ?? ''} disabled={!row.inTrial} onChange={(event) => setTextCutoff(row.lessonId, activeCutoffLanguage, event.target.value || null)} style={{ padding: 6, maxWidth: 220 }}>
                         <option value="">—</option>
                         {row.learningPoints.filter((point) => point.language === activeCutoffLanguage).map((point) => <option key={point.id} value={point.id}>{point.code} · {point.title}</option>)}
                       </select>
