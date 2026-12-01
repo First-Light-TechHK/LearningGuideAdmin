@@ -1,4 +1,4 @@
-import type { Lesson } from '../../../contracts/course';
+import type { Lesson, LessonLocalization } from '../../../contracts/course';
 import type { PointDraft, ReadingDraft, TriggerDraft } from '../../../lib/courseRequests';
 import { fmtTimeInput } from '../shared-utils';
 import { keepIfDirty } from './merge';
@@ -15,21 +15,23 @@ export type LessonDraft = {
   textHtml: string;
 };
 
+export const SHARED_LESSON_DRAFT_KEYS = ['titleEn', 'titleZh', 'descEn', 'descZh', 'readingRows'] as const;
+
 export function emptyLessonDraft(): LessonDraft {
   return { titleEn: '', titleZh: '', descEn: '', descZh: '', videoLps: [], triggerRows: [], readingRows: [], textHtml: '' };
 }
 
-function loc(lesson: Lesson | undefined, language: string) {
+export function exactLoc(lesson: Lesson | undefined, language: string): LessonLocalization | undefined {
   if (!lesson || !Array.isArray(lesson.localizations)) return undefined;
-  return lesson.localizations.find((item) => item.language === language) ?? lesson.localizations[0];
+  return lesson.localizations.find((item) => item.language === language);
 }
 
 /** 服务器快照 → 当前内容语言下的完整草稿。 */
 export function lessonDraftOf(lesson: Lesson | undefined, language: string): LessonDraft {
   if (!lesson) return emptyLessonDraft();
-  const en = loc(lesson, 'en-GB');
-  const zh = loc(lesson, 'zh-CN');
-  const currentLoc = loc(lesson, language);
+  const en = exactLoc(lesson, 'en-GB');
+  const zh = exactLoc(lesson, 'zh-CN');
+  const currentLoc = exactLoc(lesson, language);
   return {
     titleEn: en?.title ?? '',
     titleZh: zh?.title ?? '',
