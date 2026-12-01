@@ -792,7 +792,8 @@ export function CourseContentSection({
                 </div>
 
                 {studyTab === 'video' && hasVideo && (
-                  <div style={{ marginTop: 14 }}>
+                  <div data-testid="video-study-panel" style={{ marginTop: 14 }}>
+                    <IssueText>{lessonLine('video', contentLanguage) ?? lessonLine('video.duration', contentLanguage)}</IssueText>
                     {currentVideoLoc?.video ? (
                       <div style={{ border: '1px solid #C7E8D3', background: '#F4FBF6', borderRadius: 10, padding: '12px 14px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -951,14 +952,14 @@ export function CourseContentSection({
                     )}
                     <div style={{ marginTop: 14 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong style={{ fontSize: 14 }}>{L(locale, '学习点', 'Learning points')}</strong>
+                        <strong data-testid="video-learning-points-title" style={{ fontSize: 14 }}>{L(locale, '视频学习点', 'Video learning points')} · {languageLabel(locale, contentLanguage)}</strong>
                         <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { title: '', timeText: '' }])}>+ {L(locale, '添加学习点', 'Add learning point')}</button>
                       </div>
                       <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, '时间（mm:ss）+ 标题', 'Time (mm:ss) + title')}</div>
-                      <IssueText>{lessonLine('videoLearningPoints') ?? lessonLine('video') ?? lessonLine('video.duration')}</IssueText>
+                      <IssueText>{lessonLine('videoLearningPoints', contentLanguage)}</IssueText>
                       {videoLps.map((point, index) => {
-                        const titleIssue = point.code ? lessonLine(`videoLearningPoints[${point.code}].title`) : null;
-                        const timeIssue = point.code ? lessonLine(`videoLearningPoints[${point.code}].timeSeconds`) : null;
+                        const titleIssue = point.code ? lessonLine(`videoLearningPoints[${point.code}].title`, contentLanguage) : null;
+                        const timeIssue = point.code ? lessonLine(`videoLearningPoints[${point.code}].timeSeconds`, contentLanguage) : null;
                         const rowError = rowErrors.points[index] ?? null;
                         return (
                           <div key={point.id ?? `new-${index}`} data-testid="point-row" style={{ display: 'grid', gridTemplateColumns: '70px minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
@@ -981,7 +982,7 @@ export function CourseContentSection({
                       </div>
                       {triggerRows.map((trigger, index) => {
                         const rowError = rowErrors.triggers[index] ?? null;
-                        const issue = lessonLine(`triggers[${index}].exhibitId`) ?? lessonLine(`triggers[${index}].timeSeconds`);
+                        const issue = lessonLine(`triggers[${index}].exhibitId`, contentLanguage) ?? lessonLine(`triggers[${index}].timeSeconds`, contentLanguage);
                         return (
                         <div key={index} data-testid="trigger-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
                           <select value={trigger.exhibitId} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, exhibitId: event.target.value } : item))} style={inputStyle}>
@@ -999,7 +1000,10 @@ export function CourseContentSection({
                 )}
 
                 {studyTab === 'text' && hasText && (
-                  <div style={{ marginTop: 14 }}>
+                  <div data-testid="text-study-panel" style={{ marginTop: 14 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                      <strong data-testid="text-learning-points-title">{L(locale, '文字学习点', 'Text learning points')} · {languageLabel(locale, contentLanguage)}</strong>
+                    </div>
                     <TextEditor
                       locale={locale}
                       value={textHtml}

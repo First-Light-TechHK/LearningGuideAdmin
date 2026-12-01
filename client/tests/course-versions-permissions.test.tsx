@@ -11,7 +11,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
 import { rememberAccountFeatures, rememberEnvironment } from '../src/backoffice/lib/capabilities'
 import { CourseVersionsSection } from '../src/backoffice/pages/course-editor/CourseVersionsSection'
-import { employee } from './support/helpdesk-fake'
+import { employee, installFakeServer } from './support/helpdesk-fake'
 
 beforeEach(() => {
   rememberEnvironment({ versionNumberingMode: 'sandbox' })
@@ -107,6 +107,41 @@ test('GRAPHIC_DESIGNER 被授予 course.publish：发布按钮出现（账号开
   // 未授予 import/export：对应按钮不渲染
   assert.equal(screen.queryByText('Import package'), null)
   assert.equal(screen.queryByTestId('export-open'), null)
+})
+
+test('PUBLISH_BLOCKED 从服务端 issues 显示课时、语言、字段和具体原因', async () => {
+  const server = installFakeServer()
+  server.on('POST', '/api/backoffice/courses/c1/publish', {
+    error: 'PUBLISH_BLOCKED',
+    details: {
+      blockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [
+        { code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'video', message: 'Video is required' },
+        { code: 'LEARNING_POINT_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'videoLearningPoints', rowKey: 'video', message: 'At least 1 learning point' },
+      ],
+    },
+  })
+  try {
+    const course = {
+      ...COURSE,
+      completeness: {
+        ...COURSE.completeness,
+        canPublish: false,
+        publishBlockerCodes: ['LESSON_STUDY'],
+        incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      },
+    }
+    renderVersions('ADMIN', { course })
+    fireEvent.click(screen.getByTestId('publish-open'))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Publish' }).at(-1)!)
+    const issues = await screen.findAllByTestId('publish-blocked-issue')
+    assert.equal(issues.length, 2)
+    assert.match(issues[0].textContent ?? '', /L001.*Lesson 1.*Chinese.*Video.*required/i)
+    assert.match(issues[1].textContent ?? '', /L001.*Lesson 1.*Chinese.*Video learning points.*Row video.*learning point/i)
+  } finally {
+    server.restore()
+  }
 })
 
 test('Admin 被收回 course.publish：发布/删草稿隐藏；有 course.export 时才显示导出', () => {

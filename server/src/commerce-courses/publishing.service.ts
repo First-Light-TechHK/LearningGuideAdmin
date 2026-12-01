@@ -226,6 +226,7 @@ export class PublishingService {
         blockers: completeness.publishBlockers,
         blockerCodes: completeness.publishBlockerCodes,
         incompleteLessons: completeness.incompleteLessons,
+        issues: completeness.issues,
       });
     }
 

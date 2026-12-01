@@ -337,6 +337,24 @@ describe('computeCompleteness', () => {
   });
 
   describe('Study, video', () => {
+    it('keeps video requirements language-scoped and does not reject distinct points at the same time', () => {
+      const result = computeCompleteness(
+        baseInput({
+          learningLanguages: ['en-GB', 'zh-CN'],
+          lessons: withLesson((lesson) => {
+            lesson.learningPoints!.push({
+              language: 'en-GB', source: 'VIDEO', code: 'V2', title: 'Second', timeSeconds: 30,
+            });
+          }),
+        }),
+      );
+      const videoIssues = result.issues.filter((item) => item.part === 'STUDY' && item.field.startsWith('video'));
+      expect(videoIssues.filter((item) => item.language === 'en-GB')).toEqual([]);
+      expect(videoIssues.filter((item) => item.language === 'zh-CN').map((item) => item.field)).toEqual(
+        expect.arrayContaining(['video', 'videoLearningPoints']),
+      );
+    });
+
     it('flags a missing video and a video whose length cannot be read', () => {
       const noVideo = computeCompleteness(
         baseInput({

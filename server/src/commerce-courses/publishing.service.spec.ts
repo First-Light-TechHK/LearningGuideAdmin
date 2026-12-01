@@ -138,4 +138,27 @@ describe('publish revision gate', () => {
     expect(() => assertPublishRevision(4, 5)).toThrow(ConflictException);
     expect(() => assertPublishRevision(4, 4)).not.toThrow();
   });
+
+  it('returns the structured completeness issues when publication is blocked', async () => {
+    const issue = {
+      code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY',
+      lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1,
+      language: 'zh-CN', field: 'video', message: 'Video is required',
+    };
+    const service = new PublishingService(
+      { commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'c1', code: 'C1', liveVersionId: null, liveStatus: 'HIDDEN', hasDraft: true, draftSourceType: null, draftSourceEnvironment: null, draftSourceVersionLabel: null, archivedAt: null, revision: 1 }) } } as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, 'completenessForDraft').mockResolvedValue({
+      canPublish: false,
+      publishBlockers: ['Lesson content is incomplete'],
+      publishBlockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [issue],
+    } as never);
+    await expect(service.publish('c1', null)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'PUBLISH_BLOCKED', issues: [issue] }),
+    });
+  });
 });

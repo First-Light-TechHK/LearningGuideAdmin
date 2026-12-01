@@ -3,7 +3,7 @@ import './support/dom'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type { CourseDetail } from '../src/backoffice/contracts/course'
@@ -102,6 +102,59 @@ test('Basics shows Incomplete and places the server issues when the API says it 
     const issues = screen.getAllByTestId('field-issue').map((node) => node.textContent?.trim())
     assert.ok(issues.length > 0)
     assert.ok(issues.includes('Required'))
+  } finally {
+    server.restore()
+  }
+})
+
+test('bilingual video issues stay in their language pane and save/reload keeps English rows under en-GB', async () => {
+  const sample: CourseDetail = structuredClone(complete)
+  sample.learningMode = 'VIDEO_AND_TEXT'
+  sample.completeness.canPublish = false
+  sample.completeness.issues = [
+    { code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: sample.lessons[0].id, lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'video', message: 'Video is required' },
+    { code: 'LEARNING_POINT_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: sample.lessons[0].id, lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'videoLearningPoints', message: 'At least 1 learning point' },
+  ]
+  const lesson = sample.lessons[0]
+  const en = lesson.localizations.find((row) => row.language === 'en-GB')!
+  const zh = lesson.localizations.find((row) => row.language === 'zh-CN')!
+  en.video = { id: 'synthetic-video-en', originalName: 'demo-en.mp4', size: 123, extension: 'mp4', createdAt: '2026-12-01T00:00:00Z' }
+  en.videoAssetId = en.video.id
+  en.videoDurationSeconds = 497
+  zh.video = null
+  zh.videoAssetId = null
+  zh.videoDurationSeconds = null
+  lesson.learningPoints = lesson.learningPoints.filter((point) => point.source !== 'VIDEO')
+  lesson.learningPoints.push(
+    { id: 'video-point-1', lessonId: lesson.id, language: 'en-GB', code: 'V1', title: 'English title', source: 'VIDEO', timeSeconds: 17, anchorHeading: null, sortOrder: 0 },
+    { id: 'video-point-2', lessonId: lesson.id, language: 'en-GB', code: 'V2', title: '中文标题', source: 'VIDEO', timeSeconds: 17, anchorHeading: null, sortOrder: 1 },
+  )
+  const server = renderEditor(sample)
+  try {
+    fireEvent.click(await screen.findByTestId('course-tab-content'))
+    await screen.findByTestId('video-study-panel')
+    assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*English/)
+    assert.doesNotMatch(screen.getByTestId('video-study-panel').textContent ?? '', /Video is required|At least 1 learning point/)
+
+    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}`, { data: sample })
+    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`, { data: { points: [{ id: 'video-point-1', code: 'V1' }, { id: 'video-point-2', code: 'V2' }] } })
+    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/triggers`, { data: { triggers: [] } })
+    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/readings`, { data: { readings: [] } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`).length, 1))
+    const saved = server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`)[0].body as { language: string; points: Array<{ title: string; timeSeconds: number }> }
+    assert.equal(saved.language, 'en-GB')
+    assert.deepEqual(saved.points.map(({ title, timeSeconds }) => ({ title, timeSeconds })), [
+      { title: 'English title', timeSeconds: 17 },
+      { title: '中文标题', timeSeconds: 17 },
+    ])
+    assert.equal(server.callsTo('GET', `/api/backoffice/courses/${sample.id}`).length, 2, 'save reloads the course detail')
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+    await waitFor(() => assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*Chinese/))
+    const content = screen.getByTestId('video-study-panel').textContent ?? ''
+    assert.match(content, /Video is required/)
+    assert.match(content, /At least 1 learning point/)
   } finally {
     server.restore()
   }

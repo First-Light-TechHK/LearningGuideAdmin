@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { CourseDetail, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
+import type { CourseDetail, CourseIssue, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
 import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities';
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
@@ -11,9 +11,10 @@ import { failureCode } from '../../lib/courseErrors';
 import { useReportFailure } from './feedback';
 import { t } from '../../lib/i18n/messages';
 import { serverText } from '../../lib/i18n/serverText';
+import { issueText } from '../../lib/courseIssues';
 import { useResizableColumns } from '../../components/resizableColumns';
 import { Field, Modal } from './shared';
-import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, liveStatusLabel, primaryBtn } from './shared-utils';
+import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, languageLabel, liveStatusLabel, primaryBtn } from './shared-utils';
 import { historyActionLabel, historyDetailText } from './versionHistory';
 
 
@@ -72,7 +73,7 @@ export function CourseVersionsSection({
   const [previewOpeningId, setPreviewOpeningId] = useState<string | null>(null);
   const reportFailure = useReportFailure();
   const [publishOpen, setPublishOpen] = useState(false);
-  const [blocked, setBlocked] = useState<{ codes: string[]; lessons: IncompleteLesson[] } | null>(null);
+  const [blocked, setBlocked] = useState<{ codes: string[]; lessons: IncompleteLesson[]; issues: CourseIssue[] } | null>(null);
   const [notifyLearners, setNotifyLearners] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [restoreVersion, setRestoreVersion] = useState<CourseVersion | null>(null);
@@ -138,7 +139,8 @@ export function CourseVersionsSection({
       const details = result.details ?? {};
       const codes = Array.isArray(details.blockerCodes) ? (details.blockerCodes as string[]) : (course.completeness.publishBlockerCodes ?? []);
       const lessons = Array.isArray(details.incompleteLessons) ? (details.incompleteLessons as IncompleteLesson[]) : (course.completeness.incompleteLessons ?? []);
-      setBlocked({ codes, lessons });
+      const issues = Array.isArray(details.issues) ? (details.issues as CourseIssue[]) : (course.completeness.issues ?? []);
+      setBlocked({ codes, lessons, issues });
     } else {
       setPublishOpen(false);
       reportFailure(L(locale, '发布失败', 'Publish failed'), result);
@@ -316,7 +318,7 @@ export function CourseVersionsSection({
   // 能不能发布服务器已经在课程详情里说了：打开对话框就列出原因（不自己判断）；被拒时（竞争）用 PUBLISH_BLOCKED 的内容。
   const serverBlocked = course.completeness.canPublish
     ? null
-    : { codes: course.completeness.publishBlockerCodes ?? [], lessons: course.completeness.incompleteLessons ?? [] };
+    : { codes: course.completeness.publishBlockerCodes ?? [], lessons: course.completeness.incompleteLessons ?? [], issues: course.completeness.issues ?? [] };
   const shownBlocked = blocked ?? serverBlocked;
   const gaps = [
     !course.completeness.steps.courseInformation.complete ? L(locale, '课程信息', 'Course Information') : null,
@@ -802,6 +804,21 @@ export function CourseVersionsSection({
                   })}
                 </div>
               ))}
+              {shownBlocked.issues.length > 0 && <div style={{ marginTop: 8, borderTop: '1px solid #F1C6B6', paddingTop: 8 }}>
+                <strong>{L(locale, '具体缺项', 'Specific missing items')}</strong>
+                {shownBlocked.issues.filter((issue) => issue.step === 'COURSE_CONTENT').map((issue, index) => {
+                  const lesson = issue.lessonCode ? `${issue.lessonCode}${issue.lessonPosition ? ` · ${L(locale, `第 ${issue.lessonPosition} 课`, `Lesson ${issue.lessonPosition}`)}` : ''}` : L(locale, '课程内容', 'Course Content');
+                  const language = issue.language ? languageLabel(locale, issue.language) : null;
+                  const field = issue.field === 'video' ? L(locale, '视频', 'Video')
+                    : issue.field === 'videoLearningPoints' ? L(locale, '视频学习点', 'Video learning points')
+                      : issue.field === 'textLearningPoints' ? L(locale, '文字学习点', 'Text learning points')
+                        : issue.field;
+                  const row = issue.rowKey ? ` · ${L(locale, `行 ${issue.rowKey}`, `Row ${issue.rowKey}`)}` : '';
+                  return <div key={`${issue.lessonId}-${issue.language}-${issue.field}-${index}`} data-testid="publish-blocked-issue" style={{ marginTop: 5 }}>
+                    <strong>{lesson}{language ? ` · ${language}` : ''}</strong> · {field}{row}: {issueText(locale, issue)}
+                  </div>;
+                })}
+              </div>}
             </div>
           )}
           <label style={{ display: 'block', fontSize: 13 }}>
