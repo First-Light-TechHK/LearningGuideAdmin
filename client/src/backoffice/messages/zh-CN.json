@@ -474,6 +474,15 @@
       "KNOWLEDGE_EMPTY": "请至少添加一道题",
       "REFERENCE_ANSWER_MISSING": "缺少参考答案",
       "APPLICATION_MISSING": "请完成应用测试",
+      "LESSON_REQUIRED": "至少需要添加 1 个课时。",
+      "TRIAL_NO_LESSONS": "请先添加课时，再设置试看。",
+      "TRIAL_NO_SELECTION": "请至少选择第 1 课作为试看课时。",
+      "TRIAL_NOT_CONTIGUOUS": "试看课时必须从第 1 课开始且连续。",
+      "TRIAL_NOT_CONSECUTIVE": "试看课时必须从第 1 课开始且连续。",
+      "TRIAL_LOCKED": "试看中包含未选入的课时。",
+      "TRIAL_RECONFIRM": "试看截止点需要重新确认。",
+      "TRIAL_VIDEO_CUTOFF": "请填写视频试看截止点。",
+      "TRIAL_TEXT_CUTOFF": "请选择文本试看截止点。",
       "UNKNOWN": "这里还有内容没填完"
     },
     "ui": {
