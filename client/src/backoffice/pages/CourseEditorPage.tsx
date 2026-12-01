@@ -11,6 +11,7 @@ import type {
 } from '../contracts/course';
 import { boRequest, type ApiFailure } from '../lib/api';
 import { courseErrorText, courseFailureNotice, failureNeedsReload, isStale } from '../lib/courseErrors';
+import { formatCourseIssue } from '../lib/courseIssues';
 import { t } from '../lib/i18n/messages';
 import type { Locale } from '../lib/i18n/config';
 import { cachedPreviewEntry } from '../lib/capabilities';
@@ -46,6 +47,8 @@ export function CourseEditorPage() {
   const [tab, setTab] = useState<Tab>('info');
   const [activeLessonId, setActiveLessonId] = useState('');
   const [contentLanguage, setContentLanguage] = useState('en-GB');
+  const [issueFocus, setIssueFocus] = useState<CourseIssue | null>(null);
+  const clearIssueFocus = useCallback(() => setIssueFocus(null), []);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -86,7 +89,7 @@ export function CourseEditorPage() {
   const previewEntry = cachedPreviewEntry();
   const [previewOpening, setPreviewOpening] = useState(false);
 
-  const fetchLoad = useCallback(() => {
+  const fetchLoad = useCallback((): Promise<CourseDetail | null> => {
     return Promise.all([
       boRequest<CourseDetail>(`/api/backoffice/courses/${courseId}`),
       boRequest<TrialSettings>(`/api/backoffice/courses/${courseId}/trial`),
@@ -99,7 +102,7 @@ export function CourseEditorPage() {
       setLoading(false);
       if (!detail.success) {
         reportFailure(L(locale, '课程加载失败', 'Could not load course'), detail);
-        return;
+        return null;
       }
       setFailure(null);
       setCourse(detail.data);
@@ -120,6 +123,7 @@ export function CourseEditorPage() {
       if (versionsResult.success) setVersions(versionsResult.data);
       if (historyResult.success) setHistory(historyResult.data);
       if (categoriesResult.success) setCategories(categoriesResult.data);
+      return detail.data;
     });
   }, [courseId, historyPage, locale, reportFailure]);
 
@@ -133,10 +137,13 @@ export function CourseEditorPage() {
     setLoading(true);
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
-  const load = useCallback(() => {
+  const load = useCallback((): Promise<CourseDetail | null> => {
     if (!course) setLoading(true);
     return fetchLoad();
   }, [course, fetchLoad]);
+  const loadVoid = useCallback(async () => {
+    await load();
+  }, [load]);
 
   useEffect(() => {
     void fetchLoad();
@@ -201,6 +208,37 @@ export function CourseEditorPage() {
     el?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true });
   };
   const stepLabel = (complete: boolean) => L(locale, complete ? '已完成' : '未完成', complete ? 'Complete' : 'Incomplete');
+  const navigateToIssue = (issue: CourseIssue) => {
+    setIssueFocus(issue);
+    setTab(issue.step === 'COURSE_INFORMATION' ? 'info' : issue.step === 'TRIAL' ? 'trial' : 'content');
+    if (issue.lessonId) setActiveLessonId(issue.lessonId);
+    if (issue.language && course?.learningLanguages.includes(issue.language)) setContentLanguage(issue.language);
+  };
+  useEffect(() => {
+    if (!issueFocus || issueFocus.step !== 'TRIAL' || tab !== 'trial' || !trial) return;
+    const frame = window.requestAnimationFrame(() => {
+      let target: HTMLElement | null = null;
+      if (issueFocus.lessonId) {
+        const row = Array.from(document.querySelectorAll<HTMLElement>('[data-trial-lesson]')).find(
+          (element) => element.dataset.trialLesson === issueFocus.lessonId,
+        );
+        if (row) {
+          const byField = issueFocus.field
+            ? row.querySelector<HTMLElement>(`[data-issue-field="${issueFocus.field}"]:not([disabled])`)
+            : null;
+          target =
+            byField ??
+            row.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), button:not([disabled])') ??
+            row;
+        }
+      }
+      target ??= document.querySelector<HTMLElement>('[data-testid="trial-root"]');
+      target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      target?.focus({ preventScroll: true });
+      clearIssueFocus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [issueFocus, tab, trial, clearIssueFocus]);
 
   if (loading || !course) {
     return <section className="card cardGrow"><p style={{ margin: 0, opacity: 0.7 }}>{L(locale, '加载中…', 'Loading…')}</p>{(failure || notice) && <p style={{ color: '#b42318' }}>{failure?.text ?? notice}</p>}</section>;
@@ -211,7 +249,7 @@ export function CourseEditorPage() {
   const stepIssues = (step: CourseIssue['step']): string[] => {
     const lines = (course.completeness.issues ?? [])
       .filter((issue) => issue.step === step)
-      .map((issue) => issue.message);
+      .map((issue) => formatCourseIssue(locale, issue, { course }));
     return [...new Set(lines)];
   };
   const steps = [
@@ -373,10 +411,10 @@ export function CourseEditorPage() {
       )}
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
-          {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} />}
-          {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
+          {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} onContentLanguageChange={setContentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
-          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} />}
+          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>
       </div>
       {toast && (

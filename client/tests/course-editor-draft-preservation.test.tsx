@@ -134,7 +134,29 @@ function installEditorServer(initial: CourseDetail): EditorServer {
     }
     return { data: structuredClone(current) }
   })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/readings`, { data: { readings: [] } })
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/readings`, (call) => {
+    const body = call.body as { readings: Array<{ id?: string; type: string; title: string; author: string; whyRecommended: string }> }
+    const saved = body.readings.map((row, index) => ({
+      id: row.id ?? `reading-${index + 1}`,
+      lessonId,
+      language: 'en-GB',
+      type: row.type,
+      title: row.title,
+      author: row.author,
+      whyRecommended: row.whyRecommended,
+      sortOrder: index,
+    }))
+    current.lessons[0].readings = saved
+    return { data: { readings: saved.map(({ id }) => ({ id })) } }
+  })
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/learning-points`, (call) => {
+    const body = call.body as { language: string; points: Array<{ id?: string; code?: string; title: string; timeSeconds: number | null }> }
+    current.lessons[0].learningPoints = current.lessons[0].learningPoints.filter((point) => point.source !== 'VIDEO' || point.language !== body.language)
+    const points = body.points.map((point, index) => ({ ...point, id: point.id ?? `saved-${body.language}-${index}`, lessonId, language: body.language, source: 'VIDEO', code: point.code ?? `V${index + 1}`, sortOrder: index }))
+    current.lessons[0].learningPoints.push(...points)
+    return { data: { points: points.map(({ id, code }) => ({ id, code })) } }
+  })
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/triggers`, { data: {} })
 
   return {
     fake,
@@ -148,6 +170,7 @@ let restoreXhr: (() => void) | null = null
 let server: EditorServer | null = null
 
 beforeEach(() => {
+  window.sessionStorage.clear()
   xhrRequests = []
   restoreXhr = installFakeXhr()
 })
@@ -280,6 +303,47 @@ test('切换内容语言仍是身份变化：草稿从服务器整份重新取�
   assert.doesNotMatch(textEditor().innerHTML, new RegExp(marker))
 })
 
+test('保存中文学习与探索后保留尚未保存的英文正文草稿', async () => {
+  const detail = fixture()
+  const lessonId = detail.lessons[0].id
+  detail.learningMode = 'VIDEO_AND_TEXT'
+  for (const localization of detail.lessons[0].localizations) {
+    localization.video = { id: `video-${localization.language}`, originalName: 'synthetic.mp4', size: 1200, mimeType: 'video/mp4' }
+    localization.videoAssetId = `video-${localization.language}`
+    localization.videoDurationSeconds = 600
+  }
+  detail.lessons[0].learningPoints.push({ id: 'english-video-lp', lessonId, language: 'en-GB', code: 'V1', title: 'Original English video point', source: 'VIDEO', timeSeconds: 17, sortOrder: 0 })
+  renderEditor(detail)
+  await openContentTab()
+
+  const englishMarker = 'UNSAVED-ENGLISH-BODY-20261201'
+  const englishVideoMarker = 'UNSAVED-ENGLISH-VIDEO-LP-20261201'
+  fireEvent.change(screen.getByTestId('point-title'), { target: { value: englishVideoMarker } })
+  fireEvent.click(screen.getByRole('button', { name: 'Text' }))
+  typeStudyText(englishMarker)
+  await new Promise((resolve) => setTimeout(resolve, 600))
+
+  const select = document.querySelector<HTMLSelectElement>('.course-ui-lang select')
+  assert.ok(select)
+  fireEvent.change(select, { target: { value: 'zh-CN' } })
+  await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
+  const chineseMarker = 'SAVED-CHINESE-BODY-20261201'
+  typeStudyText(chineseMarker)
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitForReloadToApply()
+
+  assert.match(server!.current().lessons[0].localizations.find((row) => row.language === 'zh-CN')?.textHtml ?? '', new RegExp(chineseMarker))
+  assert.doesNotMatch(server!.current().lessons[0].localizations.find((row) => row.language === 'en-GB')?.textHtml ?? '', new RegExp(englishMarker))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
+  assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { textHtml?: string }).textHtml?.includes(chineseMarker)))
+
+  fireEvent.change(select, { target: { value: 'en-GB' } })
+  await waitFor(() => assert.match(textEditor().innerHTML, new RegExp(englishMarker)))
+  assert.doesNotMatch(textEditor().innerHTML, new RegExp(chineseMarker))
+  fireEvent.click(screen.getByRole('button', { name: 'Video' }))
+  await waitFor(() => assert.equal((screen.getByTestId('point-title') as HTMLInputElement).value, englishVideoMarker))
+})
+
 test('Y 的良性路径：lesson info 填好并保存后，服务器重算的必填提示随之消失（英文简介）', async () => {
   const detail = fixture()
   const lesson = detail.lessons[0]
@@ -320,4 +384,83 @@ test('Y 的良性路径：lesson info 填好并保存后，服务器重算的必
     assert.equal(screen.queryAllByTestId('field-issue').length, 0, 'Required should clear after save + reload')
   })
   assert.equal((screen.getByTestId('lesson-desc-en') as HTMLTextAreaElement).value, 'PROBE-DESC-SAVED-20261123')
+})
+
+test('Bug 6: 切换语言保留未保存的共享字段（标题/简介/阅读），同时各语言正文互不覆盖', async () => {
+  const detail = fixture()
+  renderEditor(detail)
+  await openContentTab()
+
+  fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-TITLE-EN' } })
+  fireEvent.change(screen.getByTestId('lesson-desc-zh'), { target: { value: 'SHARED-DESC-ZH' } })
+  fireEvent.change(screen.getByTestId('reading-title'), { target: { value: 'SHARED-BOOK-TITLE' } })
+
+  const select = document.querySelector<HTMLSelectElement>('.course-ui-lang select')!
+  fireEvent.change(select, { target: { value: 'zh-CN' } })
+
+  await waitFor(() => {
+    assert.match(textEditor().innerHTML, /贝塔标题/)
+  })
+  assert.equal((screen.getByTestId('lesson-title-en') as HTMLInputElement).value, 'SHARED-TITLE-EN')
+  assert.equal((screen.getByTestId('lesson-desc-zh') as HTMLTextAreaElement).value, 'SHARED-DESC-ZH')
+  assert.equal((screen.getByTestId('reading-title') as HTMLInputElement).value, 'SHARED-BOOK-TITLE')
+})
+
+test('Bug 6: 在 zh-CN 保存后同步共享字段到 en-GB 草稿；若 en-GB 变回 clean 则清理记录', async () => {
+  const detail = fixture()
+  const lessonId = detail.lessons[0].id
+  const enKey = `lg.bo.course-editor.draft.v1:${detail.id}:study:${lessonId}:en-GB`
+  renderEditor(detail)
+  await openContentTab()
+
+  // Scenario A: only shared field edited in en-GB, then switched to zh-CN and saved -> en-GB draft removed
+  fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-ONLY-TITLE' } })
+  const select = document.querySelector<HTMLSelectElement>('.course-ui-lang select')!
+  fireEvent.change(select, { target: { value: 'zh-CN' } })
+  await waitFor(() => assert.ok(window.sessionStorage.getItem(enKey)))
+
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitForReloadToApply()
+  await waitFor(() => assert.equal(window.sessionStorage.getItem(enKey), null, 'clean other-language draft should be removed after shared save'))
+
+  // Scenario B: shared + language-specific edited in en-GB, switched to zh-CN and saved -> en-GB keeps textHtml and syncs shared base/draft
+  fireEvent.change(select, { target: { value: 'en-GB' } })
+  await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
+  typeStudyText('UNSAVED-EN-ONLY')
+  fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-AND-LOCAL-TITLE' } })
+
+  fireEvent.change(select, { target: { value: 'zh-CN' } })
+  await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => assert.ok(server!.detailGets() >= 3))
+
+  const stored = JSON.parse(window.sessionStorage.getItem(enKey)!)
+  assert.equal(stored.base.titleEn, 'SHARED-AND-LOCAL-TITLE')
+  assert.equal(stored.draft.titleEn, 'SHARED-AND-LOCAL-TITLE')
+  assert.match(stored.draft.textHtml, /UNSAVED-EN-ONLY/)
+})
+
+test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保存草稿；修改当前语言正文后才提示', async () => {
+  const detail = fixture()
+  renderEditor(detail)
+  await openContentTab()
+
+  fireEvent.change(screen.getByTestId('lesson-title-zh'), { target: { value: 'SHARED-ONLY-TITLE-ZH' } })
+  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
+  assert.equal((screen.getByTestId('lesson-title-zh') as HTMLInputElement).value, 'SHARED-ONLY-TITLE-ZH')
+
+  // Allow any queued autosave flush effects to settle before checking absent indicators
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(Boolean(screen.queryByTestId('study-lang-dirty-en-GB')), false)
+  assert.equal(Boolean(screen.queryByTestId('content-other-draft-note')), false)
+
+  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
+  typeStudyText('EN-SPECIFIC-BODY')
+
+  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
+  await screen.findByTestId('study-lang-dirty-en-GB')
+  await screen.findByTestId('content-other-draft-note')
 })
