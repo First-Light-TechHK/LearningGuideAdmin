@@ -45,9 +45,26 @@ export const Chip = ({
 
 
 /** 服务器报告的"没填完 / 无效"，红字放在对应的字段或行下面。没有就不显示。 */
-export function IssueText({ children }: { children: string | null | undefined }) {
+export function IssueText({
+  children,
+  id,
+  tone = 'error',
+}: {
+  children: string | null | undefined;
+  id?: string;
+  tone?: 'error' | 'neutral';
+}) {
   if (!children) return null;
-  return <div data-testid="field-issue" style={{ fontSize: 12, color: '#b42318', marginTop: 4 }}>{children}</div>;
+  return (
+    <div
+      id={id}
+      data-testid="field-issue"
+      data-tone={tone}
+      style={{ fontSize: 12, color: tone === 'neutral' ? '#9A6B00' : '#b42318', marginTop: 4 }}
+    >
+      {children}
+    </div>
+  );
 }
 
 /**
@@ -61,6 +78,8 @@ export function TypedTimeInput({
   invalid,
   style,
   testId,
+  describedBy,
+  issueField,
 }: {
   text: string;
   onText: (text: string) => void;
@@ -68,15 +87,19 @@ export function TypedTimeInput({
   invalid?: boolean;
   style?: React.CSSProperties;
   testId?: string;
+  describedBy?: string;
+  issueField?: string;
 }) {
   return (
     <input
       data-testid={testId}
+      data-issue-field={issueField}
       value={text}
       placeholder={placeholder}
       aria-invalid={invalid ? true : undefined}
+      aria-describedby={describedBy}
       onChange={(event) => onText(event.target.value)}
-      style={{ ...style, ...(invalid ? { borderColor: '#b42318' } : {}) }}
+      style={{ ...style, ...(invalid ? { border: '1px solid #b42318' } : {}) }}
     />
   );
 }
@@ -88,17 +111,20 @@ export function TimeInput({
   disabled,
   placeholder = 'mm:ss',
   style,
+  issueField,
 }: {
   seconds: number | null | undefined;
   onChange: (seconds: number | null) => void;
   disabled?: boolean;
   placeholder?: string;
   style?: React.CSSProperties;
+  issueField?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const display = draft ?? fmtTimeInput(seconds);
   return (
     <input
+      data-issue-field={issueField}
       value={display}
       disabled={disabled}
       placeholder={placeholder}

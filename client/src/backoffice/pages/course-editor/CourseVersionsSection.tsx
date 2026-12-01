@@ -11,10 +11,10 @@ import { failureCode } from '../../lib/courseErrors';
 import { useReportFailure } from './feedback';
 import { t } from '../../lib/i18n/messages';
 import { serverText } from '../../lib/i18n/serverText';
-import { issueText } from '../../lib/courseIssues';
+import { formatCourseIssue, type IssueFormatCourse } from '../../lib/courseIssues';
 import { useResizableColumns } from '../../components/resizableColumns';
 import { Field, Modal } from './shared';
-import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, languageLabel, liveStatusLabel, primaryBtn } from './shared-utils';
+import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, liveStatusLabel, primaryBtn } from './shared-utils';
 import { historyActionLabel, historyDetailText } from './versionHistory';
 
 
@@ -27,6 +27,37 @@ function fmtDay(value: string, locale: string): string {
 }
 
 const asLoc = (locale: string): 'zh-CN' | 'en-GB' => (locale.startsWith('zh') ? 'zh-CN' : 'en-GB');
+
+function publishIssueDetails(
+  locale: string,
+  issues: CourseIssue[],
+  onNavigate: (issue: CourseIssue) => void,
+  danger = false,
+  course?: IssueFormatCourse,
+) {
+  if (issues.length === 0) return null;
+  return (
+    <div style={{ marginTop: 8, borderTop: danger ? '1px solid #F1C6B6' : '1px solid #E7D9B5', paddingTop: 8 }}>
+      <strong>{L(locale, '具体需要处理的内容', 'Specific items to review')}</strong>
+      <div
+        data-testid={danger ? 'publish-blocked-issue-list' : 'publish-issue-detail-list'}
+        style={{ maxHeight: 220, overflowY: 'auto', marginTop: 4, paddingRight: 4 }}
+      >
+        {issues.map((issue, index) => (
+          <button
+            key={`${issue.lessonId}-${issue.language}-${issue.field}-${index}`}
+            type="button"
+            data-testid={danger ? 'publish-blocked-issue' : 'publish-issue-detail'}
+            onClick={() => onNavigate(issue)}
+            style={{ display: 'block', width: '100%', marginTop: 5, padding: '4px 2px', border: 0, background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' }}
+          >
+            {formatCourseIssue(locale, issue, { course })} <span aria-hidden="true">→</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 /** PRD §15.5：来源显示为 `Sandbox X.Y` 或 `Restored from Version N`。 */
 function versionSourceLabel(version: CourseVersion, locale: string): string {
@@ -50,6 +81,7 @@ export function CourseVersionsSection({
   setBusy,
   onReload,
   onNotice,
+  onNavigateToIssue = () => {},
 }: {
   locale: string;
   course: CourseDetail;
@@ -61,6 +93,7 @@ export function CourseVersionsSection({
   setBusy: (value: boolean) => void;
   onReload: () => Promise<void>;
   onNotice: (message: string) => void;
+  onNavigateToIssue?: (issue: CourseIssue) => void;
 }) {
   const navigate = useNavigate();
   // 发布 / 删草稿 / 导入导出 / 上下线 / 恢复版本按账号级课程动作逐项判定（旧服务端回退角色矩阵）。
@@ -320,6 +353,7 @@ export function CourseVersionsSection({
     ? null
     : { codes: course.completeness.publishBlockerCodes ?? [], lessons: course.completeness.incompleteLessons ?? [], issues: course.completeness.issues ?? [] };
   const shownBlocked = blocked ?? serverBlocked;
+  const publishableIssues = course.completeness.issues ?? [];
   const gaps = [
     !course.completeness.steps.courseInformation.complete ? L(locale, '课程信息', 'Course Information') : null,
     ...(course.completeness.incompleteLessons ?? []).map(
@@ -780,10 +814,11 @@ export function CourseVersionsSection({
             <dt>{t(asLoc(locale), 'course.ui.confirm.content')}</dt>
             <dd>{L(locale, `已完成 ${course.completeness.completedSteps}/3 步`, `${course.completeness.completedSteps} of 3 steps complete`)}</dd>
           </dl>
-          {!shownBlocked && gaps.length > 0 && (
+          {!shownBlocked && (gaps.length > 0 || publishableIssues.length > 0) && (
             <div className="course-ui-dNote">
-              <strong>{L(locale, '部分字段为空', 'Some fields are empty')}</strong>
+              <strong>{L(locale, '部分课程内容需要处理', 'Some course content needs attention')}</strong>
               {gaps.map((gap) => <div key={gap}>{gap}</div>)}
+              {publishIssueDetails(locale, publishableIssues, (issue) => { setPublishOpen(false); onNavigateToIssue(issue); }, false, course)}
               <div style={{ marginTop: 4 }}>{L(locale, '仍可发布。', 'You can still publish.')}</div>
             </div>
           )}
@@ -804,21 +839,7 @@ export function CourseVersionsSection({
                   })}
                 </div>
               ))}
-              {shownBlocked.issues.length > 0 && <div style={{ marginTop: 8, borderTop: '1px solid #F1C6B6', paddingTop: 8 }}>
-                <strong>{L(locale, '具体缺项', 'Specific missing items')}</strong>
-                {shownBlocked.issues.filter((issue) => issue.step === 'COURSE_CONTENT').map((issue, index) => {
-                  const lesson = issue.lessonCode ? `${issue.lessonCode}${issue.lessonPosition ? ` · ${L(locale, `第 ${issue.lessonPosition} 课`, `Lesson ${issue.lessonPosition}`)}` : ''}` : L(locale, '课程内容', 'Course Content');
-                  const language = issue.language ? languageLabel(locale, issue.language) : null;
-                  const field = issue.field === 'video' ? L(locale, '视频', 'Video')
-                    : issue.field === 'videoLearningPoints' ? L(locale, '视频学习点', 'Video learning points')
-                      : issue.field === 'textLearningPoints' ? L(locale, '文字学习点', 'Text learning points')
-                        : issue.field;
-                  const row = issue.rowKey ? ` · ${L(locale, `行 ${issue.rowKey}`, `Row ${issue.rowKey}`)}` : '';
-                  return <div key={`${issue.lessonId}-${issue.language}-${issue.field}-${index}`} data-testid="publish-blocked-issue" style={{ marginTop: 5 }}>
-                    <strong>{lesson}{language ? ` · ${language}` : ''}</strong> · {field}{row}: {issueText(locale, issue)}
-                  </div>;
-                })}
-              </div>}
+              {publishIssueDetails(locale, shownBlocked.issues, (issue) => { setPublishOpen(false); onNavigateToIssue(issue); }, true, course)}
             </div>
           )}
           <label style={{ display: 'block', fontSize: 13 }}>

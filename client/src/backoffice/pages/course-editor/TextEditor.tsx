@@ -112,6 +112,8 @@ export function TextEditor({
       )}
       <div
         ref={editorRef}
+        data-testid="text-editor"
+        tabIndex={0}
         contentEditable
         suppressContentEditableWarning
         onInput={(event) => onChange(event.currentTarget.innerHTML)}
