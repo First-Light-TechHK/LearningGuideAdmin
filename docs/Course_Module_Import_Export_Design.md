@@ -551,7 +551,7 @@ flowchart TD
 
 ```bash
 # 从 SIT 导出课程包
-node scripts/course-package.mjs export --base https://admin-sit.example --token $TOKEN --course C001 --version working --out modeling-life.zip
+node scripts/course-package.mjs export --base https://admin-sit.example --token $TOKEN --course C001 --version live --out modeling-life.zip
 
 # 导入到 UAT（校验后确认）
 node scripts/course-package.mjs import --base https://admin-uat.example --token $TOKEN --file modeling-life.zip --conflict NEW_VERSION
@@ -562,7 +562,7 @@ node scripts/course-package.mjs import --base https://admin.example --token $TOK
 
 - CLI 鉴权：**迁移专用令牌**（scoped `course:package:import` / `course:package:export`，仅 ADMIN 可签发，可轮换），避免用员工 Cookie。
 - 支持断点续传（分块接口）、失败重试、`--dry-run`（只校验不导入）。
-- 典型晋级链：`SIT working → UAT working → 测试 → UAT approve → PROD working → PROD approve → Go Live`。若产品希望"UAT 已 approve 的内容直接作为 PROD working"，导出 `version` 时用 `sourceVersion=working` 并在 PROD 重新走流程（推荐，状态不跨环境搬运）。
+- 典型晋级链：在源环境发布并测试当前线上版本 → 导出 `live` → 导入目标环境为 Working copy → 在目标环境验收并重新发布。产品导出路径不支持导出 Working copy 或指定历史版本；导出请求省略选择器时也默认取当前线上版本。
 
 ---
 
@@ -571,7 +571,7 @@ node scripts/course-package.mjs import --base https://admin.example --token $TOK
 ### 6.1 Course Overview（CM01）入口
 
 - 页头 `+ Create Course` 旁新增 `Import Course`（`PUBLISH` 才显示）。
-- 表格行操作新增 `Export`（下拉：Working copy / Live version / 指定版本）。
+- 表格行操作新增 `Export`，导出当前线上版本；不提供草稿或历史版本选择器。
 - 列表新增"Import/Export 作业"入口，展示进行中与历史作业。
 
 ### 6.2 导入向导
@@ -589,7 +589,7 @@ node scripts/course-package.mjs import --base https://admin.example --token $TOK
 
 ### 6.3 导出向导
 
-- 选择版本 → 生成 → 下载；显示包大小、媒体数量、是否 `incomplete`。
+- 导出当前线上版本 → 生成 → 下载；显示包大小、媒体数量、是否 `incomplete`。
 - 结束后提供"复制 CLI 命令"（便于运维在另一环境执行）。
 
 ### 6.4 与 Figma 逐课时导入的关系
@@ -1228,10 +1228,10 @@ model Course {
 - 体：
 
 ```json
-{ "version": "working | live | version:4" }
+{ "version": "live" }
 ```
 
-- `version:N` 的 `N` 为版本号或版本标签；兼容既有 `versionId`（快照 UUID）与 `sourceVersion`（同 `version` 语法）；解析不到版本返回 `404 PACKAGE_VERSION_NOT_FOUND`（见 §5.2、§5.6）。
+- `version` 可省略或设为 `live`，均导出课程当前线上版本。`working`、`draft`、`version:N`、`versionId` 和 `sourceVersion` 均不受支持，传入时返回 `400 VALIDATION_ERROR`；导出前仍须通过线上版本三步完整性检查（见 §5.2、§5.6）。
 
 - 响应：
 

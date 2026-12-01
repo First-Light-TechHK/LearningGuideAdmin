@@ -25,7 +25,7 @@ const { values, positionals } = parseArgs({
     course: { type: 'string' },
     file: { type: 'string' },
     out: { type: 'string' },
-    version: { type: 'string', default: 'working' },
+    version: { type: 'string', default: 'live' },
     conflict: { type: 'string', default: 'CREATE_NEW_COURSE' },
     'dry-run': { type: 'boolean', default: false },
     help: { type: 'boolean', default: false },
@@ -36,7 +36,7 @@ const command = positionals[0];
 
 function usage() {
   console.log(`course-package CLI
-  export --base URL --token T --course <courseId> [--version working|live|version:N] --out file.zip [--cookie "..."]
+  export --base URL --token T --course <courseId> [--version live] --out file.zip [--cookie "..."]
   import --base URL --token T --file file.zip [--conflict ABORT|CREATE_NEW_COURSE|NEW_VERSION] [--dry-run] [--cookie "..."]
 `);
 }
