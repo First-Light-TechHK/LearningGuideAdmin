@@ -3084,6 +3084,39 @@ button.course-ui-linkBtn:hover {
   color: var(--cl-ink);
 }
 
+/* Text study editor: keep H1/H2/H3 visually distinct so learning-point headings stand out from body text. */
+.course-ui-textEditor h1 {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 16px 0 8px;
+  color: #1a2438;
+}
+
+.course-ui-textEditor h2 {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 14px 0 6px;
+  color: #1f2b42;
+}
+
+.course-ui-textEditor h3 {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 12px 0 6px;
+  color: #25314c;
+}
+
+.course-ui-textEditor p {
+  margin: 0 0 8px;
+}
+
+.course-ui-textEditor > :first-child {
+  margin-top: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .course-ui-versions *,
   .course-ui-tab::after,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 import { Modal } from './shared';
@@ -45,10 +45,32 @@ export function TextEditor({
     if (editor.innerHTML !== value) editor.innerHTML = value;
   }, [value, language]);
 
+  function keepEditorSelection(event: MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+  }
+
   function command(name: string, argument?: string) {
-    editorRef.current?.focus();
+    const editor = editorRef.current;
+    if (!editor) return;
+    const selection = window.getSelection();
+    const selectionInEditor = Boolean(
+      selection &&
+        selection.rangeCount > 0 &&
+        editor.contains(selection.getRangeAt(0).commonAncestorContainer),
+    );
+    editor.focus();
+    if (
+      !selectionInEditor &&
+      selection &&
+      rangeRef.current &&
+      editor.contains(rangeRef.current.commonAncestorContainer)
+    ) {
+      selection.removeAllRanges();
+      selection.addRange(rangeRef.current);
+    }
     document.execCommand(name, false, argument);
-    onChange(editorRef.current?.innerHTML ?? '');
+    rememberSelection();
+    onChange(editor.innerHTML);
   }
 
   function rememberSelection() {
@@ -90,29 +112,122 @@ export function TextEditor({
   });
 
   return (
-    <div>
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: 8, border: '1px solid #E8EDF5', borderBottom: 0, borderRadius: '10px 10px 0 0', background: '#FAFBFD' }}>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700 }} onClick={() => command('formatBlock', 'h1')}>H1</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px' }} onClick={() => command('formatBlock', 'h2')}>H2</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px' }} onClick={() => command('formatBlock', 'h3')}>H3</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700 }} onClick={() => command('bold')}>B</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px', fontStyle: 'italic' }} onClick={() => command('italic')}>I</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px' }} onClick={() => command('insertUnorderedList')}>• List</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px' }} onClick={() => command('insertOrderedList')}>1. List</button>
-        <button type="button" style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }} onClick={() => { rememberSelection(); setPickerOpen(true); }}>+ {L(locale, '插入展品', 'Insert exhibit')}</button>
+    <div data-testid="text-editor-wrap">
+      <div
+        data-testid="text-editor-toolbar"
+        className="course-ui-textToolbar"
+        style={{
+          position: 'sticky',
+          top: 0,
+          zIndex: 2,
+          display: 'flex',
+          gap: 6,
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          padding: 8,
+          border: '1px solid #E8EDF5',
+          borderRadius: '10px 10px 0 0',
+          background: '#FAFBFD',
+        }}
+      >
+        <button
+          type="button"
+          data-testid="text-editor-h1"
+          title={L(locale, '一级标题（识别为学习点）', 'Heading 1 (recognized as a learning point)')}
+          style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700, borderColor: '#C5D5F5', color: '#2B58C8', background: '#F5F8FF' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('formatBlock', '<h1>')}
+        >
+          {L(locale, 'H1 一级标题', 'H1 Heading')}
+        </button>
+        <button
+          type="button"
+          data-testid="text-editor-h2"
+          title={L(locale, '二级标题', 'Heading 2')}
+          style={{ ...buttonStyle, padding: '5px 9px' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('formatBlock', '<h2>')}
+        >
+          H2
+        </button>
+        <button
+          type="button"
+          data-testid="text-editor-h3"
+          title={L(locale, '三级标题', 'Heading 3')}
+          style={{ ...buttonStyle, padding: '5px 9px' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('formatBlock', '<h3>')}
+        >
+          H3
+        </button>
+        <button
+          type="button"
+          data-testid="text-editor-p"
+          title={L(locale, '恢复为正文段落', 'Normal paragraph')}
+          style={{ ...buttonStyle, padding: '5px 9px' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('formatBlock', '<p>')}
+        >
+          {L(locale, '正文', 'Body')}
+        </button>
+        <button
+          type="button"
+          title={L(locale, '加粗', 'Bold')}
+          style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700 }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('bold')}
+        >
+          B
+        </button>
+        <button
+          type="button"
+          title={L(locale, '斜体', 'Italic')}
+          style={{ ...buttonStyle, padding: '5px 9px', fontStyle: 'italic' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('italic')}
+        >
+          I
+        </button>
+        <button
+          type="button"
+          title={L(locale, '无序列表', 'Bulleted list')}
+          style={{ ...buttonStyle, padding: '5px 9px' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('insertUnorderedList')}
+        >
+          • List
+        </button>
+        <button
+          type="button"
+          title={L(locale, '有序列表', 'Numbered list')}
+          style={{ ...buttonStyle, padding: '5px 9px' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => command('insertOrderedList')}
+        >
+          1. List
+        </button>
+        <button
+          type="button"
+          style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }}
+          onMouseDown={keepEditorSelection}
+          onClick={() => { rememberSelection(); setPickerOpen(true); }}
+        >
+          + {L(locale, '插入展品', 'Insert exhibit')}
+        </button>
         <label style={{ ...buttonStyle, padding: '5px 9px', marginLeft: 'auto', cursor: busyDocx ? 'not-allowed' : 'pointer' }}>
           {busyDocx ? L(locale, '导入中…', 'Importing…') : L(locale, '导入 .docx', 'Import .docx')}
           <input type="file" accept=".docx" disabled={busyDocx} style={{ display: 'none' }} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importDocx(file); event.currentTarget.value = ''; }} />
         </label>
       </div>
       {!value && (
-        <div style={{ border: '1px solid #E8EDF5', borderBottom: 0, padding: '8px 12px', fontSize: 12, color: '#5A6577', background: '#fff' }}>
-          {L(locale, '从 Google Docs 整篇粘贴，或点击导入 .docx。每个学习点标题请使用一级标题。', 'Paste a lesson from Google Docs, or Import .docx. Use “Heading 1” for each learning point.')}
+        <div style={{ border: '1px solid #E8EDF5', borderTop: 0, padding: '8px 12px', fontSize: 12, color: '#5A6577', background: '#fff' }}>
+          {L(locale, '从 Google Docs 整篇粘贴，或点击导入 .docx。每个学习点标题请使用一级标题（H1）。', 'Paste a lesson from Google Docs, or Import .docx. Use “H1 Heading” for each learning point.')}
         </div>
       )}
       <div
         ref={editorRef}
         data-testid="text-editor"
+        className="course-ui-textEditor"
         tabIndex={0}
         contentEditable
         suppressContentEditableWarning
@@ -120,7 +235,7 @@ export function TextEditor({
         onBlur={() => onChange(editorRef.current?.innerHTML ?? '')}
         onKeyUp={rememberSelection}
         onMouseUp={rememberSelection}
-        style={{ minHeight: 280, border: '1px solid #E8EDF5', borderRadius: '0 0 10px 10px', padding: 16, background: '#fff', fontSize: 14, lineHeight: 1.55, outline: 'none' }}
+        style={{ minHeight: 280, border: '1px solid #E8EDF5', borderTop: 0, borderRadius: '0 0 10px 10px', padding: 16, background: '#fff', fontSize: 14, lineHeight: 1.55, outline: 'none' }}
       />
 
       {pickerOpen && (
