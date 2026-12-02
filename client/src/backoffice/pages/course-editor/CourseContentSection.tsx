@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
-import { boRequest } from '../../lib/api';
+import { boRequest, type ApiFailure } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
 import { exhibitOrderBody, lessonCreateBody, lessonInfoBody, lessonOrderBody, lessonTextBody, movedIds, readingsBody, timeToSend, triggersBody, understandingImportForm, videoPointsBody, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
@@ -845,53 +845,78 @@ export function CourseContentSection({
     videoAbortRef.current?.abort();
   }
 
-  async function batchUploadExhibits(files: FileList | null) {
+  async function batchUploadExhibits(files: FileList | File[] | null) {
     if (!files || !activeLesson) return;
     const list = Array.from(files);
+    if (list.length === 0) return;
     setBusy(true);
     const failures: string[] = [];
+    let lastApiFailure: ApiFailure | null = null;
     let uploadedCount = 0;
-    for (let index = 0; index < list.length; index++) {
-      const file = list[index];
-      setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct: 0 });
-      const form = new FormData();
-      form.append('file', file);
-      const uploaded = await uploadFileWithProgress<UploadResult>(
-        `/api/backoffice/courses/${course.id}/media`,
-        file,
-        (pct) => setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct }),
-      );
-      if (!uploaded.success) {
-        failures.push(`${file.name}（${uploaded.errorMessage ?? uploaded.error}）`);
-        continue;
+    try {
+      for (let index = 0; index < list.length; index++) {
+        const file = list[index];
+        setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct: 0 });
+        const uploaded = await uploadFileWithProgress<UploadResult>(
+          `/api/backoffice/courses/${course.id}/media`,
+          file,
+          (pct) => setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct }),
+        );
+        if (!uploaded.success) {
+          failures.push(`${file.name}（${uploaded.errorMessage ?? uploaded.error}）`);
+          continue;
+        }
+        const type =
+          uploaded.data.kind === 'VIDEO' ? 'VIDEO' : uploaded.data.kind === 'MODEL3D' ? 'MODEL3D' : 'IMAGE';
+        const created = await boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            type,
+            mediaAssetId: uploaded.data.id,
+            ...(type === 'IMAGE' ? { thumbnailAssetId: uploaded.data.id } : {}),
+            localized: {},
+          }),
+        });
+        if (!created.success) {
+          lastApiFailure = created;
+          failures.push(`${file.name}（${courseErrorText(locale, created)}）`);
+          continue;
+        }
+        uploadedCount += 1;
       }
-      const type =
-        uploaded.data.kind === 'VIDEO' ? 'VIDEO' : uploaded.data.kind === 'MODEL3D' ? 'MODEL3D' : 'IMAGE';
-      const created = await boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ type, mediaAssetId: uploaded.data.id, localized: {} }),
-      });
-      if (!created.success) {
-        failures.push(`${file.name}（${courseErrorText(locale, created)}）`);
-        continue;
-      }
-      uploadedCount += 1;
+    } finally {
+      setExhibitUpload(null);
+      setBusy(false);
     }
-    setExhibitUpload(null);
-    setBusy(false);
+    if (uploadedCount > 0) {
+      await onReload();
+    }
     if (failures.length > 0) {
-      onNotice(
-        L(
-          locale,
-          `已上传 ${uploadedCount}/${list.length} 个展品，失败：${failures.join('；')}`,
-          `Uploaded ${uploadedCount}/${list.length} exhibits. Failed: ${failures.join('; ')}`,
-        ),
+      const failureSummary =
+        uploadedCount > 0
+          ? L(
+              locale,
+              `已上传 ${uploadedCount}/${list.length} 个展品，失败：${failures.join('；')}`,
+              `Uploaded ${uploadedCount}/${list.length} exhibits. Failed: ${failures.join('; ')}`,
+            )
+          : failures.join(locale.startsWith('zh') ? '；' : '; ');
+      reportFailure(
+        L(locale, '上传展品失败', 'Exhibit upload failed'),
+        lastApiFailure && uploadedCount === 0 && list.length === 1
+          ? lastApiFailure
+          : {
+              success: false,
+              data: null,
+              error: 'INTERNAL_ERROR',
+              message: failureSummary,
+              ...(lastApiFailure?.code ? { code: lastApiFailure.code } : {}),
+              ...(lastApiFailure?.details ? { details: lastApiFailure.details } : {}),
+            },
       );
-    } else {
+    } else if (uploadedCount > 0) {
       onNotice(L(locale, '展品已上传，点击「补全」填写信息。', 'Exhibits uploaded; click Complete to finish details.'));
     }
-    await onReload();
   }
 
   async function addLesson() {
@@ -1197,7 +1222,17 @@ export function CourseContentSection({
                     <span style={{ fontSize: 12, color: '#5A6577' }}>{exhibits.length} {L(locale, '个展品', 'in Exploration')}</span>
                     <label style={{ ...buttonStyle, cursor: busy ? 'not-allowed' : 'pointer' }}>
                       + {L(locale, '批量上传', 'Upload exhibits')}
-                      <input type="file" multiple disabled={busy} style={{ display: 'none' }} onChange={(event) => { void batchUploadExhibits(event.target.files); event.currentTarget.value = ''; }} />
+                      <input
+                        type="file"
+                        multiple
+                        disabled={busy}
+                        style={{ display: 'none' }}
+                        onChange={(event) => {
+                          const selected = Array.from(event.target.files ?? []);
+                          event.currentTarget.value = '';
+                          if (selected.length > 0) void batchUploadExhibits(selected);
+                        }}
+                      />
                     </label>
                   </div>
                 </div>
@@ -1221,10 +1256,11 @@ export function CourseContentSection({
                     const missingSummary = exhibitIssues.length > 0
                       ? [...new Set(exhibitIssues.map((issue) => formatCourseIssue(locale, issue, { course, omitLesson: true })))].join(locale.startsWith('zh') ? '；' : '; ')
                       : null;
+                    const previewAsset = exhibit.thumbnail ?? (exhibit.type === 'IMAGE' ? exhibit.media : null);
                     return (
                       <div key={exhibit.id} data-testid="exhibit-row" data-exhibit-code={exhibit.code} data-issue-row={exhibit.code} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', border: `1px solid ${complete ? '#E8EDF5' : '#F5C7A8'}`, borderRadius: 10, padding: 10, marginTop: 8, background: complete ? '#fff' : '#FFF8F2' }}>
                         <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0 }}>
-                          {exhibit.thumbnail ? <img src={`/api/backoffice/courses/${course.id}/media/${exhibit.thumbnail.id}`} alt="" style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6 }} /> : <div style={{ width: 44, height: 44, borderRadius: 6, background: '#EEF1F6' }} />}
+                          {previewAsset ? <img src={`/api/backoffice/courses/${course.id}/media/${previewAsset.id}`} alt="" style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6 }} /> : <div style={{ width: 44, height: 44, borderRadius: 6, background: '#EEF1F6' }} />}
                           <div style={{ minWidth: 0 }}>
                             <strong>{title}</strong>
                             <div style={{ fontSize: 11, color: '#5A6577' }}>{exhibit.code} · {exhibitTypeLabel(locale, exhibit.type)}</div>
@@ -1759,8 +1795,8 @@ export function CourseContentSection({
               {allImportResult.errors.map((error, index) => (
                 <p key={index} style={{ color: '#b42318' }}>{L(locale, '第', 'Row')} {error.row} · {serverText(error.message, locale as Locale)}</p>
               ))}
-              <button type="button" style={primaryBtn} onClick={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }} disabled={allImportResult.added === 0}>
-                {L(locale, `导入 ${allImportResult.added} 题`, `Import ${allImportResult.added} questions`)}
+              <button type="button" style={primaryBtn} onClick={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
+                {L(locale, '完成', 'Done')}
               </button>
             </div>
           )}

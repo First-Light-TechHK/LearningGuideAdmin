@@ -336,6 +336,10 @@ export class CourseAuthoringService {
         await this.requireAsset(courseId, body.thumbnailAssetId, tx);
       }
       const code = await this.allocateExhibitCode(courseId, tx);
+      // 图片展品未单独传缩略图时默认使用原图（与 ExhibitDrawer 说明一致）。
+      const thumbnailAssetId =
+        body.thumbnailAssetId ??
+        (type === 'IMAGE' ? (body.mediaAssetId ?? null) : null);
       return tx.exhibit.create({
         data: {
           lessonId,
@@ -344,7 +348,7 @@ export class CourseAuthoringService {
           code,
           type: type as never,
           mediaAssetId: body.mediaAssetId ?? null,
-          thumbnailAssetId: body.thumbnailAssetId ?? null,
+          thumbnailAssetId,
           sourceText: body.sourceText ?? null,
           localized: parseLocalized(body.localized, EXHIBIT_FIELDS),
         },
@@ -821,21 +825,20 @@ export class CourseAuthoringService {
     singleLessonId?: string,
   ) {
     void language;
-    const rows = this.readSheet(file);
-    const expected = [
-      'Course ID',
-      'Lesson ID',
-      'Lesson title',
-      'Type',
-      'Question',
-      'Reference answer',
+    const table = this.readTable(file);
+    const requiredColumns = [
+      ['Lesson ID', 'LessonID'],
+      ['Type'],
+      ['Question'],
+      ['Reference answer', 'Reference Answer'],
     ];
-    const first = rows[0] ?? {};
     const normalized = new Set(
-      Object.keys(first).map((key) => this.normalizeHeader(key)),
+      table.headers.map((key) => this.normalizeHeader(key)),
     );
-    for (const header of expected) {
-      if (!normalized.has(this.normalizeHeader(header))) {
+    for (const aliases of requiredColumns) {
+      if (
+        !aliases.some((alias) => normalized.has(this.normalizeHeader(alias)))
+      ) {
         return {
           added: 0,
           byLesson: {},
@@ -850,34 +853,38 @@ export class CourseAuthoringService {
         where: { courseId, archivedAt: null },
         include: { applicationTests: true },
       });
-      const lessonByCode = new Map(
-        lessons.map((lesson) => [lesson.code, lesson]),
+      const lessonByUpperCode = new Map(
+        lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
       );
       const errors: Array<{ row: number; message: string }> = [];
       const byLesson: Record<string, number> = {};
       const applicationSeen = new Set<string>();
       let added = 0;
 
-      for (const [index, row] of rows.entries()) {
+      for (const [index, row] of table.rows.entries()) {
         const rowNo = index + 2;
-        const lessonCode = this.cell(row, 'Lesson ID', 'LessonID');
-        const lesson = lessonByCode.get(lessonCode);
-        if (singleLessonId && lesson?.id !== singleLessonId) continue;
-        if (!lesson) {
-          errors.push({
-            row: rowNo,
-            message: `Lesson ID ${lessonCode || '(empty)'} doesn't exist`,
-          });
-          continue;
-        }
-        const type = this.cell(row, 'Type');
+        const typeRaw = this.cell(row, 'Type');
         const question = this.cell(row, 'Question');
         const referenceAnswer = this.cell(
           row,
           'Reference answer',
           'Reference Answer',
         );
-        if (type !== 'Knowledge' && type !== 'Application') {
+        // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
+        if (!typeRaw && !question && !referenceAnswer) continue;
+
+        const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
+        const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
+        if (singleLessonId && lesson && lesson.id !== singleLessonId) continue;
+        if (!lesson) {
+          errors.push({
+            row: rowNo,
+            message: `Lesson ID ${rawLessonCode || '(empty)'} doesn't exist`,
+          });
+          continue;
+        }
+        const type = normalizeUnderstandingType(typeRaw);
+        if (!type) {
           errors.push({
             row: rowNo,
             message: 'Type must be Knowledge or Application',
@@ -893,28 +900,43 @@ export class CourseAuthoringService {
           continue;
         }
         if (type === 'Application') {
+          const existingApp = defaultLanguageTest(
+            lesson.applicationTests,
+            defaultLanguage,
+          );
           if (
-            defaultLanguageTest(lesson.applicationTests, defaultLanguage) ||
-            applicationSeen.has(lessonCode)
+            (existingApp && existingApp.enabled !== false) ||
+            applicationSeen.has(lesson.code)
           ) {
             errors.push({
               row: rowNo,
-              message: `${lessonCode} already has an Application Test`,
+              message: `${lesson.code} already has an Application Test`,
             });
             continue;
           }
-          applicationSeen.add(lessonCode);
-          await tx.applicationTest.create({
-            data: {
-              lessonId: lesson.id,
-              courseId,
-              language: defaultLanguage,
-              code: await this.freeApplicationCode(courseId, lesson, tx),
-              scenario: question,
-              referenceAnswer,
-              enabled: true,
-            },
-          });
+          applicationSeen.add(lesson.code);
+          if (existingApp) {
+            await tx.applicationTest.update({
+              where: { id: existingApp.id },
+              data: {
+                scenario: question,
+                referenceAnswer,
+                enabled: true,
+              },
+            });
+          } else {
+            await tx.applicationTest.create({
+              data: {
+                lessonId: lesson.id,
+                courseId,
+                language: defaultLanguage,
+                code: await this.freeApplicationCode(courseId, lesson, tx),
+                scenario: question,
+                referenceAnswer,
+                enabled: true,
+              },
+            });
+          }
         } else {
           const count = await tx.knowledgeQuestion.count({
             where: { lessonId: lesson.id, language: defaultLanguage },
@@ -931,7 +953,7 @@ export class CourseAuthoringService {
             },
           });
         }
-        byLesson[lessonCode] = (byLesson[lessonCode] ?? 0) + 1;
+        byLesson[lesson.code] = (byLesson[lesson.code] ?? 0) + 1;
         added++;
       }
       return { added, byLesson, errors };
@@ -939,23 +961,42 @@ export class CourseAuthoringService {
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {
-    const lessons = await this.prisma.lesson.findMany({
-      where: { courseId, archivedAt: null },
-      orderBy: { sortOrder: 'asc' },
-      include: { localizations: true },
-    });
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { code: true },
+      select: { code: true, defaultContentLanguage: true },
     });
-    const lines = [
-      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
-    ];
-    for (const lesson of lessons) {
-      const title = lesson.localizations[0]?.title ?? lesson.code;
-      lines.push(`${course?.code ?? ''},${lesson.code},${csv(title)},,`);
+    if (!course) {
+      throw new NotFoundException({
+        code: 'COURSE_NOT_FOUND',
+        message: 'Course not found',
+      });
     }
-    return lines.join('\n');
+    const lessons = await this.prisma.lesson.findMany({
+      where: { courseId, archivedAt: null },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      include: { localizations: true },
+    });
+    const header = [
+      'Course ID',
+      'Lesson ID',
+      'Lesson title',
+      'Type',
+      'Question',
+      'Reference answer',
+    ];
+    const lines = [header.join(',')];
+    for (const lesson of lessons) {
+      const title =
+        lesson.localizations
+          .find((loc) => loc.language === course.defaultContentLanguage)
+          ?.title.trim() ||
+        lesson.localizations.find((loc) => loc.title.trim())?.title.trim() ||
+        lesson.code;
+      lines.push(
+        [course.code, lesson.code, title, '', '', ''].map(csvField).join(','),
+      );
+    }
+    return `\uFEFF${lines.join('\r\n')}\r\n`;
   }
 
   /** 供分块上传在收第一块之前就确认课程存在（避免大文件传完才发现 404）。 */
@@ -1132,12 +1173,6 @@ export class CourseAuthoringService {
     }
   }
 
-  private readSheet(
-    file: { originalname: string; buffer: Buffer } | undefined,
-  ) {
-    return this.readTable(file).rows;
-  }
-
   private normalizeHeader(value: string): string {
     return normalizeHeader(value);
   }
@@ -1147,6 +1182,30 @@ export class CourseAuthoringService {
   }
 }
 
-function csv(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`;
+function normalizeUnderstandingType(
+  raw: string,
+): 'Knowledge' | 'Application' | null {
+  const key = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (
+    key === 'knowledge' ||
+    key === 'knowledge test' ||
+    key === '知识' ||
+    key === '知识测试'
+  ) {
+    return 'Knowledge';
+  }
+  if (
+    key === 'application' ||
+    key === 'application test' ||
+    key === '应用' ||
+    key === '应用测试'
+  ) {
+    return 'Application';
+  }
+  return null;
+}
+
+function csvField(value: string): string {
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }

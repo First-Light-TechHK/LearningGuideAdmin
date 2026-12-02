@@ -655,14 +655,14 @@ export class CommerceCoursesController {
   @UseInterceptors(FileInterceptor('file'))
   importUnderstanding(
     @Param('id') id: string,
-    @Body() body: { language?: string; lessonId?: string },
+    @Body() body: { language?: string; lessonId?: string } | undefined,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body.language || 'en-GB',
+      body?.language || 'en-GB',
       file,
-      body.lessonId,
+      body?.lessonId,
     );
   }
 

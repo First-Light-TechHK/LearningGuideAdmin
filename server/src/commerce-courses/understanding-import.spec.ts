@@ -1,0 +1,359 @@
+import { CourseAuthoringService } from './course-authoring.service';
+import { readSheetTable } from './sheet-table';
+import type { CommerceCourseConfig } from './commerce.config';
+
+const config: CommerceCourseConfig = {
+  maxImageBytes: 20 * 1024 * 1024,
+  maxVideoBytes: 500 * 1024 * 1024,
+  maxAudioBytes: 50 * 1024 * 1024,
+  maxPdfBytes: 50 * 1024 * 1024,
+  maxModelBytes: 25 * 1024 * 1024,
+  maxPackageBytes: 1024 * 1024 * 1024,
+  chunkSizeBytes: 5 * 1024 * 1024,
+  uploadSessionTtlMs: 3600_000,
+  storageDriver: 'local',
+  localStorageDir: '/tmp/test-courses',
+  s3Bucket: null,
+  s3Prefix: '',
+  s3Region: null,
+} as unknown as CommerceCourseConfig;
+
+function makeTxMock(options?: {
+  defaultContentLanguage?: string;
+  lessons?: Array<{
+    id: string;
+    code: string;
+    sortOrder: number;
+    applicationTests: Array<{
+      id: string;
+      language: string;
+      code: string;
+      enabled: boolean;
+    }>;
+  }>;
+}) {
+  const createdKnowledge: Array<Record<string, unknown>> = [];
+  const createdApps: Array<Record<string, unknown>> = [];
+  const updatedApps: Array<Record<string, unknown>> = [];
+  const createdExhibits: Array<Record<string, unknown>> = [];
+  let exhibitSeq = 1;
+
+  const tx = {
+    $queryRaw: jest.fn((strings: TemplateStringsArray) => {
+      const sql = strings.join('');
+      if (sql.includes('CourseCodeCounter')) {
+        return Promise.resolve([{ n: exhibitSeq++ }]);
+      }
+      return Promise.resolve([{ id: 'course-1' }]);
+    }),
+    commerceCourse: {
+      findUnique: jest.fn().mockResolvedValue({
+        id: 'course-1',
+        code: 'C001',
+        defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+        liveVersionId: null,
+      }),
+      update: jest.fn().mockResolvedValue({}),
+    },
+    lesson: {
+      findMany: jest.fn().mockResolvedValue(
+        options?.lessons ?? [
+          { id: 'l1', code: 'L001', sortOrder: 1, applicationTests: [] },
+          { id: 'l2', code: 'L002', sortOrder: 2, applicationTests: [] },
+        ],
+      ),
+      findFirst: jest.fn().mockResolvedValue({
+        id: 'l1',
+        code: 'L001',
+        sortOrder: 1,
+        localizations: [],
+        learningPoints: [],
+        exhibits: [],
+        triggers: [],
+      }),
+    },
+    courseMediaAsset: {
+      findFirst: jest.fn().mockResolvedValue({ id: 'asset-img-1' }),
+    },
+    exhibit: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      findUnique: jest.fn().mockResolvedValue(null),
+      create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
+        createdExhibits.push(data);
+        return Promise.resolve({ id: 'exhibit-1', ...data });
+      }),
+    },
+    knowledgeQuestion: {
+      count: jest.fn(() => Promise.resolve(createdKnowledge.length)),
+      findMany: jest.fn(() =>
+        Promise.resolve(createdKnowledge.map((row) => ({ code: row.code }))),
+      ),
+      create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
+        createdKnowledge.push(data);
+        return Promise.resolve(data);
+      }),
+    },
+    applicationTest: {
+      findMany: jest.fn(() =>
+        Promise.resolve(createdApps.map((row) => ({ code: row.code }))),
+      ),
+      create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
+        createdApps.push(data);
+        return Promise.resolve(data);
+      }),
+      update: jest.fn((args: Record<string, unknown>) => {
+        updatedApps.push(args);
+        return Promise.resolve(args);
+      }),
+    },
+  };
+
+  const prisma = {
+    $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) =>
+      fn(tx),
+    ),
+    commerceCourse: tx.commerceCourse,
+    lesson: {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          id: 'l1',
+          code: 'L001',
+          sortOrder: 1,
+          localizations: [
+            { language: 'en-GB', title: 'Workplace Communication' },
+            { language: 'zh-CN', title: '职场沟通' },
+          ],
+        },
+        {
+          id: 'l2',
+          code: 'L002',
+          sortOrder: 2,
+          localizations: [{ language: 'en-GB', title: 'Conflict, Notes' }],
+        },
+      ]),
+    },
+  };
+
+  return {
+    prisma,
+    tx,
+    createdKnowledge,
+    createdApps,
+    updatedApps,
+    createdExhibits,
+  };
+}
+
+describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
+  it('downloads a UTF-8 BOM CSV with 6 columns matching the header', async () => {
+    const { prisma } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    const csv = await service.downloadUnderstandingTemplate('course-1');
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    const lines = csv.slice(1).trim().split('\r\n');
+    expect(lines[0]).toBe(
+      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+    );
+    expect(lines[1]).toBe('C001,L001,Workplace Communication,,,');
+    expect(lines[2]).toBe('C001,L002,"Conflict, Notes",,,');
+
+    const table = readSheetTable(Buffer.from(csv, 'utf8'));
+    expect(table.headers).toEqual([
+      'Course ID',
+      'Lesson ID',
+      'Lesson title',
+      'Type',
+      'Question',
+      'Reference answer',
+    ]);
+    expect(table.rows).toHaveLength(2);
+  });
+
+  it('imports filled rows from the template, skips untouched blank rows, and accepts case/Chinese Type aliases', async () => {
+    const { prisma, createdKnowledge, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    const csv = [
+      '\uFEFFCourse ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+      'C001,l001,Workplace Communication,knowledge,What is active listening?,Focusing fully on the speaker',
+      'C001,L001,Workplace Communication,知识测试,什么是结构化表达？,结论先行，分点论述',
+      'C001,L001,Workplace Communication,应用测试,向上汇报场景,先说结论再给数据支撑',
+      'C001,L002,Conflict,,,',
+    ].join('\r\n');
+
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'understanding-template.csv',
+      buffer: Buffer.from(csv, 'utf8'),
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.added).toBe(3);
+    expect(result.byLesson).toEqual({ L001: 3 });
+    expect(createdKnowledge).toHaveLength(2);
+    expect(createdApps).toHaveLength(1);
+  });
+
+  it('accepts header-only templates without reporting wrong template error', async () => {
+    const { prisma } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'empty.csv',
+      buffer: Buffer.from(
+        '\uFEFFCourse ID,Lesson ID,Lesson title,Type,Question,Reference answer\r\n',
+        'utf8',
+      ),
+    });
+
+    expect(result).toEqual({ added: 0, byLesson: {}, errors: [] });
+  });
+
+  it('re-enables a disabled ApplicationTest row instead of throwing a unique constraint error', async () => {
+    const { prisma, updatedApps, createdApps } = makeTxMock({
+      lessons: [
+        {
+          id: 'l1',
+          code: 'L001',
+          sortOrder: 1,
+          applicationTests: [
+            { id: 'app-1', language: 'en-GB', code: 'A-0101', enabled: false },
+          ],
+        },
+      ],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    const csv = [
+      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+      'C001,L001,Lesson 1,Application,New scenario,New answer',
+    ].join('\n');
+
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'template.csv',
+      buffer: Buffer.from(csv, 'utf8'),
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.added).toBe(1);
+    expect(createdApps).toHaveLength(0);
+    expect(updatedApps).toEqual([
+      {
+        where: { id: 'app-1' },
+        data: {
+          scenario: 'New scenario',
+          referenceAnswer: 'New answer',
+          enabled: true,
+        },
+      },
+    ]);
+  });
+
+  it('reports invalid Lesson IDs even during single-lesson import while skipping other valid lessons', async () => {
+    const { prisma } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    const csv = [
+      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+      'C001,L001,Lesson 1,Knowledge,Q1,A1',
+      'C001,L002,Lesson 2,Knowledge,Q2,A2',
+      'C001,L999,Bad,Knowledge,Q3,A3',
+    ].join('\n');
+
+    const result = await service.importUnderstanding(
+      'course-1',
+      'en-GB',
+      { originalname: 'template.csv', buffer: Buffer.from(csv, 'utf8') },
+      'l1',
+    );
+
+    expect(result.added).toBe(1);
+    expect(result.byLesson).toEqual({ L001: 1 });
+    expect(result.errors).toEqual([
+      { row: 4, message: "Lesson ID L999 doesn't exist" },
+    ]);
+  });
+
+  it('decodes GB18030/GBK CSV files saved by Chinese Windows Excel', () => {
+    // GBK bytes for "测试" = B2 E2 CA D4
+    const gbkCsv = Buffer.concat([
+      Buffer.from(
+        'Lesson ID,Type,Question,Reference answer\r\nL001,Knowledge,',
+      ),
+      Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+      Buffer.from(',ok\r\n'),
+    ]);
+    const table = readSheetTable(gbkCsv);
+    expect(table.headers).toEqual([
+      'Lesson ID',
+      'Type',
+      'Question',
+      'Reference answer',
+    ]);
+    expect(table.rows[0].Question).toBe('测试');
+  });
+});
+
+describe('CourseAuthoringService.createExhibit image thumbnail default (BUG-0400)', () => {
+  it('defaults thumbnailAssetId to mediaAssetId for IMAGE exhibits when omitted', async () => {
+    const { prisma, createdExhibits } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    await service.createExhibit('course-1', 'l1', {
+      type: 'IMAGE',
+      mediaAssetId: 'asset-img-1',
+      localized: {},
+    });
+
+    expect(createdExhibits[0]).toMatchObject({
+      type: 'IMAGE',
+      mediaAssetId: 'asset-img-1',
+      thumbnailAssetId: 'asset-img-1',
+    });
+  });
+
+  it('keeps thumbnailAssetId null for VIDEO exhibits when omitted', async () => {
+    const { prisma, createdExhibits } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+
+    await service.createExhibit('course-1', 'l1', {
+      type: 'VIDEO',
+      mediaAssetId: 'asset-img-1',
+      localized: {},
+    });
+
+    expect(createdExhibits[0]).toMatchObject({
+      type: 'VIDEO',
+      mediaAssetId: 'asset-img-1',
+      thumbnailAssetId: null,
+    });
+  });
+});
