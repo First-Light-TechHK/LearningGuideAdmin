@@ -140,6 +140,12 @@ export class CommerceCoursesController {
     return this.courses.detail(id);
   }
 
+  @Delete(':id')
+  @HttpCode(200)
+  deleteCourse(@Param('id') id: string, @Req() request: BackofficeRequest) {
+    return this.courses.archiveCourse(id, actor(request));
+  }
+
   @Get(':id/versions')
   versions(@Param('id') id: string) {
     return this.publishing.listVersions(id);

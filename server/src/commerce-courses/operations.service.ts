@@ -29,7 +29,10 @@ export class OperationsService {
     ]);
     const courses = entries.length
       ? await this.prisma.commerceCourse.findMany({
-          where: { id: { in: entries.map((entry) => entry.courseId) } },
+          where: {
+            id: { in: entries.map((entry) => entry.courseId) },
+            archivedAt: null,
+          },
           include: { category: true, localizations: true, cover: true },
         })
       : [];
@@ -81,7 +84,7 @@ export class OperationsService {
     }
     if (ids.length > 0) {
       const courses = await this.prisma.commerceCourse.findMany({
-        where: { id: { in: ids } },
+        where: { id: { in: ids }, archivedAt: null },
         select: { id: true, liveStatus: true },
       });
       if (courses.length !== ids.length) {
@@ -112,12 +115,13 @@ export class OperationsService {
     const banner = await this.prisma.discoveryBanner.findUnique({
       where: { id: 'singleton' },
     });
-    const course = banner?.courseId
+    const rawCourse = banner?.courseId
       ? await this.prisma.commerceCourse.findUnique({
           where: { id: banner.courseId },
           include: { localizations: true, cover: true },
         })
       : null;
+    const course = rawCourse && !rawCourse.archivedAt ? rawCourse : null;
     const invalid =
       Boolean(banner?.enabled) &&
       (!course || course.liveStatus !== 'ONLINE' || !course.trialEnabled);
@@ -161,9 +165,14 @@ export class OperationsService {
     if (courseId) {
       const course = await this.prisma.commerceCourse.findUnique({
         where: { id: courseId },
-        select: { id: true, liveStatus: true, trialEnabled: true },
+        select: {
+          id: true,
+          liveStatus: true,
+          trialEnabled: true,
+          archivedAt: true,
+        },
       });
-      if (!course)
+      if (!course || course.archivedAt)
         throw new NotFoundException({
           code: 'COURSE_NOT_FOUND',
           message: 'Course not found.',

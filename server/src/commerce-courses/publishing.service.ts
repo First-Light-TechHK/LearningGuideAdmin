@@ -110,6 +110,7 @@ export function nextVersionLabel(
 export const HISTORY_ACTIONS = {
   PUBLISH: 'PUBLISH',
   DELETE_DRAFT: 'DELETE_DRAFT',
+  DELETE_COURSE: 'DELETE_COURSE',
   RESTORE: 'RESTORE',
   EXPORT_PACKAGE: 'EXPORT_PACKAGE',
   IMPORT_PACKAGE: 'IMPORT_PACKAGE',
@@ -406,11 +407,15 @@ export class PublishingService {
     return this.prisma.$transaction(
       async (tx) => {
         const [course] = await tx.$queryRaw<
-          { liveVersionId: string | null; hasDraft: boolean }[]
+          {
+            liveVersionId: string | null;
+            hasDraft: boolean;
+            archivedAt: Date | null;
+          }[]
         >`
-          SELECT "liveVersionId", "hasDraft" FROM "CommerceCourse"
+          SELECT "liveVersionId", "hasDraft", "archivedAt" FROM "CommerceCourse"
           WHERE id = ${courseId} FOR UPDATE`;
-        if (!course)
+        if (!course || course.archivedAt)
           throw new NotFoundException({
             code: 'COURSE_NOT_FOUND',
             message: 'Course not found',
@@ -484,8 +489,16 @@ export class PublishingService {
     // 标记草稿、写快照、记历史在同一事务里：中途失败不会留下"有草稿但内容没恢复"的半成品。
     await this.prisma.$transaction(
       async (tx) => {
-        await tx.$queryRaw`
-          SELECT id FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
+        const [locked] = await tx.$queryRaw<
+          { id: string; archivedAt: Date | null }[]
+        >`
+          SELECT id, "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
+        if (!locked || locked.archivedAt) {
+          throw new NotFoundException({
+            code: 'COURSE_NOT_FOUND',
+            message: 'Course not found',
+          });
+        }
         await tx.commerceCourse.update({
           where: { id: courseId },
           data: {
@@ -525,9 +538,14 @@ export class PublishingService {
     const { status, reason } = parseChangeStatusBody(body);
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { id: true, liveVersionId: true, liveStatus: true },
+      select: {
+        id: true,
+        liveVersionId: true,
+        liveStatus: true,
+        archivedAt: true,
+      },
     });
-    if (!course)
+    if (!course || course.archivedAt)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
