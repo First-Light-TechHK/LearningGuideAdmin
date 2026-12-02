@@ -381,7 +381,7 @@ export function CourseEditorPage() {
             </button>
           </div>
         )}
-        {tab !== 'versions' && course.learningLanguages.length > 1 && (
+        {tab !== 'versions' && tab !== 'content' && course.learningLanguages.length > 1 && (
           <div className="course-ui-lang">
             <span>{L(locale, '内容语言', 'Content language')}</span>
             <select aria-label={L(locale, '内容语言', 'Content language')} value={contentLanguage} onChange={(event) => setContentLanguage(event.target.value)} style={inputStyle}>

@@ -160,8 +160,7 @@ test('Bug 6: 编辑后不显示过期的 Saved 状态，切语言/课时重置 s
     assert.doesNotMatch(dirtyStatus.textContent ?? '', /Saved \d{2}:\d{2}/)
 
     // Switching language clears saveStatus (zh-CN is clean) and notes EN dirty draft gently
-    const select = document.querySelector<HTMLSelectElement>('.course-ui-lang select')!
-    fireEvent.change(select, { target: { value: 'zh-CN' } })
+    fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
     await waitFor(() => {
       const note = screen.queryByTestId('content-other-draft-note')
       assert.ok(note)

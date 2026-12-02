@@ -154,7 +154,7 @@ test('bilingual video issues stay in their language pane and save/reload keeps E
     ])
     assert.equal(server.callsTo('GET', `/api/backoffice/courses/${sample.id}`).length, 2, 'save reloads the course detail')
 
-    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+    fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
     await waitFor(() => assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*Chinese/))
     const content = screen.getByTestId('video-study-panel').textContent ?? ''
     assert.match(content, /Video is required/)
@@ -252,7 +252,7 @@ test('Bug 1: zh-CN without localization entry or video does not inherit en-GB vi
     assert.match(screen.getByTestId('video-study-panel').textContent ?? '', /demo-en\.mp4/)
     assert.match(screen.getByTestId('content-lessons').textContent ?? '', /8:17/)
 
-    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+    fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
     await waitFor(() => assert.match(screen.getByTestId('video-study-panel').textContent ?? '', /No video yet/))
     assert.doesNotMatch(screen.getByTestId('video-study-panel').textContent ?? '', /demo-en\.mp4/)
     assert.doesNotMatch(screen.getByTestId('content-lessons').textContent ?? '', /8:17/)
@@ -262,7 +262,7 @@ test('Bug 1: zh-CN without localization entry or video does not inherit en-GB vi
   }
 })
 
-test('Bug 2: in-card language pills sync with top selector, reflect STUDY issues and unsaved draft indicator, and Video/Text buttons show badges', async () => {
+test('Bug 2 & BUG-0399: Content tab hides duplicate top language dropdown while in-card language pills reflect STUDY issues, unsaved drafts, and Video/Text badges', async () => {
   const sample: CourseDetail = structuredClone(complete)
   sample.learningMode = 'VIDEO_AND_TEXT'
   const lesson = sample.lessons[0]
@@ -295,6 +295,9 @@ test('Bug 2: in-card language pills sync with top selector, reflect STUDY issues
     fireEvent.click(await screen.findByTestId('course-tab-content'))
     await screen.findByTestId('study-lang-en-GB')
 
+    // BUG-0399: duplicate tabs-row language selector is hidden on Course Content tab.
+    assert.equal(document.querySelector('.course-ui-lang'), null)
+
     const enPill = screen.getByTestId('study-lang-en-GB')
     const zhPill = screen.getByTestId('study-lang-zh-CN')
     assert.equal(enPill.getAttribute('aria-pressed'), 'true')
@@ -311,8 +314,6 @@ test('Bug 2: in-card language pills sync with top selector, reflect STUDY issues
     fireEvent.change(screen.getByTestId('point-title'), { target: { value: 'Dirty EN LP' } })
     fireEvent.click(zhPill)
 
-    const topSelect = document.querySelector<HTMLSelectElement>('.course-ui-lang select')!
-    assert.equal(topSelect.value, 'zh-CN')
     assert.equal(screen.getByTestId('study-lang-zh-CN').getAttribute('aria-pressed'), 'true')
     assert.match(screen.getByTestId('study-tab-video').textContent ?? '', /Video.*!/)
     assert.match(screen.getByTestId('study-tab-text').textContent ?? '', /Text.*!/)
@@ -320,8 +321,8 @@ test('Bug 2: in-card language pills sync with top selector, reflect STUDY issues
       assert.ok(screen.getByTestId('study-lang-dirty-en-GB'))
     })
 
-    // Switch back via top select and verify pill syncs
-    fireEvent.change(topSelect, { target: { value: 'en-GB' } })
+    // Switch back via in-card EN pill and verify dirty dot disappears on active pill
+    fireEvent.click(screen.getByTestId('study-lang-en-GB'))
     assert.equal(screen.getByTestId('study-lang-en-GB').getAttribute('aria-pressed'), 'true')
     absent(screen.queryByTestId('study-lang-dirty-en-GB'))
   } finally {
