@@ -212,7 +212,8 @@ export function CourseEditorPage() {
     setIssueFocus(issue);
     setTab(issue.step === 'COURSE_INFORMATION' ? 'info' : issue.step === 'TRIAL' ? 'trial' : 'content');
     if (issue.lessonId) setActiveLessonId(issue.lessonId);
-    if (issue.language && course?.learningLanguages.includes(issue.language)) setContentLanguage(issue.language);
+    const targetLanguage = issue.language ?? (issue.step === 'TRIAL' ? course?.defaultContentLanguage : undefined);
+    if (targetLanguage && course?.learningLanguages.includes(targetLanguage)) setContentLanguage(targetLanguage);
   };
   useEffect(() => {
     if (!issueFocus || issueFocus.step !== 'TRIAL' || tab !== 'trial' || !trial) return;
@@ -381,7 +382,7 @@ export function CourseEditorPage() {
             </button>
           </div>
         )}
-        {tab !== 'versions' && tab !== 'content' && course.learningLanguages.length > 1 && (
+        {tab !== 'versions' && course.learningLanguages.length > 1 && (
           <div className="course-ui-lang">
             <span>{L(locale, '内容语言', 'Content language')}</span>
             <select aria-label={L(locale, '内容语言', 'Content language')} value={contentLanguage} onChange={(event) => setContentLanguage(event.target.value)} style={inputStyle}>

@@ -17,7 +17,7 @@ import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
 import { L, buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDate, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
-import { exactLoc, lessonDraftOf, mergeLessonDraft, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
+import { exactLoc, lessonDraftOf, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
 import { isDirty, sameValue } from './drafts/merge';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
 import { getDraftStoreVersion, readDraft, removeDraft, subscribeDraftStore, writeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
@@ -226,8 +226,9 @@ export function CourseContentSection({
     triggers: Record<number, { text: string; field?: 'exhibitId' | 'timeSeconds' }>;
     readings: Record<number, string>;
   }>({ points: {}, triggers: {}, readings: {} });
+  const [rowErrorIdentity, setRowErrorIdentity] = useState('');
   // 保存结果就近显示在“保存”按钮旁（长页面顶部提示在底部看不到）。
-  const [saveStatus, setSaveStatus] = useState<{ kind: 'saving' | 'saved' | 'error'; text: string } | null>(null);
+  const [saveStatus, setSaveStatus] = useState<{ kind: 'saving' | 'saved' | 'error'; text: string; identity: string } | null>(null);
   const [textHtml, setTextHtml] = useState('');
   const [exhibitDrawer, setExhibitDrawer] = useState<'new' | string | null>(null);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
@@ -255,6 +256,10 @@ export function CourseContentSection({
 
   const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
   const activeLesson = sortedLessons.find((lesson) => lesson.id === activeLessonId) ?? sortedLessons[0];
+  const currentDraftIdentity = `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`;
+  const visibleRowErrors = rowErrorIdentity === currentDraftIdentity
+    ? rowErrors
+    : { points: {}, triggers: {}, readings: {} };
   const hasVideo = course.learningMode !== 'TEXT_ONLY';
   const hasText = course.learningMode !== 'VIDEO_ONLY';
   const lessonCompleteness = (course.completeness.steps.content.lessons ?? []).find((item) => item.lessonId === activeLesson?.id);
@@ -320,6 +325,8 @@ export function CourseContentSection({
 
     const frame = window.requestAnimationFrame(() => {
       let target: HTMLElement | null = null;
+      let textPointTarget: HTMLElement | null = null;
+      let textEditorTarget: HTMLElement | null = null;
       if (focusIsLessons) {
         target = document.querySelector<HTMLElement>('[data-testid="add-lesson"]');
       } else {
@@ -349,8 +356,16 @@ export function CourseContentSection({
               target = row?.querySelector<HTMLElement>('[data-testid="exhibit-action"]') ?? row ?? null;
             }
           } else if (focusWantsText) {
-            target =
-              root.querySelector<HTMLElement>('[data-testid="text-editor"]') ??
+            const textEditor = root.querySelector<HTMLElement>('[data-testid="text-editor"]');
+            const pointCode = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
+            if (textEditor && pointCode) {
+              textPointTarget = Array.from(textEditor.querySelectorAll<HTMLElement>('[data-lp]')).find(
+                (heading) => heading.dataset.lp === pointCode,
+              ) ?? null;
+              textEditorTarget = textEditor;
+            }
+            target ??=
+              textEditor ??
               root.querySelector<HTMLElement>('[data-testid="text-study-panel"]');
           } else {
             const rowKey = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
@@ -375,8 +390,18 @@ export function CourseContentSection({
           target ??= root;
         }
       }
-      target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      target?.focus({ preventScroll: true });
+      if (textPointTarget && textEditorTarget) {
+        textPointTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        textEditorTarget.focus({ preventScroll: true });
+        const range = document.createRange();
+        range.selectNodeContents(textPointTarget);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      } else {
+        target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        target?.focus({ preventScroll: true });
+      }
       onIssueFocused?.();
     });
     return () => window.cancelAnimationFrame(frame);
@@ -421,6 +446,11 @@ export function CourseContentSection({
     readingRows,
     textHtml,
   };
+  const liveDraftRef = useRef<{ identity: string; draft: LessonDraft } | null>(null);
+  liveDraftRef.current = {
+    identity: `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`,
+    draft: outgoingDraft,
+  };
   if (
     !draftSource ||
     draftSource.courseId !== course.id ||
@@ -447,7 +477,6 @@ export function CourseContentSection({
     applyDraft(nextValue);
     setDraftRestored(restored.restored);
     setDraftServerChanged(restored.restored && restored.serverChanged);
-    setSaveStatus(null);
     if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
   } else if (draftSource.course !== course || draftSource.lesson !== activeLesson) {
     // 同一课时被重新载入（保存成功、上传展品、部分保存失败后重载等）：保留用户改过但还没保存的字段，其余跟随服务器。
@@ -585,6 +614,7 @@ export function CourseContentSection({
     if (!activeLesson) return;
     const lessonId = activeLesson.id;
     const targetLanguage = contentLanguage;
+    const targetIdentity = `${course.id}:${lessonId}:${targetLanguage}`;
     const base = `/api/backoffice/courses/${course.id}/lessons/${lessonId}`;
     const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const sentTitleEn = lessonTitleEn;
@@ -595,14 +625,46 @@ export function CourseContentSection({
     const sentVideoLps = videoLps;
     const sentTriggerRows = triggerRows;
     const sentReadingRows = readingRows;
+    const sentDraft: LessonDraft = {
+      titleEn: sentTitleEn,
+      titleZh: sentTitleZh,
+      descEn: sentDescEn,
+      descZh: sentDescZh,
+      videoLps: sentVideoLps,
+      triggerRows: sentTriggerRows,
+      readingRows: sentReadingRows,
+      textHtml: sentTextHtml,
+    };
 
     setBusy(true);
-    setSaveStatus({ kind: 'saving', text: L(locale, '保存中…', 'Saving…') });
+    setRowErrorIdentity(targetIdentity);
+    setSaveStatus({ kind: 'saving', text: L(locale, '保存中…', 'Saving…'), identity: targetIdentity });
     setRowErrors({ points: {}, triggers: {}, readings: {} });
 
     const savedLabels: string[] = [];
     const savedSnapshotPatch: Partial<LessonDraft> = {};
     const savedSharedPatch: Partial<LessonDraft> = {};
+    const targetDraftIdentity: DraftIdentity = { courseId: course.id, step: 'study', lessonId, language: targetLanguage };
+
+    const acknowledgeStoredDraft = (patch: Partial<LessonDraft>) => {
+      const stored = readDraft(targetDraftIdentity, parseLessonDraft);
+      if (!stored) return;
+      let acknowledgedBase = stored.base;
+      let acknowledgedDraft = stored.draft;
+      const liveTargetDraft = liveDraftRef.current?.identity === targetIdentity ? liveDraftRef.current.draft : null;
+      for (const key of Object.keys(patch) as Array<keyof LessonDraft>) {
+        const savedValue = patch[key];
+        if (savedValue === undefined) continue;
+        acknowledgedBase = { ...acknowledgedBase, [key]: savedValue };
+        const currentValue = liveTargetDraft?.[key] ?? stored.draft[key];
+        acknowledgedDraft = {
+          ...acknowledgedDraft,
+          [key]: sameValue(currentValue, sentDraft[key]) ? savedValue : currentValue,
+        };
+      }
+      if (!isDirty(acknowledgedDraft, acknowledgedBase)) removeDraft(targetDraftIdentity);
+      else writeDraft(targetDraftIdentity, { base: acknowledgedBase, draft: acknowledgedDraft });
+    };
 
     const syncOtherDrafts = (patch: Partial<LessonDraft>) => {
       if (!canEdit || Object.keys(patch).length === 0) return;
@@ -611,8 +673,53 @@ export function CourseContentSection({
         const identity: DraftIdentity = { courseId: course.id, step: 'study', lessonId, language };
         const stored = readDraft(identity, parseLessonDraft);
         if (!stored) continue;
-        const nextBase = { ...stored.base, ...patch };
-        const nextDraft = { ...stored.draft, ...patch };
+        let nextBase = stored.base;
+        let nextDraft = stored.draft;
+        for (const key of SHARED_LESSON_DRAFT_KEYS) {
+          const nextValue = patch[key];
+          if (nextValue === undefined) continue;
+          if (key === 'readingRows') {
+            const savedRows = nextValue as ReadingDraft[];
+            const clean = (row: ReadingDraft): ReadingDraft => {
+              const { clientId: _clientId, ...saved } = row;
+              return saved;
+            };
+            const sameContent = (left: ReadingDraft, right: ReadingDraft) =>
+              left.type === right.type && left.title === right.title && left.author === right.author && left.whyRecommended === right.whyRecommended;
+            const matches = (left: ReadingDraft, right: ReadingDraft) =>
+              Boolean((left.id && right.id === left.id) || (left.clientId && right.clientId === left.clientId));
+            const priorRows = stored.draft.readingRows;
+            const baseRows = stored.base.readingRows;
+            const rowsChangedLocally = JSON.stringify(priorRows.map((row) => ({ type: row.type, title: row.title, author: row.author, whyRecommended: row.whyRecommended }))) !==
+              JSON.stringify(baseRows.map((row) => ({ type: row.type, title: row.title, author: row.author, whyRecommended: row.whyRecommended })));
+            const cleanSavedRows = savedRows.map(clean);
+            nextBase = { ...nextBase, readingRows: cleanSavedRows };
+            if (!rowsChangedLocally) {
+              nextDraft = { ...nextDraft, readingRows: cleanSavedRows };
+            } else {
+              const rebasedRows = priorRows.flatMap((local) => {
+                const saved = savedRows.find((row) => matches(local, row));
+                if (!saved) {
+                  const base = baseRows.find((row) => matches(local, row));
+                  return base && sameContent(local, base) ? [] : [local];
+                }
+                const base = baseRows.find((row) => matches(local, row));
+                const changedLocally = base ? !sameContent(local, base) : !sameContent(local, saved);
+                return [changedLocally ? { ...local, id: saved.id, clientId: undefined } : clean(saved)];
+              });
+              for (const saved of savedRows) {
+                if (priorRows.some((local) => matches(local, saved))) continue;
+                if (baseRows.some((row) => matches(row, saved))) continue;
+                rebasedRows.push(clean(saved));
+              }
+              nextDraft = { ...nextDraft, readingRows: rebasedRows };
+            }
+            continue;
+          }
+          const changedLocally = JSON.stringify(stored.draft[key]) !== JSON.stringify(stored.base[key]);
+          nextBase = { ...nextBase, [key]: nextValue };
+          if (!changedLocally) nextDraft = { ...nextDraft, [key]: nextValue };
+        }
         if (!isDirty(nextDraft, nextBase)) removeDraft(identity);
         else writeDraft(identity, { base: nextBase, draft: nextDraft });
       }
@@ -627,8 +734,9 @@ export function CourseContentSection({
             `Partially saved (${savedLabels.join(', ')}); ${action}: ${reason}`,
           )
         : `${action}: ${reason}`;
-      setSaveStatus({ kind: 'error', text: message });
+      setSaveStatus({ kind: 'error', text: message, identity: targetIdentity });
       if (Object.keys(savedSnapshotPatch).length > 0) {
+        acknowledgeStoredDraft(savedSnapshotPatch);
         setDraftSource((current) =>
           current && current.lessonId === lessonId && current.language === targetLanguage
             ? { ...current, snapshot: { ...current.snapshot, ...savedSnapshotPatch } }
@@ -638,7 +746,7 @@ export function CourseContentSection({
         setPreserveRowErrorsOnReload(true);
         await onReload();
       }
-      reportFailure(action, failure);
+      if (liveDraftRef.current?.identity === targetIdentity) reportFailure(action, failure);
       setBusy(false);
     };
 
@@ -667,7 +775,11 @@ export function CourseContentSection({
       if (!result.success) return fail(L(locale, '正文保存失败', 'Text could not be saved'), result);
       // 服务器给每个 H1 盖了学习点编号；编辑器此后持有的是这份（再保存时标题改了名字、挪了位置，编号也跟着走）。
       const stamped = exactLoc(result.data.lessons.find((lesson) => lesson.id === lessonId), targetLanguage)?.textHtml;
-      if (typeof stamped === 'string') setTextHtml(stamped);
+      if (
+        typeof stamped === 'string' &&
+        liveDraftRef.current?.identity === targetIdentity &&
+        liveDraftRef.current.draft.textHtml === sentTextHtml
+      ) setTextHtml(stamped);
       savedSnapshotPatch.textHtml = typeof stamped === 'string' ? stamped : sentTextHtml;
       savedLabels.push(L(locale, '正文', 'Text'));
     }
@@ -678,12 +790,29 @@ export function CourseContentSection({
         return fail(L(locale, '学习点保存失败', 'Learning points could not be saved'), points);
       }
       // 返回的行与发出的行一一对应：记下 id 和编号。
-      const savedPoints = sentVideoLps.map((row, index) => ({
+      const savedPointsWithClientId = sentVideoLps.map((row, index) => ({
         ...row,
         id: points.data.points[index]?.id ?? row.id,
         code: points.data.points[index]?.code ?? row.code,
       }));
-      setVideoLps(savedPoints);
+      const savedPoints = savedPointsWithClientId.map((row) => {
+        const { clientId: _clientId, ...saved } = row;
+        return saved;
+      });
+      if (liveDraftRef.current?.identity === targetIdentity) {
+        const currentRows = liveDraftRef.current.draft.videoLps;
+        setVideoLps(currentRows.map((row, index) => {
+          const sentIndex = row.id
+            ? sentVideoLps.findIndex((sent) => sent.id === row.id)
+            : row.clientId
+              ? sentVideoLps.findIndex((sent) => sent.clientId === row.clientId)
+              : currentRows.length === sentVideoLps.length ? index : -1;
+          const saved = sentIndex >= 0 ? savedPointsWithClientId[sentIndex] : undefined;
+          if (!saved) return row;
+          const { clientId: _clientId, ...cleanRow } = row;
+          return { ...cleanRow, id: row.id ?? saved.id, code: row.code ?? saved.code };
+        }));
+      }
       savedSnapshotPatch.videoLps = savedPoints;
       savedLabels.push(L(locale, '视频学习点', 'Video learning points'));
 
@@ -701,11 +830,29 @@ export function CourseContentSection({
       return fail(L(locale, '阅读保存失败', 'Readings could not be saved'), readings);
     }
     // 返回的行与发出的行一一对应：记下 id，再次保存时行身份不变（重载不再整份覆盖草稿后靠这里保持）。
-    const savedReadingRows = sentReadingRows.map((row, index) => ({ ...row, id: readings.data.readings[index]?.id ?? row.id }));
-    setReadingRows(savedReadingRows);
+    const savedReadingRowsWithClientId = sentReadingRows.map((row, index) => ({ ...row, id: readings.data.readings[index]?.id ?? row.id }));
+    const savedReadingRows = savedReadingRowsWithClientId.map((row) => {
+      const { clientId: _clientId, ...saved } = row;
+      return saved;
+    });
+    if (liveDraftRef.current?.identity === targetIdentity) {
+      const currentRows = liveDraftRef.current.draft.readingRows;
+      setReadingRows(currentRows.map((row, index) => {
+        const sentIndex = row.id
+          ? sentReadingRows.findIndex((sent) => sent.id === row.id)
+          : row.clientId
+            ? sentReadingRows.findIndex((sent) => sent.clientId === row.clientId)
+            : currentRows.length === sentReadingRows.length ? index : -1;
+        const saved = sentIndex >= 0 ? savedReadingRowsWithClientId[sentIndex] : undefined;
+        if (!saved) return row;
+        const { clientId: _clientId, ...cleanRow } = row;
+        return { ...cleanRow, id: row.id ?? saved.id };
+      }));
+    }
     savedSnapshotPatch.readingRows = savedReadingRows;
-    savedSharedPatch.readingRows = savedReadingRows;
+    savedSharedPatch.readingRows = savedReadingRowsWithClientId;
     syncOtherDrafts(savedSharedPatch);
+    acknowledgeStoredDraft(savedSnapshotPatch);
     setDraftSource((current) =>
       current && current.lessonId === lessonId && current.language === targetLanguage
         ? { ...current, snapshot: { ...current.snapshot, ...savedSnapshotPatch } }
@@ -719,8 +866,14 @@ export function CourseContentSection({
     const reloadedIssues = reloaded
       ? (reloaded.completeness.issues ?? []).filter((issue) => issue.step === 'COURSE_CONTENT' && issue.lessonId === lessonId)
       : [];
-    if (reloadedIssues.length === 0) {
-      setSaveStatus({ kind: 'saved', text: L(locale, `已保存 ${time}（${langName}）`, `Saved ${time} (${langName})`) });
+    if (!reloaded) {
+      setSaveStatus({
+        kind: 'saved',
+        text: L(locale, `已保存 ${time}（${langName}）；无法刷新完整性状态`, `Saved ${time} (${langName}); completeness could not be refreshed`),
+        identity: targetIdentity,
+      });
+    } else if (reloadedIssues.length === 0) {
+      setSaveStatus({ kind: 'saved', text: L(locale, `已保存 ${time}（${langName}）`, `Saved ${time} (${langName})`), identity: targetIdentity });
     } else {
       const whereParts: string[] = [];
       if (reloadedIssues.some((issue) => issue.language === targetLanguage)) whereParts.push(langName);
@@ -732,6 +885,7 @@ export function CourseContentSection({
       const whereText = whereParts.join(locale.startsWith('zh') ? '、' : ', ');
       setSaveStatus({
         kind: 'saved',
+        identity: targetIdentity,
         text: L(
           locale,
           `已保存 ${time}（${langName}）· 仍有 ${reloadedIssues.length} 项待处理（${whereText}）`,
@@ -739,7 +893,7 @@ export function CourseContentSection({
         ),
       });
     }
-    onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
+    if (reloaded) onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
   }
 
   function uploadFailureText(code: string, detail?: string) {
@@ -1072,15 +1226,16 @@ export function CourseContentSection({
   const videoHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isVideoStudyIssue(issue));
   const textHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isTextStudyIssue(issue));
   const langLabel = languageLabel(locale, contentLanguage);
+  const currentSaveStatus = saveStatus?.identity === currentDraftIdentity ? saveStatus : null;
   const shownSaveStatus =
-    saveStatus?.kind === 'saving' || saveStatus?.kind === 'error'
-      ? saveStatus
+    currentSaveStatus?.kind === 'saving' || currentSaveStatus?.kind === 'error'
+      ? currentSaveStatus
       : draftDirty
         ? {
             kind: 'dirty' as const,
             text: L(locale, `当前语言（${langLabel}）有未保存修改`, `Unsaved changes (${langLabel})`),
           }
-        : saveStatus;
+        : currentSaveStatus;
 
   return (
     <>
@@ -1559,7 +1714,7 @@ export function CourseContentSection({
                     <div style={{ marginTop: 14 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <strong data-testid="video-learning-points-title" style={{ fontSize: 14 }}>{L(locale, '视频学习点', 'Video learning points')} · {languageLabel(locale, contentLanguage)}</strong>
-                        <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { title: '', timeText: '' }])}>+ {L(locale, '添加学习点', 'Add learning point')}</button>
+                        <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { clientId: newLessonDraftRowId(), title: '', timeText: '' }])}>+ {L(locale, '添加学习点', 'Add learning point')}</button>
                       </div>
                       <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, `时间格式 mm:ss；范围 0:00–${currentVideoLoc?.videoDurationSeconds ? fmtTimeInput(currentVideoLoc.videoDurationSeconds) : '时长不可用'}`, `Time format mm:ss; allowed range 0:00–${currentVideoLoc?.videoDurationSeconds ? fmtTimeInput(currentVideoLoc.videoDurationSeconds) : 'video duration unavailable'}`)}</div>
                       <IssueText>{lessonLine('videoLearningPoints', contentLanguage)}</IssueText>
@@ -1567,7 +1722,7 @@ export function CourseContentSection({
                         const rowKey = point.code || `#${index + 1}`;
                         const titleIssue = lessonLine(`videoLearningPoints[${rowKey}].title`, contentLanguage);
                         const timeIssue = lessonLine(`videoLearningPoints[${rowKey}].timeSeconds`, contentLanguage);
-                        const rowError = rowErrors.points[index] ?? null;
+                        const rowError = visibleRowErrors.points[index] ?? null;
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `videoLearningPoints[${rowKey}].timeSeconds` && item.language === contentLanguage);
                         const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH'
                           ? beyondVideoLengthHint(locale, point.timeText, currentVideoLoc?.videoDurationSeconds)
@@ -1597,7 +1752,7 @@ export function CourseContentSection({
                         <button type="button" style={buttonStyle} onClick={() => setTriggerRows((rows) => [...rows, { exhibitId: '', timeText: '' }])}>+ {L(locale, '添加触发点', 'Add trigger')}</button>
                       </div>
                       {triggerRows.map((trigger, index) => {
-                        const triggerRowErr = rowErrors.triggers[index] ?? null;
+                        const triggerRowErr = visibleRowErrors.triggers[index] ?? null;
                         const exhibitIssue = lessonLine(`triggers[${index}].exhibitId`, contentLanguage);
                         const timeIssue = lessonLine(`triggers[${index}].timeSeconds`, contentLanguage);
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `triggers[${index}].timeSeconds` && item.language === contentLanguage);
@@ -1674,14 +1829,14 @@ export function CourseContentSection({
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <a data-testid="readings-template" href={`/api/backoffice/courses/${course.id}/readings/template`} style={{ ...buttonStyle, textDecoration: 'none', display: 'inline-block' }}>{t(asLocale(locale), 'course.ui.readingsTemplate')}</a>
                     <button type="button" data-testid="readings-import-open" style={buttonStyle} onClick={() => setAllReadingsOpen(true)}>{L(locale, '导入', 'Import')}</button>
-                    <button type="button" data-testid="add-reading" style={buttonStyle} onClick={() => setReadingRows((rows) => [...rows, { type: 'BOOK', title: '', author: '', whyRecommended: '' }])}>+ {L(locale, '添加阅读', 'Add reading')}</button>
+                    <button type="button" data-testid="add-reading" style={buttonStyle} onClick={() => setReadingRows((rows) => [...rows, { clientId: newLessonDraftRowId(), type: 'BOOK', title: '', author: '', whyRecommended: '' }])}>+ {L(locale, '添加阅读', 'Add reading')}</button>
                   </div>
                 </div>
                 <IssueText>{lessonLine('readings')}</IssueText>
                 {readingRows.map((reading, index) => {
                   const cellIssue = (name: string) => lessonLine(`readings[${index}].${name}`);
-                  const rowIssue = rowErrors.readings[index] ?? cellIssue('title') ?? cellIssue('type') ?? cellIssue('author') ?? cellIssue('whyRecommended');
-                  const invalidField = (name: string) => Boolean(cellIssue(name) || rowErrors.readings[index]);
+                  const rowIssue = visibleRowErrors.readings[index] ?? cellIssue('title') ?? cellIssue('type') ?? cellIssue('author') ?? cellIssue('whyRecommended');
+                  const invalidField = (name: string) => Boolean(cellIssue(name) || visibleRowErrors.readings[index]);
                   const red = (name: string) => (invalidField(name) ? { border: '1px solid #b42318' } : {});
                   return (
                   <div key={reading.id ?? `new-${index}`} data-testid="reading-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: '110px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr) 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>

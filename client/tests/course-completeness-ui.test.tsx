@@ -262,7 +262,7 @@ test('Bug 1: zh-CN without localization entry or video does not inherit en-GB vi
   }
 })
 
-test('Bug 2 & BUG-0399: Content tab hides duplicate top language dropdown while in-card language pills reflect STUDY issues, unsaved drafts, and Video/Text badges', async () => {
+test('Bug 2 & BUG-0399: Content tab keeps the top language dropdown and in-card language pills reflect STUDY state', async () => {
   const sample: CourseDetail = structuredClone(complete)
   sample.learningMode = 'VIDEO_AND_TEXT'
   const lesson = sample.lessons[0]
@@ -295,8 +295,8 @@ test('Bug 2 & BUG-0399: Content tab hides duplicate top language dropdown while 
     fireEvent.click(await screen.findByTestId('course-tab-content'))
     await screen.findByTestId('study-lang-en-GB')
 
-    // BUG-0399: duplicate tabs-row language selector is hidden on Course Content tab.
-    assert.equal(document.querySelector('.course-ui-lang'), null)
+    // The shared language selector stays available in the page header on Course Content.
+    assert.ok(document.querySelector('.course-ui-lang select'))
 
     const enPill = screen.getByTestId('study-lang-en-GB')
     const zhPill = screen.getByTestId('study-lang-zh-CN')
