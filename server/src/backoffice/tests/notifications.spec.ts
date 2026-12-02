@@ -280,6 +280,17 @@ describe('notification service', () => {
     };
   }
 
+  it('keeps Admin send-log list and detail scoped to subscription records', async () => {
+    const { service, fetches } = serviceOverPortal(200, { ok: true });
+    await service.sendLog({ recipient: 'learner@example.test', category: 'support' });
+    await service.sendLogDetail('log-1');
+    const list = new URL(fetches[0]);
+    const detail = new URL(fetches[1]);
+    assert.equal(list.searchParams.get('category'), 'subscription');
+    assert.equal(list.searchParams.get('recipient'), 'learner@example.test');
+    assert.equal(detail.searchParams.get('category'), 'subscription');
+  });
+
   it('passes a Portal validation_failed message through as 400 INVALID_INPUT (NTF-BO-017)', async () => {
     const message =
       'Unknown variable {{amount_due}}. Use {{renewal_amount}} instead.';

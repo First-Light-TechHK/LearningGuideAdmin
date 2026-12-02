@@ -87,6 +87,6 @@ export const notificationsApi = {
   },
 
   sendLogDetail(id: string): Promise<ApiResult<SendLogDetailResponse>> {
-    return boRequest<SendLogDetailResponse>(`${BASE}/send-log/${encodeURIComponent(id)}`)
+    return boRequest<SendLogDetailResponse>(`${BASE}/send-log/${encodeURIComponent(id)}?category=subscription`)
   },
 }
