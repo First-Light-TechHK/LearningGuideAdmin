@@ -1007,9 +1007,9 @@ export class CourseAuthoringService {
   private async assertCourse(courseId: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { id: true },
+      select: { id: true, archivedAt: true },
     });
-    if (!course)
+    if (!course || course.archivedAt)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found.',

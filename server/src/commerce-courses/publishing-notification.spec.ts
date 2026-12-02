@@ -17,7 +17,8 @@ type Fake = {
 };
 
 function buildService(fake: Fake): PublishingService {
-  const prisma = {
+  const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([{ id: COURSE_ID }]),
     commerceCourse: {
       update: jest.fn(),
       findUnique: jest.fn((args: { select: Record<string, unknown> }) =>
@@ -52,7 +53,10 @@ function buildService(fake: Fake): PublishingService {
             : { detail: fake.lastPublishDetail },
         ),
     },
-    $transaction: jest.fn((ops: unknown[]) => Promise.resolve(ops)),
+  };
+  const prisma = {
+    ...tx,
+    $transaction: jest.fn((operation: (client: typeof tx) => unknown) => operation(tx)),
   };
   return new PublishingService(
     prisma as unknown as PrismaService,

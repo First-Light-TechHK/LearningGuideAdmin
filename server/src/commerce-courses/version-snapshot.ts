@@ -11,6 +11,7 @@ import type {
   CompletenessInput,
   ContentLesson,
   ContentLocalization,
+  ContentTrialRow,
 } from './completeness';
 
 /**
@@ -511,24 +512,13 @@ export async function applyVersionSnapshotInTx(
 
 interface CompletenessTrial {
   trialEnabled: boolean;
-  trialRows: Array<{
-    lessonId: string;
-    status?: string | null;
-    videoCutoffSeconds?: number | null;
-    textCutoffLearningPointId?: string | null;
-  }>;
+  trialRows: ContentTrialRow[];
 }
 
 /** TrialService.get 的结果 → 完成度要看的试看设置（试看不在快照里，随课程当前设置读取）。 */
 export function completenessTrial(trial: {
   enabled: boolean;
-  rows: Array<{
-    inTrial: boolean;
-    lessonId: string;
-    status?: string | null;
-    videoCutoffSeconds?: number | null;
-    textCutoffLearningPointId?: string | null;
-  }>;
+  rows: Array<ContentTrialRow & { inTrial: boolean }>;
 }): CompletenessTrial {
   return {
     trialEnabled: trial.enabled,
@@ -539,6 +529,9 @@ export function completenessTrial(trial: {
         status: row.status,
         videoCutoffSeconds: row.videoCutoffSeconds,
         textCutoffLearningPointId: row.textCutoffLearningPointId,
+        videoCutoffByLanguage: row.videoCutoffByLanguage,
+        textCutoffByLanguage: row.textCutoffByLanguage,
+        learningPoints: row.learningPoints,
       })),
   };
 }
@@ -593,6 +586,7 @@ export function snapshotToCompletenessInput(
     coverAssetId: snapshot.course.coverAssetId,
     learningMode: snapshot.course.learningMode,
     learningLanguages: snapshot.course.learningLanguages,
+    defaultContentLanguage: snapshot.course.defaultContentLanguage,
     localizations,
     lessons,
     trialEnabled: trial.trialEnabled,

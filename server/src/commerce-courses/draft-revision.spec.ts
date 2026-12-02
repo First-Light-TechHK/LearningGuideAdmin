@@ -30,6 +30,7 @@ describe('DraftRevisionInterceptor stale claim', () => {
   function interceptorWith(current: {
     revision: number;
     revisionBy: string | null;
+    archivedAt?: Date | null;
   }) {
     const prisma = {
       // The conditional UPDATE matched no row: somebody else saved first.
@@ -57,6 +58,18 @@ describe('DraftRevisionInterceptor stale claim', () => {
     }
     throw new Error('expected COURSE_STALE');
   }
+
+  it('returns course not found for a stale editor of an archived course', async () => {
+    const interceptor = interceptorWith({
+      revision: 7,
+      revisionBy: 'editor-1',
+      archivedAt: new Date(),
+    });
+    await expect(interceptor.intercept(staleContext('"r3"'), next)).rejects.toMatchObject({
+      response: { code: 'COURSE_NOT_FOUND' },
+    });
+    expect(next.handle).not.toHaveBeenCalled();
+  });
 
   it('names the other operator in the PRD sentence and gives details', async () => {
     const error = await stale({ revision: 7, revisionBy: 'editor-1' });

@@ -10,7 +10,7 @@ import { CourseStorageService } from './storage.service';
 import { pickSummaryLocalization, summaryTitle } from './course-summary';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
 import { syncTextPointsInTx } from './text-points';
-import { runCourseWrite, type CourseTx } from './course-write';
+import { lockCourse, runCourseWrite, type CourseTx } from './course-write';
 import {
   assertCategoryBinding,
   COURSE_LANGUAGES,
@@ -332,6 +332,7 @@ export class CommerceCoursesService {
    */
   async archiveCourse(id: string, actorEmployeeId: string | null) {
     return this.prisma.$transaction(async (tx) => {
+      await lockCourse(tx, id);
       const course = await tx.commerceCourse.findUnique({
         where: { id },
         select: {

@@ -4,6 +4,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockCourse } from './course-write';
+import { trialCutoffFor } from './trial-cutoffs';
 
 interface TrialRowInput {
   lessonId: string;
@@ -26,6 +28,7 @@ export class TrialService {
       where: { id: courseId },
       select: {
         id: true,
+        archivedAt: true,
         trialEnabled: true,
         learningMode: true,
         learningLanguages: true,
@@ -55,7 +58,7 @@ export class TrialService {
         trialRows: true,
       },
     });
-    if (!course)
+    if (!course || course.archivedAt)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
@@ -70,29 +73,28 @@ export class TrialService {
         lesson.localizations.find(
           (loc) => loc.language === course.defaultContentLanguage,
         ) ?? lesson.localizations[0];
-      const textCutoffCode =
-        row?.confirmedTextCutoffCode ??
-        lesson.learningPoints.find(
-          (lp) => lp.id === row?.textCutoffLearningPointId,
-        )?.code ??
-        null;
+      const rawVideoMap = row?.videoCutoffByLanguage as Record<string, number | null> | null | undefined;
+      const rawTextMap = row?.textCutoffByLanguage as Record<string, string | null> | null | undefined;
+      const defaultLang = course.defaultContentLanguage;
+      const videoCutoffSeconds = trialCutoffFor(rawVideoMap, defaultLang, defaultLang, row?.videoCutoffSeconds);
+      const textCutoffLearningPointId = trialCutoffFor(rawTextMap, defaultLang, defaultLang, row?.textCutoffLearningPointId);
+      const textCutoffPoint = lesson.learningPoints.find(
+        (lp) => lp.id === textCutoffLearningPointId && lp.language === defaultLang,
+      );
+      const textCutoffCode = textCutoffLearningPointId
+        ? (row?.textCutoffLearningPointId === textCutoffLearningPointId
+            ? row.confirmedTextCutoffCode
+            : null) ?? textCutoffPoint?.code ?? null
+        : null;
       const status = !row
         ? 'LOCKED'
-        : (row.confirmedVideoAssetId &&
-              defaultLoc?.videoAssetId &&
-              row.confirmedVideoAssetId !== defaultLoc.videoAssetId) ||
-            (row.textCutoffLearningPointId &&
-              lesson.learningPoints.some(
-                (lp) => lp.id === row.textCutoffLearningPointId,
-              ) === false)
+        : (videoCutoffSeconds !== null &&
+            row.confirmedVideoAssetId &&
+            defaultLoc?.videoAssetId &&
+            row.confirmedVideoAssetId !== defaultLoc.videoAssetId) ||
+          (textCutoffLearningPointId && !textCutoffPoint)
           ? 'RE_CONFIRM'
           : row.status;
-      const rawVideoMap =
-        (row?.videoCutoffByLanguage as Record<string, number | null> | null) ??
-        null;
-      const rawTextMap =
-        (row?.textCutoffByLanguage as Record<string, string | null> | null) ??
-        null;
       const videoCutoffByLanguage = row
         ? {
             ...(rawVideoMap ?? {}),
@@ -131,17 +133,17 @@ export class TrialService {
         title: defaultLoc?.title ?? lesson.code,
         videoDurationSeconds: defaultLoc?.videoDurationSeconds ?? null,
         inTrial: Boolean(row),
-        videoCutoffSeconds: row?.videoCutoffSeconds ?? null,
-        textCutoffLearningPointId: row?.textCutoffLearningPointId ?? null,
+        videoCutoffSeconds,
+        textCutoffLearningPointId,
         textCutoffCode,
         videoCutoffByLanguage:
           videoCutoffByLanguage && Object.keys(videoCutoffByLanguage).length > 0
             ? videoCutoffByLanguage
-            : rawVideoMap,
+            : (rawVideoMap ?? null),
         textCutoffByLanguage:
           textCutoffByLanguage && Object.keys(textCutoffByLanguage).length > 0
             ? textCutoffByLanguage
-            : rawTextMap,
+            : (rawTextMap ?? null),
         status,
         learningPoints: lesson.learningPoints,
         localizations: lesson.localizations,
@@ -164,66 +166,68 @@ export class TrialService {
       rows?: TrialRowInput[];
     },
   ) {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: {
-        id: true,
-        learningMode: true,
-        defaultContentLanguage: true,
-        lessons: {
-          where: { archivedAt: null },
-          orderBy: { sortOrder: 'asc' },
-          select: {
-            id: true,
-            code: true,
-            localizations: {
-              select: {
-                language: true,
-                videoAssetId: true,
-                videoDurationSeconds: true,
+    await this.prisma.$transaction(async (tx) => {
+      await lockCourse(tx, courseId);
+      const course = await tx.commerceCourse.findUnique({
+        where: { id: courseId },
+        select: {
+          id: true,
+          learningMode: true,
+          defaultContentLanguage: true,
+          learningLanguages: true,
+          lessons: {
+            where: { archivedAt: null },
+            orderBy: { sortOrder: 'asc' },
+            select: {
+              id: true,
+              code: true,
+              localizations: {
+                select: {
+                  language: true,
+                  videoAssetId: true,
+                  videoDurationSeconds: true,
+                },
               },
-            },
-            learningPoints: {
-              where: { source: 'TEXT' },
-              select: { id: true, language: true, code: true },
+              learningPoints: {
+                where: { source: 'TEXT' },
+                select: { id: true, language: true, code: true },
+              },
             },
           },
         },
-      },
-    });
-    if (!course)
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
       });
+      if (!course)
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
 
-    const rows = body.rows ?? [];
-    if (body.enabled && rows.length > 0) {
-      const allowedIds = course.lessons.map((lesson) => lesson.id);
-      for (const row of rows) {
-        if (!allowedIds.includes(row.lessonId)) {
+      const rows = body.rows ?? [];
+      if (body.enabled && rows.length > 0) {
+        const allowedIds = course.lessons.map((lesson) => lesson.id);
+        for (const row of rows) {
+          if (!allowedIds.includes(row.lessonId)) {
+            throw new ConflictException({
+              code: 'TRIAL_LESSON_INVALID',
+              message: 'Trial lesson does not belong to this course.',
+            });
+          }
+        }
+        // 试看 Lesson 必须从 Lesson 01 开始连续（PRD §14）
+        const firstIds = course.lessons
+          .slice(0, rows.length)
+          .map((lesson) => lesson.id);
+        if (!firstIds.every((id, index) => rows[index]?.lessonId === id)) {
           throw new ConflictException({
-            code: 'TRIAL_LESSON_INVALID',
-            message: 'Trial lesson does not belong to this course.',
+            code: 'TRIAL_NOT_CONTIGUOUS',
+            message: 'Trial lessons must start from Lesson 1 and be consecutive.',
           });
         }
       }
-      // 试看 Lesson 必须从 Lesson 01 开始连续（PRD §14）
-      const firstIds = course.lessons
-        .slice(0, rows.length)
-        .map((lesson) => lesson.id);
-      if (!firstIds.every((id, index) => rows[index]?.lessonId === id)) {
-        throw new ConflictException({
-          code: 'TRIAL_NOT_CONTIGUOUS',
-          message: 'Trial lessons must start from Lesson 1 and be consecutive.',
-        });
-      }
-    }
 
-    const lessonById = new Map(
-      course.lessons.map((lesson) => [lesson.id, lesson]),
-    );
-    await this.prisma.$transaction(async (tx) => {
+      const lessonById = new Map(
+        course.lessons.map((lesson) => [lesson.id, lesson]),
+      );
       await tx.trialSetting.deleteMany({ where: { courseId } });
       await tx.commerceCourse.update({
         where: { id: courseId },
@@ -255,60 +259,45 @@ export class TrialService {
         ) {
           textCutoffs[defaultLang] = row.textCutoffLearningPointId;
         }
-        const canonicalVideoCutoff =
-          videoCutoffs[defaultLang] ?? row.videoCutoffSeconds ?? null;
-        const canonicalTextCutoffId =
-          textCutoffs[defaultLang] ?? row.textCutoffLearningPointId ?? null;
-
+        const canonicalVideoCutoff = videoCutoffs[defaultLang] ?? null;
+        const canonicalTextCutoffId = textCutoffs[defaultLang] ?? null;
+        const languages = Array.isArray(course.learningLanguages)
+          ? course.learningLanguages
+          : [defaultLang];
         if (course.learningMode !== 'TEXT_ONLY') {
-          if (Object.keys(videoCutoffs).length > 0) {
-            for (const [language, value] of Object.entries(videoCutoffs)) {
-              const loc = lesson.localizations.find(
-                (entry) => entry.language === language,
-              );
-              if (
-                value != null &&
-                (!loc?.videoDurationSeconds ||
-                  value <= 0 ||
-                  value > loc.videoDurationSeconds)
-              ) {
-                throw new ConflictException({
-                  code: 'TRIAL_CUTOFF_INVALID',
-                  message: `Video cut-off must be within the video duration (${lesson.code}, ${language}).`,
-                });
-              }
-            }
-          } else if (canonicalVideoCutoff !== null) {
+          for (const [language, value] of Object.entries(videoCutoffs)) {
+            if (value === null) continue;
+            const loc = lesson.localizations.find((entry) => entry.language === language);
             if (
-              !defaultLoc?.videoDurationSeconds ||
-              canonicalVideoCutoff <= 0 ||
-              canonicalVideoCutoff > defaultLoc.videoDurationSeconds
+              !languages.includes(language) ||
+              !loc?.videoDurationSeconds ||
+              !Number.isInteger(value) ||
+              value <= 0 ||
+              value > loc.videoDurationSeconds
             ) {
               throw new ConflictException({
                 code: 'TRIAL_CUTOFF_INVALID',
-                message: `Video cut-off must be within the video duration (${lesson.code}).`,
+                message: `Video cut-off must be within the video duration (${lesson.code}, ${language}).`,
               });
             }
           }
         }
         if (course.learningMode !== 'VIDEO_ONLY') {
-          const textValues = new Set<string>();
-          for (const value of Object.values(textCutoffs)) {
-            if (value) textValues.add(value);
-          }
-          if (canonicalTextCutoffId) textValues.add(canonicalTextCutoffId);
-          for (const value of textValues) {
-            if (!lesson.learningPoints.some((lp) => lp.id === value)) {
+          for (const [language, value] of Object.entries(textCutoffs)) {
+            if (value === null) continue;
+            if (!languages.includes(language) || !lesson.learningPoints.some(
+              (lp) => lp.language === language && lp.id === value,
+            )) {
               throw new ConflictException({
                 code: 'TRIAL_CUTOFF_INVALID',
-                message: `Text cut-off learning point not found (${lesson.code}).`,
+                message: `Text cut-off learning point not found (${lesson.code}, ${language}).`,
               });
             }
           }
         }
-        const textCutoffLp = canonicalTextCutoffId
-          ? lesson.learningPoints.find((lp) => lp.id === canonicalTextCutoffId)
-          : null;
+        const textCutoffLp = lesson.learningPoints.find(
+          (lp) => lp.language === defaultLang && lp.id === canonicalTextCutoffId,
+        );
         await tx.trialSetting.create({
           data: {
             courseId,

@@ -2,10 +2,12 @@ import { NotFoundException } from '@nestjs/common';
 
 import { CommerceCoursesService } from './commerce-courses.service';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
+import { runCourseWrite } from './course-write';
 
 describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
   function makeDeps(course: Record<string, unknown> | null) {
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue(course && !course.archivedAt ? [{ id: course.id }] : []),
       commerceCourse: {
         findUnique: jest.fn().mockResolvedValue(course),
         update: jest.fn().mockResolvedValue({}),
@@ -34,6 +36,7 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     };
     const service = new CommerceCoursesService(
       prisma as never,
+      {} as never,
       publishing as never,
     );
     return { service, prisma, tx };
@@ -54,6 +57,9 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     expect(result.id).toBe('course-1');
     expect(result.code).toBe('C013');
     expect(typeof result.archivedAt).toBe('string');
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      tx.commerceCourse.findUnique.mock.invocationCallOrder[0],
+    );
     expect(tx.commerceCourse.update).toHaveBeenCalledWith({
       where: { id: 'course-1' },
       data: {
@@ -128,5 +134,43 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
         'emp-admin',
       ),
     ).rejects.toThrow(NotFoundException);
+  });
+
+  it('rejects a draft edit when the course has already been archived', async () => {
+    const write = jest.fn();
+    const tx = {
+      $queryRaw: jest.fn((parts: TemplateStringsArray) =>
+        Promise.resolve(parts.join('').includes('"archivedAt" IS NULL') ? [] : [{ id: 'course-1' }]),
+      ),
+      commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue({ liveVersionId: null }),
+        update: jest.fn(),
+      },
+    };
+    const prisma = { $transaction: (operation: (client: typeof tx) => unknown) => operation(tx) };
+    await expect(runCourseWrite(prisma as never, 'course-1', write)).rejects.toMatchObject({
+      response: { code: 'COURSE_NOT_FOUND' },
+    });
+    expect(write).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects a status change if the course was archived before the transaction acquired its lock', async () => {
+    const tx = { $queryRaw: jest.fn().mockResolvedValue([]) };
+    const prisma = {
+      commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'course-1', liveVersionId: 'version-1', liveStatus: 'ONLINE', archivedAt: null }),
+        update: jest.fn(),
+      },
+      courseAuthoringActivity: { create: jest.fn() },
+      $transaction: jest.fn((operation: unknown) =>
+        typeof operation === 'function' ? operation(tx) : Promise.resolve(operation),
+      ),
+    };
+    const publishing = new PublishingService(prisma as never, {} as never, {} as never);
+    await expect(publishing.changeStatus('course-1', { status: 'HIDDEN', reason: 'test' }, null)).rejects.toMatchObject({
+      response: { code: 'COURSE_NOT_FOUND' },
+    });
+    expect(prisma.commerceCourse.update).not.toHaveBeenCalled();
   });
 });

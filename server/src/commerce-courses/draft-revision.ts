@@ -3,6 +3,7 @@ import {
   ConflictException,
   ExecutionContext,
   Injectable,
+  NotFoundException,
   NestInterceptor,
 } from '@nestjs/common';
 import type { Response } from 'express';
@@ -98,7 +99,7 @@ export class DraftRevisionInterceptor implements NestInterceptor {
     const [claimed] = await this.prisma.$queryRaw<Claim[]>`
       WITH old AS (
         SELECT revision, "revisionBy" FROM "CommerceCourse"
-        WHERE id = ${courseId} FOR UPDATE
+        WHERE id = ${courseId} AND "archivedAt" IS NULL FOR UPDATE
       )
       UPDATE "CommerceCourse" AS course
       SET revision = old.revision + 1, "revisionBy" = ${actor}::uuid
@@ -112,9 +113,15 @@ export class DraftRevisionInterceptor implements NestInterceptor {
 
     const current = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { revision: true, revisionBy: true },
+      select: { revision: true, revisionBy: true, archivedAt: true },
     });
     if (!current) return null;
+    if (current.archivedAt) {
+      throw new NotFoundException({
+        code: 'COURSE_NOT_FOUND',
+        message: 'Course not found',
+      });
+    }
     const names = await employeeNames(this.prisma, [current.revisionBy]);
     const updatedByName = current.revisionBy
       ? (names.get(current.revisionBy) ?? null)

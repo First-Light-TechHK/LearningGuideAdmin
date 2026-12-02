@@ -30,6 +30,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
+import { lockCourse } from './course-write';
 
 export interface VersionLabelResult {
   label: string;
@@ -536,33 +537,30 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: {
-        id: true,
-        liveVersionId: true,
-        liveStatus: true,
-        archivedAt: true,
-      },
-    });
-    if (!course || course.archivedAt)
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
+    const { from, liveVersionId } = await this.prisma.$transaction(async (tx) => {
+      await lockCourse(tx, courseId);
+      const course = await tx.commerceCourse.findUnique({
+        where: { id: courseId },
+        select: { liveVersionId: true, liveStatus: true },
       });
-    if (!course.liveVersionId) {
-      throw new ConflictException({
-        code: 'NOT_PUBLISHED',
-        message: 'Publish the course first.',
-      });
-    }
-    const from = course.liveStatus;
-    await this.prisma.$transaction([
-      this.prisma.commerceCourse.update({
+      if (!course) {
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
+      }
+      if (!course.liveVersionId) {
+        throw new ConflictException({
+          code: 'NOT_PUBLISHED',
+          message: 'Publish the course first.',
+        });
+      }
+      const from = course.liveStatus;
+      await tx.commerceCourse.update({
         where: { id: courseId },
         data: { liveStatus: status },
-      }),
-      this.prisma.courseAuthoringActivity.create({
+      });
+      await tx.courseAuthoringActivity.create({
         data: {
           courseId,
           actorEmployeeId,
@@ -570,12 +568,13 @@ export class PublishingService {
           detail: { from, to: status, reason },
           reason,
         },
-      }),
-    ]);
+      });
+      return { from, liveVersionId: course.liveVersionId };
+    });
     if (status === 'ONLINE' && from !== 'ONLINE') {
       void this.emitCourseNewLaunchIfFirstOnline(
         courseId,
-        course.liveVersionId,
+        liveVersionId,
       ).catch((error) => {
         this.logger.warn(
           `COURSE_NEW_LAUNCH event could not be prepared: ${

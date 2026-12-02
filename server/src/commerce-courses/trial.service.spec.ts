@@ -68,6 +68,7 @@ describe('TrialService bilingual cut-offs (BUG-0402)', () => {
     const course = makeCourse();
     const createdRows: Array<Record<string, unknown>> = [];
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: course.id }]),
       trialSetting: {
         deleteMany: jest.fn().mockResolvedValue({}),
         create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
@@ -76,6 +77,7 @@ describe('TrialService bilingual cut-offs (BUG-0402)', () => {
         }),
       },
       commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue(course),
         update: jest.fn().mockResolvedValue({}),
       },
     };
@@ -115,11 +117,13 @@ describe('TrialService bilingual cut-offs (BUG-0402)', () => {
   it('rejects a language video cut-off exceeding that language video duration', async () => {
     const course = makeCourse();
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: course.id }]),
       trialSetting: {
         deleteMany: jest.fn().mockResolvedValue({}),
         create: jest.fn(),
       },
       commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue(course),
         update: jest.fn().mockResolvedValue({}),
       },
     };
@@ -143,5 +147,72 @@ describe('TrialService bilingual cut-offs (BUG-0402)', () => {
         ],
       }),
     ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('treats explicit null as authoritative over obsolete default scalars', async () => {
+    const course = makeCourse();
+    const saved = jest.fn();
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: course.id }]),
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue(course), update: jest.fn() },
+      trialSetting: { deleteMany: jest.fn(), create: saved },
+    };
+    const prisma = {
+      commerceCourse: tx.commerceCourse,
+      $transaction: (operation: (client: typeof tx) => Promise<unknown>) => operation(tx),
+    };
+    const service = new TrialService(prisma as never);
+    await service.save(course.id, {
+      enabled: true,
+      rows: [{
+        lessonId: 'l1',
+        videoCutoffSeconds: 999,
+        textCutoffLearningPointId: 'obsolete',
+        videoCutoffByLanguage: { 'en-GB': null, 'zh-CN': 300 },
+        textCutoffByLanguage: { 'en-GB': null, 'zh-CN': 'tp-zh-1' },
+      }],
+    });
+    expect(saved).toHaveBeenCalledWith({ data: expect.objectContaining({
+      videoCutoffSeconds: null,
+      textCutoffLearningPointId: null,
+      confirmedTextCutoffCode: null,
+    }) });
+  });
+
+  it('rejects a text cutoff belonging to a different language', async () => {
+    const course = makeCourse();
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: course.id }]),
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue(course), update: jest.fn() },
+      trialSetting: { deleteMany: jest.fn(), create: jest.fn() },
+    };
+    const service = new TrialService({
+      commerceCourse: tx.commerceCourse,
+      $transaction: (operation: (client: typeof tx) => Promise<unknown>) => operation(tx),
+    } as never);
+    await expect(service.save(course.id, {
+      enabled: true,
+      rows: [{ lessonId: 'l1', textCutoffByLanguage: { 'zh-CN': 'tp-en-1' } }],
+    })).rejects.toMatchObject({ response: { code: 'TRIAL_CUTOFF_INVALID' } });
+    expect(tx.trialSetting.create).not.toHaveBeenCalled();
+  });
+
+  it('ignores conflicting persisted legacy defaults when the map explicitly clears them', async () => {
+    const course = makeCourse();
+    const row = course.trialRows[0];
+    Object.assign(row, {
+      videoCutoffSeconds: 999,
+      textCutoffLearningPointId: 'obsolete',
+      videoCutoffByLanguage: { 'en-GB': null, 'zh-CN': 300 },
+      textCutoffByLanguage: { 'en-GB': null, 'zh-CN': 'tp-zh-1' },
+    });
+    const service = new TrialService({ commerceCourse: { findUnique: jest.fn().mockResolvedValue(course) } } as never);
+    const actual = (await service.get(course.id)).rows[0];
+    expect(actual).toMatchObject({
+      status: 'READY',
+      videoCutoffSeconds: null,
+      textCutoffLearningPointId: null,
+      textCutoffCode: null,
+    });
   });
 });

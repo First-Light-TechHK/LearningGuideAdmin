@@ -362,6 +362,7 @@ Portal 课程详情页字段：category、title、shortDescription、overview、
 - `POST /backoffice/courses/:id/lessons`
 - `PUT /backoffice/courses/:id/lessons/reorder`
 - `PUT /backoffice/courses/:id/lessons/:lessonId`
+- `DELETE /api/backoffice/courses/:id`：软删除课程。需要课程 Delete 权限，无需请求体或并发请求头。返回 HTTP 200，响应 `data` 包含 `deleted`（`true`）、`id`（数据库 ID）、`code`（课程编号）和 `archivedAt`（ISO 8601）。课程不存在或已归档时返回 HTTP 404 `COURSE_NOT_FOUND`。
 - `DELETE /backoffice/courses/:id/lessons/:lessonId`（软删除）
 - `POST /backoffice/courses/:id/publish`（新增）
 - `POST /backoffice/courses/:id/live-status`
@@ -441,6 +442,7 @@ PRD 明确写入 History 的操作（§21）：
 |---|---|---|
 | `PUBLISH` | `Published Version 4 (Sandbox 3.4)` | Publish |
 | `DELETE_DRAFT` | `Draft deleted; live keeps Version N` | Delete draft |
+| `DELETE_COURSE` | `Course archived` | Delete course |
 | `RESTORE` | `Restored from Version N` | Restore |
 | `EXPORT_PACKAGE` | `Exported Version X.Y · C001_3.4.zip` | Export |
 | `IMPORT_PACKAGE` | `Import package · Draft replaced · 文件名` | Import |
