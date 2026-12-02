@@ -87,6 +87,43 @@ export class TrialService {
               ) === false)
           ? 'RE_CONFIRM'
           : row.status;
+      const rawVideoMap =
+        (row?.videoCutoffByLanguage as Record<string, number | null> | null) ??
+        null;
+      const rawTextMap =
+        (row?.textCutoffByLanguage as Record<string, string | null> | null) ??
+        null;
+      const videoCutoffByLanguage = row
+        ? {
+            ...(rawVideoMap ?? {}),
+            ...(rawVideoMap &&
+            Object.prototype.hasOwnProperty.call(
+              rawVideoMap,
+              course.defaultContentLanguage,
+            )
+              ? {}
+              : row.videoCutoffSeconds !== null
+                ? { [course.defaultContentLanguage]: row.videoCutoffSeconds }
+                : {}),
+          }
+        : null;
+      const textCutoffByLanguage = row
+        ? {
+            ...(rawTextMap ?? {}),
+            ...(rawTextMap &&
+            Object.prototype.hasOwnProperty.call(
+              rawTextMap,
+              course.defaultContentLanguage,
+            )
+              ? {}
+              : row.textCutoffLearningPointId !== null
+                ? {
+                    [course.defaultContentLanguage]:
+                      row.textCutoffLearningPointId,
+                  }
+                : {}),
+          }
+        : null;
       return {
         lessonId: lesson.id,
         code: lesson.code,
@@ -98,13 +135,13 @@ export class TrialService {
         textCutoffLearningPointId: row?.textCutoffLearningPointId ?? null,
         textCutoffCode,
         videoCutoffByLanguage:
-          (row?.videoCutoffByLanguage as Record<
-            string,
-            number | null
-          > | null) ?? null,
+          videoCutoffByLanguage && Object.keys(videoCutoffByLanguage).length > 0
+            ? videoCutoffByLanguage
+            : rawVideoMap,
         textCutoffByLanguage:
-          (row?.textCutoffByLanguage as Record<string, string | null> | null) ??
-          null,
+          textCutoffByLanguage && Object.keys(textCutoffByLanguage).length > 0
+            ? textCutoffByLanguage
+            : rawTextMap,
         status,
         learningPoints: lesson.learningPoints,
         localizations: lesson.localizations,
@@ -115,6 +152,7 @@ export class TrialService {
       enabled: course.trialEnabled,
       learningMode: course.learningMode,
       learningLanguages: (course.learningLanguages as string[]) ?? [],
+      defaultContentLanguage: course.defaultContentLanguage,
       rows,
     };
   }
@@ -195,20 +233,56 @@ export class TrialService {
       for (const row of rows) {
         const lesson = lessonById.get(row.lessonId);
         if (!lesson) continue;
+        const defaultLang = course.defaultContentLanguage;
         const defaultLoc =
-          lesson.localizations.find(
-            (loc) => loc.language === course.defaultContentLanguage,
-          ) ?? lesson.localizations[0];
-        const videoCutoffs = row.videoCutoffByLanguage ?? {};
-        const textCutoffs = row.textCutoffByLanguage ?? {};
+          lesson.localizations.find((loc) => loc.language === defaultLang) ??
+          lesson.localizations[0];
+        const videoCutoffs: Record<string, number | null> = {
+          ...(row.videoCutoffByLanguage ?? {}),
+        };
+        if (
+          !Object.prototype.hasOwnProperty.call(videoCutoffs, defaultLang) &&
+          row.videoCutoffSeconds !== undefined
+        ) {
+          videoCutoffs[defaultLang] = row.videoCutoffSeconds;
+        }
+        const textCutoffs: Record<string, string | null> = {
+          ...(row.textCutoffByLanguage ?? {}),
+        };
+        if (
+          !Object.prototype.hasOwnProperty.call(textCutoffs, defaultLang) &&
+          row.textCutoffLearningPointId !== undefined
+        ) {
+          textCutoffs[defaultLang] = row.textCutoffLearningPointId;
+        }
+        const canonicalVideoCutoff =
+          videoCutoffs[defaultLang] ?? row.videoCutoffSeconds ?? null;
+        const canonicalTextCutoffId =
+          textCutoffs[defaultLang] ?? row.textCutoffLearningPointId ?? null;
+
         if (course.learningMode !== 'TEXT_ONLY') {
-          const cutoff =
-            row.videoCutoffSeconds ?? defaultLoc?.videoDurationSeconds ?? null;
-          if (cutoff !== null && cutoff !== undefined) {
+          if (Object.keys(videoCutoffs).length > 0) {
+            for (const [language, value] of Object.entries(videoCutoffs)) {
+              const loc = lesson.localizations.find(
+                (entry) => entry.language === language,
+              );
+              if (
+                value != null &&
+                (!loc?.videoDurationSeconds ||
+                  value <= 0 ||
+                  value > loc.videoDurationSeconds)
+              ) {
+                throw new ConflictException({
+                  code: 'TRIAL_CUTOFF_INVALID',
+                  message: `Video cut-off must be within the video duration (${lesson.code}, ${language}).`,
+                });
+              }
+            }
+          } else if (canonicalVideoCutoff !== null) {
             if (
               !defaultLoc?.videoDurationSeconds ||
-              cutoff <= 0 ||
-              cutoff > defaultLoc.videoDurationSeconds
+              canonicalVideoCutoff <= 0 ||
+              canonicalVideoCutoff > defaultLoc.videoDurationSeconds
             ) {
               throw new ConflictException({
                 code: 'TRIAL_CUTOFF_INVALID',
@@ -216,26 +290,15 @@ export class TrialService {
               });
             }
           }
-          for (const [language, value] of Object.entries(videoCutoffs)) {
-            const loc = lesson.localizations.find(
-              (entry) => entry.language === language,
-            );
-            if (
-              value != null &&
-              (!loc?.videoDurationSeconds ||
-                value <= 0 ||
-                value > loc.videoDurationSeconds)
-            ) {
-              throw new ConflictException({
-                code: 'TRIAL_CUTOFF_INVALID',
-                message: `Video cut-off must be within the video duration (${lesson.code}, ${language}).`,
-              });
-            }
-          }
         }
         if (course.learningMode !== 'VIDEO_ONLY') {
+          const textValues = new Set<string>();
           for (const value of Object.values(textCutoffs)) {
-            if (value && !lesson.learningPoints.some((lp) => lp.id === value)) {
+            if (value) textValues.add(value);
+          }
+          if (canonicalTextCutoffId) textValues.add(canonicalTextCutoffId);
+          for (const value of textValues) {
+            if (!lesson.learningPoints.some((lp) => lp.id === value)) {
               throw new ConflictException({
                 code: 'TRIAL_CUTOFF_INVALID',
                 message: `Text cut-off learning point not found (${lesson.code}).`,
@@ -243,19 +306,19 @@ export class TrialService {
             }
           }
         }
-        const textCutoffLp = row.textCutoffLearningPointId
-          ? lesson.learningPoints.find(
-              (lp) => lp.id === row.textCutoffLearningPointId,
-            )
+        const textCutoffLp = canonicalTextCutoffId
+          ? lesson.learningPoints.find((lp) => lp.id === canonicalTextCutoffId)
           : null;
         await tx.trialSetting.create({
           data: {
             courseId,
             lessonId: row.lessonId,
-            videoCutoffSeconds: row.videoCutoffSeconds ?? null,
-            textCutoffLearningPointId: row.textCutoffLearningPointId ?? null,
-            videoCutoffByLanguage: row.videoCutoffByLanguage ?? undefined,
-            textCutoffByLanguage: row.textCutoffByLanguage ?? undefined,
+            videoCutoffSeconds: canonicalVideoCutoff,
+            textCutoffLearningPointId: canonicalTextCutoffId,
+            videoCutoffByLanguage:
+              Object.keys(videoCutoffs).length > 0 ? videoCutoffs : undefined,
+            textCutoffByLanguage:
+              Object.keys(textCutoffs).length > 0 ? textCutoffs : undefined,
             confirmedVideoAssetId: defaultLoc?.videoAssetId ?? null,
             confirmedTextCutoffCode: textCutoffLp?.code ?? null,
             status: 'READY',

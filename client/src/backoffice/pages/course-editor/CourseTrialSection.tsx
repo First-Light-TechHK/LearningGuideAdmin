@@ -43,8 +43,9 @@ export function CourseTrialSection({
   const [rows, setRows] = useState<TrialRow[]>(trial.rows);
   const [localPlans, setLocalPlans] = useState(course.plans ?? []);
   const languages = trial.learningLanguages?.length ? trial.learningLanguages : [contentLanguage];
+  const defaultLanguage = trial.defaultContentLanguage || course.defaultContentLanguage || languages[0] || contentLanguage;
   const [cutoffLanguage, setCutoffLanguage] = useState(contentLanguage);
-  const activeCutoffLanguage = languages.includes(cutoffLanguage) ? cutoffLanguage : contentLanguage;
+  const activeCutoffLanguage = languages.includes(cutoffLanguage) ? cutoffLanguage : defaultLanguage;
 
   const [previousTrial, setPreviousTrial] = useState<typeof trial | null>(null);
   if (previousTrial !== trial) {
@@ -79,13 +80,39 @@ export function CourseTrialSection({
   }
 
   function videoCutoffFor(row: TrialRow, language: string): number | null {
-    if (language === contentLanguage) return row.videoCutoffSeconds;
-    return row.videoCutoffByLanguage?.[language] ?? null;
+    if (row.videoCutoffByLanguage && Object.prototype.hasOwnProperty.call(row.videoCutoffByLanguage, language)) {
+      return row.videoCutoffByLanguage[language] ?? null;
+    }
+    if (language === defaultLanguage) return row.videoCutoffSeconds;
+    return null;
   }
 
   function textCutoffFor(row: TrialRow, language: string): string | null {
-    if (language === contentLanguage) return row.textCutoffLearningPointId;
-    return row.textCutoffByLanguage?.[language] ?? null;
+    if (row.textCutoffByLanguage && Object.prototype.hasOwnProperty.call(row.textCutoffByLanguage, language)) {
+      return row.textCutoffByLanguage[language] ?? null;
+    }
+    if (language === defaultLanguage) return row.textCutoffLearningPointId;
+    return null;
+  }
+
+  function videoDurationFor(row: TrialRow, language: string): number | null {
+    const fromRow = row.localizations?.find((loc) => loc.language === language)?.videoDurationSeconds;
+    if (fromRow !== undefined) return fromRow;
+    const fromCourse = course.lessons
+      .find((lesson) => lesson.id === row.lessonId)
+      ?.localizations.find((loc) => loc.language === language)?.videoDurationSeconds;
+    if (fromCourse !== undefined) return fromCourse;
+    return language === defaultLanguage ? row.videoDurationSeconds : null;
+  }
+
+  function lessonTitleFor(row: TrialRow, language: string): string {
+    const fromRow = row.localizations?.find((loc) => loc.language === language)?.title?.trim();
+    if (fromRow) return fromRow;
+    const fromCourse = course.lessons
+      .find((lesson) => lesson.id === row.lessonId)
+      ?.localizations.find((loc) => loc.language === language)
+      ?.title?.trim();
+    return fromCourse || row.title;
   }
 
   function setVideoCutoff(lessonId: string, language: string, seconds: number | null) {
@@ -93,7 +120,7 @@ export function CourseTrialSection({
       ? {
           ...row,
           videoCutoffByLanguage: { ...(row.videoCutoffByLanguage ?? {}), [language]: seconds },
-          ...(language === contentLanguage ? { videoCutoffSeconds: seconds } : {}),
+          ...(language === defaultLanguage ? { videoCutoffSeconds: seconds } : {}),
         }
       : row));
   }
@@ -103,36 +130,43 @@ export function CourseTrialSection({
       ? {
           ...row,
           textCutoffByLanguage: { ...(row.textCutoffByLanguage ?? {}), [language]: learningPointId },
-          ...(language === contentLanguage ? { textCutoffLearningPointId: learningPointId } : {}),
+          ...(language === defaultLanguage ? { textCutoffLearningPointId: learningPointId } : {}),
         }
       : row));
   }
 
-  function cutoffMissing(row: TrialRow): boolean {
-    return languages.some((language) => {
-      const needsVideo = trial.learningMode !== 'TEXT_ONLY';
-      const needsText = trial.learningMode !== 'VIDEO_ONLY';
-      return (needsVideo && videoCutoffFor(row, language) === null) || (needsText && !textCutoffFor(row, language));
-    });
+  function cutoffMissingForLanguage(row: TrialRow, language: string): boolean {
+    const needsVideo = trial.learningMode !== 'TEXT_ONLY';
+    const needsText = trial.learningMode !== 'VIDEO_ONLY';
+    return (needsVideo && videoCutoffFor(row, language) === null) || (needsText && !textCutoffFor(row, language));
   }
+
+  function cutoffMissing(row: TrialRow): boolean {
+    return languages.some((language) => cutoffMissingForLanguage(row, language));
+  }
+
+  const trialRowsSelected = rows.filter((row) => row.inTrial);
+  const hasMissingCutoff = enabled && trialRowsSelected.some((row) => cutoffMissing(row));
 
   async function saveTrial() {
     setBusy(true);
     const payload = rows
       .filter((row) => row.inTrial)
-      .map((row) => ({
-        lessonId: row.lessonId,
-        videoCutoffSeconds: row.videoCutoffSeconds,
-        textCutoffLearningPointId: row.textCutoffLearningPointId,
-        videoCutoffByLanguage: {
-          ...(row.videoCutoffByLanguage ?? {}),
-          [contentLanguage]: row.videoCutoffSeconds,
-        },
-        textCutoffByLanguage: {
-          ...(row.textCutoffByLanguage ?? {}),
-          [contentLanguage]: row.textCutoffLearningPointId,
-        },
-      }));
+      .map((row) => {
+        const videoCutoffByLanguage: Record<string, number | null> = {};
+        const textCutoffByLanguage: Record<string, string | null> = {};
+        for (const language of languages) {
+          videoCutoffByLanguage[language] = videoCutoffFor(row, language);
+          textCutoffByLanguage[language] = textCutoffFor(row, language);
+        }
+        return {
+          lessonId: row.lessonId,
+          videoCutoffSeconds: videoCutoffFor(row, defaultLanguage),
+          textCutoffLearningPointId: textCutoffFor(row, defaultLanguage),
+          videoCutoffByLanguage,
+          textCutoffByLanguage,
+        };
+      });
     const saved = await boRequest(`/api/backoffice/courses/${courseId}/trial`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
@@ -256,24 +290,35 @@ export function CourseTrialSection({
           <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', minHeight: 0, flex: '1 1 auto' }}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
               <span style={{ fontSize: 12, opacity: 0.65 }}>{L(locale, '截止点语言', 'Cut-off language')}:</span>
-              {languages.map((language) => (
-                <button
-                  key={language}
-                  type="button"
-                  onClick={() => setCutoffLanguage(language)}
-                  style={{
-                    padding: '5px 10px',
-                    borderRadius: 999,
-                    border: '1px solid ' + (activeCutoffLanguage === language ? '#1D6BFF' : '#D5DCE8'),
-                    background: activeCutoffLanguage === language ? '#EAF2FF' : '#fff',
-                    color: activeCutoffLanguage === language ? '#1D6BFF' : '#475467',
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {languageLabel(locale, language)}{language === contentLanguage ? ` · ${L(locale, '内容语言', 'content')}` : ''}
-                </button>
-              ))}
+              {languages.map((language) => {
+                const langMissing = trialRowsSelected.some((row) => cutoffMissingForLanguage(row, language));
+                return (
+                  <button
+                    key={language}
+                    type="button"
+                    data-testid={`trial-lang-${language}`}
+                    aria-pressed={activeCutoffLanguage === language}
+                    onClick={() => setCutoffLanguage(language)}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: 999,
+                      border: '1px solid ' + (activeCutoffLanguage === language ? '#1D6BFF' : '#D5DCE8'),
+                      background: activeCutoffLanguage === language ? '#EAF2FF' : '#fff',
+                      color: activeCutoffLanguage === language ? '#1D6BFF' : '#475467',
+                      fontSize: 12,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {languageLabel(locale, language)}
+                    {language === defaultLanguage ? ` · ${L(locale, '默认', 'default')}` : ''}
+                    {trialRowsSelected.length > 0 ? (
+                      <span aria-hidden="true" style={{ marginLeft: 4, color: langMissing ? '#b42318' : '#1E7A3C' }}>
+                        {langMissing ? '!' : '✓'}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
             <div data-testid="trial-table" data-panel="trial-table" style={narrow ? undefined : { overflow: 'auto', minHeight: 0, flex: '1 1 auto' }}>
             <table className="table" style={{ width: '100%' }}>
@@ -288,13 +333,15 @@ export function CourseTrialSection({
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => (
+                {rows.map((row) => {
+                  const durationSeconds = videoDurationFor(row, activeCutoffLanguage);
+                  return (
                   <tr key={row.lessonId} data-trial-lesson={row.lessonId}>
                     <td><input type="checkbox" data-issue-field="trial.lessons" checked={row.inTrial} onChange={() => toggleRow(row.lessonId)} /></td>
-                    <td>{row.index}. {row.title}</td>
-                    <td>{row.videoDurationSeconds ? `${Math.floor(row.videoDurationSeconds / 60)}:${String(Math.round(row.videoDurationSeconds % 60)).padStart(2, '0')}` : '—'}</td>
+                    <td>{row.index}. {lessonTitleFor(row, activeCutoffLanguage)}</td>
+                    <td>{durationSeconds ? `${Math.floor(durationSeconds / 60)}:${String(Math.round(durationSeconds % 60)).padStart(2, '0')}` : '—'}</td>
                     <td>
-                      <TimeInput issueField="trial.cutoff.video" seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
+                      <TimeInput key={`${row.lessonId}-${activeCutoffLanguage}`} issueField="trial.cutoff.video" seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
                     </td>
                     <td>
                       <select data-issue-field="trial.cutoff.text" value={textCutoffFor(row, activeCutoffLanguage) ?? ''} disabled={!row.inTrial} onChange={(event) => setTextCutoff(row.lessonId, activeCutoffLanguage, event.target.value || null)} style={{ padding: 6, maxWidth: 220 }}>
@@ -316,7 +363,8 @@ export function CourseTrialSection({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
             </div>
@@ -326,15 +374,16 @@ export function CourseTrialSection({
         {canManage && <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap', alignItems: 'center' }}>
           <button
             type="button"
+            data-testid="trial-save"
             style={primaryBtn}
-            disabled={busy || rows.some((row) => row.inTrial && cutoffMissing(row))}
+            disabled={busy || hasMissingCutoff}
             onClick={() => void saveTrial()}
           >
             {rows.some((row) => row.inTrial && row.status === 'RE_CONFIRM')
               ? L(locale, '确认截止点并保存', 'Confirm cut-offs & save')
               : L(locale, '保存试看', 'Save trial')}
           </button>
-          {rows.some((row) => row.inTrial && cutoffMissing(row)) && (
+          {hasMissingCutoff && (
             <span style={{ fontSize: 12, color: '#b42318' }}>{L(locale, '请先为所有学习语言填写截止点。', 'Set cut-offs for every learning language first.')}</span>
           )}
         </div>}

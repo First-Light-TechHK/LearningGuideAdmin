@@ -104,7 +104,7 @@ export function TypedTimeInput({
   );
 }
 
-/** 时间输入框：编辑时保留原文，失焦/回车时才解析，避免边打字边重排格式。 */
+/** 时间输入框：编辑时保留原文并实时解析回传，失焦/回车时再整理显示格式，避免边打字边重排又不必先失焦才解锁保存。 */
 export function TimeInput({
   seconds,
   onChange,
@@ -129,7 +129,11 @@ export function TimeInput({
       disabled={disabled}
       placeholder={placeholder}
       onFocus={() => setDraft(fmtTimeInput(seconds))}
-      onChange={(event) => setDraft(event.target.value)}
+      onChange={(event) => {
+        const next = event.target.value;
+        setDraft(next);
+        onChange(parseTimeInput(next));
+      }}
       onBlur={() => {
         if (draft === null) return;
         onChange(parseTimeInput(draft));

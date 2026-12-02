@@ -148,6 +148,12 @@ export type TrialRow = {
   textCutoffCode: string | null;
   status: 'READY' | 'RE_CONFIRM' | 'LOCKED';
   learningPoints: Array<{ id: string; language: string; code: string; title: string }>;
+  localizations?: Array<{
+    language: string;
+    title?: string;
+    videoAssetId?: string | null;
+    videoDurationSeconds: number | null;
+  }>;
   videoCutoffByLanguage?: Record<string, number | null> | null;
   textCutoffByLanguage?: Record<string, string | null> | null;
 };
@@ -156,6 +162,7 @@ export type TrialSettings = {
   enabled: boolean;
   learningMode: string;
   learningLanguages: string[];
+  defaultContentLanguage?: string;
   rows: TrialRow[];
 };
 
@@ -359,6 +366,7 @@ export type PortalPreviewDetail = {
         type: string;
         mode?: string;
         url?: string;
+        startSeconds?: number | null;
         html?: string;
         nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
       }>;
