@@ -4,8 +4,8 @@ import {
   captureVersionSnapshot,
   type VersionSnapshot,
 } from './version-snapshot';
-import { CATEGORY_FIELDS } from './localized-fields';
-import { parseLocalized } from '../common/i18n/localized';
+import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
+import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 type SnapshotLocalization = VersionSnapshot['course']['localizations'][number];
@@ -329,7 +329,7 @@ export class PortalProjectionService {
       learningLanguages: snapshot.course.learningLanguages ?? [],
       defaultContentLanguage: snapshot.course.defaultContentLanguage,
       whatYouLearn: loc?.whatYouLearn ?? [],
-      provides: loc?.provides ?? [],
+      provides: this.normalizeProvides(loc?.provides),
       lessonCount: lessons.length,
       totalDurationSeconds: this.totalDuration(
         lessons,
@@ -398,34 +398,65 @@ export class PortalProjectionService {
     );
     const contents: unknown[] = [];
     if (loc?.videoAssetId) {
-      contents.push({
-        id: `${lesson.code}-video`,
-        title: '',
-        type: 'video',
-        mode: 'lecture',
-        url: this.mediaUrl(courseId, loc.videoAssetId),
-        nodes: lesson.exhibits.map((exhibit) => {
-          const trigger = lesson.triggers.find(
-            (entry) =>
-              entry.exhibitCode === exhibit.code &&
-              entry.language === loc.language,
-          );
-          return {
-            id: exhibit.code,
-            title: exhibit.code,
-            type: this.mapExhibitType(exhibit.type),
-            url: exhibit.mediaAssetId
-              ? this.mediaUrl(courseId, exhibit.mediaAssetId)
-              : undefined,
-            triggerTime: trigger?.timeSeconds ?? 0,
-          };
-        }),
-      });
+      const videoUrl = this.mediaUrl(courseId, loc.videoAssetId);
+      const nodes = this.buildVideoNodes(lesson, loc.language, courseId);
+      const videoPoints = [...(lesson.learningPoints ?? [])]
+        .filter((lp) => lp.source === 'VIDEO' && lp.language === loc.language)
+        .sort(
+          (a, b) =>
+            (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+            (a.timeSeconds ?? 0) - (b.timeSeconds ?? 0),
+        );
+      if (videoPoints.length > 0) {
+        const starts = videoPoints.map((lp) =>
+          Math.max(0, Math.round(lp.timeSeconds ?? 0)),
+        );
+        const buckets: Array<typeof nodes> = videoPoints.map(() => []);
+        const orderedIndices = videoPoints
+          .map((_, index) => index)
+          .sort((a, b) => starts[a] - starts[b] || a - b);
+        for (const node of nodes) {
+          let targetIndex = orderedIndices[0];
+          for (const index of orderedIndices) {
+            if (starts[index] <= node.triggerTime) targetIndex = index;
+          }
+          buckets[targetIndex].push(node);
+        }
+        const usedIds = new Set<string>();
+        for (const [index, lp] of videoPoints.entries()) {
+          const codePart =
+            lp.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${index + 1}`;
+          let id = `${lesson.code}-video-${codePart}`;
+          let suffix = 2;
+          while (usedIds.has(id)) {
+            id = `${lesson.code}-video-${codePart}-${suffix++}`;
+          }
+          usedIds.add(id);
+          contents.push({
+            id,
+            title: lp.title?.trim() || loc.title || lesson.code,
+            type: 'video',
+            mode: 'lecture',
+            url: videoUrl,
+            startSeconds: starts[index],
+            nodes: buckets[index],
+          });
+        }
+      } else {
+        contents.push({
+          id: `${lesson.code}-video`,
+          title: loc.title || lesson.code,
+          type: 'video',
+          mode: 'lecture',
+          url: videoUrl,
+          nodes,
+        });
+      }
     }
     if (loc?.textHtml) {
       contents.push({
         id: `${lesson.code}-text`,
-        title: '',
+        title: loc.title || lesson.code,
         type: 'text',
         mode: 'lecture',
         html: loc.textHtml,
@@ -433,6 +464,102 @@ export class PortalProjectionService {
       });
     }
     return contents;
+  }
+
+  private buildVideoNodes(
+    lesson: SnapshotLesson,
+    language: string,
+    courseId: string,
+  ) {
+    const usedIds = new Set<string>();
+    const uniqueId = (base: string) => {
+      const clean = base.replace(/[^a-zA-Z0-9_-]/g, '') || 'exhibit';
+      let id = clean;
+      let suffix = 2;
+      while (usedIds.has(id)) id = `${clean}-${suffix++}`;
+      usedIds.add(id);
+      return id;
+    };
+    const nodes: Array<{
+      id: string;
+      title: string;
+      type: string;
+      url?: string;
+      triggerTime: number;
+    }> = [];
+    for (const exhibit of lesson.exhibits) {
+      const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
+      const title = pickLocalized(localized, 'title', language, exhibit.code);
+      const triggers = lesson.triggers.filter(
+        (entry) =>
+          entry.exhibitCode === exhibit.code && entry.language === language,
+      );
+      const url = exhibit.mediaAssetId
+        ? this.mediaUrl(courseId, exhibit.mediaAssetId)
+        : undefined;
+      const type = this.mapExhibitType(exhibit.type);
+      if (triggers.length > 0) {
+        for (const trigger of triggers) {
+          nodes.push({
+            id: uniqueId(exhibit.code),
+            title,
+            type,
+            url,
+            triggerTime: Math.max(0, trigger.timeSeconds ?? 0),
+          });
+        }
+      } else {
+        nodes.push({
+          id: uniqueId(exhibit.code),
+          title,
+          type,
+          url,
+          triggerTime: 0,
+        });
+      }
+    }
+    return nodes;
+  }
+
+  /**
+   * 规范化「本课程提供」输出（契约 `Portal_Projection_API.md`）：
+   * 兼容数据库里按 `string[]` 或 `{ type?, key?, title?, text? }[]` 存储的条目，
+   * 统一输出 `{ type?, title }[]` 供 Portal 展示。
+   */
+  private normalizeProvides(
+    raw: unknown,
+  ): Array<{ type?: string; title: string }> {
+    if (!Array.isArray(raw)) return [];
+    const items: Array<{ type?: string; title: string }> = [];
+    for (const entry of raw) {
+      if (typeof entry === 'string') {
+        const title = entry.trim();
+        if (title) items.push({ title });
+        continue;
+      }
+      if (!entry || typeof entry !== 'object') continue;
+      const record = entry as {
+        type?: unknown;
+        key?: unknown;
+        title?: unknown;
+        text?: unknown;
+      };
+      const title =
+        typeof record.title === 'string'
+          ? record.title.trim()
+          : typeof record.text === 'string'
+            ? record.text.trim()
+            : '';
+      if (!title) continue;
+      const type =
+        typeof record.type === 'string' && record.type.trim()
+          ? record.type.trim()
+          : typeof record.key === 'string' && record.key.trim()
+            ? record.key.trim()
+            : undefined;
+      items.push(type ? { type, title } : { title });
+    }
+    return items;
   }
 
   private mediaUrl(courseId: string, assetId: string): string {

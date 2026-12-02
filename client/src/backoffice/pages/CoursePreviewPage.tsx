@@ -18,10 +18,11 @@ function fmtTotal(seconds: number, locale: string): string {
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
 }
 
-function fmtMMSS(seconds: number | null): string {
-  if (!seconds) return '';
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}:${String(Math.round(seconds % 60)).padStart(2, '0')}`;
+function fmtMMSS(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return '';
+  const whole = Math.max(0, Math.round(seconds));
+  const minutes = Math.floor(whole / 60);
+  return `${minutes}:${String(whole % 60).padStart(2, '0')}`;
 }
 
 function price(value: number, currency: string): string {
@@ -262,7 +263,7 @@ export function CoursePreviewPage() {
           {activeLesson.learningPoints.length > 0 && (
             <div style={{ marginTop: 20 }}>
               <h3>{L(locale, '学习点', 'Learning points')}</h3>
-              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
+              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
             </div>
           )}
           {activeLesson.exhibits.length > 0 && (

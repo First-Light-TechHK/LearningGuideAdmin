@@ -1,0 +1,255 @@
+import { PortalProjectionService } from './portal-projection.service';
+import type { VersionSnapshot } from './version-snapshot';
+
+function buildSnapshot(
+  overrides?: Partial<VersionSnapshot['course']>,
+): VersionSnapshot {
+  return {
+    formatVersion: 2,
+    capturedAt: '2026-12-02T00:00:00.000Z',
+    course: {
+      code: 'C012',
+      slug: 'workplace-communication',
+      categoryId: 'cat-1',
+      coverAssetId: 'cover-1',
+      learningMode: 'VIDEO_AND_TEXT',
+      defaultContentLanguage: 'en-GB',
+      learningLanguages: ['en-GB', 'zh-CN'],
+      localizations: [
+        {
+          language: 'en-GB',
+          title: 'Workplace Communication',
+          shortDescription: 'Build structured communication skills.',
+          overview: 'Full overview',
+          whatYouLearn: ['Structured expression'],
+          provides: [
+            'Video & text dual-mode learning',
+            { type: 'EXHIBITS', title: 'Curated exhibits' },
+            '   ',
+          ],
+        },
+      ],
+      lessons: [
+        {
+          id: 'lesson-1',
+          code: 'L001',
+          sortOrder: 1,
+          localizations: [
+            {
+              language: 'en-GB',
+              title: 'Lesson 1 EN',
+              description: 'Summary',
+              videoAssetId: 'asset-video-en',
+              videoDurationSeconds: 434,
+              textHtml: '<h1 data-lp="T1">Intro</h1><p>Body</p>',
+              textLearningPoints: [],
+            },
+          ],
+          exhibits: [
+            {
+              code: 'E001',
+              sortOrder: 1,
+              type: 'IMAGE',
+              mediaAssetId: 'asset-img-1',
+              thumbnailAssetId: 'asset-img-1',
+              sourceText: null,
+              localized: {
+                'en-GB': {
+                  title: 'Communication Pyramid',
+                  description: 'Diagram',
+                },
+                'zh-CN': { title: '沟通金字塔', description: '图示' },
+              },
+            },
+            {
+              code: 'E002',
+              sortOrder: 2,
+              type: 'VIDEO',
+              mediaAssetId: 'asset-vid-ex',
+              thumbnailAssetId: 'asset-thumb-ex',
+              sourceText: null,
+              localized: {
+                'en-GB': { title: 'Meeting Clip', description: 'Example' },
+              },
+            },
+          ],
+          learningPoints: [
+            {
+              language: 'en-GB',
+              code: 'V1',
+              title: 'Structured Expression',
+              source: 'VIDEO',
+              timeSeconds: 15,
+              anchorHeading: null,
+              sortOrder: 0,
+            },
+            {
+              language: 'en-GB',
+              code: 'V2',
+              title: 'Active Listening',
+              source: 'VIDEO',
+              timeSeconds: 200,
+              anchorHeading: null,
+              sortOrder: 1,
+            },
+            {
+              language: 'zh-CN',
+              code: 'V1',
+              title: '结构化表达',
+              source: 'VIDEO',
+              timeSeconds: 10,
+              anchorHeading: null,
+              sortOrder: 0,
+            },
+          ],
+          triggers: [
+            { exhibitCode: 'E001', language: 'en-GB', timeSeconds: 45 },
+            { exhibitCode: 'E002', language: 'en-GB', timeSeconds: 240 },
+          ],
+          readings: [],
+          questions: [],
+          applicationTest: null,
+        },
+      ],
+      ...overrides,
+    },
+  };
+}
+
+describe('PortalProjectionService provides and video learning points (BUG-0403, BUG-0401)', () => {
+  it('normalizes string and object provides and projects video learning points with startSeconds and unique localized nodes', async () => {
+    const snapshot = buildSnapshot();
+    const prisma = {
+      commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'course-uuid-1',
+          slug: 'workplace-communication',
+          code: 'C012',
+          subtitle: null,
+          level: null,
+          tags: [],
+          referencePrice: 0,
+          discount: 0,
+          liveStatus: 'ONLINE',
+          archivedAt: null,
+          liveVersionId: 'ver-1',
+          category: { name: 'Science', localized: {} },
+          cover: { storageKey: 'cover.png' },
+          localizations: snapshot.course.localizations,
+          trialEnabled: false,
+          trialRows: [],
+          plans: [],
+        }),
+      },
+      courseVersion: {
+        findUnique: jest.fn().mockResolvedValue({
+          courseId: 'course-uuid-1',
+          snapshotData: snapshot,
+        }),
+      },
+    };
+
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    expect(detail).not.toBeNull();
+    expect(detail?.provides).toEqual([
+      { title: 'Video & text dual-mode learning' },
+      { type: 'EXHIBITS', title: 'Curated exhibits' },
+    ]);
+
+    const contents = detail!.sections[0].lessons[0].contents as Array<{
+      id: string;
+      title: string;
+      type: string;
+      startSeconds?: number;
+      url?: string;
+      nodes: Array<{ id: string; title: string; triggerTime: number }>;
+    }>;
+
+    const videos = contents.filter((item) => item.type === 'video');
+    expect(videos).toHaveLength(2);
+    expect(videos[0]).toMatchObject({
+      id: 'L001-video-V1',
+      title: 'Structured Expression',
+      startSeconds: 15,
+      url: '/api/portal/v1/media/course-uuid-1/assets/asset-video-en',
+    });
+    expect(videos[0].nodes).toEqual([
+      expect.objectContaining({
+        id: 'E001',
+        title: 'Communication Pyramid',
+        triggerTime: 45,
+      }),
+    ]);
+
+    expect(videos[1]).toMatchObject({
+      id: 'L001-video-V2',
+      title: 'Active Listening',
+      startSeconds: 200,
+    });
+    expect(videos[1].nodes).toEqual([
+      expect.objectContaining({
+        id: 'E002',
+        title: 'Meeting Clip',
+        triggerTime: 240,
+      }),
+    ]);
+
+    // Every content ID and node ID across the lesson must be unique (Portal validation contract).
+    const allIds = [
+      ...contents.map((c) => c.id),
+      ...contents.flatMap((c) => c.nodes.map((n) => n.id)),
+    ];
+    expect(new Set(allIds).size).toBe(allIds.length);
+  });
+
+  it('falls back to a single video content item titled with the lesson title when no video learning points exist', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].learningPoints = [];
+    const prisma = {
+      commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'course-uuid-1',
+          slug: 'workplace-communication',
+          code: 'C012',
+          subtitle: null,
+          level: null,
+          tags: [],
+          referencePrice: 0,
+          discount: 0,
+          liveStatus: 'ONLINE',
+          archivedAt: null,
+          liveVersionId: 'ver-1',
+          category: null,
+          cover: null,
+          localizations: snapshot.course.localizations,
+          trialEnabled: false,
+          trialRows: [],
+          plans: [],
+        }),
+      },
+      courseVersion: {
+        findUnique: jest.fn().mockResolvedValue({
+          courseId: 'course-uuid-1',
+          snapshotData: snapshot,
+        }),
+      },
+    };
+
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const videos = (
+      detail!.sections[0].lessons[0].contents as Array<{
+        id: string;
+        title: string;
+        type: string;
+        nodes: Array<{ id: string }>;
+      }>
+    ).filter((item) => item.type === 'video');
+
+    expect(videos).toHaveLength(1);
+    expect(videos[0].id).toBe('L001-video');
+    expect(videos[0].title).toBe('Lesson 1 EN');
+    expect(videos[0].nodes.map((n) => n.id)).toEqual(['E001', 'E002']);
+  });
+});
