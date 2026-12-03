@@ -38,6 +38,7 @@ function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings): Fake
 test('BUG-0400: keep partial upload and refresh outcomes clear through recovery', { timeout: 8_000 }, async () => {
   const detail = structuredClone(baseDetail)
   detail.lessons[0].exhibits = []
+  detail.lessons.push({ ...structuredClone(detail.lessons[0]), id: 'lesson-2', code: 'L002', sortOrder: 2 })
   const trial: TrialSettings = { enabled: false, learningMode: detail.learningMode, learningLanguages: detail.learningLanguages, defaultContentLanguage: detail.defaultContentLanguage, rows: [] }
   const OriginalXHR = globalThis.XMLHttpRequest
   class FakeXHR {
@@ -78,6 +79,16 @@ test('BUG-0400: keep partial upload and refresh outcomes clear through recovery'
     assert.equal(server.callsTo('POST', `${lesson}/exhibits`).length, 2)
     assert.equal(server.callsTo('GET', base).length, 2)
 
+    const lessons = screen.getByTestId('content-lessons')
+    const lessonButtons = Array.from(lessons.querySelectorAll('button'))
+    const secondLesson = lessonButtons.find((button) => button.textContent?.trim().startsWith('2.'))
+    assert.ok(secondLesson)
+    fireEvent.click(secondLesson)
+    assert.equal((screen.getByTestId('lesson-id') as HTMLInputElement).value, 'L002')
+    assert.equal(Boolean(screen.queryByTestId('exhibit-upload-saved')), false, 'upload message is hidden on another lesson')
+    fireEvent.click(lessonButtons.find((button) => button.textContent?.trim().startsWith('1.'))!)
+    assert.ok(screen.queryByTestId('exhibit-upload-saved'), 'message remains attached to the lesson that received the upload')
+
     const refreshed = structuredClone(detail)
     refreshed.lessons[0].exhibits = [{ id: 'created-exhibit', code: 'E001', type: 'IMAGE', localized: { 'en-GB': { title: 'Recovered exhibit' } }, media: { id: 'uploaded-img' }, thumbnail: null }]
     server.on('GET', base, { data: refreshed })
@@ -85,7 +96,7 @@ test('BUG-0400: keep partial upload and refresh outcomes clear through recovery'
     const exhibit = await screen.findByTestId('exhibit-row')
     assert.match(exhibit.textContent ?? '', /Recovered exhibit/)
     assert.equal(screen.queryByTestId('course-failure'), null)
-    assert.equal(screen.queryByTestId('exhibit-upload-saved'), null, 'successful manual Reload clears the stale-list instruction')
+    assert.equal(Boolean(screen.queryByTestId('exhibit-upload-saved')), false, 'successful manual Reload clears the stale-list instruction')
     assert.equal(server.callsTo('POST', `${lesson}/exhibits`).length, 2)
     assert.equal(server.callsTo('GET', base).length, 3)
   } finally {

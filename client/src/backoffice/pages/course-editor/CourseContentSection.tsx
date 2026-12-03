@@ -248,7 +248,7 @@ export function CourseContentSection({
   const [importBusy, setImportBusy] = useState(false);
   const [videoUpload, setVideoUpload] = useState<VideoUploadState | null>(null);
   const [exhibitUpload, setExhibitUpload] = useState<ExhibitUploadState>(null);
-  const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState('');
+  const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState<{ lessonId: string; course: CourseDetail; text: string } | null>(null);
   const [videoPreviewOpen, setVideoPreviewOpen] = useState(false);
   const videoAbortRef = useRef<AbortController | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -256,7 +256,7 @@ export function CourseContentSection({
   const [preserveRowErrorsOnReload, setPreserveRowErrorsOnReload] = useState(false);
 
   useEffect(() => {
-    setExhibitRefreshNotice('');
+    setExhibitRefreshNotice(null);
   }, [course]);
 
   const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
@@ -1052,16 +1052,18 @@ export function CourseContentSection({
     if (uploadedCount > 0) {
       const refreshedCourse = await onReload();
       if (refreshedCourse) {
-        setExhibitRefreshNotice('');
+        setExhibitRefreshNotice(null);
       } else {
         refreshFailed = true;
-        setExhibitRefreshNotice(
-          L(
+        setExhibitRefreshNotice({
+          lessonId: activeLesson.id,
+          course,
+          text: L(
             locale,
             `展品已写入（${uploadedCount} 个）。列表尚未刷新；请点击页面上的“重新加载”，不要重复上传。`,
             `${uploadedCount} exhibit${uploadedCount === 1 ? '' : 's'} saved. The list did not refresh; use Reload before making changes. Do not upload these files again.`,
           ),
-        );
+        });
       }
     }
     if (failures.length > 0) {
@@ -1418,9 +1420,9 @@ export function CourseContentSection({
                     pct={exhibitUpload.pct}
                   />
                 )}
-                {exhibitRefreshNotice && (
+                {exhibitRefreshNotice?.course === course && exhibitRefreshNotice.lessonId === activeLesson.id && (
                   <p role="status" data-testid="exhibit-upload-saved" style={{ margin: '8px 0 0', color: '#5A6577', fontSize: 13 }}>
-                    {exhibitRefreshNotice}
+                    {exhibitRefreshNotice.text}
                   </p>
                 )}
                 <div style={{ marginTop: 10 }}>
