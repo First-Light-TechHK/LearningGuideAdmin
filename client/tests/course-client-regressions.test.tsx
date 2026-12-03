@@ -1,14 +1,14 @@
-import '/tmp/lg-admin-client-fix/client/tests/support/dom.ts'
+import './support/dom'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, test } from 'node:test'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { EmployeeContext } from '/tmp/lg-admin-client-fix/client/src/backoffice/employeeSession.ts'
-import { CourseEditorPage } from '/tmp/lg-admin-client-fix/client/src/backoffice/pages/CourseEditorPage.tsx'
-import { employee, installFakeServer, deferred } from '/tmp/lg-admin-client-fix/client/tests/support/helpdesk-fake.ts'
+import { EmployeeContext } from '../src/backoffice/employeeSession'
+import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
+import { employee, installFakeServer, deferred } from './support/helpdesk-fake'
 
-const fixture = () => JSON.parse(readFileSync('/tmp/lg-admin-client-fix/client/tests/fixtures/course-completeness-low3.detail.json', 'utf8'))
+const fixture = () => JSON.parse(readFileSync(new URL('./fixtures/course-completeness-low3.detail.json', import.meta.url), 'utf8'))
 let server
 let scrolled
 beforeEach(() => {
