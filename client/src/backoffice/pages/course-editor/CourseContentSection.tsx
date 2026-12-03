@@ -248,6 +248,7 @@ export function CourseContentSection({
   const [importBusy, setImportBusy] = useState(false);
   const [videoUpload, setVideoUpload] = useState<VideoUploadState | null>(null);
   const [exhibitUpload, setExhibitUpload] = useState<ExhibitUploadState>(null);
+  const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState('');
   const [videoPreviewOpen, setVideoPreviewOpen] = useState(false);
   const videoAbortRef = useRef<AbortController | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -1007,6 +1008,7 @@ export function CourseContentSection({
     const failures: string[] = [];
     let lastApiFailure: ApiFailure | null = null;
     let uploadedCount = 0;
+    let refreshFailed = false;
     try {
       for (let index = 0; index < list.length; index++) {
         const file = list[index];
@@ -1044,7 +1046,19 @@ export function CourseContentSection({
       setBusy(false);
     }
     if (uploadedCount > 0) {
-      await onReload();
+      const refreshedCourse = await onReload();
+      if (refreshedCourse) {
+        setExhibitRefreshNotice('');
+      } else {
+        refreshFailed = true;
+        setExhibitRefreshNotice(
+          L(
+            locale,
+            `展品已写入（${uploadedCount} 个）。列表尚未刷新；请点击页面上的“重新加载”，不要重复上传。`,
+            `${uploadedCount} exhibit${uploadedCount === 1 ? '' : 's'} saved. The list did not refresh; use Reload before making changes. Do not upload these files again.`,
+          ),
+        );
+      }
     }
     if (failures.length > 0) {
       const failureSummary =
@@ -1068,7 +1082,7 @@ export function CourseContentSection({
               ...(lastApiFailure?.details ? { details: lastApiFailure.details } : {}),
             },
       );
-    } else if (uploadedCount > 0) {
+    } else if (uploadedCount > 0 && !refreshFailed) {
       onNotice(L(locale, '展品已上传，点击「补全」填写信息。', 'Exhibits uploaded; click Complete to finish details.'));
     }
   }
@@ -1401,6 +1415,11 @@ export function CourseContentSection({
                     )}
                     pct={exhibitUpload.pct}
                   />
+                )}
+                {exhibitRefreshNotice && (
+                  <p role="status" data-testid="exhibit-upload-saved" style={{ margin: '8px 0 0', color: '#5A6577', fontSize: 13 }}>
+                    {exhibitRefreshNotice}
+                  </p>
                 )}
                 <div style={{ marginTop: 10 }}>
                   {exhibits.map((exhibit, exhibitIndex) => {
