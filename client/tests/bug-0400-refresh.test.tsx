@@ -35,7 +35,7 @@ function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings): Fake
   return server
 }
 
-test('BUG-0400: after exhibit write succeeds but refresh fails, keep failure visible and prevent re-upload', async () => {
+test('BUG-0400: keep partial upload and refresh outcomes clear through recovery', { timeout: 8_000 }, async () => {
   const detail = structuredClone(baseDetail)
   detail.lessons[0].exhibits = []
   const trial: TrialSettings = { enabled: false, learningMode: detail.learningMode, learningLanguages: detail.learningLanguages, defaultContentLanguage: detail.defaultContentLanguage, rows: [] }
@@ -57,10 +57,14 @@ test('BUG-0400: after exhibit write succeeds but refresh fails, keep failure vis
     fireEvent.click(await screen.findByTestId('course-tab-content'))
     const base = `/api/backoffice/courses/${detail.id}`
     const lesson = `${base}/lessons/${detail.lessons[0].id}`
-    server.on('POST', `${lesson}/exhibits`, { status: 201, data: { id: 'created-exhibit', mediaAssetId: 'uploaded-img', thumbnailAssetId: 'uploaded-img' } })
+    server.on('POST', `${lesson}/exhibits`, () =>
+      server.callsTo('POST', `${lesson}/exhibits`).length === 1
+        ? { status: 201, data: { id: 'created-exhibit', mediaAssetId: 'uploaded-img', thumbnailAssetId: 'uploaded-img' } }
+        : { status: 500, error: 'FAILED_EXHIBIT_WRITE' },
+    )
     server.on('GET', base, { status: 503, error: 'SERVICE_UNAVAILABLE' })
     const file = new File([new Uint8Array([137, 80, 78, 71])], 'test.png', { type: 'image/png' })
-    fireEvent.change(document.querySelector('input[type="file"][multiple]'), { target: { files: [file] } })
+    fireEvent.change(document.querySelector('input[type="file"][multiple]'), { target: { files: [file, new File([1], 'failed.png', { type: 'image/png' })] } })
 
     const savedNotice = await screen.findByTestId('exhibit-upload-saved')
     const toast = await screen.findByTestId('course-toast')
@@ -70,8 +74,20 @@ test('BUG-0400: after exhibit write succeeds but refresh fails, keep failure vis
     assert.match(screen.getByTestId('exhibit-upload-saved').textContent ?? '', /saved|不要重复上传/i)
     assert.doesNotMatch(toast.textContent ?? '', /click Complete to finish details/i)
     assert.ok(screen.getByRole('button', { name: 'Reload' }))
-    assert.equal(server.callsTo('POST', `${lesson}/exhibits`).length, 1)
+    assert.match(document.body.textContent ?? '', /failed[.]png/)
+    assert.equal(server.callsTo('POST', `${lesson}/exhibits`).length, 2)
     assert.equal(server.callsTo('GET', base).length, 2)
+
+    const refreshed = structuredClone(detail)
+    refreshed.lessons[0].exhibits = [{ id: 'created-exhibit', code: 'E001', type: 'IMAGE', localized: { 'en-GB': { title: 'Recovered exhibit' } }, media: { id: 'uploaded-img' }, thumbnail: null }]
+    server.on('GET', base, { data: refreshed })
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    const exhibit = await screen.findByTestId('exhibit-row')
+    assert.match(exhibit.textContent ?? '', /Recovered exhibit/)
+    assert.equal(screen.queryByTestId('course-failure'), null)
+    assert.equal(screen.queryByTestId('exhibit-upload-saved'), null, 'successful manual Reload clears the stale-list instruction')
+    assert.equal(server.callsTo('POST', `${lesson}/exhibits`).length, 2)
+    assert.equal(server.callsTo('GET', base).length, 3)
   } finally {
     Object.defineProperty(globalThis, 'XMLHttpRequest', { configurable: true, writable: true, value: OriginalXHR })
     server.restore()

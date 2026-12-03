@@ -255,6 +255,10 @@ export function CourseContentSection({
   const lastVideoFileRef = useRef<File | null>(null);
   const [preserveRowErrorsOnReload, setPreserveRowErrorsOnReload] = useState(false);
 
+  useEffect(() => {
+    setExhibitRefreshNotice('');
+  }, [course]);
+
   const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
   const activeLesson = sortedLessons.find((lesson) => lesson.id === activeLessonId) ?? sortedLessons[0];
   const currentDraftIdentity = `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`;
@@ -1078,8 +1082,6 @@ export function CourseContentSection({
               data: null,
               error: 'INTERNAL_ERROR',
               message: failureSummary,
-              ...(lastApiFailure?.code ? { code: lastApiFailure.code } : {}),
-              ...(lastApiFailure?.details ? { details: lastApiFailure.details } : {}),
             },
       );
     } else if (uploadedCount > 0 && !refreshFailed) {
