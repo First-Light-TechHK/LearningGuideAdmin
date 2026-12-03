@@ -501,6 +501,62 @@ export class PortalProjectionService {
             );
             const trialRow = trialRowByLesson.get(lesson.id);
             const isPublic = publicLessonIds.has(lesson.id);
+            const requestedLanguages = snapshot.course.learningLanguages?.length
+              ? new Set(snapshot.course.learningLanguages)
+              : new Set(lesson.localizations.map((localized) => localized.language));
+            const mediaByLanguage = Object.fromEntries(
+              lesson.localizations.filter((localized) => requestedLanguages.has(localized.language)).map((localized) => {
+                const language = localized.language;
+                const textCutoffByLanguage = trialRow?.textCutoffByLanguage as
+                  | Record<string, string | null>
+                  | undefined;
+                const hasTextCutoff = Boolean(
+                  textCutoffByLanguage &&
+                    Object.prototype.hasOwnProperty.call(
+                      textCutoffByLanguage,
+                      language,
+                    ),
+                );
+                return [
+                  language,
+                  {
+                    durationSeconds: localized.videoDurationSeconds ?? null,
+                    contents: this.rebuildContents(
+                      lesson,
+                      snapshot,
+                      row.id,
+                      language,
+                    ),
+                    videoCutoffSeconds: isPublic
+                      ? this.cutoffForLanguage(
+                          trialRow?.videoCutoffByLanguage,
+                          trialRow?.videoCutoffSeconds ?? null,
+                          language,
+                          snapshot.course.defaultContentLanguage,
+                        )
+                      : null,
+                    textCutoffLearningPointId: isPublic
+                      ? hasTextCutoff
+                        ? textCutoffByLanguage![language]
+                        : language === snapshot.course.defaultContentLanguage
+                          ? trialRow?.textCutoffLearningPointId ?? null
+                          : null
+                      : null,
+                    textCutoffCode: isPublic
+                      ? hasTextCutoff
+                        ? language === snapshot.course.defaultContentLanguage &&
+                          textCutoffByLanguage![language] ===
+                            trialRow?.textCutoffLearningPointId
+                          ? trialRow?.confirmedTextCutoffCode ?? null
+                          : null
+                        : language === snapshot.course.defaultContentLanguage
+                          ? trialRow?.confirmedTextCutoffCode ?? null
+                          : null
+                      : null,
+                  },
+                ];
+              }),
+            );
             return {
               id: lesson.id,
               title: lessonLoc?.title ?? lesson.code,
@@ -515,6 +571,7 @@ export class PortalProjectionService {
                       trialRow?.videoCutoffByLanguage,
                       trialRow?.videoCutoffSeconds ?? null,
                       lessonLoc?.language,
+                      snapshot.course.defaultContentLanguage,
                     ),
                     textCutoffLearningPointId:
                       trialRow?.textCutoffLearningPointId ?? null,
@@ -522,6 +579,7 @@ export class PortalProjectionService {
                   }
                 : null,
               contents: this.rebuildContents(lesson, snapshot, row.id),
+              mediaByLanguage,
             };
           }),
         },
@@ -533,10 +591,11 @@ export class PortalProjectionService {
     lesson: SnapshotLesson,
     snapshot: VersionSnapshot,
     courseId: string,
+    language = snapshot.course.defaultContentLanguage,
   ) {
     const loc = this.pickLocalization(
       lesson.localizations,
-      snapshot.course.defaultContentLanguage,
+      language,
     );
     const contents: unknown[] = [];
     if (loc?.videoAssetId) {
@@ -713,14 +772,16 @@ export class PortalProjectionService {
     byLanguage: unknown,
     fallback: number | null,
     language: string | undefined,
+    defaultLanguage: string | undefined,
   ): number | null {
     if (byLanguage && typeof byLanguage === 'object') {
       const map = byLanguage as Record<string, unknown>;
       const value = language ? map[language] : undefined;
       if (typeof value === 'number') return value;
       if (value === null) return null;
+      if (language !== defaultLanguage) return null;
     }
-    return fallback;
+    return language === defaultLanguage ? fallback : null;
   }
 
   private pickLocalization<T extends { language: string }>(

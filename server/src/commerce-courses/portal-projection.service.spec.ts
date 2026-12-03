@@ -117,6 +117,50 @@ function buildSnapshot(
 }
 
 describe('PortalProjectionService provides and video learning points (BUG-0403, BUG-0401)', () => {
+  it('projects each trial media variant by content language and keeps the default fields for older Portal clients', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].localizations.push({
+      language: 'zh-CN',
+      title: '第 1 课',
+      description: '中文简介',
+      videoAssetId: 'asset-video-zh',
+      videoDurationSeconds: 390,
+      textHtml: '<h1 data-lp="T1-ZH">中文</h1>',
+      textLearningPoints: [],
+    });
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'C012', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        localizations: snapshot.course.localizations, trialEnabled: true,
+        trialRows: [{ lessonId: 'lesson-1', status: 'READY', videoCutoffSeconds: 4,
+          textCutoffLearningPointId: 'lp-en', confirmedTextCutoffCode: 'T1',
+          videoCutoffByLanguage: { 'en-GB': 4, 'zh-CN': 3 },
+          textCutoffByLanguage: { 'en-GB': 'lp-en', 'zh-CN': 'lp-zh' } }], plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lesson = detail!.sections[0].lessons[0] as any;
+    expect(lesson.contents[0].url).toContain('asset-video-en');
+    expect(lesson.trial.videoCutoffSeconds).toBe(4);
+    expect(lesson.mediaByLanguage['en-GB']).toMatchObject({
+      durationSeconds: 434, videoCutoffSeconds: 4, textCutoffLearningPointId: 'lp-en',
+    });
+    expect(lesson.mediaByLanguage['en-GB'].contents[0].url).toContain('asset-video-en');
+    expect(lesson.mediaByLanguage['zh-CN']).toMatchObject({
+      durationSeconds: 390, videoCutoffSeconds: 3, textCutoffLearningPointId: 'lp-zh',
+    });
+    expect(lesson.mediaByLanguage['zh-CN'].contents[0].url).toContain('asset-video-zh');
+    snapshot.course.learningLanguages = ['en-GB'];
+    const singleLanguageDetail = await service.getCourseById('course-uuid-1');
+    expect((singleLanguageDetail!.sections[0].lessons[0] as any).mediaByLanguage).not.toHaveProperty('zh-CN');
+  });
+
   it('normalizes string and object provides and projects video learning points with startSeconds and unique localized nodes', async () => {
     const snapshot = buildSnapshot();
     const prisma = {
