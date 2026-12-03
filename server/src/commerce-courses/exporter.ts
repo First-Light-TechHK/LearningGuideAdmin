@@ -21,15 +21,27 @@ import type { VersionSnapshot } from './version-snapshot';
 
 type AggregateLesson = CourseAggregate['lessons'][number];
 /** Present storage failures without exposing object keys or bucket details. */
-export async function readExportMedia(storage: CourseStorageService, key: string, packagePath: string): Promise<Buffer> {
+export async function readExportMedia(
+  storage: CourseStorageService,
+  key: string,
+  packagePath: string,
+): Promise<Buffer> {
   try {
     return await storage.getMedia(key);
   } catch (error) {
     const e = error as { code?: string; name?: string } | null;
-    if (e?.code === 'ENOENT' || e?.code === 'NoSuchKey' || e?.name === 'NoSuchKey') {
-      throw new Error(`Export failed: media object is missing for ${packagePath}. Restore it from a verified backup and retry.`);
+    if (
+      e?.code === 'ENOENT' ||
+      e?.code === 'NoSuchKey' ||
+      e?.name === 'NoSuchKey'
+    ) {
+      throw new Error(
+        `Export failed: media object is missing for ${packagePath}. Restore it from a verified backup and retry.`,
+      );
     }
-    throw new Error('Export failed: media storage unavailable. Check the Sandbox storage configuration and retry.');
+    throw new Error(
+      'Export failed: media storage unavailable. Check the Sandbox storage configuration and retry.',
+    );
   }
 }
 
@@ -326,7 +338,15 @@ export async function buildCoursePackageFromSnapshot(
   const cutoffIds = [
     ...new Set(
       course.trialRows
-        .map((row) => row.textCutoffLearningPointId)
+        .flatMap((row) => [
+          row.textCutoffLearningPointId,
+          ...Object.values(
+            (row.textCutoffByLanguage as Record<
+              string,
+              string | null
+            > | null) ?? {},
+          ),
+        ])
         .filter((id): id is string => Boolean(id)),
     ),
   ];
@@ -346,6 +366,27 @@ export async function buildCoursePackageFromSnapshot(
         textCutoffLearningPoint: row.textCutoffLearningPointId
           ? (lpCodeById.get(row.textCutoffLearningPointId) ?? null)
           : null,
+        ...(row.videoCutoffByLanguage &&
+        typeof row.videoCutoffByLanguage === 'object'
+          ? {
+              videoCutoffByLanguage: row.videoCutoffByLanguage as Record<
+                string,
+                number | null
+              >,
+            }
+          : {}),
+        ...((row.textCutoffByLanguage as Record<string, string | null> | null)
+          ? {
+              textCutoffByLanguage: Object.fromEntries(
+                Object.entries(
+                  row.textCutoffByLanguage as Record<string, string | null>,
+                ).map(([language, id]) => [
+                  language,
+                  id ? (lpCodeById.get(id) ?? null) : null,
+                ]),
+              ),
+            }
+          : {}),
         status: row.status,
       }))
       .filter((row) => lessonCodes.has(row.lessonRef)),

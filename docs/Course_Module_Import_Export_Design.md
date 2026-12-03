@@ -343,7 +343,13 @@ WORKING --publishToUat--> IN_UAT --approve--> APPROVED --goLive--> LIVE(新版�
     "trial": {
       "enabled": true,
       "lessons": [
-        { "lessonRef": "L001", "videoCutoffSeconds": null, "textCutoffLearningPoint": "1.4", "status": "READY" }
+        {
+          "lessonRef": "L001",
+          "videoCutoffSeconds": null,
+          "textCutoffLearningPoint": "1.4",
+          "textCutoffByLanguage": { "en-GB": "1.4", "zh-CN": "1.6" },
+          "status": "READY"
+        }
       ]
     }
   }
@@ -1319,7 +1325,9 @@ model Course {
 | `knowledgeTest.questions[].referenceAnswer` | 否 | 缺失仅 warning（导出保留） |
 | `applicationTest.scenario` | 条件 | `applicationTest.enabled=true` 时必填 |
 | `trial.lessons[].videoCutoffSeconds` | 否 | ≤ 视频时长 |
-| `trial.lessons[].textCutoffLearningPoint` | 否 | 必须指向存在的学习点 `code`；解析到 TEXT 学习点，不会落到同编号的 VIDEO 学习点 |
+| `trial.lessons[].textCutoffLearningPoint` | 否 | 旧包兼容字段，表示默认内容语言的截止学习点 `code`；解析到 TEXT 学习点，不会落到同编号的 VIDEO 学习点 |
+| `trial.lessons[].videoCutoffByLanguage` | 否 | 语言到视频秒数的映射；旧字段仍可为默认语言提供值 |
+| `trial.lessons[].textCutoffByLanguage` | 否 | 语言到 TEXT 学习点 `code` 的映射；导入按课时、语言、来源、code 精确解析，值不使用目标环境数据库 ID |
 
 > 学习点身份 = 课时 + 语言 + 来源（VIDEO / TEXT）+ `code`。同一课时同一语言下，视频学习点与文本学习点可以使用相同 `code`（见 §4.2 的 `1.1`），两组各自编号唯一；导入/导出都原样保留 `code`。
 
@@ -1436,8 +1444,8 @@ model Course {
 
 **截止点**
 
-- 视频模式：`videoCutoffSeconds` 必填（0 ≤ cutoff ≤ 时长），表示试看从 00:00 到 cutoff。
-- 文本模式：`textCutoffLearningPoint` 必须指向该语言下存在的学习点 `code`，表示可读到该学习点（含）。
+- 视频模式：优先读取 `videoCutoffByLanguage[language]`；旧包可用默认语言的 `videoCutoffSeconds`。截止点必填（0 ≤ cutoff ≤ 时长），表示试看从 00:00 到 cutoff。
+- 文本模式：优先读取 `textCutoffByLanguage[language]`；旧包可用默认语言的 `textCutoffLearningPoint`。截止点必须指向该语言下存在的 TEXT 学习点 `code`，表示可读到该学习点（含）。
 - 同时含视频与文本的课程：两种截止点都必填。
 
 **触发 `RE_CONFIRM` 的事件**

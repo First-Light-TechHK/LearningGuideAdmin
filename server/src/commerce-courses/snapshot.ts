@@ -84,6 +84,8 @@ export type CourseAggregate = CommerceCourse & {
     lessonId: string;
     videoCutoffSeconds: number | null;
     textCutoffLearningPointId: string | null;
+    videoCutoffByLanguage?: unknown;
+    textCutoffByLanguage?: unknown;
     status: string;
   }[];
   cover?: { storageKey: string } | null;
@@ -257,14 +259,37 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
   }
   const trial: PackageTrial = {
     enabled: agg.trialEnabled,
-    lessons: agg.trialRows.map((t) => ({
-      lessonRef: lessonCodeById(agg.lessons, t.lessonId),
-      videoCutoffSeconds: t.videoCutoffSeconds,
-      textCutoffLearningPoint: t.textCutoffLearningPointId
-        ? (lpCodeById.get(t.textCutoffLearningPointId) ?? null)
-        : null,
-      status: t.status as PackageTrial['lessons'][number]['status'],
-    })),
+    lessons: agg.trialRows.map((t) => {
+      const textCutoffByLanguage = Object.fromEntries(
+        Object.entries(
+          (t.textCutoffByLanguage as Record<string, string | null> | null) ??
+            {},
+        ).map(([language, id]) => [
+          language,
+          id ? (lpCodeById.get(id) ?? null) : null,
+        ]),
+      );
+      return {
+        lessonRef: lessonCodeById(agg.lessons, t.lessonId),
+        videoCutoffSeconds: t.videoCutoffSeconds,
+        textCutoffLearningPoint: t.textCutoffLearningPointId
+          ? (lpCodeById.get(t.textCutoffLearningPointId) ?? null)
+          : null,
+        ...(t.videoCutoffByLanguage &&
+        typeof t.videoCutoffByLanguage === 'object'
+          ? {
+              videoCutoffByLanguage: t.videoCutoffByLanguage as Record<
+                string,
+                number | null
+              >,
+            }
+          : {}),
+        ...(Object.keys(textCutoffByLanguage).length > 0
+          ? { textCutoffByLanguage }
+          : {}),
+        status: t.status as PackageTrial['lessons'][number]['status'],
+      };
+    }),
   };
 
   const courseLocalized: PackageCourse['localized'] = {};

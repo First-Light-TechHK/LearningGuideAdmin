@@ -6,6 +6,7 @@ import type {
   PackageManifest,
   PackageExhibit,
   PackageValidationIssue,
+  PackageTrial,
 } from './contracts/manifest';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
@@ -16,7 +17,10 @@ import {
 } from './code-allocator';
 import { validateMediaFile } from './media-validate';
 import { mp4DurationSeconds } from './media-duration';
-import { applyVersionSnapshot, applyVersionSnapshotInTx, type VersionSnapshot } from './version-snapshot';
+import {
+  applyVersionSnapshotInTx,
+  type VersionSnapshot,
+} from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
 
 export interface ImportOptions {
@@ -38,13 +42,26 @@ export class ImportError extends Error {
 }
 
 /** Called inside the import transaction; serializes recovery against publishing. */
-export async function assertRecoverableLivePointer(tx: Prisma.TransactionClient, courseId: string): Promise<void> {
+export async function assertRecoverableLivePointer(
+  tx: Prisma.TransactionClient,
+  courseId: string,
+): Promise<void> {
   const rows = await tx.$queryRaw<Array<{ liveVersionId: string | null }>>`
     SELECT "liveVersionId" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
   `;
   const id = rows[0]?.liveVersionId;
-  if (!id || await tx.courseVersion.findFirst({ where: { id, courseId }, select: { id: true } })) {
-    throw new ImportError('RECOVERY_NOT_APPLICABLE', 409, 'Recovery requires a missing or foreign live version. A healthy or unpublished course cannot use this operation.');
+  if (
+    !id ||
+    (await tx.courseVersion.findFirst({
+      where: { id, courseId },
+      select: { id: true },
+    }))
+  ) {
+    throw new ImportError(
+      'RECOVERY_NOT_APPLICABLE',
+      409,
+      'Recovery requires a missing or foreign live version. A healthy or unpublished course cannot use this operation.',
+    );
   }
 }
 
@@ -59,6 +76,92 @@ function learningPointKey(
   code: string,
 ): string {
   return `${lessonCode}|${language}|${source}|${code}`;
+}
+
+interface ResolvedTrialCutoffs {
+  videoCutoffByLanguage: Record<string, number | null>;
+  textCutoffByLanguage: Record<string, string | null>;
+  defaultVideoCutoffSeconds: number | null;
+  defaultTextCutoffLearningPointId: string | null;
+  hasUnresolvedTextCutoff: boolean;
+}
+
+export function resolvePackageTrialCutoffs(
+  row: PackageTrial['lessons'][number],
+  lessonCode: string,
+  defaultLanguage: string,
+  lpIdByKey: Map<string, string>,
+  textPoints: Array<{ lessonCode: string; code: string; id: string }>,
+  textPointIds?: Set<string>,
+): ResolvedTrialCutoffs {
+  const videoCutoffByLanguage = { ...(row.videoCutoffByLanguage ?? {}) };
+  if (
+    !Object.prototype.hasOwnProperty.call(
+      videoCutoffByLanguage,
+      defaultLanguage,
+    ) &&
+    row.videoCutoffSeconds !== undefined
+  ) {
+    videoCutoffByLanguage[defaultLanguage] = row.videoCutoffSeconds;
+  }
+
+  const textRefs = { ...(row.textCutoffByLanguage ?? {}) };
+  const legacyTextLanguages = new Set<string>();
+  if (
+    !Object.prototype.hasOwnProperty.call(textRefs, defaultLanguage) &&
+    row.textCutoffLearningPoint !== undefined
+  ) {
+    textRefs[defaultLanguage] = row.textCutoffLearningPoint;
+    legacyTextLanguages.add(defaultLanguage);
+  }
+  const textCutoffByLanguage: Record<string, string | null> = {};
+  let hasUnresolvedTextCutoff = false;
+  for (const [language, ref] of Object.entries(textRefs)) {
+    if (!ref) {
+      textCutoffByLanguage[language] = null;
+      continue;
+    }
+    const exact = lpIdByKey.get(
+      learningPointKey(lessonCode, language, 'TEXT', ref),
+    );
+    if (exact) {
+      textCutoffByLanguage[language] = exact;
+      continue;
+    }
+    if (legacyTextLanguages.has(language)) {
+      const matches = textPoints.filter(
+        (point) => point.lessonCode === lessonCode && point.code === ref,
+      );
+      if (matches.length === 1) {
+        textCutoffByLanguage[language] = matches[0].id;
+        continue;
+      }
+      if (textPointIds?.has(ref)) {
+        textCutoffByLanguage[language] = ref;
+        continue;
+      }
+    }
+    textCutoffByLanguage[language] = null;
+    hasUnresolvedTextCutoff = true;
+  }
+
+  return {
+    videoCutoffByLanguage,
+    textCutoffByLanguage,
+    defaultVideoCutoffSeconds: Object.prototype.hasOwnProperty.call(
+      videoCutoffByLanguage,
+      defaultLanguage,
+    )
+      ? videoCutoffByLanguage[defaultLanguage]
+      : null,
+    defaultTextCutoffLearningPointId: Object.prototype.hasOwnProperty.call(
+      textCutoffByLanguage,
+      defaultLanguage,
+    )
+      ? textCutoffByLanguage[defaultLanguage]
+      : null,
+    hasUnresolvedTextCutoff,
+  };
 }
 
 interface ImportedMediaMeta {
@@ -163,9 +266,6 @@ export class PackageImporter {
       targetSlug = await this.uniqueSlug(targetSlug);
     }
 
-    // 分类（自动创建/复用，大小写不敏感）
-    const categoryId = await this.resolveCategory(course.category);
-
     const courseId = randomUUID();
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
 
@@ -186,6 +286,8 @@ export class PackageImporter {
     // 2) DB 写入
     try {
       await this.prisma.$transaction(async (tx) => {
+        // Keep newly created categories in the same transaction as the imported course.
+        const categoryId = await this.resolveCategory(course.category, tx);
         await this.writeCourse(
           tx,
           courseId,
@@ -216,9 +318,9 @@ export class PackageImporter {
   ): Promise<PackageImportResult> {
     const existing = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { id: true, code: true },
+      select: { id: true, code: true, archivedAt: true },
     });
-    if (!existing)
+    if (!existing || existing.archivedAt)
       throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
     if (existing.code !== manifest.course.code) {
       throw new ImportError(
@@ -228,7 +330,6 @@ export class PackageImporter {
       );
     }
 
-    const categoryId = await this.resolveCategory(manifest.course.category);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
     let warnings: PackageValidationIssue[];
     try {
@@ -246,160 +347,167 @@ export class PackageImporter {
     }
 
     try {
-      const snapshot = this.snapshotFromPackage(
-        manifest,
-        categoryId,
-        mediaKeyMap,
-      );
-      if (!recoverInvalidLive) await applyVersionSnapshot(this.prisma, courseId, snapshot);
-      await this.prisma.$transaction(async (tx) => {
-        if (recoverInvalidLive) {
-          await assertRecoverableLivePointer(tx, courseId);
+      await this.prisma.$transaction(
+        async (tx) => {
+          const lockedCourse = await tx.$queryRaw<
+            Array<{ archivedAt: Date | null }>
+          >`
+          SELECT "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+        `;
+          if (!lockedCourse[0] || lockedCourse[0].archivedAt)
+            throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
+          if (recoverInvalidLive)
+            await assertRecoverableLivePointer(tx, courseId);
+          const categoryId = await this.resolveCategory(
+            manifest.course.category,
+            tx,
+          );
+          const snapshot = this.snapshotFromPackage(
+            manifest,
+            categoryId,
+            mediaKeyMap,
+          );
           await applyVersionSnapshotInTx(tx, courseId, snapshot);
-        }
-        await tx.commerceCourse.update({
-          where: { id: courseId },
-          data: {
-            hasDraft: true,
-            ...(recoverInvalidLive ? { liveVersionId: null, liveStatus: 'OFFLINE' as const } : {}),
-            lifecycleStatus: 'WORKING',
-            // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
-            revision: { increment: 1 },
-            revisionBy: null,
-            trialEnabled: Boolean(manifest.course.trial?.enabled),
-            draftSourceType: 'IMPORT',
-            draftSourceEnvironment: manifest.source.environment ?? null,
-            draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
-          },
-        });
+          await tx.commerceCourse.update({
+            where: { id: courseId },
+            data: {
+              hasDraft: true,
+              ...(recoverInvalidLive
+                ? { liveVersionId: null, liveStatus: 'OFFLINE' as const }
+                : {}),
+              lifecycleStatus: 'WORKING',
+              // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
+              revision: { increment: 1 },
+              revisionBy: null,
+              trialEnabled: Boolean(manifest.course.trial?.enabled),
+              draftSourceType: 'IMPORT',
+              draftSourceEnvironment: manifest.source.environment ?? null,
+              draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
+            },
+          });
 
-        // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
-        const actualLessons = await tx.lesson.findMany({
-          where: { courseId, archivedAt: null },
-          select: { id: true, code: true },
-        });
-        const lessonIdByCode = new Map(
-          actualLessons.map((lesson) => [lesson.code, lesson.id]),
-        );
-        const lessonCodeById = new Map(
-          actualLessons.map((lesson) => [lesson.id, lesson.code]),
-        );
-        // 学习点身份 = (lesson, language, source, code)：同一编号在 VIDEO / TEXT 下各有一行，
-        // 试看的文本截止点只能落到 TEXT 行（包规范 §4.2、§14），不能落到同编号的 VIDEO 行。
-        const learningPoints = await tx.learningPoint.findMany({
-          where: { lesson: { courseId } },
-          select: {
-            id: true,
-            lessonId: true,
-            language: true,
-            code: true,
-            source: true,
-          },
-        });
-        const lpIdByKey = new Map<string, string>();
-        const textPoints: Array<{
-          lessonCode: string;
-          code: string;
-          id: string;
-        }> = [];
-        const textPointIds = new Set<string>();
-        for (const lp of learningPoints) {
-          const lessonCode = lessonCodeById.get(lp.lessonId);
-          if (!lessonCode) continue;
-          lpIdByKey.set(
-            learningPointKey(lessonCode, lp.language, lp.source, lp.code),
-            lp.id,
+          // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
+          const actualLessons = await tx.lesson.findMany({
+            where: { courseId, archivedAt: null },
+            select: { id: true, code: true },
+          });
+          const lessonIdByCode = new Map(
+            actualLessons.map((lesson) => [lesson.code, lesson.id]),
           );
-          if (lp.source === 'TEXT') {
-            textPoints.push({ lessonCode, code: lp.code, id: lp.id });
-            textPointIds.add(lp.id);
-          }
-        }
-        // 包里的 trial 行没有语言字段：优先默认内容语言，否则接受该课时唯一一个
-        // 同编号的 TEXT 行；两种都不成立时返回 null，绝不回退到 VIDEO 行。
-        const resolveCutoff = (lessonCode: string, ref?: string | null) => {
-          if (!ref) return null;
-          const preferred = lpIdByKey.get(
-            learningPointKey(
-              lessonCode,
-              manifest.course.defaultContentLanguage,
-              'TEXT',
-              ref,
-            ),
+          const lessonCodeById = new Map(
+            actualLessons.map((lesson) => [lesson.id, lesson.code]),
           );
-          if (preferred) return preferred;
-          const matches = textPoints.filter(
-            (point) => point.lessonCode === lessonCode && point.code === ref,
-          );
-          if (matches.length === 1) return matches[0].id;
-          if (matches.length > 1) return null;
-          return textPointIds.has(ref) ? ref : null;
-        };
-
-        await tx.trialSetting.deleteMany({ where: { courseId } });
-        if (manifest.course.trial?.enabled) {
-          for (const row of manifest.course.trial.lessons ?? []) {
-            const lessonId = lessonIdByCode.get(row.lessonRef);
-            if (!lessonId) continue;
-            // Design §17.5：包引用的文本截止点在本课程里找不到时降级 RE_CONFIRM，
-            // 不能假装 READY（管理员需要在试看页重新确认截止点）。
-            const textCutoff = resolveCutoff(
-              row.lessonRef,
-              row.textCutoffLearningPoint,
+          // 学习点身份 = (lesson, language, source, code)：同一编号在 VIDEO / TEXT 下各有一行，
+          // 试看的文本截止点只能落到 TEXT 行（包规范 §4.2、§14），不能落到同编号的 VIDEO 行。
+          const learningPoints = await tx.learningPoint.findMany({
+            where: { lesson: { courseId } },
+            select: {
+              id: true,
+              lessonId: true,
+              language: true,
+              code: true,
+              source: true,
+            },
+          });
+          const lpIdByKey = new Map<string, string>();
+          const textPoints: Array<{
+            lessonCode: string;
+            code: string;
+            id: string;
+          }> = [];
+          const textPointIds = new Set<string>();
+          for (const lp of learningPoints) {
+            const lessonCode = lessonCodeById.get(lp.lessonId);
+            if (!lessonCode) continue;
+            lpIdByKey.set(
+              learningPointKey(lessonCode, lp.language, lp.source, lp.code),
+              lp.id,
             );
-            const status =
-              row.textCutoffLearningPoint && !textCutoff
+            if (lp.source === 'TEXT') {
+              textPoints.push({ lessonCode, code: lp.code, id: lp.id });
+              textPointIds.add(lp.id);
+            }
+          }
+          await tx.trialSetting.deleteMany({ where: { courseId } });
+          if (manifest.course.trial?.enabled) {
+            for (const row of manifest.course.trial.lessons ?? []) {
+              const lessonId = lessonIdByCode.get(row.lessonRef);
+              if (!lessonId) continue;
+              const cutoffs = resolvePackageTrialCutoffs(
+                row,
+                row.lessonRef,
+                manifest.course.defaultContentLanguage,
+                lpIdByKey,
+                textPoints,
+                textPointIds,
+              );
+              const status = cutoffs.hasUnresolvedTextCutoff
                 ? 'RE_CONFIRM'
                 : (row.status ?? 'READY');
-            await tx.trialSetting.create({
+              await tx.trialSetting.create({
+                data: {
+                  courseId,
+                  lessonId,
+                  videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
+                  textCutoffLearningPointId:
+                    cutoffs.defaultTextCutoffLearningPointId,
+                  videoCutoffByLanguage: Object.keys(
+                    cutoffs.videoCutoffByLanguage,
+                  ).length
+                    ? cutoffs.videoCutoffByLanguage
+                    : undefined,
+                  textCutoffByLanguage: Object.keys(
+                    cutoffs.textCutoffByLanguage,
+                  ).length
+                    ? cutoffs.textCutoffByLanguage
+                    : undefined,
+                  status: status as never,
+                },
+              });
+            }
+          }
+
+          await tx.coursePlan.updateMany({
+            where: { courseId, active: true },
+            data: { active: false },
+          });
+          for (const [index, plan] of (
+            manifest.course.pricing ?? []
+          ).entries()) {
+            await tx.coursePlan.create({
               data: {
+                id: randomUUID(),
                 courseId,
-                lessonId,
-                videoCutoffSeconds: row.videoCutoffSeconds ?? null,
-                textCutoffLearningPointId: textCutoff,
-                status: status as never,
+                name: plan.name,
+                scope: 'COURSE',
+                scopeId: courseId,
+                termMonths: plan.termMonths,
+                device: 'WEB',
+                amountMinor: plan.amountMinor,
+                currency: (plan.currency || 'usd').toLowerCase(),
+                stripeLookupKey: plan.lookupKey,
+                sortOrder: index,
+                active: true,
               },
             });
           }
-        }
 
-        await tx.coursePlan.updateMany({
-          where: { courseId, active: true },
-          data: { active: false },
-        });
-        for (const [index, plan] of (manifest.course.pricing ?? []).entries()) {
-          await tx.coursePlan.create({
+          await tx.courseAuthoringActivity.create({
             data: {
-              id: randomUUID(),
               courseId,
-              name: plan.name,
-              scope: 'COURSE',
-              scopeId: courseId,
-              termMonths: plan.termMonths,
-              device: 'WEB',
-              amountMinor: plan.amountMinor,
-              currency: (plan.currency || 'usd').toLowerCase(),
-              stripeLookupKey: plan.lookupKey,
-              sortOrder: index,
-              active: true,
+              actorEmployeeId,
+              action: HISTORY_ACTIONS.IMPORT_PACKAGE,
+              detail: {
+                packageId: manifest.packageId,
+                fileName: sourceFileName ?? null,
+                sourceEnvironment: manifest.source.environment ?? null,
+                sourceVersionLabel: manifest.source.sourceVersion ?? null,
+              },
             },
           });
-        }
-
-        await tx.courseAuthoringActivity.create({
-          data: {
-            courseId,
-            actorEmployeeId,
-            action: HISTORY_ACTIONS.IMPORT_PACKAGE,
-            detail: {
-              packageId: manifest.packageId,
-              fileName: sourceFileName ?? null,
-              sourceEnvironment: manifest.source.environment ?? null,
-              sourceVersionLabel: manifest.source.sourceVersion ?? null,
-            },
-          },
-        });
-      }, { timeout: 60_000 });
+        },
+        { timeout: 60_000 },
+      );
       return { courseId, warnings };
     } catch (error) {
       await this.rollbackMedia(courseId, mediaKeyMap);
@@ -553,20 +661,23 @@ export class PackageImporter {
     return `${root}-${Date.now().toString(36)}`;
   }
 
-  private async resolveCategory(name: string): Promise<string | null> {
+  private async resolveCategory(
+    name: string,
+    db: Pick<Prisma.TransactionClient, 'courseCatalogueEntry'> = this.prisma,
+  ): Promise<string | null> {
     const trimmed = (name ?? '').trim();
     if (!trimmed) return null;
-    const existing = await this.prisma.courseCatalogueEntry.findFirst({
+    const existing = await db.courseCatalogueEntry.findFirst({
       where: { parentId: null, name: { equals: trimmed, mode: 'insensitive' } },
       select: { id: true },
     });
     if (existing) return existing.id;
-    const max = await this.prisma.courseCatalogueEntry.aggregate({
+    const max = await db.courseCatalogueEntry.aggregate({
       where: { parentId: null },
       _max: { sortOrder: true },
     });
     try {
-      const created = await this.prisma.courseCatalogueEntry.create({
+      const created = await db.courseCatalogueEntry.create({
         data: {
           name: trimmed,
           description: '',
@@ -577,7 +688,7 @@ export class PackageImporter {
       });
       return created.id;
     } catch {
-      const again = await this.prisma.courseCatalogueEntry.findFirst({
+      const again = await db.courseCatalogueEntry.findFirst({
         where: {
           parentId: null,
           name: { equals: trimmed, mode: 'insensitive' },
@@ -959,47 +1070,35 @@ export class PackageImporter {
       }
     }
 
-    // 试用：文本截止点按 (lesson, language, source=TEXT, code) 解析（包规范 §4.2、§14）。
-    // 包里的 trial 行没有语言字段：优先默认内容语言，否则接受该课时唯一一个同编号的
-    // TEXT 行；绝不落到同编号的 VIDEO 行。
-    const resolveTextCutoff = (
-      lessonCode: string,
-      code?: string | null,
-    ): string | null => {
-      if (!code) return null;
-      const preferred = lpIdByKey.get(
-        learningPointKey(
-          lessonCode,
-          course.defaultContentLanguage,
-          'TEXT',
-          code,
-        ),
-      );
-      if (preferred) return preferred;
-      const matches = textPoints.filter(
-        (point) => point.lessonCode === lessonCode && point.code === code,
-      );
-      return matches.length === 1 ? matches[0].id : null;
-    };
+    // 试用截止点按语言 + TEXT 学习点 code 解析；旧包的单值字段继续作为默认语言兼容。
     if (course.trial?.enabled) {
       for (const row of course.trial.lessons ?? []) {
         const lessonId = lessonIdByCode.get(row.lessonRef);
         if (!lessonId) continue;
-        // Design §17.5：引用缺失 → RE_CONFIRM（见 importIntoExistingCourse 同款处理）。
-        const textCutoff = resolveTextCutoff(
+        const cutoffs = resolvePackageTrialCutoffs(
+          row,
           row.lessonRef,
-          row.textCutoffLearningPoint,
+          course.defaultContentLanguage,
+          lpIdByKey,
+          textPoints,
         );
-        const status =
-          row.textCutoffLearningPoint && !textCutoff
-            ? 'RE_CONFIRM'
-            : (row.status ?? 'READY');
+        const status = cutoffs.hasUnresolvedTextCutoff
+          ? 'RE_CONFIRM'
+          : (row.status ?? 'READY');
         await tx.trialSetting.create({
           data: {
             courseId,
             lessonId,
-            videoCutoffSeconds: row.videoCutoffSeconds ?? null,
-            textCutoffLearningPointId: textCutoff,
+            videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
+            textCutoffLearningPointId: cutoffs.defaultTextCutoffLearningPointId,
+            videoCutoffByLanguage: Object.keys(cutoffs.videoCutoffByLanguage)
+              .length
+              ? cutoffs.videoCutoffByLanguage
+              : undefined,
+            textCutoffByLanguage: Object.keys(cutoffs.textCutoffByLanguage)
+              .length
+              ? cutoffs.textCutoffByLanguage
+              : undefined,
             status: status as never,
           },
         });
