@@ -168,11 +168,15 @@ export class PublishingService {
    * 读取工作区（草稿）并计算完成度：先拍一份快照（只读），再走和线上版本相同的规则，
    * 所以课程详情、Publish 门禁和导出检查对同一份内容给出同样的 issues。
    */
-  async completenessForDraft(courseId: string): Promise<CourseCompleteness> {
-    const [snapshot, trial, brokenAssetIds] = await Promise.all([
-      captureVersionSnapshot(this.prisma, courseId),
-      this.trial.get(courseId),
-      loadBrokenAssetIds(this.prisma, courseId),
+  async completenessForDraft(
+    courseId: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+    currentSnapshot?: VersionSnapshot,
+  ): Promise<CourseCompleteness> {
+    const snapshot = currentSnapshot ?? (await captureVersionSnapshot(db, courseId));
+    const [trial, brokenAssetIds] = await Promise.all([
+      this.trial.get(courseId, db),
+      loadBrokenAssetIds(db, courseId),
     ]);
     return computeCompleteness(
       snapshotToCompletenessInput(snapshot, completenessTrial(trial), {
@@ -232,16 +236,32 @@ export class PublishingService {
       });
     }
 
-    const source = this.resolveSource(course);
     // 锁住课程行后再取上一版本号、拍快照：两人同时点发布时第二个请求等第一个提交，
     // 然后看到草稿已发布返回 NO_DRAFT，不会撞 (courseId, versionNo) 唯一键变成 500。
     const version = await this.prisma.$transaction(
       async (tx) => {
         const [locked] = await tx.$queryRaw<
-          { hasDraft: boolean; liveVersionId: string | null; revision: number }[]
+          {
+            hasDraft: boolean;
+            liveVersionId: string | null;
+            liveStatus: 'ONLINE' | 'OFFLINE' | 'HIDDEN';
+            archivedAt: Date | null;
+            revision: number;
+            draftSourceType: string | null;
+            draftSourceEnvironment: string | null;
+            draftSourceVersionLabel: string | null;
+          }[]
         >`
-          SELECT "hasDraft", "liveVersionId", "revision" FROM "CommerceCourse"
+          SELECT "hasDraft", "liveVersionId", "liveStatus", "archivedAt", "revision",
+            "draftSourceType", "draftSourceEnvironment", "draftSourceVersionLabel"
+          FROM "CommerceCourse"
           WHERE id = ${courseId} FOR UPDATE`;
+        if (locked?.archivedAt) {
+          throw new ConflictException({
+            code: 'COURSE_ARCHIVED',
+            message: 'Archived course cannot be published',
+          });
+        }
         if (!locked?.hasDraft) {
           throw new ConflictException({
             code: 'NO_DRAFT',
@@ -250,6 +270,22 @@ export class PublishingService {
         }
         assertPublishRevision(course.revision, locked.revision);
         const snapshot = await captureVersionSnapshot(tx, courseId);
+        const lockedCompleteness = await this.completenessForDraft(
+          courseId,
+          tx,
+          snapshot,
+        );
+        if (!lockedCompleteness.canPublish) {
+          throw new ConflictException({
+            code: 'PUBLISH_BLOCKED',
+            message: lockedCompleteness.publishBlockers.join(' '),
+            blockers: lockedCompleteness.publishBlockers,
+            blockerCodes: lockedCompleteness.publishBlockerCodes,
+            incompleteLessons: lockedCompleteness.incompleteLessons,
+            issues: lockedCompleteness.issues,
+          });
+        }
+        const source = this.resolveSource(locked);
         const contentHash = await snapshotContentHash(tx, snapshot);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
         if (
@@ -302,7 +338,7 @@ export class PublishingService {
           data: {
             liveVersionId: created.id,
             // 首次发布后为 Offline；之后发布保持当前状态（PRD §17）
-            liveStatus: course.liveVersionId ? course.liveStatus : 'OFFLINE',
+            liveStatus: locked.liveVersionId ? locked.liveStatus : 'OFFLINE',
             lifecycleStatus: 'LIVE',
             hasDraft: false,
             draftSourceType: null,

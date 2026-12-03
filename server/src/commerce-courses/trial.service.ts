@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockCourse } from './course-write';
 import { trialCutoffFor } from './trial-cutoffs';
@@ -23,8 +24,11 @@ interface TrialRowInput {
 export class TrialService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async get(courseId: string) {
-    const course = await this.prisma.commerceCourse.findUnique({
+  async get(
+    courseId: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+  ) {
+    const course = await db.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
         id: true,
