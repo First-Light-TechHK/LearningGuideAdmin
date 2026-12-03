@@ -234,7 +234,10 @@ export class CommerceCoursesController {
         'Preview token does not match this course.',
       );
     }
-    const media = await this.portalProjection.getPreviewCoverBytes(id);
+    const media = await this.portalProjection.getPreviewCoverBytes(
+      id,
+      payload.versionId ?? undefined,
+    );
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new PackageError('COURSE_MEDIA_NOT_FOUND', 404, 'Cover not found.');
     }

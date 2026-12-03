@@ -147,6 +147,20 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
           snapshotData: snapshot,
         }),
       },
+      courseCatalogueEntry: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'cat-1',
+          name: 'Science',
+          localized: {},
+        }),
+      },
+      courseMediaAsset: {
+        findFirst: jest.fn().mockResolvedValue({
+          storageKey: 'cover.png',
+          extension: 'png',
+          size: 12,
+        }),
+      },
     };
 
     const service = new PortalProjectionService(prisma as never);
@@ -232,6 +246,20 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
         findUnique: jest.fn().mockResolvedValue({
           courseId: 'course-uuid-1',
           snapshotData: snapshot,
+        }),
+      },
+      courseCatalogueEntry: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'cat-1',
+          name: 'Science',
+          localized: {},
+        }),
+      },
+      courseMediaAsset: {
+        findFirst: jest.fn().mockResolvedValue({
+          storageKey: 'cover.png',
+          extension: 'png',
+          size: 12,
         }),
       },
     };

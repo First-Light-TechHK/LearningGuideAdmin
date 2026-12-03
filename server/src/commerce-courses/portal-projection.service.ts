@@ -10,6 +10,40 @@ import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 type SnapshotLocalization = VersionSnapshot['course']['localizations'][number];
 
+function isVersionSnapshot(value: unknown): value is VersionSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const course = (value as { course?: unknown }).course;
+  if (!course || typeof course !== 'object') return false;
+  const candidate = course as { localizations?: unknown; lessons?: unknown };
+  return (
+    Array.isArray(candidate.localizations) && Array.isArray(candidate.lessons)
+  );
+}
+
+function snapshotCategoryId(
+  snapshot: VersionSnapshot,
+  fallback: string | null | undefined,
+): string | null {
+  const course = snapshot?.course as unknown as
+    Record<string, unknown> | undefined;
+  if (course && Object.prototype.hasOwnProperty.call(course, 'categoryId')) {
+    return typeof course.categoryId === 'string' ? course.categoryId : null;
+  }
+  return fallback ?? null;
+}
+
+function snapshotCoverAssetId(
+  snapshot: VersionSnapshot,
+  fallback: string | null | undefined,
+): string | null {
+  const course = snapshot?.course as unknown as
+    Record<string, unknown> | undefined;
+  if (course && Object.prototype.hasOwnProperty.call(course, 'coverAssetId')) {
+    return typeof course.coverAssetId === 'string' ? course.coverAssetId : null;
+  }
+  return fallback ?? null;
+}
+
 /**
  * Portal v1 只读投影（设计文档 §22.2）：从 v2 数据重建 Portal 课程详情。
  *
@@ -33,7 +67,7 @@ export class PortalProjectionService {
         orderBy: pagination ? { id: 'asc' } : [{ updatedAt: 'desc' }, { id: 'desc' }],
         take,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-        include: { category: true, cover: true, localizations: true },
+        include: { localizations: true },
       });
       if (!rows.length) break;
       const versions = await this.prisma.courseVersion.findMany({
@@ -41,11 +75,61 @@ export class PortalProjectionService {
         select: { id: true, courseId: true, snapshotData: true },
       });
       const byId = new Map(versions.map(version => [version.id, version]));
-      for (const row of rows) {
+      const entries = rows.flatMap((row) => {
         const version = byId.get(row.liveVersionId ?? '');
-        if (version && version.courseId === row.id) {
-          summaries.push(this.toSummary(row, version.snapshotData as unknown as VersionSnapshot));
-        }
+        if (!version || version.courseId !== row.id) return [];
+        const snapshot = version.snapshotData;
+        if (!isVersionSnapshot(snapshot)) return [];
+        return [{ row, snapshot }];
+      });
+      const categoryIds = [
+        ...new Set(
+          entries
+            .map(({ row, snapshot }) =>
+              snapshotCategoryId(snapshot, row.categoryId),
+            )
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const coverIds = [
+        ...new Set(
+          entries
+            .map(({ row, snapshot }) =>
+              snapshotCoverAssetId(snapshot, row.coverAssetId),
+            )
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const [categories, covers] = await Promise.all([
+        categoryIds.length
+          ? this.prisma.courseCatalogueEntry.findMany({
+              where: { id: { in: categoryIds } },
+              select: { id: true, name: true, localized: true },
+            })
+          : [],
+        coverIds.length
+          ? this.prisma.courseMediaAsset.findMany({
+              where: { id: { in: coverIds } },
+              select: { id: true, courseId: true, storageKey: true },
+            })
+          : [],
+      ]);
+      const categoryById = new Map(
+        categories.map((category) => [category.id, category]),
+      );
+      const coverByCourseAndId = new Map(
+        covers.map((cover) => [`${cover.courseId}:${cover.id}`, cover]),
+      );
+      for (const { row, snapshot } of entries) {
+        const categoryId = snapshotCategoryId(snapshot, row.categoryId);
+        const coverAssetId = snapshotCoverAssetId(snapshot, row.coverAssetId);
+        const category = categoryId
+          ? (categoryById.get(categoryId) ?? null)
+          : null;
+        const cover = coverAssetId
+          ? (coverByCourseAndId.get(`${row.id}:${coverAssetId}`) ?? null)
+          : null;
+        summaries.push(this.toSummary({ ...row, category, cover }, snapshot));
       }
       cursor = rows[rows.length - 1].id;
       if (rows.length < take) break;
@@ -57,8 +141,6 @@ export class PortalProjectionService {
     const row = await this.prisma.commerceCourse.findUnique({
       where: { id },
       include: {
-        category: true,
-        cover: true,
         localizations: true,
         trialRows: true,
         plans: {
@@ -79,8 +161,17 @@ export class PortalProjectionService {
       select: { courseId: true, snapshotData: true },
     });
     if (!version || version.courseId !== row.id) return null;
-    const snapshot = version.snapshotData as unknown as VersionSnapshot;
-    return this.toDetail(row, snapshot);
+    const snapshot = version.snapshotData;
+    if (!isVersionSnapshot(snapshot)) return null;
+    const { category, cover } = await this.snapshotPresentation(
+      row.id,
+      snapshot,
+      {
+        categoryId: row.categoryId,
+        coverAssetId: row.coverAssetId,
+      },
+    );
+    return this.toDetail({ ...row, category, cover }, snapshot);
   }
 
   /** 预览投影：草稿或指定版本，仅在 Portal preview token 校验通过后调用。 */
@@ -88,8 +179,6 @@ export class PortalProjectionService {
     const row = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       include: {
-        category: true,
-        cover: true,
         localizations: true,
         trialRows: true,
         plans: {
@@ -108,14 +197,23 @@ export class PortalProjectionService {
         select: { snapshotData: true, versionLabel: true },
       });
       if (!version) return null;
-      snapshot = version.snapshotData as unknown as VersionSnapshot;
+      if (!isVersionSnapshot(version.snapshotData)) return null;
+      snapshot = version.snapshotData;
       versionLabel = version.versionLabel;
     } else {
       snapshot = await captureVersionSnapshot(this.prisma, courseId);
     }
 
+    const { category, cover } = await this.snapshotPresentation(
+      row.id,
+      snapshot,
+      {
+        categoryId: row.categoryId,
+        coverAssetId: row.coverAssetId,
+      },
+    );
     return {
-      ...this.toDetail(row, snapshot),
+      ...this.toDetail({ ...row, category, cover }, snapshot),
       preview: {
         source: versionId ? 'version' : 'draft',
         versionLabel,
@@ -130,23 +228,24 @@ export class PortalProjectionService {
         liveStatus: true,
         archivedAt: true,
         liveVersionId: true,
-        cover: { select: { storageKey: true, extension: true, size: true } },
+        coverAssetId: true,
       },
     });
     if (
       !course ||
       course.liveStatus !== 'ONLINE' ||
       course.archivedAt ||
-      !course.cover ||
       !course.liveVersionId
     )
       return null;
-    if (!await this.prisma.courseVersion.findFirst({ where: { id: course.liveVersionId, courseId }, select: { id: true } })) return null;
-    return {
-      storageKey: course.cover.storageKey,
-      extension: course.cover.extension,
-      size: course.cover.size,
-    };
+    const version = await this.prisma.courseVersion.findFirst({
+      where: { id: course.liveVersionId, courseId },
+      select: { snapshotData: true },
+    });
+    if (!version) return null;
+    const snapshot = version.snapshotData;
+    if (!isVersionSnapshot(snapshot)) return null;
+    return this.snapshotCover(courseId, snapshot, course.coverAssetId);
   }
 
   async getMediaBytes(courseId: string, assetId: string) {
@@ -170,20 +269,27 @@ export class PortalProjectionService {
   }
 
   /** 预览媒体（草稿/指定版本）：只要课程未归档即可，不要求已 ONLINE。 */
-  async getPreviewCoverBytes(courseId: string) {
+  async getPreviewCoverBytes(courseId: string, versionId?: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: {
-        archivedAt: true,
-        cover: { select: { storageKey: true, extension: true, size: true } },
-      },
+      select: { archivedAt: true, coverAssetId: true },
     });
-    if (!course || course.archivedAt || !course.cover) return null;
-    return {
-      storageKey: course.cover.storageKey,
-      extension: course.cover.extension,
-      size: course.cover.size,
-    };
+    if (!course || course.archivedAt) return null;
+
+    if (versionId) {
+      const version = await this.prisma.courseVersion.findFirst({
+        where: { id: versionId, courseId },
+        select: { snapshotData: true },
+      });
+      if (!version) return null;
+      const snapshot = version.snapshotData;
+      if (!isVersionSnapshot(snapshot)) return null;
+      return this.snapshotCover(courseId, snapshot, course.coverAssetId);
+    }
+
+    return course.coverAssetId
+      ? this.coverById(courseId, course.coverAssetId)
+      : null;
   }
 
   async getPreviewMediaBytes(courseId: string, assetId: string) {
@@ -204,11 +310,47 @@ export class PortalProjectionService {
     };
   }
 
+  private async snapshotPresentation(
+    courseId: string,
+    snapshot: VersionSnapshot,
+    fallback: { categoryId: string | null; coverAssetId: string | null },
+  ) {
+    const categoryId = snapshotCategoryId(snapshot, fallback.categoryId);
+    const [category, cover] = await Promise.all([
+      categoryId
+        ? this.prisma.courseCatalogueEntry.findUnique({
+            where: { id: categoryId },
+            select: { id: true, name: true, localized: true },
+          })
+        : null,
+      this.snapshotCover(courseId, snapshot, fallback.coverAssetId),
+    ]);
+    return { category, cover };
+  }
+
+  private async snapshotCover(
+    courseId: string,
+    snapshot: VersionSnapshot,
+    fallback?: string | null,
+  ) {
+    const coverAssetId = snapshotCoverAssetId(snapshot, fallback);
+    return coverAssetId ? this.coverById(courseId, coverAssetId) : null;
+  }
+
+  private async coverById(courseId: string, assetId: string) {
+    return this.prisma.courseMediaAsset.findFirst({
+      where: { id: assetId, courseId },
+      select: { storageKey: true, extension: true, size: true },
+    });
+  }
+
   private toSummary(
     row: {
       id: string;
       slug: string;
       code: string;
+      categoryId: string | null;
+      coverAssetId: string | null;
       subtitle: string | null;
       level: string | null;
       tags: unknown;

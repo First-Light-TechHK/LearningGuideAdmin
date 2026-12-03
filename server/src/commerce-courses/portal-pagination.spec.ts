@@ -41,7 +41,7 @@ describe('invalid live versions and pagination', () => {
       { id: 'c', liveVersionId: 'good' },
     ];
     const findMany = jest.fn().mockResolvedValueOnce(rows.slice(0, 2)).mockResolvedValueOnce(rows.slice(2));
-    const versions = jest.fn().mockResolvedValueOnce([{ id: 'foreign', courseId: 'elsewhere', snapshotData: {} }]).mockResolvedValueOnce([{ id: 'good', courseId: 'c', snapshotData: {} }]);
+    const versions = jest.fn().mockResolvedValueOnce([{ id: 'foreign', courseId: 'elsewhere', snapshotData: {} }]).mockResolvedValueOnce([{ id: 'good', courseId: 'c', snapshotData: { course: { localizations: [], lessons: [] } } }]);
     const service = new PortalProjectionService({ commerceCourse: { findMany }, courseVersion: { findMany: versions } } as never);
     jest.spyOn(service as never, 'toSummary' as never).mockImplementation(((row: { id: string }) => ({ id: row.id })) as never);
     expect(await service.listCourses(2, {})).toEqual([{ id: 'c' }]);
