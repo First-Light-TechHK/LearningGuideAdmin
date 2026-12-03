@@ -216,6 +216,7 @@
 - 运营数据（点击/浏览/学习人数）按 Course ID、Lesson ID 跨版本累计，版本号仅作为筛选条件。
 - 每次 Publish 后，系统重新计算前台课程信息（Lesson 数、时长、LP 数）和已报名学员进度；AI 模块按新版本更新知识库。
 - Publish 弹窗勾选 "Notify enrolled learners" 时向已报名学员发站内通知；依赖通知中心，上线前可隐藏/不发送。
+- 独立的课程上架事件：课程第一次真实从非 Online 状态转为 Online 时，立即发送 `COURSE_NEW_LAUNCH`；不受 Publish 弹窗的学员通知勾选影响。同一课程后续 Online 重试或再次上架不重复触发；首次状态及历史判定在课程行锁事务中完成，通知失败不回滚状态变更。
 
 ### 1.16 Operations（PRD §19）
 

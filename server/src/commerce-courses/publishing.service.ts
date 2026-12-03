@@ -346,18 +346,10 @@ export class PublishingService {
    * Notification P0：课程第一次变为 ONLINE 时发 COURSE_NEW_LAUNCH（eventKey=course+线上版本）。
    * PRD 第 5 节：开关只有模板的 On/Off，发布时的 notifyLearners 勾选不参与。异步执行，不阻塞状态变更。
    */
-  private async emitCourseNewLaunchIfFirstOnline(
+  private async emitCourseNewLaunch(
     courseId: string,
     versionId: string,
   ): Promise<void> {
-    const onlineCount = await this.prisma.courseAuthoringActivity.count({
-      where: {
-        courseId,
-        action: HISTORY_ACTIONS.CHANGE_STATUS,
-        detail: { path: ['to'], equals: 'ONLINE' },
-      },
-    });
-    if (onlineCount !== 1) return;
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
@@ -537,7 +529,7 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const { from, liveVersionId } = await this.prisma.$transaction(async (tx) => {
+    const { from, liveVersionId, firstOnlineTransition } = await this.prisma.$transaction(async (tx) => {
       await lockCourse(tx, courseId);
       const course = await tx.commerceCourse.findUnique({
         where: { id: courseId },
@@ -556,6 +548,16 @@ export class PublishingService {
         });
       }
       const from = course.liveStatus;
+      const priorOnlineCount =
+        status === 'ONLINE' && from !== 'ONLINE'
+          ? await tx.courseAuthoringActivity.count({
+              where: {
+                courseId,
+                action: HISTORY_ACTIONS.CHANGE_STATUS,
+                detail: { path: ['to'], equals: 'ONLINE' },
+              },
+            })
+          : 0;
       await tx.commerceCourse.update({
         where: { id: courseId },
         data: { liveStatus: status },
@@ -569,13 +571,15 @@ export class PublishingService {
           reason,
         },
       });
-      return { from, liveVersionId: course.liveVersionId };
+      return {
+        from,
+        liveVersionId: course.liveVersionId,
+        firstOnlineTransition:
+          status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
+      };
     });
-    if (status === 'ONLINE' && from !== 'ONLINE') {
-      void this.emitCourseNewLaunchIfFirstOnline(
-        courseId,
-        liveVersionId,
-      ).catch((error) => {
+    if (firstOnlineTransition) {
+      void this.emitCourseNewLaunch(courseId, liveVersionId).catch((error) => {
         this.logger.warn(
           `COURSE_NEW_LAUNCH event could not be prepared: ${
             error instanceof Error ? error.message : String(error)
