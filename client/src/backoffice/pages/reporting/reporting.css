@@ -42,7 +42,8 @@
 @media (max-width: 650px) {
   .shell:has(.reportPage) .header { padding: 0 12px; gap: 10px; }
   .shell:has(.reportPage) .headerBrand { gap: 8px; min-width: 0; }
-  .shell:has(.reportPage) .headerBrand > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .shell:has(.reportPage) .headerBrand { font-size: 15px; white-space: nowrap; }
+  .shell:has(.reportPage) .headerBrand .brandTail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .shell:has(.reportPage) .headerRight { gap: 12px; flex-shrink: 0; }
   .shell:has(.reportPage) .localeButton { white-space: nowrap; font-size: 16px; }
   .shell:has(.reportPage) .employeeMeta { display: none; }
