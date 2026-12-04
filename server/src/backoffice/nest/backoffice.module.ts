@@ -86,6 +86,7 @@ import {
   initialiseSessionSecret,
 } from '../modules/user-authentication/services/bootstrap';
 import { BackofficeAuthController } from './auth.controller';
+import { BackofficeReportingController } from './reporting.controller';
 import { BackofficeEmployeesController } from './employees.controller';
 import {
   BackofficeHelpdeskFaqChangesController,
@@ -242,6 +243,7 @@ export class BackofficeModule implements OnModuleInit, OnApplicationShutdown {
         BackofficeHelpdeskFlywheelController,
         BackofficeHelpdeskFaqReviewController,
         BackofficeStudentsController,
+        BackofficeReportingController,
         BackofficeLearningAccessController,
         BackofficeNotificationsController,
       ],

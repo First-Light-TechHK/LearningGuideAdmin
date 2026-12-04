@@ -92,6 +92,7 @@ const GOVERNED_PREFIXES: readonly GovernedPrefix[] = [
   { segments: ['helpdesk'], capabilities: ['helpdesk'] },
   // 学员管理
   { segments: ['students'], capabilities: ['students'] },
+  { segments: ['reporting'], capabilities: ['reporting'] },
   // 员工账号管理（独立能力 accounts）：必须先于通用 /api/admin 前缀匹配
   { segments: ['admin', 'employees'], capabilities: ['accounts'] },
   // 其余设置：学习权限；/api/admin/** 的其它接口仍归 settings
