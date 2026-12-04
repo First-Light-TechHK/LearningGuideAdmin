@@ -1,54 +1,47 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 type Series = { label: string; values: (number | null)[]; format: (n: number) => string }
 type Props = { dates: string[]; line: Series; bars?: Series; locale: string; title: string }
 
-function scale(values: (number | null)[]) {
-  const defined = values.filter((v): v is number => v !== null)
-  const high = Math.max(0, ...defined)
-  const low = Math.min(0, ...defined)
-  return { high, low, y: (n: number) => 154 - 124 * (n - low) / (high - low || 1) }
-}
-
-export function ReportingChart({ dates, line, bars, locale, title }: Props) {
+export function ReportingChart({ dates, line, locale, title }: Props) {
   const [active, select] = useState<number | null>(null)
+  const [width, setWidth] = useState(740)
+  const figure = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const element = figure.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(entries => setWidth(Math.max(220, Math.round(entries[0].contentRect.width))))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [line.values.some(v => v != null && v !== 0)])
   const zh = locale === 'zh-CN'
-  const x = (i: number) => 76 + ((i + 0.5) / dates.length) * 550
-  const axis = scale(line.values)
-  const barAxis = scale(bars?.values ?? [])
-  const point = (i: number) => [dates[i], ...[bars, line].filter((s): s is Series => !!s).map(s =>
-    s.label + ' ' + (s.values[i] === null ? '—' : s.format(s.values[i]!)))].join(' · ')
+  const defined = line.values.filter((v): v is number => v != null)
+  if (!defined.length) return <p role="status">{zh ? '此数据源暂不可用' : 'Data source unavailable'}</p>
+  if (defined.every(v => v === 0) && defined.length === line.values.length) return <p role="status">{zh ? '所选期间暂无活动' : 'No activity in this period'}</p>
+  const max = Math.max(1, ...defined)
+  const step = Math.max(1, Math.ceil(max / 4))
+  const ceiling = step * 4
+  const x = (i: number) => dates.length === 1 ? (width + 43) / 2 : 43 + i * (width - 62) / (dates.length - 1)
+  const y = (v: number) => 164 - 130 * v / ceiling
+  const point = (i: number) => dates[i] + ' · ' + line.label + ' ' + (line.values[i] == null ? (zh ? '数据暂不可用' : 'Data unavailable') : line.format(line.values[i]!))
   let previous = false
   const path = line.values.map((value, i) => {
-    if (value === null) { previous = false; return '' }
+    if (value == null) { previous = false; return '' }
     const command = previous ? 'L' : 'M'
     previous = true
-    return command + x(i) + ',' + axis.y(value)
+    return command + x(i) + ',' + y(value)
   }).join(' ')
-  const values = [...line.values, ...(bars?.values ?? [])]
-  const noValues = values.every(v => v === null || v === 0)
-  if (noValues) return <p role="status">{values.length > 0 && values.every(v => v === null)
-    ? (zh ? '此数据源暂不可用' : 'Data source unavailable')
-    : (zh ? '所选期间暂无活动' : 'No activity in this period')}</p>
-  return <figure className="reportPlot">
-    <figcaption>{bars && <span className="reportBarsKey">{bars.label}　</span>}{line.label}</figcaption>
-    <svg viewBox="0 0 740 196" role="group" aria-label={title} onMouseLeave={() => select(null)}>
-      {[0, 0.5, 1].map(t => <g key={t}>
-        <line x1="76" x2="626" y1={154 - t * 124} y2={154 - t * 124} stroke="#e1e7ee"/>
-        <text x="70" y={158 - t * 124} textAnchor="end">{bars ? bars.format(t * barAxis.high) : line.format(axis.low + t * (axis.high-axis.low))}</text>
-        {bars && <text x="635" y={158 - t * 124}>{line.format(axis.low + t * (axis.high-axis.low))}</text>}
-      </g>)}
-      {bars?.values.map((n,i) => n !== null && <rect key={dates[i]} x={x(i)-85/dates.length} y={barAxis.y(n)} width={170/dates.length} height={154-barAxis.y(n)} fill="#3272c9"/>)}
-      <path d={path} fill="none" stroke={bars ? '#713fa8' : '#2461b5'} strokeWidth="2.5"/>
-      {dates.map((date,i) => <g key={date}>
-        {line.values[i] !== null && <circle cx={x(i)} cy={axis.y(line.values[i]!)} r="3" fill={bars ? '#713fa8' : '#2461b5'}/>}
-        {(i % Math.ceil(dates.length / 7) === 0 || i === dates.length-1) && <text x={x(i)} y="182" textAnchor="middle">{date.slice(5)}</text>}
-        <rect x={x(i)-275/dates.length} width={550/dates.length} y="22" height="140" fill="transparent"
-          tabIndex={0} role="img" aria-label={point(i)} onFocus={() => select(i)} onBlur={() => select(null)} onMouseEnter={() => select(i)}>
-          <title>{point(i)}</title>
-        </rect>
+  return <figure className="reportPlot" ref={figure}>
+    <figcaption>{line.label} <span className="reportChartHint">{zh ? '点击或使用方向键查看每日数值' : 'Select a point or use arrow keys for daily values'}</span></figcaption>
+    <svg viewBox={`0 0 ${width} 200`} role="group" aria-label={title}>
+      {[0, 1, 2, 3, 4].map(t => <g key={t}><line x1="43" x2={width - 19} y1={y(t * step)} y2={y(t * step)} stroke="#e1e7ee"/><text x="37" y={y(t * step)+3} textAnchor="end">{line.format(t * step)}</text></g>)}
+      <path d={path} fill="none" stroke="#2461b5" strokeWidth="2"/>
+      {dates.map((date, i) => <g key={date}>
+        {line.values[i] != null && <circle cx={x(i)} cy={y(line.values[i]!)} r={active === i ? 4 : 2.5} fill="#2461b5"/>}
+        {(i % Math.ceil(dates.length / 4) === 0 || i === dates.length - 1) && <text x={x(i)} y="184" textAnchor={i === 0 ? 'start' : i === dates.length - 1 ? 'end' : 'middle'}>{date.slice(5)}</text>}
+        <rect x={Math.max(40, x(i)-Math.max(5, (width - 62) / 2 / dates.length))} width={Math.max(10, (width - 62) / dates.length)} y="25" height="145" fill="transparent" tabIndex={0} role="button" aria-label={point(i)} onFocus={() => select(i)} onMouseEnter={() => select(i)} onClick={() => select(i)} onKeyDown={e => { if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const next = Math.min(dates.length-1, Math.max(0, i + (e.key === 'ArrowRight' ? 1 : -1))); (e.currentTarget.parentElement?.parentElement?.querySelectorAll('[tabindex="0"]')[next] as SVGElement | undefined)?.focus(); select(next) } }}><title>{point(i)}</title></rect>
       </g>)}
     </svg>
-    <output aria-live="polite">{active !== null && dates[active] ? point(active) : ' '}</output>
+    <output aria-live="polite">{active !== null && dates[active] ? point(active) : '\u00a0'}</output>
   </figure>
 }

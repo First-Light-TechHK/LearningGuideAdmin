@@ -7,7 +7,7 @@ import { ReportingPage } from '../src/backoffice/pages/reporting/ReportingPage'
 import { deferred, installFakeServer, type Reply } from './support/helpdesk-fake'
 afterEach(cleanup)
 
-test('period is shared, a late response cannot overwrite courses, unavailable orders can retry', async () => {
+test('period is shared, courses expand and orders remain disconnected', async () => {
   const server = installFakeServer()
   const delayed = deferred<Reply>()
   const period = { startDate: '2026-11-23', endDate: '2026-11-29', timeZone: 'Asia/Hong_Kong', coverageStartDate: null }
@@ -23,6 +23,12 @@ test('period is shared, a late response cannot overwrite courses, unavailable or
     await screen.findByText('17')
     assert.ok(screen.getByText(/Only visitors who allowed optional analytics are included/))
     assert.equal(screen.queryByText(/Visitor data available from/), null)
+    assert.ok(screen.getByText('Data source unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: 'Registrations' }))
+    const firstPoint = screen.getByRole('button', { name: '2026-11-23 · Registrations 1' })
+    fireEvent.focus(firstPoint)
+    fireEvent.keyDown(firstPoint, { key: 'ArrowRight' })
+    assert.equal(document.activeElement?.getAttribute('aria-label'), '2026-11-24 · Registrations 1')
     fireEvent.change(screen.getByLabelText('Period'),{target:{value:'30'}})
     fireEvent.click(screen.getByRole('button',{name:'Course Views'}))
     await screen.findByText('Course 0')
@@ -32,15 +38,28 @@ test('period is shared, a late response cannot overwrite courses, unavailable or
     await screen.findByText('Course 5')
     delayed.resolve({data:null})
     assert.equal(server.callsTo('GET','/api/reporting/course-views')[0].query.get('period'),'30')
+    assert.ok(screen.getAllByText('Average views per viewer').length > 0)
+    assert.ok(screen.getAllByText('1.0 views / viewer').length > 0)
     fireEvent.click(screen.getByRole('button',{name:'Orders'}))
-    await screen.findByText('Data unavailable')
-    assert.equal(screen.queryByText('Course 5'),null)
-    server.on('GET','/api/reporting/orders',call=>({data:{...period,currency:call.query.get('currency'),currencies:['USD','HKD'],paidOrders:0,netCollectedMinor:-1060,
-      daily:dates.map(date=>({date,paidOrders:0,netCollectedMinor:-530}))}}))
-    fireEvent.click(screen.getByRole('button',{name:'Retry'}))
-    const currency = await screen.findByLabelText('Currency')
-    fireEvent.change(currency,{target:{value:'HKD'}})
-    await waitFor(()=>assert.equal(server.callsTo('GET','/api/reporting/orders').at(-1)?.query.get('currency'),'HKD'))
-    await screen.findByText(/HKD.*10\.60/)
+    assert.ok(screen.getByText('Order data is not connected yet.'))
+    assert.equal(server.callsTo('GET','/api/reporting/orders').length, 0)
   } finally {server.restore()}
+})
+
+test('course metrics distinguish missing viewers from zero and do not invent a ratio', async () => {
+  const server = installFakeServer()
+  const period = { startDate: '2026-11-23', endDate: '2026-11-29', timeZone: 'Asia/Hong_Kong' }
+  server.on('GET','/api/reporting/students', { data: { ...period, uniqueVisitors: 0, newRegistrations: 0, newPayingStudents: 0, totalRegisteredStudents: 0, daily: [{ date:'2026-11-23', visitors:0, registrations:0, paying:0 }] } })
+  server.on('GET','/api/reporting/course-views', { data: { ...period, totalViews: 3, uniqueViewers: null, coursesViewed: 2, daily: [{ date:'2026-11-23', views:3 }], courses: [{ courseId:'a', courseName:'Missing viewers', totalViews:2, uniqueViewers:null }, { courseId:'b', courseName:'Zero viewers', totalViews:1, uniqueViewers:0 }] } })
+  try {
+    render(<MemoryRouter initialEntries={['/en-GB/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    await screen.findByText('No activity in this period')
+    assert.equal(screen.queryByText(/Peak/), null)
+    fireEvent.click(screen.getByRole('button', { name:'Course Views' }))
+    await screen.findByText('Missing viewers')
+    assert.ok(screen.getByTitle('Data unavailable'))
+    assert.ok(screen.getByText('Data unavailable'))
+    assert.ok(screen.getAllByText('—').length >= 2)
+    assert.ok(screen.getByText(/66.7%/))
+  } finally { server.restore() }
 })
