@@ -1,0 +1,21 @@
+.reportPage { max-width: 76rem; margin: 0 auto; padding: clamp(16px, 3vw, 38px); color: #243247; }
+.reportPage h1 { margin: 0 0 20px; }
+.reportPage h2 { font-size: 1.16rem; margin: 0 0 14px; }
+.reportFilters, .reportFilters nav, .reportControls, .reportKpis { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.reportFilters { justify-content: space-between; }
+.reportPage button, .reportPage select { background: white; border: 1px solid #c7d2df; border-radius: 6px; padding: 7px 11px; font: inherit; color: inherit; }
+.reportPage button { cursor: pointer; }
+.reportPage button[aria-pressed=true] { background: #eaf2fe; border-color: #648ac0; color: #123e83; }
+.reportPage section, .reportKpi { border: 1px solid #dbe3ec; border-radius: 8px; padding: 16px; background: white; }
+.reportKpis { align-items: stretch; }
+.reportKpi { flex: 1 1 150px; }
+.reportKpi dt, .reportPlot figcaption { font-size: .9rem; color: #495a71; }
+.reportKpi dd { margin: 6px 0 0; font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.reportPage section { margin-block: 16px; }
+.reportPlot { margin: 16px 0 0; }
+.reportPlot svg { width: 100%; max-height: 290px; display: block; }
+.reportPlot svg text { font: 11px sans-serif; fill: #475467; }
+.reportPage table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+.reportPage th, .reportPage td { text-align: start; border-bottom: 1px solid #e1e7ef; padding: 8px; }
+
+.reportScope { color: #495a71; font-size: .9rem; line-height: 1.5; margin: 14px 0 0; }

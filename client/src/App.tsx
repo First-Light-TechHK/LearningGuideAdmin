@@ -25,6 +25,7 @@ import {
   SettingsEntryPage,
   SettingsIndexPage,
 } from './backoffice/pages/ModulePages'
+import { ReportingPage } from './backoffice/pages/reporting/ReportingPage'
 import { CourseManagementPage } from './backoffice/pages/CourseManagementPage'
 import { CourseEditorPage } from './backoffice/pages/CourseEditorPage'
 import { CoursePreviewPage } from './backoffice/pages/CoursePreviewPage'
@@ -162,7 +163,7 @@ function App() {
                 }
               />
               <Route path="order" element={<PlaceholderPage menu="order" />} />
-              <Route path="reporting" element={<PlaceholderPage menu="reporting" />} />
+              <Route path="reporting" element={<MenuGuard menu="reporting"><ReportingPage /></MenuGuard>} />
               <Route path="student" element={<StudentManagementPage />} />
               <Route
                 // 一条路由带可选的 :ticketId：切换咨询时页面不重新挂载，左栏列表与滚动位置保持不变
