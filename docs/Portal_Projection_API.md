@@ -6,7 +6,7 @@
 >
 > **v1.1 变更**：详情补齐 `whatYouLearn` / `provides` / `plans` / `learningMode` / `learningLanguages` / `totalDurationSeconds` / `durationSeconds`；`contents[].url` 从相对 `media/...` 改为 `/api/portal/v1/media/...`；新增封面、媒体和签名预览端点。
 >
-> **v1.2 变更**：`sections[].lessons[].trial` 增加试看截止点（视频秒数 / 文本截止 LP）供正式 Portal 实现试播；全部媒体端点支持 HTTP `Range`；新增预览媒体端点 `portal-preview/cover`、`portal-preview/media/:assetId`，让「在 Portal 中预览」可播放草稿视频与正文。
+> **v1.3 变更**：课程摘要/详情与课时增加可选的 `titlesByLanguage`，来源为 live 快照中的已填写标题；原 `title` 继续保持默认内容语言，供旧版 Portal 回退。
 > **v1.3 变更**：课时增加可选 `mediaByLanguage`，为每种已启用内容语言提供对应内容、时长和试看截止。原 `contents`、`durationSeconds` 与 `trial` 仍代表默认内容语言，供旧 Portal 客户端兼容。
 
 Admin 是课程数据的唯一写入方；Portal 通过只读投影 API 拉取**线上版本**内容。  
@@ -68,14 +68,14 @@ JSON 端点统一返回：
 |---|---|---|---|
 | Hero 封面 | `coverUrl` | 课程封面资产 | ✅ 已补齐媒体端点 |
 | 分类 | `category` | `CourseCatalogueEntry.name` | ✅ |
-| 标题 | `title` | live 快照本地化 | ✅ |
+| 标题 | `title` / `titlesByLanguage` | live 快照本地化；缺少所选语言标题时使用 `title` | ✅ |
 | 短描述 | `shortDescription` | live 快照本地化 | ✅ |
 | 课时数 | `lessonCount` | live 快照 lessons | ✅ |
 | 总时长 | `totalDurationSeconds` | live 快照 lesson 视频时长求和 | ✅ 新增 |
 | 课程概览 | `description` | live 快照 `overview` | ✅ |
 | 你将学到什么 | `whatYouLearn` | live 快照本地化 | ✅ 新增 |
 | 课程大纲 | `sections[].lessons[]` | live 快照 lessons | ✅ |
-| 课时标题 | `sections[].lessons[].title` | live 快照 lesson 本地化 | ✅ |
+| 课时标题 | `sections[].lessons[].title` / `titlesByLanguage` | live 快照各语言 lesson 本地化；缺少所选语言标题时使用 `title` | ✅ |
 | 课时摘要 | `sections[].lessons[].summary` | live 快照 lesson 描述 | ✅ |
 | 课时时长 | `sections[].lessons[].durationSeconds` | live 快照视频时长 | ✅ 新增 |
 | 试看标记 | `sections[].lessons[].isPublic` + `trial` | 当前环境 `TrialSetting.status='READY'` | ✅ |
@@ -159,6 +159,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `code` | 对外课程主键（如 `C001`） |
 | `slug` | 路由别名 |
 | `title` / `shortDescription` / `description` | live 快照默认内容语言 |
+| `titlesByLanguage` | live 快照中有非空标题的课程语言映射；可缺省 |
 | `category` | 课程分类名称 |
 | `referencePrice` / `discount` | 价格信息 |
 | `coverUrl` | 封面相对路径，Portal 需拼接 Admin origin |
@@ -701,6 +702,10 @@ components:
         slug: { type: string }
         code: { type: string }
         title: { type: string }
+        titlesByLanguage:
+          type: object
+          description: Published course titles keyed by content language.
+          additionalProperties: { type: string }
         subtitle: { type: [string, 'null'] }
         shortDescription: { type: [string, 'null'] }
         description: { type: [string, 'null'] }
@@ -770,6 +775,10 @@ components:
       properties:
         id: { type: string, format: uuid }
         title: { type: string }
+        titlesByLanguage:
+          type: object
+          description: Published lesson titles keyed by content language.
+          additionalProperties: { type: string }
         summary: { type: [string, 'null'] }
         durationSeconds: { type: [integer, 'null'] }
         isPublic: { type: boolean }

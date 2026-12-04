@@ -10,6 +10,14 @@ import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 type SnapshotLocalization = VersionSnapshot['course']['localizations'][number];
 
+function titleMap(localizations: Array<{ language: string; title: string }>) {
+  return Object.fromEntries(
+    localizations
+      .map(({ language, title }) => [language, title.trim()] as const)
+      .filter(([, title]) => title.length > 0),
+  );
+}
+
 function isVersionSnapshot(value: unknown): value is VersionSnapshot {
   if (!value || typeof value !== 'object') return false;
   const course = (value as { course?: unknown }).course;
@@ -373,6 +381,7 @@ export class PortalProjectionService {
       slug: snapshot?.course.slug ?? row.slug,
       code: snapshot?.course.code ?? row.code,
       title: loc?.title ?? row.slug,
+      titlesByLanguage: titleMap(snapshot?.course.localizations ?? row.localizations),
       subtitle: row.subtitle ?? null,
       shortDescription: loc?.shortDescription ?? null,
       description: loc?.overview ?? null,
@@ -454,6 +463,7 @@ export class PortalProjectionService {
       slug: snapshot.course.slug ?? row.slug,
       code: snapshot.course.code ?? row.code,
       title: loc?.title ?? row.slug,
+      titlesByLanguage: titleMap(snapshot.course.localizations),
       subtitle: row.subtitle ?? null,
       shortDescription: loc?.shortDescription ?? null,
       description: loc?.overview ?? null,
@@ -560,6 +570,7 @@ export class PortalProjectionService {
             return {
               id: lesson.id,
               title: lessonLoc?.title ?? lesson.code,
+              titlesByLanguage: titleMap(lesson.localizations),
               summary: lessonLoc?.description ?? null,
               durationSeconds: lessonLoc?.videoDurationSeconds ?? null,
               isPublic,

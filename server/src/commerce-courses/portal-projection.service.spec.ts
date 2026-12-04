@@ -119,6 +119,7 @@ function buildSnapshot(
 describe('PortalProjectionService provides and video learning points (BUG-0403, BUG-0401)', () => {
   it('projects each trial media variant by content language and keeps the default fields for older Portal clients', async () => {
     const snapshot = buildSnapshot();
+    snapshot.course.localizations.push({ language: 'zh-CN', title: '职场沟通', shortDescription: '提升结构化沟通能力。', overview: '中文课程介绍', whatYouLearn: [], provides: [] });
     snapshot.course.lessons[0].localizations.push({
       language: 'zh-CN',
       title: '第 1 课',
@@ -146,6 +147,8 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     const service = new PortalProjectionService(prisma as never);
     const detail = await service.getCourseById('course-uuid-1');
     const lesson = detail!.sections[0].lessons[0] as any;
+    expect(detail).toMatchObject({ title: 'Workplace Communication', titlesByLanguage: { 'en-GB': 'Workplace Communication', 'zh-CN': '职场沟通' } });
+    expect(lesson).toMatchObject({ title: 'Lesson 1 EN', titlesByLanguage: { 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' } });
     expect(lesson.contents[0].url).toContain('asset-video-en');
     expect(lesson.trial.videoCutoffSeconds).toBe(4);
     expect(lesson.mediaByLanguage['en-GB']).toMatchObject({
