@@ -1000,7 +1000,12 @@
       },
       "workbookFileCount": "1 Excel workbook · Sheets: {count}",
       "sheetRows": "{count} entries",
-      "search": {"concept":"Search definition names","professor_qa":"Search student questions","image":"Search image references","latex":"Search formula references"},
+      "search": {
+        "concept": "Search definition names",
+        "professor_qa": "Search student questions",
+        "image": "Search image references",
+        "latex": "Search formula references"
+      },
       "selectCategory": "Select this category",
       "selectMatches": "Select search results",
       "clearCategory": "Clear this category",
@@ -1045,7 +1050,13 @@
       "suggestedTarget": "Suggested match",
       "usedBy": "Currently used by: {items}",
       "referenceUpdateNotice": "Updating an image or formula updates the content that uses it in the current workspace. Expand an entry to see where it is used.",
-      "kind": {"concept":"Definitions","professor_qa":"Professor Q&A","latex":"Formula references","image":"Image references","workbook":"Definitions and Professor Q&A"},
+      "kind": {
+        "concept": "Definitions",
+        "professor_qa": "Professor Q&A",
+        "latex": "Formula references",
+        "image": "Image references",
+        "workbook": "Definitions and Professor Q&A"
+      },
       "concept": "Import definitions",
       "professor_qa": "Import professor Q&A",
       "latex": "Import formula references",
@@ -1218,14 +1229,39 @@
         "boundary": "Editorial standard",
         "teaching_move": "Teaching move",
         "ref_obj": "Reference object",
-        "professor_qa": "Professor Q&A"
+        "professor_qa": "Professor Q&A",
+        "misunderstanding": "Misunderstanding"
       },
       "category": {
         "*": "All tasks",
         "factual_recall": "Recall",
         "concept_framework": "Explain a concept",
         "interpretive_application": "Interpret or apply"
-      }
+      },
+      "misunderstandingName": "Misunderstanding name",
+      "misunderstandingDescription": "Common misunderstanding",
+      "correction": "Correction",
+      "relatedDefinitions": "Related definitions",
+      "socraticFollowUps": "Socratic follow-ups",
+      "socraticFollowUpsHint": "Questions and answers are maintained in Professor Q&A.",
+      "relatedMisunderstanding": "Related misunderstanding",
+      "relatedMisunderstandings": "Related misunderstandings",
+      "linkEntry": "Link",
+      "createLinkedEntry": "Create and link",
+      "unlinkEntry": "Unlink",
+      "changeLink": "Change",
+      "editLinkedDefinition": "Edit definition",
+      "editLinkedQa": "Edit Q&A",
+      "lastDefinition": "Link another definition before removing the last one.",
+      "lastFollowUp": "Link another Socratic follow-up before removing the last one.",
+      "followUpDepth": "Follow-up depth",
+      "depth": {
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      },
+      "expandAnswer": "Show full answer",
+      "collapseAnswer": "Show less"
     },
     "common": {
       "cancel": "Cancel",
@@ -1241,8 +1277,10 @@
       "publish": "Releases"
     },
     "sidebar": {
-      "syncTarget": "Sync Target (Course ID)",
-      "allCoursesPlaceholder": "All courses (select a course as sync target)"
+      "syncTarget": "Course catalogue",
+      "allCoursesPlaceholder": "All courses",
+      "onlineCourses": "Online courses",
+      "legacyCourses": "Legacy knowledge courses"
     },
     "search": {
       "placeholder": "Search title or headings…"
@@ -1264,8 +1302,8 @@
       "clearFilesFinalTitle": "Confirm clearing ‘{courseTitle}’?",
       "clearFilesFinalContent": "Unpublished edits will be permanently lost. Saved releases can still be used to restore the draft.",
       "filesCleared": "Draft pages cleared ({count})",
-      "emptyAll": "No courses yet. Select a sync target above and click Sync.",
-      "emptyCourse": "This course has not been synced. Click Sync below to fetch it.",
+      "emptyAll": "No knowledge courses yet.",
+      "emptyCourse": "This course has no knowledge library content yet.",
       "noMatch": "No matching results",
       "dragReorder": "Drag to reorder",
       "staleTooltip": "This node is out of sync with the external source and will not be used by the AI Tutor.",
@@ -1315,7 +1353,6 @@
       "downloadVersion": "Download",
       "downloadVersionAria": "Download files for {version}",
       "versionRecords": "Version records",
-      "downloadVersion": "Download",
       "versionDownloadTitle": "Download version files",
       "chooseVersionFiles": "Choose files",
       "backToHistory": "Back to version history",
@@ -1338,7 +1375,13 @@
       "indexReady": "Index ready ({count} chunks)",
       "indexMissing": "Index unavailable",
       "indexFailed": "Index build failed",
-      "rebuildIndex": "Rebuild index"
+      "rebuildIndex": "Rebuild index",
+      "archivedLibraries": "Inactive knowledge libraries",
+      "downloadDraft": "Download current draft",
+      "migrationUpload": "Migrate content from an inactive course",
+      "migrationTarget": "Import into {course}",
+      "confirmMigration": "Import as draft for review",
+      "migrationImported": "Content imported into the target course draft"
     },
     "sync": {
       "unchanged": "Course and lesson titles are already in sync with the course mapping table. No changes.",
@@ -1347,7 +1390,10 @@
       "titleUpdated": "{n} title(s) updated",
       "done": "Sync complete: {detail}",
       "button": "Sync course titles",
-      "selectTarget": "Please select a sync target above first"
+      "selectTarget": "Please select a sync target above first",
+      "catalogueEmpty": "There are no online courses yet.",
+      "catalogueRefreshed": "Course catalogue refreshed",
+      "catalogueFailed": "Could not refresh the course catalogue. Try again."
     },
     "upload": {
       "unsupportedFormat": "Unsupported format: {ext} (supported: {list})",
@@ -1455,6 +1501,13 @@
       "batchOk": "OK",
       "batchCancel": "Cancel",
       "batchRemoveConfirm": "Will delete {n} row(s). Continue?"
+    },
+    "courseIdentity": {
+      "missingTitle": "Title pending",
+      "offline": "Offline",
+      "archived": "Course archived",
+      "deleted": "Source course deleted",
+      "unlinked": "Unlinked"
     }
   },
   "helpDesk": {

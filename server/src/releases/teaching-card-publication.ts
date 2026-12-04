@@ -40,6 +40,7 @@ export function mergeApprovedCards(
       ? (base.cards as Array<Record<string, unknown>>)
       : []
   ).filter((card) => !managedIds.has(String(card.cardId)));
+  const deferred = new Set<string>();
   const glossary = new Map(
     (Array.isArray(base?.glossary)
       ? (base.glossary as Array<Record<string, unknown>>)
@@ -52,6 +53,15 @@ export function mergeApprovedCards(
       entry.approved,
       entry.id,
     ) as Prisma.JsonObject;
+    const payload = approved.approvedPayload as Prisma.JsonObject | undefined;
+    // The editor snapshot retains these rows until Socratic consumes them.
+    if (
+      approved.type === 'misunderstanding' ||
+      (approved.type === 'professor_qa' && payload?.socraticOnly === true)
+    ) {
+      deferred.add(entry.id);
+      continue;
+    }
     if (typeof approved.conceptId !== 'string')
       throw new BadRequestException('INVALID_TEACHING_CARD');
     const conceptId = approved.conceptId;
@@ -81,5 +91,17 @@ export function mergeApprovedCards(
   )
     return undefined;
   if (!cards.length) return base ? { ...base, cards } : undefined;
+  for (const card of cards) {
+    if (
+      Array.isArray(card.links) &&
+      card.links.some((id) => deferred.has(String(id)))
+    ) {
+      const index = cards.indexOf(card);
+      cards[index] = {
+        ...card,
+        links: card.links.filter((id) => !deferred.has(String(id))),
+      };
+    }
+  }
   return { cards, glossary: [...glossary.values()] };
 }

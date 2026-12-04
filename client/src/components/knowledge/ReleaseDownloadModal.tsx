@@ -17,14 +17,14 @@ type VersionFile = typeof files[number]
 type FileId = VersionFile['id']
 type Result = { status: 'requested' } | { status: 'failed'; error: string }
 
-export function ReleaseDownloadModal({ release, close }: { release: ReleaseSummary; close: () => void }) {
+export function ReleaseDownloadModal({ release, close, allowLegacyPackage = false }: { release: ReleaseSummary; close: () => void; allowLegacyPackage?: boolean }) {
   const { locale, text } = useKText()
   const [confirming, setConfirming] = useState(false)
   const [selected, setSelected] = useState<FileId[]>([])
   const [busy, setBusy] = useState(false)
   const actions = useActionLock()
   const [results, setResults] = useState<Partial<Record<FileId, Result>>>({})
-  const available = files.filter(file => file.id === 'export' || release.hasEditorSnapshot)
+  const available = files.filter(file => file.id === 'export' || release.hasEditorSnapshot || allowLegacyPackage)
   const chosen = available.filter(file => selected.includes(file.id))
   const remaining = chosen.filter(file => results[file.id]?.status !== 'requested')
   const attempted = chosen.some(file => results[file.id])
@@ -77,7 +77,7 @@ export function ReleaseDownloadModal({ release, close }: { release: ReleaseSumma
         })}
       </TeachingTransferSection>
       {help && <p className="teaching-transfer-course" role="status">{text('publish.downloadAgainHint')}</p>}
-    </TeachingTransferStep> : <TeachingTransferStep back={close} backLabel={text('publish.backToHistory')} close={close}
+    </TeachingTransferStep> : <TeachingTransferStep close={close}
       action={() => setConfirming(true)} label={text('batchTeaching.stepNext')} disabled={!chosen.length}>
       <TeachingTransferSection title={text('publish.downloadableFiles')} actions={<Space wrap>
         <span className="teaching-transfer-muted" role="status">{text('publish.selectedVersionFiles', { count: chosen.length, total: available.length })}</span>

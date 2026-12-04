@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ComponentRef } from 'react'
 import { teachingCardsApi, type TeachingRef } from '../../api/teachingCards'
-import { Alert, Button, Empty, Input, Modal, Spin, Tag } from '../ui'
+import { Alert, Button, Empty, Input, Modal, OverflowText, Spin, Tag } from '../ui'
 import { KnowledgeMarkdown } from './KnowledgeMarkdown'
 import { useKText } from './i18n'
 import './CourseReferencePicker.css'
@@ -46,10 +46,10 @@ export function CourseReferencePicker({ courseId, onCancel, onInsert }: {
       : !visible.length ? <Empty description={text('teaching.noMatches')}>
         <Button onClick={() => { changeQuery(''); search.current?.focus() }}>{text('teaching.clearSearch')}</Button>
       </Empty> : <div role="radiogroup" aria-label={text('teaching.ref')} className="course-reference-list">
-        {visible.map(item => <label key={item.id} className="course-reference-row" title={item.label}>
+        {visible.map(item => <label key={item.id} className="course-reference-row">
           <input type="radio" name="course-reference" value={item.id} checked={item.id === selectedId}
             onChange={() => setSelectedId(item.id)} />
-          <span className="course-reference-name">{item.label}</span>
+          <OverflowText className="course-reference-name">{item.label}</OverflowText>
           {item.code && !item.label.includes(item.code) && <small>{item.code}</small>}
           <Tag>{text(item.kind === 'image' ? 'teaching.image' : 'teaching.formula')}</Tag>
         </label>)}

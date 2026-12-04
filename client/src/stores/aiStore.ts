@@ -12,6 +12,7 @@ import {
   type AiTutorListView,
   type PromptTemplate,
 } from '../api/ai'
+import { inactiveCourse } from '../components/knowledge/courseIdentity'
 import { knowledgeApi, type Course, type ReleaseSummary } from '../api/knowledge'
 
 /** §4.3.5 对话消息格式（role: user | ai） */
@@ -243,13 +244,14 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
     set({ courses, models, templates })
     const currentId = get().selectedCourseId
-    if (currentId && courses.some((course) => course.id === currentId)) {
+    const available = courses.filter(course => !inactiveCourse(course))
+    if (currentId && available.some((course) => course.id === currentId)) {
       // 从 Knowledge 模块切回 AI Tutor 时 store 仍然存活，必须重新拉取当前课程的
       // config / Release 列表，否则新建的 Release 不会出现在版本下拉中。
       await get().refreshActiveCourse()
-    } else if (courses.length > 0) {
+    } else if (available.length > 0) {
       const remembered = employeeWorkspace(ownerId).read<string>('ai.course')
-      await get().selectCourse(courses.find(course => course.id === remembered)?.id ?? courses[0].id)
+      await get().selectCourse(available.find(course => course.id === remembered)?.id ?? available[0].id)
     }
   },
 

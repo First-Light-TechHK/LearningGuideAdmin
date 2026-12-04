@@ -1,47 +1,102 @@
 import { CatalogueSourceService } from './catalogue-source.service';
-import { CATALOGUE_COURSES } from './course-registry';
+import type { PrismaService } from '../prisma/prisma.service';
 
-/**
- * 课程 ID 映射表数据源单元测试（2026-10-26）。
- * 数据源已从「运行时向 Portal 拉取」改为「KS 内置映射表」，这里锁定映射表内容与查询行为。
- */
-describe('CatalogueSourceService（2026-10-26）', () => {
-  const service = new CatalogueSourceService();
+describe('CatalogueSourceService', () => {
+  const findMany = jest.fn();
+  const db = { commerceCourse: { findMany } } as unknown as PrismaService;
+  const service = new CatalogueSourceService(db);
 
-  it('listCourses：返回内置映射表的全部课程', async () => {
-    const courses = await service.listCourses();
-    expect(courses.map((course) => course.externalId)).toEqual([
-      'epicureanism',
-      'stoicism',
-      'quintus-horatius-flaccus',
-      'modeling-life',
-    ]);
-    expect(courses.every((course) => typeof course.title === 'string')).toBe(
-      true,
+  it('excludes offline, hidden and archived courses from the catalogue', async () => {
+    const candidates = [
+      { id: 'online', code: 'C001', liveStatus: 'ONLINE', archivedAt: null },
+      { id: 'offline', code: 'C002', liveStatus: 'OFFLINE', archivedAt: null },
+      { id: 'hidden', code: 'C003', liveStatus: 'HIDDEN', archivedAt: null },
+      {
+        id: 'archived',
+        code: 'C004',
+        liveStatus: 'ONLINE',
+        archivedAt: new Date(),
+      },
+    ];
+    findMany.mockImplementationOnce(
+      ({ where }: { where: { archivedAt: Date | null; liveStatus: string } }) =>
+        Promise.resolve(
+          candidates
+            .filter(
+              (course) =>
+                course.liveStatus === where.liveStatus &&
+                course.archivedAt === where.archivedAt,
+            )
+            .map((course) => ({
+              ...course,
+              slug: course.id,
+              defaultContentLanguage: 'en-GB',
+              localizations: [],
+              ksCourse: null,
+            })),
+        ),
     );
+    expect(
+      (await service.listCourses()).map((course) => course.externalId),
+    ).toEqual(['online']);
   });
 
-  it('listCourses：当前无 lesson 结构化数据，lessons 恒为空数组', async () => {
-    const courses = await service.listCourses();
-    expect(courses.every((course) => Array.isArray(course.lessons))).toBe(true);
-    expect(courses.every((course) => course.lessons.length === 0)).toBe(true);
-  });
-
-  it('getCourse：按 courseID 命中并返回课程', async () => {
-    const course = await service.getCourse('modeling-life');
-    expect(course).toEqual({
-      externalId: 'modeling-life',
-      title: 'Modeling life',
-      lessons: [],
+  it('uses immutable identities, preserves equal names and reads current titles', async () => {
+    const base = {
+      archivedAt: null,
+      defaultContentLanguage: 'zh-CN',
+      localizations: [
+        { language: 'en-GB', title: 'Systems' },
+        { language: 'zh-CN', title: '   ' },
+      ],
+    };
+    const rows = [
+      {
+        ...base,
+        id: 'source-1',
+        code: 'C001',
+        slug: 'a',
+        liveStatus: 'ONLINE',
+        ksCourse: { id: 'ks-1', externalId: 'older-a' as string | null },
+      },
+      {
+        ...base,
+        id: 'source-2',
+        code: 'C027',
+        slug: 'modeling-life',
+        liveStatus: 'ONLINE',
+        ksCourse: null,
+      },
+    ];
+    findMany.mockResolvedValue(rows);
+    expect(await service.listCourses()).toEqual([
+      expect.objectContaining({
+        externalId: 'source-1',
+        courseCode: 'C001',
+        legacyExternalId: 'older-a',
+        localCourseId: 'ks-1',
+        title: 'Systems',
+        lessons: [],
+      }),
+      expect.objectContaining({
+        externalId: 'source-2',
+        courseCode: 'C027',
+        localCourseId: null,
+        title: 'Systems',
+        courseStatus: 'active',
+      }),
+    ]);
+    rows[1].localizations = [{ language: 'zh-CN', title: '系统动力学' }];
+    rows[1].ksCourse = { id: 'ks-2', externalId: null };
+    expect(await service.getCourse('source-2')).toMatchObject({
+      title: '系统动力学',
+      localCourseId: 'ks-2',
+      legacyExternalId: undefined,
     });
-  });
-
-  it('getCourse：映射表中不存在时返回 null（本地独有课程）', async () => {
-    await expect(service.getCourse('ext-population-001')).resolves.toBeNull();
-  });
-
-  it('数据源为本地常量，不依赖任何环境变量或网络', () => {
-    // 映射表内容稳定；此前 Portal 数据源需要 PORTAL_API_BASE_URL / PORTAL_API_TOKEN
-    expect(CATALOGUE_COURSES).toHaveLength(4);
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { archivedAt: null, liveStatus: 'ONLINE' },
+      }),
+    );
   });
 });

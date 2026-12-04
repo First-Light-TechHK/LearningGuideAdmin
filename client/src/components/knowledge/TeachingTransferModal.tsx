@@ -12,7 +12,7 @@ const kinds = Object.keys(teachingSheetNames) as TeachingSheetKind[]
 type Props = {
   mode: 'import' | 'download'
   courseId: string
-  courseTitle: string
+  courseTitle: React.ReactNode
   canCreate: boolean
   entriesFor: (kind: TeachingSheetKind) => { id: string; title: string }[]
   close: () => void

@@ -421,14 +421,23 @@ export class AiConfigService implements OnModuleInit {
    */
   async listOnlineTutorsForUser(): Promise<LearnerTutorView[]> {
     const courses = await this.knowledge.listCourses({ mappedOnly: true });
+    const linkedSlugs = new Set(courses.map((course) => course.learnerSlug));
 
-    return courses.map((course) => ({
-      externalId: course.externalId as string,
-      courseId: course.id,
-      title: course.title,
-      online: course.aiTutorOnline,
-      available: course.aiTutorOnline && Boolean(course.currentReleaseId),
-    }));
+    return courses.flatMap((course) => {
+      const externalId = course.learnerSlug ?? course.externalId;
+      // 课程查询优先使用已关联的商品课程，学员列表需采用相同的选择。
+      if (!externalId || (!course.learnerSlug && linkedSlugs.has(externalId)))
+        return [];
+      return [
+        {
+          externalId,
+          courseId: course.id,
+          title: course.title,
+          online: course.aiTutorOnline,
+          available: course.aiTutorOnline && Boolean(course.currentReleaseId),
+        },
+      ];
+    });
   }
 
   /**

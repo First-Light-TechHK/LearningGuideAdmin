@@ -5,6 +5,8 @@ import { isRetryableUploadError, uploadFileWithProgress } from '../backoffice/li
 export type TeachingText = { en: string; zh: string }
 export type TeachingList = { en: string[]; zh: string[] }
 export type TeachingRef = { id: string; kind: 'image' | 'latex'; label: string; value: string; requires: string[]; code?: string }
+export const followUpDepths = ['low', 'medium', 'high'] as const
+export type FollowUp = { cardId: string; depth: typeof followUpDepths[number] | '' }
 type ReferenceContent = { name?: string; explanation?: string; kind?: TeachingRef['kind']; value?: string }
 export type TeachingDraft = {
   type: string
@@ -12,7 +14,8 @@ export type TeachingDraft = {
   conceptId: string
   canonicalPoint: string
   bilingual: { conceptLabel: TeachingText; summary: TeachingText; triggers: TeachingList }
-  approvedPayload: ReferenceContent & { definitionName?: string; sourcePageId?: string; question?: string; similarQuestions?: string[]; code?: string; aliases?: string[]; displayName?: string; answerMd: string; refObjects?: TeachingRef[] }
+  approvedPayload: ReferenceContent & { definitionName?: string; sourcePageId?: string; question?: string; similarQuestions?: string[]; code?: string; aliases?: string[]; displayName?: string; answerMd: string; refObjects?: TeachingRef[]; misunderstandingName?: string; misunderstandingDescription?: string; definitionIds?: string[]; followUps?: FollowUp[]; parentId?: string; socraticOnly?: boolean }
+  relatedCreates?: { key: string; draft: TeachingDraft }[]
   useWhen: string[]
   doNotUseWhen: string[]
   evidence: string[]
@@ -215,4 +218,6 @@ export const teachingCardsApi = {
     http.post<TeachingEntry>(base(courseId), draft, workspaceHeaders(stamp)).then(({ data }) => data),
   update: (courseId: string, id: string, revision: number, draft: TeachingDraft, stamp?: string) =>
     http.patch<TeachingEntry>(`${base(courseId)}/${encodeURIComponent(id)}`, { revision, draft }, workspaceHeaders(stamp)).then(({ data }) => data),
+  saveWithRelated: (courseId: string, { relatedCreates, ...draft }: TeachingDraft, entry: Pick<TeachingEntry, 'id' | 'revision'> | null, stamp?: string) =>
+    http.post<TeachingEntry>(base(courseId) + '/save-with-related', { id: entry?.id, revision: entry?.revision, draft, related: relatedCreates }, workspaceHeaders(stamp)).then(({ data }) => data),
 }

@@ -247,18 +247,31 @@ test('saves a course-scoped teaching entry ready for release in one action', asy
   assert.ok(screen.getByRole('textbox', { name: 'Supplementary definition' }))
   assert.equal(screen.queryByRole('button', { name: 'Wiki draft review' }), null)
   const headings = Array.from(document.querySelectorAll('.teaching-group-toggle'), el => el.textContent?.replace(/[^A-Za-z &]/g, '').trim())
-  assert.deepEqual(headings, ['Definition', 'Misconception', 'Professor Q&A', 'Reference object'])
+  assert.deepEqual(headings, ['Definition', 'Misunderstanding', 'Professor Q&A', 'Reference object'])
   const kind = screen.getByRole('combobox', { name: 'Entry type' })
   fireEvent.mouseDown(kind)
   assert.deepEqual((await screen.findAllByRole('option')).map(option => option.textContent), [
-    'Definition', 'Misconception', 'Professor Q&A', 'Reference object',
+    'Definition', 'Misunderstanding', 'Professor Q&A', 'Reference object',
   ])
-  fireEvent.click(screen.getByRole('option', { name: 'Definition' }))
+  fireEvent.click(screen.getByRole('option', { name: 'Misunderstanding' }))
+  for (const name of ['Misunderstanding name', 'Common misunderstanding', 'Correction']) {
+    const requiredMark = screen.getByRole('textbox', { name }).closest('label')?.querySelector('.teaching-required')
+    assert.equal(requiredMark?.textContent?.trim(), '*')
+  }
+  assert.equal(screen.queryByText('Source (optional)'), null)
+  assert.equal(screen.queryByRole('combobox', { name: 'Source page' }), null)
+  assert.equal(screen.queryByRole('textbox', { name: 'Linked passage' }), null)
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  assert.match(screen.getByRole('alert').textContent ?? '', /Related definitions.*Socratic follow-ups/)
+  fireEvent.mouseDown(kind)
+  fireEvent.click(await screen.findByRole('option', { name: 'Definition' }))
   for (const name of ['Chinese concept label', 'Chinese summary', 'English summary', 'English concept label']) {
     assert.equal(screen.queryByRole('textbox', { name }), null)
   }
   for (const name of ['Concept name', 'Supplementary definition']) {
-    assert.equal((screen.getByRole('textbox', { name }) as HTMLInputElement).required, true)
+    const field = screen.getByRole<HTMLInputElement>('textbox', { name })
+    assert.equal(field.required, true)
+    assert.equal(field.closest('label')?.querySelector('.teaching-required')?.textContent?.trim(), '*')
   }
   assert.equal((screen.getByRole('textbox', { name: 'Linked passage' }) as HTMLTextAreaElement).required, false)
   fireEvent.mouseDown(kind)

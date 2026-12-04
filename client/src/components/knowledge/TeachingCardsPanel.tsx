@@ -2,25 +2,28 @@ import { useStore } from 'zustand'
 import { useContext, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { DownloadOutlined, UploadOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Empty, Input, Modal, Panel, Select, Space, Spin, Tag, Tooltip, Typography } from '../ui'
+import { Alert, App, Button, Empty, Input, Modal, Panel, OverflowSelect as Select, Space, Spin, Tag, Tooltip, Typography } from '../ui'
 import { useWorkspace, useWorkspaceScroll, useWorkspaceValue } from '../../stores/workspaceSession'
 import { useKnowledgeStore } from '../../stores/knowledgeStore'
 import { useActionLock } from '../../lib/useActionLock'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState'
 import { EmployeeContext } from '../../backoffice/employeeSession'
 import { knowledgeApi, type PageNode } from '../../api/knowledge'
-import { definitionBody, definitionFields, referenceNamePreview, teachingCardsApi, type DeleteBlocker, type TeachingDraft, type TeachingEntry, type TeachingRef } from '../../api/teachingCards'
+import { definitionBody, definitionFields, followUpDepths, referenceNamePreview, teachingCardsApi, type DeleteBlocker, type TeachingDraft, type TeachingEntry, type TeachingRef } from '../../api/teachingCards'
 import { TutorMarkdown } from '../ai/TutorMarkdown'
 import { useKText } from './i18n'
 import { DefinitionEditor } from './DefinitionEditor'
+import { MisunderstandingEditor } from './MisunderstandingEditor'
 import { CourseReferencePicker } from './CourseReferencePicker'
 import { TeachingTransferModal } from './TeachingTransferModal'
 import type { TeachingImportKind } from '../../api/teachingCards'
 
 import { color } from '../../theme/tokens'
+import { CourseIdentityLabel } from './CourseIdentityLabel'
+import { courseLabelText, inactiveCourse } from './courseIdentity'
 import './TeachingCardsPanel.css'
 
-const types = ['concept', 'misreading', 'professor_qa', 'ref_obj']
+const types = ['concept', 'misunderstanding', 'professor_qa', 'ref_obj']
 const categories = ['*', 'factual_recall', 'concept_framework', 'interpretive_application']
 
 type CreationType = { type: string; kind?: TeachingRef['kind'] }
@@ -38,6 +41,7 @@ function blankDraft({ type, kind }: CreationType = { type: 'concept' }): Teachin
 const splitLines = (value: string) => value.split('\n')
 
 function listGroup({ draft }: TeachingEntry) {
+  if (draft.type === 'misreading') return 'misunderstanding'
   if (draft.type === 'ref_obj') {
     const kind = draft.approvedPayload.refObjects?.[0]?.kind
     return kind === 'image' || kind === 'latex' ? kind : 'ref_obj'
@@ -46,6 +50,7 @@ function listGroup({ draft }: TeachingEntry) {
 }
 
 function entryTitle(draft: TeachingDraft, locale: string) {
+  if (draft.type === 'misunderstanding') return draft.approvedPayload.misunderstandingName || draft.conceptId
   if (draft.type === 'concept' && draft.approvedPayload.definitionName) return draft.approvedPayload.definitionName
   if (draft.type === 'ref_obj') return draft.approvedPayload.refObjects?.[0]?.label ||
     referenceNamePreview(draft.approvedPayload.code ?? '', draft.bilingual.conceptLabel.en || draft.bilingual.conceptLabel.zh)
@@ -76,6 +81,11 @@ function editableDraft(next: TeachingDraft): TeachingDraft {
 function requiredFields(draft: TeachingDraft): Record<string, string> {
   if (draft.type === 'concept') return definitionFields(draft)
   const data = draft.approvedPayload
+  if (draft.type === 'misunderstanding') return {
+    misunderstandingName: data.misunderstandingName ?? '', misunderstandingDescription: data.misunderstandingDescription ?? '',
+    correction: data.answerMd, relatedDefinitions: (data.definitionIds ?? []).join(''),
+    socraticFollowUps: data.followUps?.length && data.followUps.every(item => item.depth && followUpDepths.includes(item.depth)) ? 'valid' : '',
+  }
   if (draft.type === 'ref_obj') return {
     code: data.code ?? '', referenceName: draft.bilingual.conceptLabel.en,
     referenceSummary: draft.bilingual.summary.en,
@@ -125,7 +135,8 @@ export function TeachingCardsPanel() {
   const [params, setParams] = useSearchParams()
   const courses = useKnowledgeStore(state => state.courses)
   const requested = params.get('courseId') ?? session.read<string>('teaching.course')
-  const courseId = courses.find(course => course.id === requested)?.id ?? (params.has('courseId') ? '' : courses[0]?.id ?? '')
+  const activeCourses = courses.filter(course => !inactiveCourse(course))
+  const courseId = activeCourses.find(course => course.id === requested)?.id ?? (params.has('courseId') ? '' : activeCourses[0]?.id ?? '')
   const changeCourse = (id: string) => {
     session.write('teaching.course', id)
     setParams({ tab: 'teaching', courseId: id })
@@ -186,6 +197,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const [batchMode, setBatchMode] = useState(false)
   const [checked, setChecked] = useState<string[]>([])
   const [deletion, setDeletion] = useState<{ rows: TeachingEntry[]; blockers: DeleteBlocker[] } | null>(null)
+  const [reverseSlot, setReverseSlot] = useState('')
+  const [reverseTarget, setReverseTarget] = useState<string>()
   const selected = entries.find(row => row.id === entryId) ?? null
   const [latestSlot, setLatestSlot] = useState('')
   const conflict = !!(copy && ((stamp && copy.stamp !== stamp) || (selected && copy.revision !== selected.revision)))
@@ -257,6 +270,43 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     }
   }
 
+  const linksToSelected = (entry: TeachingEntry) => !!selected && (selected.draft.type === 'concept'
+    ? entry.draft.approvedPayload.definitionIds?.includes(selected.id)
+    : entry.draft.approvedPayload.followUps?.some(item => item.cardId === selected.id))
+  const misunderstandings = entries.filter(entry => entry.draft.type === 'misunderstanding')
+  const relatedMisunderstandings = misunderstandings.filter(linksToSelected)
+
+  function editReverseLink(entry?: TeachingEntry, remove = false) {
+    if (!selected || busy || (entry ? !access.canEdit : !access.canCreate)) return
+    const id = entry?.id ?? crypto.randomUUID()
+    const slotKey = entry ? workingSlots(id).find(value => session.read(scope + 'copy.' + value)) ?? 'entry:' + id : 'new:' + id
+    const workKey = scope + 'copy.' + slotKey
+    const work = session.read<WorkingCopy>(workKey)
+    const current = work?.draft ?? entry?.draft ?? blankDraft({ type: 'misunderstanding' })
+    if (current.type !== 'misunderstanding') return
+    const payload = current.approvedPayload
+    const definitions = payload.definitionIds ?? []
+    const followUps = payload.followUps ?? []
+    const definition = selected.draft.type === 'concept'
+    if (remove && (definition ? definitions.length === 1 : followUps.length === 1)) {
+      message.warning(label(definition ? 'lastDefinition' : 'lastFollowUp'))
+      return
+    }
+    session.write(workKey, { stamp: work?.stamp ?? stamp, revision: work?.revision ?? entry?.revision ?? null, draft: {
+      ...current, approvedPayload: { ...payload, ...(definition
+        ? { definitionIds: remove ? definitions.filter(item => item !== selected.id) : [...new Set([...definitions, selected.id])] }
+        : { followUps: remove ? followUps.filter(item => item.cardId !== selected.id)
+          : followUps.some(item => item.cardId === selected.id) ? followUps : [...followUps, { cardId: selected.id, depth: '' }] }) },
+    } } satisfies WorkingCopy)
+    setReverseSlot('')
+    if (entry) selectEntry(entry)
+    else {
+      setShowMissing(false)
+      setLatestSlot('')
+      setParams({ tab: 'teaching', courseId, draftId: id })
+    }
+  }
+
   const receiveEntry = (entry: TeachingEntry) => {
     session.write(key, undefined)
     if (!selected) {
@@ -299,6 +349,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         question: draft.approvedPayload.question,
         similarQuestions: items(draft.approvedPayload.similarQuestions ?? []),
         answerMd: draft.approvedPayload.answerMd, refObjects: draft.approvedPayload.refObjects,
+        ...(draft.approvedPayload.socraticOnly && { socraticOnly: true }),
       } : draft.type === 'concept' ? { ...draft.approvedPayload, definitionName: required.definitionName,
         answerMd: definitionBody(draft),
       } : draft.approvedPayload,
@@ -319,9 +370,11 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     }
     session.saving.setState({ [key]: true })
     try {
-      receiveEntry(selected
+      const related = prepared.type === 'misunderstanding' && !!prepared.relatedCreates?.length
+      receiveEntry(related ? await teachingCardsApi.saveWithRelated(courseId, prepared, selected, stamp) : selected
         ? await teachingCardsApi.update(courseId, selected.id, selected.revision, prepared, stamp)
         : await teachingCardsApi.create(courseId, prepared, stamp))
+      if (related) setListRetry(value => value + 1)
       message.success(label('saved'))
     } catch (error) {
       if ((error as { code?: string }).code === 'CONFLICT' || (error as { code?: string }).code === 'TEACHING_CARD_REVISION_CHANGED') setListRetry(value => value + 1)
@@ -441,7 +494,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       onSelect={() => selectEntry(entry)} detail={types.includes(row.type) ? undefined : label('type.' + row.type)}
       unsaved={unsaved} status={label(unsaved ? 'statusUnsaved' : 'statusSaved')} />
   }
-  const courseTitle = courses.find(course => course.id === courseId)?.title ?? ''
+  const currentCourse = courses.find(course => course.id === courseId)
   const entriesForTransfer = (kind: TeachingImportKind) => entries.filter(({ draft: row }) =>
     kind === 'concept' || kind === 'professor_qa'
       ? row.type === kind
@@ -486,7 +539,10 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </Space>
       </div>
       <Select aria-required aria-label={label('course')} value={courseId || undefined}
-        disabled={busy} options={courses.map((course) => ({ value: course.id, label: course.title }))}
+        disabled={busy} showSearch optionFilterProp="label"
+        options={courses.filter(course => !inactiveCourse(course)).map(course => ({ value: course.id, label: courseLabelText(course), course }))}
+        optionRender={({ data }) => <CourseIdentityLabel course={data.course} focusable={false} />}
+        labelRender={({ label }) => currentCourse ? <CourseIdentityLabel course={currentCourse} focusable={false} /> : label}
         onChange={changeCourse} />
       <Input aria-label={label('searchEntries')} placeholder={label('searchEntries')} value={search} disabled={busy} onChange={(e) => { setChecked([]); session.write(scope + 'search', e.target.value) }} />
       {batchMode && access.canDelete && <Space wrap>
@@ -547,11 +603,14 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
           <Select aria-required aria-label={label('kind')} value={draft.type} disabled={!editable || busy || selected?.draft.type === 'ref_obj'}
             labelRender={() => label(`type.${draft.type}`)}
             onChange={(type) => { if (selected) update({ type }); else setDraft(blankDraft({ type, kind: type === 'ref_obj' ? lastCreationType().kind : undefined })) }} options={types.filter(type => type !== 'ref_obj' || !selected || selected.draft.type === type).map((type) => ({ value: type, label: label(`type.${type}`) }))} /></label>
-          {draft.type !== 'concept' && draft.type !== 'professor_qa' && draft.type !== 'ref_obj' && <label style={{ display: 'grid', gap: 4 }}>{caption('useWhen')}
+          {!types.includes(draft.type) && <label style={{ display: 'grid', gap: 4 }}>{caption('useWhen')}
           <Select aria-required status={showMissing && missing.includes('useWhen') ? 'error' : undefined} aria-label={label('useWhen')} mode="multiple" value={draft.useWhen} disabled={!editable || busy}
             onChange={(useWhen) => update({ useWhen })} options={categories.map((value) => ({ value, label: label(`category.${value}`) }))} /></label>}
         </div>
-        {draft.type === 'concept' ? <DefinitionEditor key={slot} courseId={courseId} draft={draft}
+        {draft.type === 'misunderstanding' ? <MisunderstandingEditor key={slot} courseId={courseId} draft={draft} entries={entries}
+          selectedId={selected?.id} disabled={!editable || busy} canCreate={access.canCreate} missing={showMissing ? missing : []}
+          title={value => entryTitle(value, locale)} update={update} open={selectEntry} makeDraft={type => blankDraft({ type })} insertReference={() => setPickerSlot(slot)} />
+          : draft.type === 'concept' ? <DefinitionEditor key={slot} courseId={courseId} draft={draft}
           disabled={!editable || busy} missing={showMissing ? missing : []} update={update} />
           : draft.type === 'professor_qa' ? <>
           {field('studentQuestion', payload?.question ?? '', question => setPayload({ question }))}
@@ -625,6 +684,18 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             value: entry.id, label: entryTitle(entry.draft, locale),
           }))} />
         </>}
+        {selected && (draft.type === 'concept' || draft.type === 'professor_qa') && <section>
+          <div className="teaching-link-heading"><h4>{label('relatedMisunderstandings')}</h4>
+            <Space wrap>
+              {access.canEdit && <Button disabled={busy} onClick={() => { setReverseTarget(undefined); setReverseSlot(slot) }}>{label('linkEntry')}</Button>}
+              {access.canCreate && <Button disabled={busy} onClick={() => editReverseLink()}>{label('createLinkedEntry')}</Button>}
+            </Space>
+          </div>
+          {relatedMisunderstandings.map(entry => <div className="teaching-link-row" key={entry.id}>
+            <Button type="link" onClick={() => selectEntry(entry)}>{entryTitle(entry.draft, locale)}</Button>
+            {access.canEdit && <Button disabled={busy} onClick={() => editReverseLink(entry, true)}>{label('unlinkEntry')}</Button>}
+          </div>)}
+        </section>}
         {showMissing && missing.length > 0 && <Alert type="error" showIcon
           message={text('teaching.missingFields', { fields: new Intl.ListFormat(locale).format(missing.map(label)) })} />}
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
@@ -643,13 +714,21 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       </div>
     </Panel>
     </div>
-    {pickerSlot === slot && editable && draft?.type === 'professor_qa' && payload &&
+    {reverseSlot === slot && selected && <Modal open title={label('relatedMisunderstandings')} okText={label('linkEntry')}
+      onCancel={() => setReverseSlot('')} okButtonProps={{ disabled: !reverseTarget }} onOk={() => {
+        const entry = misunderstandings.find(item => item.id === reverseTarget)
+        if (entry) editReverseLink(entry)
+      }}>
+      <Select aria-label={label('relatedMisunderstandings')} showSearch optionFilterProp="label" value={reverseTarget} onChange={setReverseTarget} style={{ width: '100%' }}
+        options={misunderstandings.filter(entry => !linksToSelected(entry)).map(entry => ({ value: entry.id, label: entryTitle(entry.draft, locale) }))} />
+    </Modal>}
+    {pickerSlot === slot && editable && (draft?.type === 'professor_qa' || draft?.type === 'misunderstanding') && payload &&
       <CourseReferencePicker courseId={courseId} onCancel={() => setPickerSlot(null)} onInsert={item => {
         setPayload({ answerMd: [payload.answerMd, `[${item.label}](refobj:${item.id})`].filter(Boolean).join('\n\n') })
         setPickerSlot(null)
       }} />}
     {courseId && transferMode && (access.canEdit || transferMode === 'download') &&
-      <TeachingTransferModal key={courseId + transferMode} mode={transferMode} courseId={courseId} courseTitle={courseTitle}
+      <TeachingTransferModal key={courseId + transferMode} mode={transferMode} courseId={courseId} courseTitle={currentCourse ? <CourseIdentityLabel course={currentCourse} /> : ''}
         canCreate={access.canCreate} entriesFor={entriesForTransfer} close={closeTransfer} saved={refreshAfterImport} />}
     <Modal open={!!deletion} title={label('confirmDelete')} cancelText={text('common.cancel')} okText={label('deleteEntry')}
       confirmLoading={busy} okButtonProps={{ danger: true, disabled: !deletion || !!deletion.blockers.length }}

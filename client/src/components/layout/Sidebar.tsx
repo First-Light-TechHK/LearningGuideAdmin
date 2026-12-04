@@ -1,13 +1,20 @@
 import { useWorkspace, useWorkspaceValue, useWorkspaceScroll } from '../../stores/workspaceSession'
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import type { CourseIdentity } from '../../api/knowledge'
 import { Panel, Select, Typography } from '../ui'
 import { SearchBox } from '../knowledge/SearchBox'
 import { CourseTree } from '../knowledge/CourseTree'
+import { CourseIdentityLabel } from '../knowledge/CourseIdentityLabel'
+import { courseLabelText, findKnowledgeCourseOption, knowledgeCourseOptions } from '../knowledge/courseIdentity'
 import { SyncButtons } from '../knowledge/SyncButtons'
 import { useKnowledgeStore } from '../../stores/knowledgeStore'
 import { tokens } from '../../theme/tokens'
 import { useKText } from '../knowledge/i18n'
+
+type SidebarCourseOption =
+  | { value: string; label: string; course: CourseIdentity }
+  | { label: string; options: SidebarCourseOption[] }
 
 /**
  * 左侧边栏（§3.1/§3.2.2）：课程选择器 + 目录树 + 搜索框 + 底部 Sync 按钮。
@@ -15,9 +22,10 @@ import { useKText } from '../knowledge/i18n'
  * 未选目标时树默认展示全部课件（BUG-0227，2026-10-27），清空选择即回到全部视图；
  * 本地课程由同步产生，不提供手动新建课程入口（用户拍板：新建课程彻底移除）。
  * 2026-10-16 去掉下拉项的同步状态 Tag（已同步/未同步/有更新）。
- * 2026-10-26 同步数据源改为 KS 内置课程 ID 映射表，下拉项即映射表课程 + 本地独有课程。
+ * 旧知识库选项独立于实时同步目录，以便从原入口访问已有内容。
  */
 export function Sidebar() {
+  const courses = useKnowledgeStore((s) => s.courses)
   const externalCourses = useKnowledgeStore((s) => s.externalCourses)
   const externalCoursesError = useKnowledgeStore((s) => s.externalCoursesError)
   const selectedExternalId = useKnowledgeStore((s) => s.selectedExternalId)
@@ -31,6 +39,16 @@ export function Sidebar() {
   const treeReady = useKnowledgeStore(s => s.courses.length > 0 && Object.keys(s.details).length > 0)
   const treeScroll = useWorkspaceScroll(workspace, 'pages.treeScroll', treeReady)
   const { text } = useKText()
+  const courseOptions = useMemo(() => knowledgeCourseOptions(courses, externalCourses), [courses, externalCourses])
+  const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
+  const options: SidebarCourseOption[] = [
+    { label: text('sidebar.onlineCourses'), entries: courseOptions.online },
+    { label: text('sidebar.legacyCourses'), entries: courseOptions.legacy },
+  ].filter(group => group.entries.length > 0).map(group => ({
+    label: group.label,
+    title: '',
+    options: group.entries.map(({ value, course }) => ({ value, label: courseLabelText(course), title: '', course })),
+  }))
 
   // 首次进入拉取外部源列表
   useEffect(() => {
@@ -38,14 +56,12 @@ export function Sidebar() {
   }, [loadExternalCourses])
 
   useEffect(() => {
-    if (!externalCourses.length) return
-    const saved = workspace.read<string>('pages.target')
-    const match = externalCourses.find(course => course.externalId === saved)
-    // A direct link to a different course must remain visible in the tree.
-    const target = match && (!requestedCourse || match.localCourseId === requestedCourse) ? match.externalId : null
+    const match = findKnowledgeCourseOption(courseOptions, workspace.read<string>('pages.target'))
+    // 避免已保存的课程筛选隐藏直达链接中的页面。
+    const target = match && (!requestedCourse || match.localCourseId === requestedCourse) ? match.value : null
     if (useKnowledgeStore.getState().selectedExternalId !== target)
       useKnowledgeStore.setState({ selectedExternalId: target })
-  }, [workspace, externalCourses, requestedCourse])
+  }, [workspace, courseOptions, requestedCourse])
 
   const changeTarget = async (id: string | null) => {
     await selectExternal(id)
@@ -60,18 +76,20 @@ export function Sidebar() {
         <Typography.Text type="secondary" style={{ fontSize: tokens.fontSize.md }}>
           {text('sidebar.syncTarget')}
         </Typography.Text>
-        <Select
+        <Select<string, SidebarCourseOption>
+          aria-label={text('sidebar.syncTarget')}
           style={{ width: '100%', marginTop: tokens.spacing.xs }}
           placeholder={text('sidebar.allCoursesPlaceholder')}
-          value={selectedExternalId ?? undefined}
+          value={selectedOption?.value}
           onSelect={(v: string) => void changeTarget(v)}
           // 清空目标回到全部课件视图（BUG-0227）
           allowClear
           onClear={() => void changeTarget(null)}
-          options={externalCourses.map((e) => ({
-            value: e.externalId,
-            label: e.title,
-          }))}
+          showSearch
+          optionFilterProp="label"
+          options={options}
+          optionRender={({ data }) => 'course' in data ? <CourseIdentityLabel course={data.course} focusable={false} tooltipPlacement="right" alwaysShowTooltip /> : data.label}
+          labelRender={({ label }) => selectedOption ? <CourseIdentityLabel course={selectedOption.course} focusable={false} tooltipPlacement="right" alwaysShowTooltip /> : label}
         />
         {externalCoursesError && (
           <Typography.Text type="danger" style={{ display: 'block', marginTop: tokens.spacing.xs, fontSize: tokens.fontSize.md }}>

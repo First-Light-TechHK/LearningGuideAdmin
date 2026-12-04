@@ -1,8 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogueSourceService } from './catalogue-source.service';
 import type { CatalogueCourse } from './course-registry';
-
 /**
  * 同步模式：structure=课程/课时标题。
  * `all` 仅保留类型以兼容旧调用；控制器已直接返回 CONTENT_SYNC_DISABLED。
@@ -25,6 +25,9 @@ export interface ExternalCourseStatus {
   externalId: string;
   title: string;
   localCourseId: string | null;
+  courseCode?: string;
+  legacyExternalId?: string;
+  courseStatus?: 'active' | 'offline' | 'unlinked';
   /** not_synced=本地未导入；synced=标题一致；has_updates=Portal 标题有变更或缺少 Page */
   status: 'not_synced' | 'synced' | 'has_updates';
 }
@@ -43,9 +46,7 @@ interface LocalCourse {
 /**
  * 课程目录标题同步（2026-10-22 引入，2026-10-26 改数据源）。
  *
- * 数据源由 `CatalogueSourceService` 提供，即 KS 内置的课程 ID 映射表
- * （不再在运行时向 Portal 拉取）。课程以 `Course.externalId = courseID` 匹配，
- * 课时以 `Page.externalId = lesson.externalId` 匹配。
+ * Backoffice 目录使用课程 UUID 关联。旧课时同步契约仍使用外部 ID。
  * 只更新标题；正文、sectionTags、sortOrder、syncState 均不改动，避免误伤本地知识库内容。
  */
 @Injectable()
@@ -56,23 +57,38 @@ export class SyncService {
   ) {}
 
   /**
-   * 同步目标列表 + 本地同步状态（供 Sidebar 选择器）。
-   * 返回「映射表课程」与「本地带 externalId 的课程」的并集：
-   * 映射表外但仍在本地的课程不隐藏，避免侧栏丢失入口。
+   * 只返回课程管理目录中的同步候选。独立知识库课程通过知识库列表访问。
    */
   async listExternalCourses(): Promise<ExternalCourseStatus[]> {
     const courses = await this.catalogue.listCourses();
 
-    const localCourses = await this.prisma.course.findMany({
-      where: { externalId: { not: null } },
-      select: { id: true, title: true, externalId: true },
-    });
+    const legacyIds = courses
+      .filter((course) => !course.courseCode)
+      .map((course) => course.externalId);
+    const localCourses = legacyIds.length
+      ? await this.prisma.course.findMany({
+          where: { externalId: { in: legacyIds } },
+          select: { id: true, title: true, externalId: true },
+        })
+      : [];
     const localByExternalId = new Map(
       localCourses.map((course) => [course.externalId as string, course]),
     );
 
     const result: ExternalCourseStatus[] = [];
     for (const ext of courses) {
+      if (ext.courseCode) {
+        result.push({
+          externalId: ext.externalId,
+          legacyExternalId: ext.legacyExternalId,
+          title: ext.title,
+          courseCode: ext.courseCode,
+          courseStatus: ext.courseStatus,
+          localCourseId: ext.localCourseId ?? null,
+          status: ext.localCourseId ? 'synced' : 'not_synced',
+        });
+        continue;
+      }
       const local = localByExternalId.get(ext.externalId);
       if (!local) {
         result.push({
@@ -96,19 +112,74 @@ export class SyncService {
       });
     }
 
-    // 本地独有课程（不在映射表中）：照常列出，但无同步源
-    const registryIds = new Set(courses.map((ext) => ext.externalId));
-    for (const local of localCourses) {
-      const externalId = local.externalId as string;
-      if (registryIds.has(externalId)) continue;
-      result.push({
-        externalId,
-        title: local.title,
-        localCourseId: local.id,
-        status: 'synced',
-      });
-    }
     return result;
+  }
+
+  async syncCourseTitles(): Promise<SyncSummary> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        // 并发同步时重新读取课程状态和关联，避免覆盖其他请求已同步的标题。
+        return await this.prisma.$transaction(
+          (tx) => this.syncOnlineCourseTitles(tx),
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+      } catch (error) {
+        if (
+          attempt >= 2 ||
+          !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+          error.code !== 'P2034'
+        ) {
+          throw error;
+        }
+      }
+    }
+  }
+
+  private async syncOnlineCourseTitles(tx: Prisma.TransactionClient) {
+    const catalogue = await this.catalogue.listCourses(tx);
+    const pending = catalogue.filter((course) => !course.localCourseId);
+    const { count: courseCreated } = pending.length
+      ? await tx.course.createMany({
+          data: pending.map((course) => ({
+            commerceCourseId: course.externalId,
+            // Tutor 和版本包仍读取外部课程标识，沿用同一个稳定 ID。
+            externalId: course.externalId,
+            title: course.title,
+          })),
+          skipDuplicates: true,
+        })
+      : { count: 0 };
+
+    const existingTitles = new Map(
+      catalogue.flatMap(({ localCourseId, title }) =>
+        localCourseId ? [[localCourseId, title] as const] : [],
+      ),
+    );
+    const existing = existingTitles.size
+      ? await tx.course.findMany({
+          where: { id: { in: [...existingTitles.keys()] } },
+          select: { id: true, title: true, updatedAt: true },
+        })
+      : [];
+    let updated = 0;
+    for (const course of existing) {
+      const title = existingTitles.get(course.id);
+      if (title === undefined || title === course.title) continue;
+      // updatedAt 同时是页面编辑版本戳，课程改名不能使已打开的草稿失效。
+      await tx.course.update({
+        where: { id: course.id },
+        data: { title, updatedAt: course.updatedAt },
+      });
+      updated += 1;
+    }
+
+    return {
+      created: 0,
+      courseCreated,
+      updated,
+      staleMarked: 0,
+      unchanged: courseCreated === 0 && updated === 0,
+    };
   }
 
   /** 执行标题同步（幂等；不覆盖正文） */
@@ -133,6 +204,15 @@ export class SyncService {
       };
     }
 
+    if (ext.courseCode) {
+      return {
+        created: 0,
+        courseCreated: 0,
+        updated: 0,
+        staleMarked: 0,
+        unchanged: true,
+      };
+    }
     const local = await this.prisma.course.findFirst({
       where: { externalId },
       select: { id: true, title: true },

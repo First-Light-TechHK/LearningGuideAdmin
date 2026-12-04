@@ -26,11 +26,22 @@ export interface PageNode {
   syncState: SyncState
 }
 
-export interface Course {
+export interface CourseIdentity {
+  title: string
+  courseCode?: string | null
+  displayTitle?: string | null
+  retiredAt?: string | null
+  retiredReason?: string | null
+  courseStatus?: 'active' | 'offline' | 'archived' | 'deleted' | 'unlinked'
+}
+
+export interface Course extends CourseIdentity {
   id: string
   title: string
   description: string | null
   externalId: string | null
+  commerceCourseId?: string | null
+  legacyTitle?: string
   createdAt: string
   updatedAt: string
 }
@@ -74,7 +85,8 @@ export interface ReleaseDetail
 }
 
 // 外部源同步（§3.2.2 / §5.1.4）
-export interface ExternalCourseStatus {
+export interface ExternalCourseStatus extends CourseIdentity {
+  legacyExternalId?: string
   externalId: string
   title: string
   localCourseId: string | null
@@ -175,15 +187,21 @@ export const knowledgeApi = {
   ) => fetchFileDownload(`/api/releases/${encodeURIComponent(releaseId)}/${kind}`,
     releaseId + (kind === 'package' ? '.lgknowledge.zip' : '.zip'), { headers: { Accept: 'application/zip' } }),
 
-  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply') => {
+  exportKnowledgeDraft: (courseId: string) =>
+    fetchFileDownload(`/api/courses/${encodeURIComponent(courseId)}/knowledge-draft-package`,
+      courseId + '_draft.lgknowledge.zip', { headers: { Accept: 'application/zip' } }),
+
+  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply', acrossCourses = false) => {
     const form = new FormData()
     form.append('file', file)
-    return http.post<ReleasePackagePreview>(`/courses/${courseId}/release-package/${action}`, form, { timeout: 180000 }).then(r => r.data)
+    return http.post<ReleasePackagePreview>(`/courses/${courseId}/${acrossCourses ? 'knowledge-migration' : 'release-package'}/${action}`, form, { timeout: 180000 }).then(r => r.data)
   },
 
   // 同步（§5.1.4 / §3.2.2 外部源接管模型）
   listExternalCourses: () =>
     http.get<ExternalCourseStatus[]>('/sync/external-courses').then((r) => r.data),
+  syncCourseTitles: () =>
+    http.post<SyncSummary>('/sync/course-titles').then((r) => r.data),
   syncStructure: (externalId: string) =>
     http.post<SyncSummary>('/sync/structure', { externalId }).then((r) => r.data),
   syncAll: (externalId: string) =>

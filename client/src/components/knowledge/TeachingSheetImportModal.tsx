@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import katex from 'katex'
 import { useActionLock } from '../../lib/useActionLock'
-import { App, Button, Select, Space, Tag } from '../ui'
+import { App, Button, OverflowSelect as Select, Space, Tag } from '../ui'
 import { teachingCardsApi, type SheetPick, type TeachingSheetKind } from '../../api/teachingCards'
 import { useKText } from './i18n'
 import { KnowledgeMarkdown } from './KnowledgeMarkdown'
