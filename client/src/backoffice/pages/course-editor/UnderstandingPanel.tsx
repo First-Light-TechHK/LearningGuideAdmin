@@ -1,3 +1,4 @@
+import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useRef, useState } from 'react';
 
 import type { CourseIssue, Lesson } from '../../contracts/course';
@@ -294,6 +295,7 @@ export function UnderstandingPanel({
               <button type="button" data-testid="add-question" style={primaryBtn} onClick={addQuestion}>+ {L(locale, '添加题目', 'Add question')}</button>
               <button type="button" style={buttonStyle} onClick={() => setSingleImportOpen(true)}>{L(locale, '从表格导入', 'Import from sheet')}</button>
               <button type="button" style={buttonStyle} onClick={downloadTemplate}>{L(locale, '下载模板', 'Download template')}</button>
+              <ImportTemplateHelp locale={locale} kind="questions" />
             </div>
             <IssueText>{knowledgeIssue}</IssueText>
 
@@ -391,9 +393,10 @@ export function UnderstandingPanel({
           <Field label={L(locale, '上传 .xlsx 或 .csv', 'Upload .xlsx or .csv')}>
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setSingleFile(event.target.files?.[0] ?? null); setSingleResult(null); }} />
           </Field>
-          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
             <button type="button" style={primaryBtn} disabled={!singleFile || singleBusy} onClick={() => void runSingleImport()}>{singleBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
             <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template`, '_blank')}>{L(locale, '下载模板', 'Download template')}</button>
+            <ImportTemplateHelp locale={locale} kind="questions" />
           </div>
           {singleResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>

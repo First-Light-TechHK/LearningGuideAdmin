@@ -10,6 +10,7 @@ import { t } from "./messages";
  * 新增后端中文报错时要在这里加译文，tests/i18n-guard.test.ts 会扫描后端源码检查。
  */
 export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> = [
+  ["Type 列请填写 Knowledge（知识测试）或 Application（应用测试）。","Type must be Knowledge or Application"],
   ["版本不存在","The release does not exist."],
   ["目标课程不存在","The target course does not exist."],
   ["目标课程的外部课程标识与源课程不一致","The source and target courses have different external identifiers."],
