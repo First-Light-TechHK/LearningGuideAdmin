@@ -225,7 +225,7 @@ export function AppShell({
                 <span className="navIcon">
                   <Icon size={20} />
                 </span>
-                <span>{t(locale, MENU_LABEL[menu])}</span>
+                <span className={collapsed ? "visuallyHidden" : undefined}>{t(locale, MENU_LABEL[menu])}</span>
               </Link>
             );
           })}

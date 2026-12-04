@@ -141,6 +141,7 @@ async function open(kind, viewport, locale = 'en-GB', options = {}) {
   page.setDefaultTimeout(15000)
   page.on('pageerror', (error) => console.error('pageerror', error.message))
   const state = makeState(kind === 'neutral' ? 'sandbox' : kind)
+  let sidebarState = SESSION.sidebarState
   if (options.noDraft) state.hasDraft = false
   if (options.liveStatus) state.liveStatus = options.liveStatus
   if (options.clipboard === 'granted') await context.grantPermissions(['clipboard-read', 'clipboard-write'])
@@ -150,7 +151,11 @@ async function open(kind, viewport, locale = 'en-GB', options = {}) {
     const request = route.request()
     const path = new URL(request.url()).pathname
     const method = request.method()
-    if (path === '/api/session') return route.fulfill(ok(SESSION))
+    if (path === '/api/session') return route.fulfill(ok({ ...SESSION, sidebarState }))
+    if (path === '/api/preferences/sidebar' && method === 'POST') {
+      sidebarState = request.postDataJSON().state
+      return route.fulfill(ok({ state: sidebarState }))
+    }
     if (path === '/api/health') return route.fulfill(ok({ status: 'ok', service: 'learning-guide-admin', environment: appEnv }))
     if (path === '/api/backoffice/environment') {
       return route.fulfill(ok({ label: state.kind === 'production' ? 'Production' : 'Sandbox', publicSiteUrl: 'https://example.com', versionNumberingMode: state.kind, stripeConfigured: false }))
@@ -282,6 +287,44 @@ test('Order Management filters orders and confirms a refund through the detail d
     await page.locator('.orderDateFilter summary').click()
     const dateRange = await page.locator('.orderDateFilter form').boundingBox()
     assert.ok(dateRange && dateRange.x >= 0 && dateRange.x + dateRange.width <= 600)
+  } finally {
+    await context.close()
+  }
+})
+
+test('collapsed sidebar keeps menu icons visible and restores the saved preference', async () => {
+  const { context, page } = await open('sandbox', { width: 1440, height: 900 })
+  try {
+    await page.goto(`${base}/en-GB/course`)
+    const sidebar = page.locator('.sidebar')
+    const course = sidebar.getByRole('link', { name: 'Course', exact: true })
+    const reporting = sidebar.getByRole('link', { name: 'Reporting', exact: true })
+    const collapse = sidebar.getByRole('button', { name: 'Collapse sidebar' })
+    const expand = sidebar.getByRole('button', { name: 'Expand sidebar' })
+    const courseLabel = course.getByText('Course', { exact: true })
+    await courseLabel.waitFor()
+    const icons = await sidebar.locator('.navIcon svg').all()
+    assert.ok(icons.length >= 2)
+    const preferenceSaved = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/preferences/sidebar' && response.ok(),
+    )
+    await collapse.click()
+    await preferenceSaved
+    await expand.waitFor()
+    for (const icon of icons) assert.ok(await icon.isVisible())
+    assert.match(await course.getAttribute('class'), /\bnavItemActive\b/)
+    assert.equal(await courseLabel.evaluate(el => getComputedStyle(el).clipPath), 'inset(50%)')
+
+    await reporting.locator('.navIcon svg').click()
+    await page.waitForURL('**/en-GB/reporting')
+    assert.match(await reporting.getAttribute('class'), /\bnavItemActive\b/)
+    await page.reload()
+    await expand.waitFor()
+    assert.ok(await reporting.locator('.navIcon svg').isVisible())
+
+    await expand.click()
+    await collapse.waitFor()
+    assert.equal(await courseLabel.evaluate(el => getComputedStyle(el).clipPath), 'none')
   } finally {
     await context.close()
   }

@@ -186,10 +186,6 @@ body {
   padding: 0;
 }
 
-.shellCollapsed .navItem span {
-  display: none;
-}
-
 .shellCollapsed .sidebarToggle {
   position: static;
   margin: 0 0 6px;
