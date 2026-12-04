@@ -1,7 +1,7 @@
 import type { Lesson, LessonLocalization } from '../../../contracts/course';
 import type { PointDraft, ReadingDraft, TriggerDraft } from '../../../lib/courseRequests';
 import { fmtTimeInput } from '../shared-utils';
-import { keepIfDirty } from './merge';
+import { keepIfDirty, mergeOrderedDraftRows } from './merge';
 
 /** 课时编辑器的全部本地草稿，与页面上的输入一一对应。 */
 export type LessonDraft = {
@@ -66,7 +66,7 @@ export function lessonDraftOf(lesson: Lesson | undefined, language: string): Les
  * 重载后的草稿合并：用户改过（与上次服务器快照不同）的字段保留，没改过的跟随服务器。
  * GET 详情每次都是新对象；不合并就会把未保存的输入（正文、课时标题/简介等）静默重置成服务器值。
  */
-export function mergeLessonDraft(current: LessonDraft, snapshot: LessonDraft, server: LessonDraft): LessonDraft {
+export function mergeLessonDraft(current: LessonDraft, snapshot: LessonDraft, server: LessonDraft, onConflict?: () => void): LessonDraft {
   return {
     titleEn: keepIfDirty(current.titleEn, snapshot.titleEn, server.titleEn),
     titleZh: keepIfDirty(current.titleZh, snapshot.titleZh, server.titleZh),
@@ -74,7 +74,7 @@ export function mergeLessonDraft(current: LessonDraft, snapshot: LessonDraft, se
     descZh: keepIfDirty(current.descZh, snapshot.descZh, server.descZh),
     videoLps: keepIfDirty(current.videoLps, snapshot.videoLps, server.videoLps),
     triggerRows: keepIfDirty(current.triggerRows, snapshot.triggerRows, server.triggerRows),
-    readingRows: keepIfDirty(current.readingRows, snapshot.readingRows, server.readingRows),
+    readingRows: mergeOrderedDraftRows(current.readingRows, snapshot.readingRows, server.readingRows, { fields: ['type', 'title', 'author', 'whyRecommended'], onConflict }),
     textHtml: keepIfDirty(current.textHtml, snapshot.textHtml, server.textHtml),
   };
 }

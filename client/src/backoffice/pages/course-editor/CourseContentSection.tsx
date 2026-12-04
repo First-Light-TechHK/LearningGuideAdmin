@@ -441,6 +441,7 @@ export function CourseContentSection({
     : null;
   const draftStorageIdentity = canEdit ? draftIdentity : null;
   const [draftRestored, setDraftRestored] = useState(false);
+  const [readingConflict, setReadingConflict] = useState(false);
   const [draftServerChanged, setDraftServerChanged] = useState(false);
   const outgoingDraft: LessonDraft = {
     titleEn: lessonTitleEn,
@@ -471,9 +472,10 @@ export function CourseContentSection({
         draftSource.lessonId === activeLesson?.id &&
         draftSource.language !== contentLanguage,
     );
+    let conflict = false;
     const restored = restoreDraft(draftStorageIdentity, serverDraft, {
       parse: parseLessonDraft,
-      merge: mergeLessonDraft,
+      merge: (current, base, fresh) => mergeLessonDraft(current, base, fresh, () => { conflict = true; }),
       dirty: isDirty,
     });
     const nextValue = sameLessonLanguageSwitch && draftSource
@@ -481,6 +483,7 @@ export function CourseContentSection({
       : restored.value;
     setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course, lesson: activeLesson, snapshot: serverDraft });
     applyDraft(nextValue);
+    setReadingConflict(conflict);
     setDraftRestored(restored.restored);
     setDraftServerChanged(restored.restored && restored.serverChanged);
     if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
@@ -489,7 +492,7 @@ export function CourseContentSection({
     const clearRowErrors = !preserveRowErrorsOnReload;
     if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
     setDraftSource({ ...draftSource, course, lesson: activeLesson, snapshot: serverDraft });
-    applyDraft(mergeLessonDraft(outgoingDraft, draftSource.snapshot, serverDraft), { clearRowErrors });
+    applyDraft(mergeLessonDraft(outgoingDraft, draftSource.snapshot, serverDraft, () => setReadingConflict(true)), { clearRowErrors });
   }
 
   const currentDraft: LessonDraft = {
@@ -1227,6 +1230,7 @@ export function CourseContentSection({
     setDraftSource((current) => (current ? { ...current, snapshot: serverDraft } : current));
     setDraftRestored(false);
     setDraftServerChanged(false);
+    setReadingConflict(false);
     setSaveStatus(null);
   }
 
@@ -1313,6 +1317,13 @@ export function CourseContentSection({
 
       {activeLesson ? (
         <div data-testid="content-detail" data-panel="content-detail" tabIndex={-1} style={{ overflow: 'auto', minWidth: 0, minHeight: 0 }}>
+          {readingConflict && (
+            <div role="alert" style={{ ...card, padding: 10 }}>
+              {L(locale, '同一条阅读在别处也有修改或删除。请核对列表后再保存。', 'A reading was also edited or deleted elsewhere. Review the list before saving.')}
+              <button type="button" style={buttonStyle} onClick={() => setReadingConflict(false)}>{L(locale, '使用当前列表', 'Use current list')}</button>
+              <button type="button" style={buttonStyle} onClick={() => { setReadingRows(serverDraft.readingRows); setReadingConflict(false); }}>{L(locale, '采用服务器阅读列表', 'Use server readings')}</button>
+            </div>
+          )}
           {draftRestored && (
             <div
               data-testid="draft-restored"
@@ -1882,7 +1893,7 @@ export function CourseContentSection({
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button type="button" style={primaryBtn} disabled={busy} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
+                <button type="button" style={primaryBtn} disabled={busy || readingConflict} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
                 {shownSaveStatus && (
                   <span
                     role={shownSaveStatus.kind === 'error' ? 'alert' : 'status'}

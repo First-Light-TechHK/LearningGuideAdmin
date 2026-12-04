@@ -1,7 +1,7 @@
 import type { Lesson } from '../../../contracts/course';
-import { keepIfDirty, sameValue } from './merge';
+import { keepIfDirty, mergeOrderedDraftRows } from './merge';
 
-export type UnderstandingQuestionDraft = { code: string; question: string; referenceAnswer: string };
+export type UnderstandingQuestionDraft = { id?: string; code: string; question: string; referenceAnswer: string };
 
 /** 理解面板的全部本地草稿（知识测试 + 应用测试）。 */
 export type UnderstandingDraft = {
@@ -21,6 +21,7 @@ export function understandingDraftOf(lesson: Lesson): UnderstandingDraft {
   return {
     knowledgeEnabled: true,
     questions: lesson.questions.map((question, index) => ({
+      ...(question.id ? { id: question.id } : {}),
       code: questionCode(question.code, index),
       question: question.question,
       referenceAnswer: question.referenceAnswer ?? '',
@@ -31,17 +32,10 @@ export function understandingDraftOf(lesson: Lesson): UnderstandingDraft {
   };
 }
 
-// 导入会在已保存的题目后面追加行。本地修改、删除或新建的题目仍属于未保存草稿。
-function mergeQuestions(current: UnderstandingQuestionDraft[], before: UnderstandingQuestionDraft[], fresh: UnderstandingQuestionDraft[]) {
-  if (sameValue(current, before)) return fresh;
-  const serverAppended = fresh.length > before.length && before.every((row, i) => sameValue(row, fresh[i]));
-  return serverAppended ? [...current, ...fresh.slice(before.length)] : current;
-}
-
-export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: UnderstandingDraft, server: UnderstandingDraft): UnderstandingDraft {
+export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: UnderstandingDraft, server: UnderstandingDraft, onConflict?: () => void): UnderstandingDraft {
   return {
     knowledgeEnabled: keepIfDirty(current.knowledgeEnabled, snapshot.knowledgeEnabled, server.knowledgeEnabled),
-    questions: mergeQuestions(current.questions, snapshot.questions, server.questions),
+    questions: mergeOrderedDraftRows(current.questions, snapshot.questions, server.questions, { legacyKey: row => row.code, fields: ['question', 'referenceAnswer'], onConflict }),
     applicationEnabled: keepIfDirty(current.applicationEnabled, snapshot.applicationEnabled, server.applicationEnabled),
     applicationScenario: keepIfDirty(current.applicationScenario, snapshot.applicationScenario, server.applicationScenario),
     applicationAnswer: keepIfDirty(current.applicationAnswer, snapshot.applicationAnswer, server.applicationAnswer),
@@ -64,8 +58,8 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
   if (!Array.isArray(raw.questions)) return null;
   const questions: UnderstandingQuestionDraft[] = [];
   for (const row of raw.questions) {
-    if (!isRecord(row) || !isString(row.code) || !isString(row.question) || !isString(row.referenceAnswer)) return null;
-    questions.push({ code: row.code, question: row.question, referenceAnswer: row.referenceAnswer });
+    if (!isRecord(row) || (row.id !== undefined && !isString(row.id)) || !isString(row.code) || !isString(row.question) || !isString(row.referenceAnswer)) return null;
+    questions.push({ ...(typeof row.id === 'string' ? { id: row.id } : {}), code: row.code, question: row.question, referenceAnswer: row.referenceAnswer });
   }
   return {
     knowledgeEnabled: raw.knowledgeEnabled,
