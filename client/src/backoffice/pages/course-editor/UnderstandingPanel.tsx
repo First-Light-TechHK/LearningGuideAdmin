@@ -297,6 +297,14 @@ export function UnderstandingPanel({
               <button type="button" style={buttonStyle} onClick={downloadTemplate}>{L(locale, '下载模板', 'Download template')}</button>
               <ImportTemplateHelp locale={locale} kind="questions" />
             </div>
+            {serverDraft.questions.length > questions.length && (
+              <details style={{ marginTop: 12 }}>
+                <summary style={{ cursor: 'pointer' }}>
+                  {L(locale, `当前草稿有 ${questions.length} 题，查看已保存的 ${serverDraft.questions.length} 题`, `This draft has ${questions.length} questions. View the ${serverDraft.questions.length} saved questions`)}
+                </summary>
+                <ol>{serverDraft.questions.map((row) => <li key={row.code}>{row.question} · {row.referenceAnswer}</li>)}</ol>
+              </details>
+            )}
             <IssueText>{knowledgeIssue}</IssueText>
 
             <div style={{ marginTop: 12 }}>

@@ -1,5 +1,5 @@
 import type { Lesson } from '../../../contracts/course';
-import { keepIfDirty } from './merge';
+import { keepIfDirty, sameValue } from './merge';
 
 export type UnderstandingQuestionDraft = { code: string; question: string; referenceAnswer: string };
 
@@ -31,11 +31,17 @@ export function understandingDraftOf(lesson: Lesson): UnderstandingDraft {
   };
 }
 
-/** 重载后的合并：题目数组整体比较，其余逐字段（与 6a833b2 的数组语义一致）。 */
+// 导入会在已保存的题目后面追加行。本地修改、删除或新建的题目仍属于未保存草稿。
+function mergeQuestions(current: UnderstandingQuestionDraft[], before: UnderstandingQuestionDraft[], fresh: UnderstandingQuestionDraft[]) {
+  if (sameValue(current, before)) return fresh;
+  const serverAppended = fresh.length > before.length && before.every((row, i) => sameValue(row, fresh[i]));
+  return serverAppended ? [...current, ...fresh.slice(before.length)] : current;
+}
+
 export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: UnderstandingDraft, server: UnderstandingDraft): UnderstandingDraft {
   return {
     knowledgeEnabled: keepIfDirty(current.knowledgeEnabled, snapshot.knowledgeEnabled, server.knowledgeEnabled),
-    questions: keepIfDirty(current.questions, snapshot.questions, server.questions),
+    questions: mergeQuestions(current.questions, snapshot.questions, server.questions),
     applicationEnabled: keepIfDirty(current.applicationEnabled, snapshot.applicationEnabled, server.applicationEnabled),
     applicationScenario: keepIfDirty(current.applicationScenario, snapshot.applicationScenario, server.applicationScenario),
     applicationAnswer: keepIfDirty(current.applicationAnswer, snapshot.applicationAnswer, server.applicationAnswer),
