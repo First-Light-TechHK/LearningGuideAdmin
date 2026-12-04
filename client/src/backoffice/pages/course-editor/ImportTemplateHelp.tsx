@@ -15,11 +15,11 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
         <span aria-hidden="true">ⓘ </span>{L(locale, '类型怎么填？', 'How do I fill in Type?')}
       </summary>
       <div style={{ maxWidth: '32rem', padding: '8px 12px', borderInlineStart: '2px solid currentColor', marginBlock: 6, lineHeight: 1.5 }}>
-        <strong>{L(locale, 'Type 可填值', 'Accepted Type values')}</strong>
+        <strong>{L(locale, '类型列可填值', 'Accepted Type values')}</strong>
         <ul style={{ paddingInlineStart: 18, marginBlock: 4 }}>
           {types.map(([value, label]) => <li key={value}><code>{value}</code> · {label}</li>)}
         </ul>
-        <p>{L(locale, '保留模板带出的课程和课时信息。每行填写一项，Type 填上方对应的单词。', 'Keep the course and lesson details from the template. Use one row per item and enter the matching word in Type.')}</p>
+        <p>{L(locale, '保留模板带出的课程和课时信息。每行填写一项，类型列填上方对应的单词。', 'Keep the course and lesson details from the template. Use one row per item and enter the matching word in Type.')}</p>
         <strong>{L(locale, '一行填写示例', 'Example row')}</strong>
         <dl style={{ marginBlock: 4 }}>
           {example.map(([column, value]) => <div key={column}><dt style={{ display: 'inline', fontWeight: 600 }}>{column}</dt>{' · '}<dd style={{ display: 'inline', margin: 0 }}>{value}</dd></div>)}
