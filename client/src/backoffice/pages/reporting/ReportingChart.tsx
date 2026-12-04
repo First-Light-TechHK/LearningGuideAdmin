@@ -14,16 +14,16 @@ export function ReportingChart({ dates, line, locale, title }: Props) {
     observer.observe(element)
     return () => observer.disconnect()
   }, [line.values.some(v => v != null && v !== 0)])
-  const zh = locale === 'zh-CN'
+  const L = (zh: string, en: string) => locale === 'zh-CN' ? zh : en
   const defined = line.values.filter((v): v is number => v != null)
-  if (!defined.length) return <p role="status">{zh ? '此数据源暂不可用' : 'Data source unavailable'}</p>
-  if (defined.every(v => v === 0) && defined.length === line.values.length) return <p role="status">{zh ? '所选期间暂无活动' : 'No activity in this period'}</p>
+  if (!defined.length) return <p role="status">{L('此数据源暂不可用', 'Data source unavailable')}</p>
+  if (defined.every(v => v === 0) && defined.length === line.values.length) return <p role="status">{L('所选期间暂无活动', 'No activity in this period')}</p>
   const max = Math.max(1, ...defined)
   const step = Math.max(1, Math.ceil(max / 4))
   const ceiling = step * 4
   const x = (i: number) => dates.length === 1 ? (width + 43) / 2 : 43 + i * (width - 62) / (dates.length - 1)
   const y = (v: number) => 164 - 130 * v / ceiling
-  const point = (i: number) => dates[i] + ' · ' + line.label + ' ' + (line.values[i] == null ? (zh ? '数据暂不可用' : 'Data unavailable') : line.format(line.values[i]!))
+  const point = (i: number) => dates[i] + ' · ' + line.label + ' ' + (line.values[i] == null ? (L('数据暂不可用', 'Data unavailable')) : line.format(line.values[i]!))
   let previous = false
   const path = line.values.map((value, i) => {
     if (value == null) { previous = false; return '' }
@@ -32,7 +32,7 @@ export function ReportingChart({ dates, line, locale, title }: Props) {
     return command + x(i) + ',' + y(value)
   }).join(' ')
   return <figure className="reportPlot" ref={figure}>
-    <figcaption>{line.label} <span className="reportChartHint">{zh ? '点击或使用方向键查看每日数值' : 'Select a point or use arrow keys for daily values'}</span></figcaption>
+    <figcaption>{line.label} <span className="reportChartHint">{L('点击或使用方向键查看每日数值', 'Select a point or use arrow keys for daily values')}</span></figcaption>
     <svg viewBox={`0 0 ${width} 200`} role="group" aria-label={title}>
       {[0, 1, 2, 3, 4].map(t => <g key={t}><line x1="43" x2={width - 19} y1={y(t * step)} y2={y(t * step)} stroke="#e1e7ee"/><text x="37" y={y(t * step)+3} textAnchor="end">{line.format(t * step)}</text></g>)}
       <path d={path} fill="none" stroke="#2461b5" strokeWidth="2"/>
