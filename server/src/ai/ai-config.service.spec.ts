@@ -892,6 +892,36 @@ describe('AiConfigService — Online & Release（§4.2.6/§5.2）', () => {
     });
   });
 
+  it('returns the Portal slug for a UUID-synced Tutor and prefers its linked library', async () => {
+    mockKnowledge.listCourses.mockResolvedValue([
+      {
+        id: 'legacy-library',
+        externalId: 'modeling-life',
+        title: 'Historical content',
+        aiTutorOnline: true,
+        currentReleaseId: 'legacy-release',
+      },
+      {
+        id: 'linked-library',
+        externalId: 'commerce-uuid',
+        learnerSlug: 'modeling-life',
+        title: 'Current content',
+        aiTutorOnline: false,
+        currentReleaseId: null,
+      },
+    ] as never);
+
+    await expect(service.listOnlineTutorsForUser()).resolves.toEqual([
+      {
+        externalId: 'modeling-life',
+        courseId: 'linked-library',
+        title: 'Current content',
+        online: false,
+        available: false,
+      },
+    ]);
+  });
+
   // 2026-10-29 新增 MAIN 主提示词分段项相关测试
   describe('MAIN 主提示词（2026-10-29）', () => {
     beforeEach(() => {

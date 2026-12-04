@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentPropsWithRef } from 'react'
 import {
   Alert,
   App,
@@ -7,10 +7,10 @@ import {
   Dropdown,
   Empty,
   Input,
-  Segmented,
-  Space,
+  OverflowSegmented as Segmented,
   Spin,
   Tooltip,
+  useOverflowTooltip,
   type MenuProps,
 } from '../ui'
 import { CopyOutlined, PlusOutlined, ReloadOutlined, SendOutlined, UndoOutlined } from '@ant-design/icons'
@@ -19,8 +19,6 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { ChatAnswer } from './ChatAnswer'
-import { normalizeTutorMarkdown } from './normalizeTutorMarkdown'
-import { safeMarkdownPlugins } from './safeMarkdownPlugins'
 import { tutorAnswerPlainText } from './chatAnswerParts'
 import { useAiStore, type ChatMessage } from '../../stores/aiStore'
 import { useUnsavedGuard } from './useUnsavedGuard'
@@ -29,19 +27,28 @@ import { copyToClipboard } from './chatUtils'
 import { useLocale } from '../../backoffice/lib/navigation'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState'
 import { tokens } from '../../theme/tokens'
+import { inactiveCourse } from '../knowledge/courseIdentity'
 import { AiReleaseOption } from './AiReleaseOption'
+import { normalizeTutorMarkdown } from './normalizeTutorMarkdown'
+import { safeMarkdownPlugins } from './safeMarkdownPlugins'
 import './chatWindow.css'
-
-const userMarkdownPlugins = {
-  remarkPlugins: [remarkGfm, remarkMath],
-  rehypePlugins: [rehypeKatex],
-  pluginsFilter: safeMarkdownPlugins,
-}
 
 /** Release 下拉最多展示几项后启用滚动窗口（§4.3.1，2026-10-28 新增） */
 const MAX_VISIBLE_RELEASES = 5
 /** 滚动窗口 max-height：约容纳 5 个双行项（2026-10-28 新增） */
 const MAX_DROPDOWN_HEIGHT = 300
+
+function ReleaseTrigger({ children, ref: triggerRef, onMouseLeave, onBlur, ...props }: ComponentPropsWithRef<'button'> & { children: string }) {
+  const { ref, tooltip, clearHiddenRequest } = useOverflowTooltip<HTMLButtonElement>(children)
+  useImperativeHandle(triggerRef, () => ref.current!, [ref])
+
+  return <Tooltip {...tooltip} trigger={['hover', 'focus']} placement="right">
+    <button {...props} ref={ref}
+      onMouseLeave={(event) => { clearHiddenRequest(); onMouseLeave?.(event) }}
+      onBlur={(event) => { clearHiddenRequest(); onBlur?.(event) }}
+    >{children}</button>
+  </Tooltip>
+}
 
 /**
  * 动态状态徽章（§4.3.1，2026-10-20）：测试所选 Release == 上线版本 → Live，否则 Testing。
@@ -84,6 +91,7 @@ function ReleaseSelector() {
   /** 切换测试版本与 Set Live 在服务端都是 PUBLISH：无发布权限的角色只看不点（QA 2026-10-27 A8） */
   const access = useWorkspaceAccess()
   const config = useAiStore((s) => s.config)
+  const course = useAiStore(s => s.courses.find(row => row.id === s.selectedCourseId))
   const releases = useAiStore((s) => s.releases)
   const streaming = useAiStore((s) => s.streaming)
   const selectRelease = useAiStore((s) => s.selectRelease)
@@ -93,9 +101,10 @@ function ReleaseSelector() {
   const guard = useUnsavedGuard()
 
   const currentId = config?.releaseId ?? null
+  const releaseName = config?.releaseTag ?? text('unpublished')
   const live = config?.isLive ?? false
   // 流式回答进行中不切换版本（QA 2026-10-27 A13）
-  const canSwitch = access.canPublish && releases.length > 0 && !streaming && !pending
+  const canSwitch = access.canPublish && !inactiveCourse(course) && releases.length > 0 && !streaming && !pending
 
   const pick = async (releaseId: string) => {
     if (releaseId === currentId || pending || picking.current) return
@@ -126,7 +135,7 @@ function ReleaseSelector() {
     : [{ key: '__none', label: text('noReleases'), disabled: true }]
 
   return (
-    <Space size="small">
+    <>
       <Dropdown
         trigger={['click']}
         disabled={!canSwitch}
@@ -140,7 +149,11 @@ function ReleaseSelector() {
           style: canScroll ? { maxHeight: MAX_DROPDOWN_HEIGHT, overflowY: 'auto' } : undefined,
         }}
       >
-        <span
+        <ReleaseTrigger
+          type="button"
+          className="ai-test-release-trigger"
+          aria-haspopup={canSwitch ? 'menu' : undefined}
+          disabled={!canSwitch}
           style={{
             color: tokens.color.primary,
             cursor: canSwitch ? 'pointer' : 'default',
@@ -148,24 +161,30 @@ function ReleaseSelector() {
             fontWeight: tokens.fontWeight.semibold,
           }}
         >
-          {config?.releaseTag ?? text('unpublished')}
-        </span>
+          {releaseName}
+        </ReleaseTrigger>
       </Dropdown>
       <StateBadge live={live} />
       {access.canPublish && (
         <Button
           type="primary"
-          disabled={!currentId || live || streaming || pending}
+          disabled={!currentId || live || streaming || pending || inactiveCourse(course)}
           onClick={() => void onSetLive()}
         >
           {text('setLive')}
         </Button>
       )}
-    </Space>
+    </>
   )
 }
 
 /** 单条消息气泡 + 工具栏（§4.3.5，2026-10-30：加复制/撤回/刷新） */
+const userMarkdownPlugins = {
+  remarkPlugins: [remarkGfm, remarkMath],
+  rehypePlugins: [rehypeKatex],
+  pluginsFilter: safeMarkdownPlugins,
+}
+
 function Bubble({
   msg,
   isLastUser,
@@ -330,9 +349,19 @@ export function ChatWindow() {
   return (
     <Card
       style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
-      styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
+      styles={{
+        header: { paddingInline: tokens.spacing.lg },
+        body: { flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 },
+      }}
       title={
-        <Space size="middle" style={{ width: '100%', justifyContent: 'space-between' }}>
+        <div
+          className="ai-test-toolbar"
+          onFocus={({ currentTarget, target }) => {
+            if (currentTarget.scrollWidth > currentTarget.clientWidth) {
+              target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+            }
+          }}
+        >
           {/* 左侧：知识库 Release 选择器 + 动态徽章 + Set Live（§4.3.1） */}
           <ReleaseSelector />
           {/* 中间：模式切换（蓝色高亮选中项） */}
@@ -347,6 +376,7 @@ export function ChatWindow() {
           />
           {/* 右侧：New Chat（主色实心主按钮 + 前置 "+" 图标，2026-10-20 按参考图调整） */}
           <Button
+            className="ai-test-new-chat"
             type="primary"
             icon={<PlusOutlined />}
             style={{ fontWeight: tokens.fontWeight.semibold }}
@@ -362,7 +392,7 @@ export function ChatWindow() {
           >
             {text('newChat')}
           </Button>
-        </Space>
+        </div>
       }
     >
       {error && (

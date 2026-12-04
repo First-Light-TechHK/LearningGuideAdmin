@@ -74,6 +74,146 @@ function setup() {
 }
 
 describe('teaching entry types', () => {
+  const misunderstanding = {
+    type: 'misunderstanding',
+    approvedPayload: {
+      misunderstandingName: 'Model as a complete copy',
+      misunderstandingDescription: 'A useful model must capture every detail.',
+      answerMd: 'A model keeps details relevant to its purpose.',
+      definitionIds: ['definition'],
+      followUps: [{ cardId: 'question', depth: 'low' }],
+    },
+  };
+  const dependencies = [
+    { id: 'definition', draft: { type: 'concept' } },
+    { id: 'question', draft: { type: 'professor_qa' } },
+  ];
+
+  it('allows editing an existing misunderstanding with a historical source', async () => {
+    const { service, cards } = setup();
+    const legacy = {
+      ...misunderstanding,
+      evidence: ['A passage that was removed from the course.'],
+      approvedPayload: {
+        ...misunderstanding.approvedPayload,
+        sourcePageId: 'removed-page',
+      },
+    };
+    cards.findMany.mockResolvedValue(dependencies);
+    cards.findFirst.mockResolvedValue({ revision: 1, draft: legacy });
+    await service.save('c', 'issue', 1, legacy, 'editor');
+    expect(cards.update.mock.calls[0][0].data.draft).toMatchObject({
+      evidence: legacy.evidence,
+      approvedPayload: { sourcePageId: 'removed-page' },
+    });
+  });
+
+  it('validates misunderstanding links, depth, and parent cycles before saving', async () => {
+    const { service, cards } = setup();
+    cards.findMany.mockResolvedValue(dependencies);
+    await service.save('c', undefined, undefined, misunderstanding, 'editor');
+    expect(cards.create.mock.calls[0][0].data.approved).toMatchObject({
+      links: ['definition', 'question'],
+    });
+    cards.create.mockClear();
+    for (const patch of [
+      { definitionIds: [] },
+      { followUps: [] },
+      { followUps: [{ cardId: 'question', depth: 'other' }] },
+      { definitionIds: ['question'] },
+      { parentId: 'definition' },
+    ]) {
+      await expect(
+        service.save(
+          'c',
+          undefined,
+          undefined,
+          {
+            ...misunderstanding,
+            approvedPayload: { ...misunderstanding.approvedPayload, ...patch },
+          },
+          'editor',
+        ),
+      ).rejects.toThrow();
+    }
+    cards.findMany.mockResolvedValue([
+      ...dependencies,
+      {
+        id: 'parent',
+        draft: {
+          type: 'misunderstanding',
+          approvedPayload: { parentId: 'issue' },
+        },
+      },
+    ]);
+    await expect(
+      service.save(
+        'c',
+        'issue',
+        1,
+        {
+          ...misunderstanding,
+          approvedPayload: {
+            ...misunderstanding.approvedPayload,
+            parentId: 'parent',
+          },
+        },
+        'editor',
+      ),
+    ).rejects.toThrow('MISUNDERSTANDING_LINK_INVALID');
+    expect(cards.create).not.toHaveBeenCalled();
+    expect(cards.update).not.toHaveBeenCalled();
+  });
+
+  it('creates a linked Professor Q&A in the same transaction and keeps it out of the current Tutor package', async () => {
+    const { service, cards } = setup();
+    const related = {
+      key: 'new:qa',
+      draft: {
+        type: 'professor_qa',
+        approvedPayload: {
+          question: 'What does a map omit?',
+          answerMd: 'Street names.',
+        },
+      },
+    };
+    cards.create.mockImplementationOnce(({ data }) => data as never);
+    cards.findMany.mockImplementationOnce(() =>
+      Promise.resolve([
+        dependencies[0],
+        {
+          id: cards.create.mock.calls[0][0].data.id,
+          draft: { type: 'professor_qa' },
+        },
+      ]),
+    );
+    await service.save(
+      'c',
+      undefined,
+      undefined,
+      {
+        ...misunderstanding,
+        approvedPayload: {
+          ...misunderstanding.approvedPayload,
+          followUps: [{ cardId: related.key, depth: 'high' }],
+        },
+      },
+      'editor',
+      undefined,
+      [related],
+    );
+    const [question, issue] = cards.create.mock.calls.map(
+      ([call]) => call.data,
+    );
+    expect(question.approved).toMatchObject({
+      approvedPayload: { socraticOnly: true },
+    });
+    expect(issue.approved).toMatchObject({
+      approvedPayload: { followUps: [{ cardId: question.id, depth: 'high' }] },
+    });
+    expect(mergeApprovedCards(undefined, [question, issue])).toBeUndefined();
+  });
+
   it('stores a single name and explanation while publishing a v1-compatible reference', async () => {
     const { service, cards } = setup();
     const content = {

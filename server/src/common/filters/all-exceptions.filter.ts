@@ -73,10 +73,25 @@ export class AllExceptionsFilter implements ExceptionFilter {
       message = '请求内容过大，请拆分文档后重试';
     } else if (exception instanceof Prisma.PrismaClientKnownRequestError) {
       // Prisma 已知错误码映射为合理业务码（不向外暴露 meta/SQL）
-      const mapped = this.mapPrismaError(exception.code);
+      const mapped = exception.message.includes('KNOWLEDGE_COURSE_INACTIVE')
+        ? {
+            status: HttpStatus.CONFLICT,
+            code: 'KNOWLEDGE_COURSE_INACTIVE',
+            message:
+              'This knowledge course is inactive. Its content is available for download.',
+          }
+        : this.mapPrismaError(exception.code);
       status = mapped.status;
       code = mapped.code;
       message = mapped.message;
+    } else if (
+      exception instanceof Prisma.PrismaClientUnknownRequestError &&
+      exception.message.includes('KNOWLEDGE_COURSE_INACTIVE')
+    ) {
+      status = HttpStatus.CONFLICT;
+      code = 'KNOWLEDGE_COURSE_INACTIVE';
+      message =
+        'This knowledge course is inactive. Its content is available for download.';
     } else if (exception instanceof Prisma.PrismaClientValidationError) {
       status = HttpStatus.BAD_REQUEST;
       code = 'VALIDATION_ERROR';

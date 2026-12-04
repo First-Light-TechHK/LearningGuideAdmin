@@ -1,6 +1,6 @@
 import type { ReleaseSummary } from '../../api/knowledge'
 import { tokens } from '../../theme/tokens'
-import { Space, Tag, Tooltip } from '../ui'
+import { OverflowText, Space, Tag } from '../ui'
 import { useAiText } from './i18n'
 
 export function AiReleaseOption({ release }: { release: ReleaseSummary }) {
@@ -12,15 +12,12 @@ export function AiReleaseOption({ release }: { release: ReleaseSummary }) {
         <span>{release.versionTag}</span>
         {release.isActive && <Tag color="green">{text('live')}</Tag>}
       </Space>
-      <Tooltip title={notes || undefined}>
-        <span style={{
-          display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-          fontSize: tokens.fontSize.md, lineHeight: 1.4,
-          color: notes ? tokens.color.text.secondary : tokens.color.text.tertiary,
-        }}>
-          {notes || text('noRevisionNotes')}
-        </span>
-      </Tooltip>
+      <OverflowText style={{
+        fontSize: tokens.fontSize.md, lineHeight: 1.4,
+        color: notes ? tokens.color.text.secondary : tokens.color.text.tertiary,
+      }}>
+        {notes || text('noRevisionNotes')}
+      </OverflowText>
     </div>
   )
 }

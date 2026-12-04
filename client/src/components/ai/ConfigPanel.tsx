@@ -1,5 +1,7 @@
 import { useState } from 'react'
-import { App, Button, Card, Divider, Input, Popconfirm, Segmented, Select, Space, Switch, Typography } from '../ui'
+import { App, Button, Card, Divider, Input, Popconfirm, OverflowSegmented as Segmented, OverflowSelect as Select, Space, Switch, Typography } from '../ui'
+import { CourseIdentityLabel } from '../knowledge/CourseIdentityLabel'
+import { courseLabelText, inactiveCourse } from '../knowledge/courseIdentity'
 import { useAiStore } from '../../stores/aiStore'
 import { useUnsavedGuard } from './useUnsavedGuard'
 import { useAiText } from './i18n'
@@ -41,9 +43,7 @@ const extraStyle: React.CSSProperties = {
 /**
  * AI Tutor 左侧配置面板（§4.2）：
  * System Prompt / Welcome Message / LLM Model 按比例分布，底部 Reset + Save 固定。
- * 卡片标题行左侧显示当前 Course 名（2026-10-20 与顶部栏「AI Tutor」对调）。
- * Change Course 位于卡片标题行右侧（2026-10-20 由页面顶部栏移入，与 Course 名同一行）。
- * Online 开关紧贴 Course 名右侧（2026-10-20 新增，§4.2.6）：控制该配置是否对用户侧开放，切换即时生效。
+ * Change Course 在卡片标题行显示当前课程，右侧 Online 开关控制配置是否对用户侧开放。
  * Change Course 下拉面板底部追加「管理所有 online」链接（2026-10-20，§4.2.6），点击打开管理弹窗。
  * 底部操作栏无分隔线：Reset 为蓝色下划线文字链接（左），Unsaved changes + Save 靠右（2026-10-20）。
  * 注：API Key 统一使用服务端全局 OPENROUTER_API_KEY，课程级覆盖已下线（2026-10-15）。
@@ -76,8 +76,7 @@ export function ConfigPanel() {
   /** Change Course 下拉受控开关：点击底部「管理所有 online」后需强制收起面板 */
   const [courseOpen, setCourseOpen] = useState(false)
 
-  /** 卡片标题行左侧显示当前 Course 名（2026-10-20 与顶部栏「AI Tutor」对调） */
-  const courseName = courses.find((c) => c.id === selectedCourseId)?.title ?? '—'
+  const selectedCourse = courses.find(course => course.id === selectedCourseId)
 
   const dirty = isDirty()
 
@@ -145,7 +144,6 @@ export function ConfigPanel() {
     >
       <Card
         title={
-          // 标题行：左侧当前 Course 名 + 紧贴的 Online 开关、右侧 Change Course 下拉（同一行，2026-10-20）
           <div
             style={{
               display: 'flex',
@@ -154,37 +152,8 @@ export function ConfigPanel() {
               width: '100%',
             }}
           >
-            <span
-              style={{
-                minWidth: 0,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={courseName}
-            >
-              {courseName}
-            </span>
-            {/* Online 开关：开关左侧为 "Online" 文案，紧贴标题右侧（§4.2.6） */}
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: tokens.spacing.xs,
-                flexShrink: 0,
-              }}
-            >
-              <span style={{ fontSize: tokens.fontSize.md, color: tokens.color.text.secondary }}>
-                {text('online')}
-              </span>
-              <Switch
-                size="small"
-                checked={config?.online ?? false}
-                disabled={!access.canPublish || !selectedCourseId || Boolean(pending[selectedCourseId])}
-                onChange={(v) => void onOnlineChange(v)}
-              />
-            </span>
             <Select
+              aria-label={text('changeCourse')}
               value={selectedCourseId ?? undefined}
               placeholder={text('changeCourse')}
               size="small"
@@ -192,9 +161,12 @@ export function ConfigPanel() {
               // 流式回答进行中不允许切换课程（QA 2026-10-27 A13）
               disabled={streaming}
               onOpenChange={setCourseOpen}
-              style={{ minWidth: 150, flexShrink: 0, marginLeft: 'auto' }}
+              style={{ flex: 1, minWidth: 0 }}
               onChange={(v) => void onChangeCourse(v)}
-              options={courses.map((c) => ({ value: c.id, label: c.title, disabled: Boolean(pending[c.id]) }))}
+              showSearch optionFilterProp="label"
+              options={courses.map((course) => ({ value: course.id, label: courseLabelText(course), course, disabled: Boolean(pending[course.id]) || inactiveCourse(course) }))}
+              optionRender={({ data }) => <CourseIdentityLabel course={data.course} focusable={false} tooltipPlacement="right" />}
+              labelRender={({ label }) => selectedCourse ? <CourseIdentityLabel course={selectedCourse} focusable={false} tooltipPlacement="right" /> : label}
               // 下拉面板底部追加「管理所有 online」链接（§4.2.6）；View/Edit 角色不显示
               popupRender={(menu) => (
                 <>
@@ -212,6 +184,25 @@ export function ConfigPanel() {
                 </>
               )}
             />
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: tokens.spacing.xs,
+                flexShrink: 0,
+              }}
+            >
+              <span style={{ fontSize: tokens.fontSize.md, color: tokens.color.text.secondary }}>
+                {text('online')}
+              </span>
+              <Switch
+                aria-label={text('online')}
+                size="small"
+                checked={config?.online ?? false}
+                disabled={!access.canPublish || !selectedCourseId || inactiveCourse(selectedCourse) || Boolean(pending[selectedCourseId])}
+                onChange={(v) => void onOnlineChange(v)}
+              />
+            </span>
           </div>
         }
         size="small"

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { App, Button, Input, Modal, Panel, Select, Spin, Table, Tag, Typography } from '../ui'
+import { App, Button, Input, Modal, Panel, OverflowSelect as Select, Spin, Table, Tag, Typography } from '../ui'
 import type { ColumnsType } from '../ui'
 import { knowledgeApi, type ReleaseDetail, type ReleaseSummary } from '../../api/knowledge'
+import { CourseIdentityLabel } from './CourseIdentityLabel'
+import { courseLabelText, inactiveCourse } from './courseIdentity'
+import { saveFileDownload } from '../../api/fileDownload'
 import { KnowledgeMarkdown } from './KnowledgeMarkdown'
 import { ReleasePackageUpload } from './ReleasePackageUpload'
 import { ReleaseDownloadModal } from './ReleaseDownloadModal'
@@ -49,6 +52,7 @@ export function PublishPanel() {
   const [publishCourse, setPublishCourse] = useState<string | null>(null)
   const [notes, setNotes] = useState('')
   const [publishing, setPublishing] = useState(false)
+  const [downloadingDraft, setDownloadingDraft] = useState(false)
   const [downloadReleaseId, setDownloadReleaseId] = useState<string | null>(null)
   const [rebuildingId, setRebuildingId] = useState<string | null>(null)
   const actions = useActionLock()
@@ -209,7 +213,7 @@ export function PublishPanel() {
   }
 
   const columns: ColumnsType<(typeof courses)[number]> = [
-    { title: text('publish.colCourse'), dataIndex: 'title' },
+    { title: text('publish.colCourse'), key: 'course', render: (_, course) => <CourseIdentityLabel course={course} /> },
     {
       title: text('publish.colNotes'),
       key: 'notes',
@@ -227,7 +231,7 @@ export function PublishPanel() {
       render: (_, record) => {
         const current = latest[record.id]?.[0]
         if (!current) {
-          if (access.canPublish) return <Button type="link" size="small" onClick={() => setHistoryCourse(record.id)}>{text('publish.historyTitle')}</Button>
+          if (access.canPublish || inactiveCourse(record)) return <Button type="link" size="small" onClick={() => setHistoryCourse(record.id)}>{text('publish.historyTitle')}</Button>
           return <Typography.Text type="secondary">{text('publish.unpublished')}</Typography.Text>
         }
         return (
@@ -242,7 +246,7 @@ export function PublishPanel() {
       title: text('publish.colAction'),
       key: 'action',
       render: (_, record) =>
-        access.canPublish ? (
+        access.canPublish && !inactiveCourse(record) ? (
           <Button type="primary" size="small" disabled={actions.pending.has(record.id)} onClick={() => setPublishCourse(record.id)}>
             {text('publish.createRelease')}
           </Button>
@@ -252,6 +256,8 @@ export function PublishPanel() {
     },
   ]
 
+  const historyIdentity = courses.find(course => course.id === historyCourse)
+  const historyInactive = inactiveCourse(historyIdentity)
   const historyList = historyCourse ? latest[historyCourse] ?? [] : []
   const historyBusy = Boolean(historyCourse && actions.pending.has(historyCourse))
   const downloadRelease = historyList.find(release => release.id === downloadReleaseId)
@@ -266,12 +272,16 @@ export function PublishPanel() {
       <Table
         rowKey="id"
         columns={columns}
-        dataSource={courses}
+        dataSource={courses.filter(course => !inactiveCourse(course))}
         pagination={false}
         size="middle"
       />
 
       {/* 历史版本列表（§3.4.2：标题固定「历史版本」；每版本行 editing（紧贴版本名）/ live / testing + 删除 + 切换到此版本） */}
+      {courses.some(inactiveCourse) && <>
+        <Typography.Title level={5} style={{ marginTop: tokens.spacing.md }}>{text('publish.archivedLibraries')}</Typography.Title>
+        <Table rowKey="id" columns={columns} dataSource={courses.filter(inactiveCourse)} pagination={false} />
+      </>}
       <Modal
         open={!!historyCourse}
         title={text('publish.historyTitle')}
@@ -296,9 +306,26 @@ export function PublishPanel() {
           body: { flex: 1, minHeight: 0, overflowY: 'auto' },
         }}
       >
-        {historyCourse && access.canPublish && <ReleasePackageUpload key={historyCourse} courseId={historyCourse} disabled={historyBusy}
+        {historyIdentity && <p><CourseIdentityLabel course={historyIdentity} />
+          {historyIdentity.retiredAt && <> · {formatDateTime(locale, historyIdentity.retiredAt)}</>}
+          {historyIdentity.retiredReason && <> · {historyIdentity.retiredReason}</>}
+        </p>}
+        {historyCourse && historyInactive && <Button size="small" icon={<DownloadOutlined />}
+          loading={downloadingDraft} onClick={async () => {
+            setDownloadingDraft(true)
+            try {
+              saveFileDownload(await knowledgeApi.exportKnowledgeDraft(historyCourse))
+            } catch (error) { message.error((error as Error).message) }
+            finally { setDownloadingDraft(false) }
+          }}>{text('publish.downloadDraft')}</Button>}
+        {historyCourse && access.canPublish && !historyInactive && <ReleasePackageUpload key={historyCourse} courseId={historyCourse} disabled={historyBusy}
           acquire={() => actions.acquire(historyCourse)}
           onImported={() => loadReleaseList(historyCourse, true)} />}
+        {historyCourse && historyIdentity?.courseCode && access.canPublish && !historyInactive &&
+          <ReleasePackageUpload key={historyCourse + ':migration'} courseId={historyCourse}
+            migrationTarget={courseLabelText(historyIdentity)} disabled={historyBusy}
+            acquire={() => actions.acquire(historyCourse)}
+            onImported={() => useKnowledgeStore.getState().refreshDetail(historyCourse, true)} />}
         {historyList.length === 0 ? (
           <Typography.Text type="secondary">{text('publish.noHistory')}</Typography.Text>
         ) : (
@@ -316,7 +343,7 @@ export function PublishPanel() {
                   {release.revisionNotes && <div>{release.revisionNotes}</div>}
                   <div className="release-history-index">
                     {indexTag(release)}
-                    {access.canPublish && historyCourse && release.indexStatus && release.indexStatus !== 'building' && (
+                    {access.canPublish && historyCourse && !historyInactive && release.indexStatus && release.indexStatus !== 'building' && (
                       <Button size="small" disabled={rebuildingId !== null} loading={rebuildingId === release.id}
                         onClick={() => void doRebuildIndex(historyCourse, release.id)}>
                         {text('publish.rebuildIndex')}
@@ -330,16 +357,16 @@ export function PublishPanel() {
                     onClick={() => setDownloadReleaseId(release.id)}>
                     {text('publish.downloadVersion')}
                   </Button>
-                  <Button size="small" onClick={() => {
+                  {!historyInactive && <Button size="small" onClick={() => {
                     if (previewId === release.id) return
                     setSnapshot(null)
                     setPreviewId(release.id)
-                  }}>{text('editor.preview')}</Button>
-                  {access.canPublish && historyCourse && !release.isEditing && (
+                  }}>{text('editor.preview')}</Button>}
+                  {access.canPublish && historyCourse && !historyInactive && !release.isEditing && (
                     <Button size="small" disabled={actions.pending.has(historyCourse)}
                       onClick={() => doActivate(historyCourse, release)}>{text('publish.switchTo')}</Button>
                   )}
-                  {access.canDelete && historyCourse && !release.isActive && !release.isTestSelected && (
+                  {access.canDelete && historyCourse && !historyInactive && !release.isActive && !release.isTestSelected && (
                     <Button type="text" size="small" danger
                       aria-label={text('publish.deleteVersionAria', { version: release.versionTag })}
                       disabled={actions.pending.has(historyCourse)}
@@ -354,7 +381,7 @@ export function PublishPanel() {
         )}
       </Modal>
 
-      {downloadRelease && <ReleaseDownloadModal key={downloadRelease.id} release={downloadRelease}
+      {downloadRelease && <ReleaseDownloadModal key={downloadRelease.id} release={downloadRelease} allowLegacyPackage={historyInactive}
         close={() => setDownloadReleaseId(null)} />}
 
       <Modal open={!!previewId} title={text('publish.versionPreviewTitle')} width={800} centered style={{ margin: 0 }}
@@ -384,7 +411,7 @@ export function PublishPanel() {
       <Modal
         open={!!publishCourse}
         title={text('publish.publishModalTitle', {
-          title: courses.find((c) => c.id === publishCourse)?.title ?? '',
+          title: courses.filter(course => course.id === publishCourse).map(courseLabelText)[0] ?? '',
         })}
         okText={text('publish.publish')}
         cancelText={text('common.cancel')}

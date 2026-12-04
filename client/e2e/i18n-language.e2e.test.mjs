@@ -118,6 +118,7 @@ async function open(locale, overrides = {}) {
     if (path === '/api/courses/k1') return route.fulfill(ok({ ...KS_COURSE, pages: [] }))
     if (path === '/api/courses/k1/releases') return route.fulfill(ok([{ id: 'r1', versionTag: 'V1.0', revisionNotes: 'Modelling Life', createdAt: WHEN, isActive: true, isTestSelected: false, isEditing: false }]))
     if (path === '/api/sync/external-courses') return route.fulfill(ok([{ externalId: 'modelling-life', title: 'Modelling Life', localCourseId: 'k1', status: 'synced' }]))
+    if (path === '/api/sync/course-titles') return route.fulfill(ok({ created: 0, courseCreated: 0, updated: 0, staleMarked: 0, unchanged: true }))
     if (path === '/api/tags') return route.fulfill(ok([]))
     if (path === '/api/ai/tutors') return route.fulfill(ok([{ courseId: 'k1', title: 'Modelling Life', online: true, externalId: 'modelling-life', hasLiveRelease: true, available: true, blockedReason: null }]))
     if (path === '/api/ai/models') return route.fulfill(ok([]))
@@ -179,24 +180,22 @@ for (const locale of ['en-GB', 'zh-CN']) {
 // Knowledge 的「同步」按钮：失败时后端的句子直接弹给用户。
 async function syncKnowledge(page, locale) {
   await page.goto(`${base}/${locale}/knowledge`)
-  await page.locator('.ant-select').first().click()
-  await page.locator('.ant-select-item-option').first().click()
-  await page.getByRole('button', { name: locale === 'zh-CN' ? /同步课程标题/ : /Sync/ }).click()
+  await page.getByRole('button', { name: locale === 'zh-CN' ? '同步课程标题' : 'Sync course titles' }).click()
 }
 
 test('后端中文报错：英文页面看到英文，没有译文时给通用提示，绝不显示中文', async () => {
-  const known = await open('en-GB', { '/api/sync/structure': () => fail(404, 'NOT_FOUND', '课程不存在') })
+  const known = await open('en-GB', { '/api/sync/external-courses': () => fail(404, 'NOT_FOUND', '课程不存在') })
   try {
     await syncKnowledge(known.page, 'en-GB')
-    await known.page.getByText('The course does not exist.').first().waitFor()
+    await known.page.getByText('Could not refresh the course catalogue. Try again.').first().waitFor()
     await expectOneLanguage(known.page, 'en-GB', 'Knowledge 报错')
   } finally {
     await known.context.close()
   }
-  const unknown = await open('en-GB', { '/api/sync/structure': () => fail(500, 'INTERNAL_ERROR', '某个从没见过的后端报错') })
+  const unknown = await open('en-GB', { '/api/sync/external-courses': () => fail(500, 'INTERNAL_ERROR', '某个从没见过的后端报错') })
   try {
     await syncKnowledge(unknown.page, 'en-GB')
-    await unknown.page.getByText('Something went wrong. Please try again.').first().waitFor()
+    await unknown.page.getByText('Could not refresh the course catalogue. Try again.').first().waitFor()
     await expectOneLanguage(unknown.page, 'en-GB', 'Knowledge 未知报错')
   } finally {
     await unknown.context.close()
@@ -204,10 +203,10 @@ test('后端中文报错：英文页面看到英文，没有译文时给通用�
 })
 
 test('后端英文报错：中文页面不显示英文句子', async () => {
-  const { context, page } = await open('zh-CN', { '/api/sync/structure': () => fail(500, 'INTERNAL_ERROR', 'Connection terminated unexpectedly') })
+  const { context, page } = await open('zh-CN', { '/api/sync/external-courses': () => fail(500, 'INTERNAL_ERROR', 'Connection terminated unexpectedly') })
   try {
     await syncKnowledge(page, 'zh-CN')
-    await page.getByText('操作失败，请重试。').first().waitFor()
+    await page.getByText('无法刷新课程目录，请重试。').first().waitFor()
     await expectOneLanguage(page, 'zh-CN', 'Knowledge 英文报错')
   } finally {
     await context.close()

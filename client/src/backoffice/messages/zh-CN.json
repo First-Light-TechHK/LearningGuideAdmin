@@ -1000,7 +1000,12 @@
       },
       "workbookFileCount": "1 个 Excel 工作簿，{count} 张业务工作表",
       "sheetRows": "{count} 条",
-      "search": {"concept":"搜索定义名称","professor_qa":"搜索学生问题","image":"搜索图片引用","latex":"搜索公式引用"},
+      "search": {
+        "concept": "搜索定义名称",
+        "professor_qa": "搜索学生问题",
+        "image": "搜索图片引用",
+        "latex": "搜索公式引用"
+      },
       "selectCategory": "全选本类",
       "selectMatches": "勾选搜索结果",
       "clearCategory": "清空本类",
@@ -1045,7 +1050,13 @@
       "suggestedTarget": "建议核对",
       "usedBy": "当前引用此对象的内容：{items}",
       "referenceUpdateNotice": "更新图或公式会作用于编辑区中引用它的内容。展开条目可查看引用位置。",
-      "kind": {"concept":"定义","professor_qa":"教授问答","latex":"公式引用","image":"图片引用","workbook":"定义与教授问答"},
+      "kind": {
+        "concept": "定义",
+        "professor_qa": "教授问答",
+        "latex": "公式引用",
+        "image": "图片引用",
+        "workbook": "定义与教授问答"
+      },
       "concept": "导入定义",
       "professor_qa": "导入教授问答",
       "latex": "导入公式引用",
@@ -1218,14 +1229,39 @@
         "boundary": "编辑标准",
         "teaching_move": "教学动作",
         "ref_obj": "引用对象",
-        "professor_qa": "教授问答"
+        "professor_qa": "教授问答",
+        "misunderstanding": "误解"
       },
       "category": {
         "*": "所有任务",
         "factual_recall": "事实回忆",
         "concept_framework": "概念理解",
         "interpretive_application": "解释应用"
-      }
+      },
+      "misunderstandingName": "误解名称",
+      "misunderstandingDescription": "常见误解描述",
+      "correction": "正确回答",
+      "relatedDefinitions": "关联定义",
+      "socraticFollowUps": "苏格拉底追问",
+      "socraticFollowUpsHint": "题目和回答由教授问答维护。",
+      "relatedMisunderstanding": "关联误解",
+      "relatedMisunderstandings": "关联误解",
+      "linkEntry": "关联",
+      "createLinkedEntry": "新建关联",
+      "unlinkEntry": "解除关联",
+      "changeLink": "更换",
+      "editLinkedDefinition": "编辑定义",
+      "editLinkedQa": "编辑问答",
+      "lastDefinition": "请先关联另一条定义，再解除最后一条。",
+      "lastFollowUp": "请先关联另一道苏格拉底追问，再解除最后一道。",
+      "followUpDepth": "追问深度",
+      "depth": {
+        "low": "低",
+        "medium": "中",
+        "high": "高"
+      },
+      "expandAnswer": "展开回答",
+      "collapseAnswer": "收起回答"
     },
     "common": {
       "cancel": "取消",
@@ -1241,8 +1277,10 @@
       "publish": "版本"
     },
     "sidebar": {
-      "syncTarget": "同步目标（课程 ID）",
-      "allCoursesPlaceholder": "全部课件（选择课程作为同步目标）"
+      "syncTarget": "课程目录",
+      "allCoursesPlaceholder": "全部课程",
+      "onlineCourses": "已上线课程",
+      "legacyCourses": "旧知识库课程"
     },
     "search": {
       "placeholder": "搜索标题…"
@@ -1264,8 +1302,8 @@
       "clearFilesFinalTitle": "确认清空「{courseTitle}」？",
       "clearFilesFinalContent": "未发布的编辑内容将永久丢失。已保存的版本仍可用于恢复草稿。",
       "filesCleared": "已清除 {count} 个草稿页面",
-      "emptyAll": "暂无课件，请在上方选择同步目标后同步",
-      "emptyCourse": "该课程尚未同步，点击下方同步按钮拉取",
+      "emptyAll": "暂无知识库课程。",
+      "emptyCourse": "此课程暂无知识库内容。",
       "noMatch": "无匹配结果",
       "dragReorder": "拖拽调整顺序",
       "staleTooltip": "该节点与外部源不同步，不会作为 AI Tutor 知识库使用",
@@ -1315,7 +1353,6 @@
       "downloadVersion": "下载",
       "downloadVersionAria": "下载 {version} 的文件",
       "versionRecords": "版本记录",
-      "downloadVersion": "下载",
       "versionDownloadTitle": "下载版本文件",
       "chooseVersionFiles": "选择文件",
       "backToHistory": "返回历史版本",
@@ -1338,7 +1375,13 @@
       "indexReady": "索引就绪（{count} 个分块）",
       "indexMissing": "索引未就绪",
       "indexFailed": "索引构建失败",
-      "rebuildIndex": "重建索引"
+      "rebuildIndex": "重建索引",
+      "archivedLibraries": "失效知识库",
+      "downloadDraft": "下载当前草稿",
+      "migrationUpload": "从失效课程迁移内容",
+      "migrationTarget": "导入目标为 {course}",
+      "confirmMigration": "导入为待审阅草稿",
+      "migrationImported": "内容已导入目标课程草稿"
     },
     "sync": {
       "unchanged": "课程与课时标题已与课程映射表一致，无变更",
@@ -1347,7 +1390,10 @@
       "titleUpdated": "更新 {n} 个标题",
       "done": "同步完成：{detail}",
       "button": "同步课程标题",
-      "selectTarget": "请先在上方选择同步目标"
+      "selectTarget": "请先在上方选择同步目标",
+      "catalogueEmpty": "当前没有已上线课程。",
+      "catalogueRefreshed": "课程目录已刷新",
+      "catalogueFailed": "无法刷新课程目录，请重试。"
     },
     "upload": {
       "unsupportedFormat": "格式暂不支持：{ext}（支持 {list}）",
@@ -1455,6 +1501,13 @@
       "batchOk": "确定",
       "batchCancel": "取消",
       "batchRemoveConfirm": "将删除 {n} 行，是否继续？"
+    },
+    "courseIdentity": {
+      "missingTitle": "名称待补",
+      "offline": "已下线",
+      "archived": "课程已归档",
+      "deleted": "源课程已删除",
+      "unlinked": "未关联"
     }
   },
   "helpDesk": {

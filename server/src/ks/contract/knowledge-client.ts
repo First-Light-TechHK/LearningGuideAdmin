@@ -12,13 +12,16 @@ import { ServiceUnavailableException } from '@nestjs/common';
 export interface KnowledgeCourse {
   id: string;
   title: string;
-  /** Portal course.slug；为空表示还没和 Portal 课程对应上 */
+  /** 知识库外部课程标识，旧课程沿用原值。 */
   externalId: string | null;
+  /** UUID 同步课程用于 Portal 学员 Tutor 查询的当前课程 slug。 */
+  learnerSlug?: string;
   /** 学员侧读取的上线版本 */
   currentReleaseId: string | null;
   /** 后台测试对话读取的版本；null 时回退 currentReleaseId */
   aiTestReleaseId: string | null;
   aiTutorOnline: boolean;
+  inactive?: boolean;
 }
 
 /** Release 元数据（不含正文） */

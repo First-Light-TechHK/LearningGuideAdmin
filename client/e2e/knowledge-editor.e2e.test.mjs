@@ -80,6 +80,72 @@ async function currentMarkdown(page) {
   })
 }
 
+async function assertTooltipOnRight(tooltip, trigger) {
+  await tooltip.waitFor()
+  const [popup, anchor] = await Promise.all([tooltip.boundingBox(), trigger.boundingBox()])
+  assert.ok(popup && anchor && popup.x >= anchor.x + anchor.width, 'The hint should open beside its trigger')
+}
+
+test('Knowledge tree hints open to the right and title hints require truncation', async () => {
+  const heading = '用于验证知识库目录提示在右侧展示的长小节标题'.repeat(3)
+  const contentMd = '# ' + heading
+  const { context, page } = await open(contentMd, [], 'zh-CN', (page) =>
+    page.route('**/api/courses/k1', route => route.fulfill({ json: { success: true, data: {
+      ...course, pages: [
+        { id: 'p1', title: '回归页面', contentMd, sectionTags: {}, sortOrder: 0, syncState: 'SYNCED' },
+        { id: 'stale', title: '旧页面', contentMd: '', sectionTags: {}, sortOrder: 1, syncState: 'STALE' },
+      ],
+    } } })))
+  try {
+    const tree = page.getByRole('tree')
+    const treeLabel = tree.getByText('回归页面', { exact: true })
+    const pageHint = page.getByRole('tooltip', { name: '回归页面', exact: true })
+    await treeLabel.hover({ position: { x: 5, y: 5 } })
+    assert.ok(!await treeLabel.evaluate(element => element.closest('[title]').title))
+    await assert.rejects(pageHint.waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+    await treeLabel.evaluate(element => { element.style.maxWidth = '20px' })
+    await assertTooltipOnRight(pageHint, treeLabel)
+    await treeLabel.evaluate(element => { element.style.maxWidth = '' })
+    await pageHint.waitFor({ state: 'hidden' })
+    await page.mouse.move(5, 5)
+    await treeLabel.evaluate(element => { element.style.maxWidth = '20px' })
+    await assert.rejects(pageHint.waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+    await treeLabel.evaluate(element => { element.style.maxWidth = '' })
+
+    const treeCourseName = tree.locator('.knowledge-course-name')
+    const courseHint = page.getByRole('tooltip', { name: course.title, exact: true })
+    await treeCourseName.hover({ position: { x: 5, y: 5 } })
+    await assert.rejects(courseHint.waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+    await treeCourseName.evaluate(element => { element.style.maxWidth = '20px' })
+    await assertTooltipOnRight(courseHint, tree.locator('.knowledge-course-identity'))
+
+    await treeLabel.click()
+    const headingLabel = tree.getByText(heading, { exact: true })
+    await headingLabel.hover()
+    await assertTooltipOnRight(page.getByRole('tooltip', { name: heading, exact: true }), headingLabel)
+
+    const staleLabel = tree.getByText('旧页面', { exact: true })
+    await staleLabel.hover()
+    await assertTooltipOnRight(page.getByRole('tooltip', { name: /与外部源不同步/ }), staleLabel)
+
+    await page.getByRole('combobox', { name: '课程目录' }).press('ArrowDown')
+    await page.locator('.ant-select-dropdown:visible .ant-select-item-option').getByText(course.title, { exact: true }).click()
+    const dragHandle = tree.locator('.course-tree-row').filter({ hasText: '回归页面' }).locator('.page-drag-handle')
+    await dragHandle.hover()
+    await assertTooltipOnRight(page.getByRole('tooltip', { name: '拖拽调整顺序' }), dragHandle)
+
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    const select = page.locator('.teaching-sidebar .ant-select').first()
+    const courseLabel = select.locator('.knowledge-course-name')
+    await courseLabel.hover({ position: { x: 5, y: 5 } })
+    await assert.rejects(courseHint.waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+    await courseLabel.evaluate(element => { element.style.maxWidth = '20px' })
+    await courseHint.waitFor()
+  } finally {
+    await context.close()
+  }
+})
+
 test('right-click image insertion shows the upload limit and renders both images without Enter', async () => {
   const { context, page, errors, uploads } = await open()
   const openImageMenu = async () => {
@@ -351,7 +417,7 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
     const list = page.locator('.teaching-list')
     const entry = list.getByRole('button', { name: /^L3-F44 ·/ })
     const title = entry.locator('.teaching-entry-title')
-    assert.ok(await title.evaluate(el => el.scrollHeight > el.clientHeight))
+    assert.ok(await title.evaluate(el => el.scrollWidth > el.clientWidth))
     await entry.hover()
     const tooltip = page.getByRole('tooltip').filter({ hasText: 'L3-F44' })
     await tooltip.waitFor()
@@ -576,8 +642,8 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
 })
 
 for (const [locale, tab, add, expectedTypes] of [
-  ['zh-CN', '教学条目', '新建条目', ['定义', '误区', '教授问答', '引用对象']],
-  ['en-GB', 'Teaching Entries', 'Add entry', ['Definition', 'Misconception', 'Professor Q&A', 'Reference object']],
+  ['zh-CN', '教学条目', '新建条目', ['定义', '误解', '教授问答', '引用对象']],
+  ['en-GB', 'Teaching Entries', 'Add entry', ['Definition', 'Misunderstanding', 'Professor Q&A', 'Reference object']],
 ]) {
   test(`teaching layout and type width stay stable in ${locale}`, async () => {
     const { context, page } = await open(undefined, [], locale)

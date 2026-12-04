@@ -129,13 +129,59 @@ export class ReleasesController {
   ) {}
 
   @Get('releases/:releaseId/package')
-  async downloadPackage(@Param('releaseId') id: string, @Res() res: Response) {
-    const { buffer, filename } = await this.packages.download(id);
+  async downloadPackage(
+    @Param('releaseId') id: string,
+    @Req() request: TeachingCardRequest,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.packages.download(
+      id,
+      request.employee?.employeeId,
+    );
     res.setHeader(
       'Content-Disposition',
       "attachment; filename*=UTF-8''" + encodeURIComponent(filename),
     );
     res.type('application/zip').send(buffer);
+  }
+
+  @Get('courses/:id/knowledge-draft-package')
+  async downloadDraftPackage(
+    @Param('id') id: string,
+    @Req() request: TeachingCardRequest,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.packages.downloadDraft(
+      id,
+      request.employee?.employeeId,
+    );
+    res.setHeader(
+      'Content-Disposition',
+      "attachment; filename*=UTF-8''" + encodeURIComponent(filename),
+    );
+    res.type('application/zip').send(buffer);
+  }
+
+  @Post('courses/:id/knowledge-migration/:action')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: PACKAGE_BYTES + 1, files: 1 },
+    }),
+  )
+  async migrateKnowledge(
+    @Param('id') id: string,
+    @Param('action') action: string,
+    @Req() request: TeachingCardRequest,
+    @UploadedFile() file?: Express.Multer.File,
+  ) {
+    if (!file || !['preview', 'apply'].includes(action))
+      throw new BadRequestException('请选择知识版本 ZIP');
+    return this.packages.migrate(
+      id,
+      file.buffer,
+      action === 'apply',
+      employeeId(request),
+    );
   }
 
   @Post('courses/:id/release-package/:action')
@@ -562,6 +608,33 @@ export class ReleasesController {
     );
   }
 
+  @Post('courses/:id/teaching-cards/save-with-related')
+  saveTeachingCardWithRelated(
+    @Param('id') courseId: string,
+    @Body()
+    body: { id?: string; revision?: number; draft: unknown; related: unknown },
+    @Req() request: TeachingCardRequest,
+  ) {
+    if (
+      !body ||
+      (body.id !== undefined &&
+        (typeof body.id !== 'string' ||
+          !body.id ||
+          !Number.isSafeInteger(body.revision))) ||
+      !Array.isArray(body.related)
+    )
+      throw new BadRequestException('INVALID_TEACHING_CARD');
+    return this.teachingCards.save(
+      courseId,
+      body.id,
+      body.revision,
+      body.draft,
+      employeeId(request),
+      request.get('X-Workspace-Stamp'),
+      body.related,
+    );
+  }
+
   @Post('courses/:id/release')
   publish(
     @Param('id') id: string,
@@ -607,9 +680,17 @@ export class ReleasesController {
    */
   @Get('releases/:releaseId/export')
   @Header('Content-Type', 'application/zip')
-  async exportZip(@Param('releaseId') releaseId: string, @Res() res: Response) {
+  async exportZip(
+    @Param('releaseId') releaseId: string,
+    @Req() request: TeachingCardRequest,
+    @Res() res: Response,
+  ) {
     const { buffer, filename } =
       await this.releasesService.exportZip(releaseId);
+    await this.packages.recordReleaseDownload(
+      releaseId,
+      request.employee?.employeeId,
+    );
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,

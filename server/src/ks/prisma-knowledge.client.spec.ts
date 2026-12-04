@@ -10,6 +10,38 @@ const evidence = (content: string, score: number): RetrievedChunk => ({
   tokenCount: 100,
 });
 
+it('keeps the UUID identity and projects the Portal slug for a newly synced course', async () => {
+  const course = {
+    id: 'knowledge-id',
+    title: 'Current title',
+    externalId: 'commerce-uuid',
+    currentReleaseId: null,
+    aiTestReleaseId: null,
+    aiTutorOnline: false,
+  };
+  const client = new PrismaKnowledgeClient(
+    {
+      course: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            ...course,
+            retiredSource: null,
+            commerceCourse: {
+              id: course.externalId,
+              slug: 'current-course-slug',
+              archivedAt: null,
+            },
+          },
+        ]),
+      },
+    } as unknown as PrismaService,
+    { embedQuery: jest.fn() },
+  );
+  await expect(client.listCourses({ mappedOnly: true })).resolves.toEqual([
+    { ...course, learnerSlug: 'current-course-slug' },
+  ]);
+});
+
 describe('KS 混合检索', () => {
   it('定义未进入向量候选时仍从同一 Release 召回关键词证据', async () => {
     const vectors = evidence('Vector addition.', 0.39);

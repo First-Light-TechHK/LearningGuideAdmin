@@ -19,7 +19,7 @@ export type { PanelProps } from './Panel'
 export { Input, TextArea } from './Input'
 export type { InputProps } from './Input'
 
-export { Select } from './Select'
+export { Select, OverflowSelect } from './Select'
 export type { SelectProps } from './Select'
 
 export { Tag } from './Tag';
@@ -38,7 +38,9 @@ export type { TreeProps, TreeDataNode } from './Tree'
 export { Tabs } from './Tabs'
 export type { TabsProps } from './Tabs'
 
-export { Segmented } from './Segmented'
+export { Segmented, OverflowSegmented } from './Segmented'
+export { OverflowText } from './OverflowText'
+export { useOverflowTooltip } from './useOverflowTooltip'
 export type { SegmentedProps } from './Segmented'
 
 export { Avatar } from './Avatar'
