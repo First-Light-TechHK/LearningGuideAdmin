@@ -17,6 +17,7 @@ import request from 'supertest';
 import { configureApp } from '../../common/app-setup';
 import { AllExceptionsFilter } from '../../common/filters/all-exceptions.filter';
 import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   EMPLOYEE_ROLES,
   type EmployeeRole,
@@ -24,6 +25,8 @@ import {
 } from '../contracts/employee';
 import { resolveSession } from '../modules/user-authentication/services/session';
 import { BackofficeAccessGuard } from '../nest/backoffice-access.guard';
+import { BackofficeOrdersController } from '../nest/orders.controller';
+import { PortalOrdersClient } from '../modules/orders/portalOrdersClient';
 
 /**
  * 守卫层证明（owner 2026-11-20）：
@@ -137,8 +140,10 @@ async function createApp(
   rawCapabilities: string | undefined,
 ): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    controllers: [FakeBackofficeController],
+    controllers: [FakeBackofficeController, BackofficeOrdersController],
     providers: [
+      PortalOrdersClient,
+      { provide: PrismaService, useValue: {} },
       {
         provide: ConfigService,
         useValue: {
@@ -174,10 +179,72 @@ describe('BackofficeAccessGuard: account feature grants', () => {
   afterEach(async () => {
     await app?.close();
     app = undefined;
+    jest.restoreAllMocks();
   });
 
   const server = (): Server => app!.getHttpServer() as Server;
   const as = (role: EmployeeRole) => `lgbo_session=${role}`;
+
+  it('allows order viewing and Stripe receipts to readers, and binds confirmation to the authenticated editor', async () => {
+    app = await createApp(undefined);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    const portalFetch = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return Promise.resolve(
+          Response.json(
+            url.endsWith('/receipt')
+              ? { url: 'https://invoice.stripe.com/i/test' }
+              : { ok: true },
+          ),
+        );
+      });
+    await request(server()).get('/api/orders').expect(401);
+    await request(server())
+      .get('/api/orders?search=order&status=paid')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(200);
+    const [listUrl, listInit] = portalFetch.mock.calls.at(-1)!;
+    expect(listUrl).toBe(
+      'http://portal.example.test/api/integration/orders?search=order&status=paid',
+    );
+    expect(listInit?.method).toBe('GET');
+    expect(new Headers(listInit?.headers).get('authorization')).toBe(
+      'Bearer order-transport-test-token',
+    );
+    await request(server())
+      .get('/api/orders/order-test/receipt')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(302)
+      .expect('Location', 'https://invoice.stripe.com/i/test');
+    await request(server())
+      .post('/api/orders/order-test/confirm-refund')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(403);
+    expect(portalFetch).toHaveBeenCalledTimes(2);
+    await request(server())
+      .post('/api/orders/order-test/confirm-refund')
+      .set('Cookie', as('ADMIN'))
+      .send({ operatorId: 'forged' })
+      .expect(200);
+    expect(portalFetch).toHaveBeenLastCalledWith(
+      'http://portal.example.test/api/integration/orders/order-test/confirm-refund',
+      expect.objectContaining({
+        method: 'POST',
+        body: '{"operatorId":"emp-ADMIN"}',
+      }),
+    );
+  });
 
   async function expectStatus(
     role: EmployeeRole,

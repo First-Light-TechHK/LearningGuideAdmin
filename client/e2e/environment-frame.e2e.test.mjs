@@ -218,6 +218,75 @@ for (const kind of ['sandbox', 'production', 'neutral']) {
 
 const SIZES = [[1440, 900], [1280, 800]]
 
+test('Order Management filters orders and confirms a refund through the detail drawer', async () => {
+  const { context, page } = await open('sandbox', { width: 1440, height: 900 })
+  const order = {
+    id: 'order-sophia', studentEmail: 'sophia@example.test', product: 'Science', productScope: null,
+    paymentDate: '2026-11-02T08:30:00.000Z', amountMinor: 7800, currency: 'usd', status: 'paid',
+    validFrom: '2026-11-02T00:00:00.000Z', validTo: '2027-11-02T00:00:00.000Z',
+    stripeInvoiceId: 'in_fixture', stripePaymentIntentId: 'pi_fixture', receiptAvailable: true,
+  }
+  const products = [{ id: 'science', name: 'Science' }]
+  let attempts = 0
+  await page.route(url => url.pathname === '/api/orders' || url.pathname.startsWith('/api/orders/'), route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/confirm-refund')) {
+      if (++attempts === 1) return route.fulfill(fail(503, 'ORDERS_UNAVAILABLE', 'Unavailable'))
+      order.status = 'refunded'
+      return route.fulfill(ok({ order, duplicate: false }))
+    }
+    if (url.pathname === '/api/orders/' + order.id) return route.fulfill(ok(order))
+    const search = url.searchParams.get('search')
+    const status = url.searchParams.get('status')
+    const items = (!search || order.studentEmail.includes(search)) && (!status || order.status === status) ? [order] : []
+    return route.fulfill(ok({ items, products, total: items.length, page: 1, pageSize: 10 }))
+  })
+  try {
+    await page.goto(`${base}/en-GB/order`)
+    const search = page.getByRole('searchbox')
+    const view = page.getByRole('button', { name: 'View order order-sophia' })
+    await view.waitFor()
+    await search.fill('missing')
+    await page.getByText('No orders match these filters.').waitFor()
+    await search.fill('sophia')
+    await view.click()
+    const detail = page.getByRole('dialog', { name: 'Order Detail' })
+    const receipt = detail.getByRole('link', { name: 'View receipt' })
+    assert.equal(await receipt.getAttribute('href'), '/api/orders/order-sophia/receipt')
+    const start = detail.getByRole('button', { name: 'Confirm Refund & Revoke Access' })
+    const confirm = page.getByRole('dialog', { name: 'Confirm Refund & Revoke Access' })
+    await start.click()
+    assert.equal(await page.locator('dialog[open]').count(), 2)
+    assert.equal(await confirm.getByText('Learning Guide will not issue a refund from this screen.').isVisible(), true)
+    await shot(page, 'order-management-confirmation')
+    await page.keyboard.press('Escape')
+    await confirm.waitFor({ state: 'hidden' })
+    assert.equal(attempts, 0)
+    await start.click()
+    const submit = confirm.getByRole('button', { name: 'Confirm & Revoke Access' })
+    await submit.click()
+    await confirm.getByRole('alert').waitFor()
+    assert.equal(order.status, 'paid')
+    await submit.click()
+    await detail.getByRole('status').getByText('Refund recorded and course access revoked.').waitFor()
+    assert.equal(await start.count(), 0)
+    assert.equal(await receipt.isVisible(), true)
+    await detail.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await page.getByRole('table', { name: 'Order Management' }).getByText('Refunded', { exact: true }).waitFor()
+    await shot(page, 'order-management-refunded')
+    await page.getByRole('combobox', { name: 'Payment Status' }).selectOption('paid')
+    await page.getByText('No orders match these filters.').waitFor()
+    assert.equal(attempts, 2)
+
+    await page.setViewportSize({ width: 600, height: 800 })
+    await page.locator('.orderDateFilter summary').click()
+    const dateRange = await page.locator('.orderDateFilter form').boundingBox()
+    assert.ok(dateRange && dateRange.x >= 0 && dateRange.x + dateRange.width <= 600)
+  } finally {
+    await context.close()
+  }
+})
+
 async function openVersions(page, tab = 'versions') {
   await page.goto(`${base}/${page.locale ?? 'en-GB'}/course/c1`)
   await page.getByTestId('course-tab-versions').waitFor()

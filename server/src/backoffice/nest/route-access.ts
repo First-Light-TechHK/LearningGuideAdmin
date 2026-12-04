@@ -246,13 +246,24 @@ export function routeAccess(method: string, path: string): RouteAccess {
   // 学生管理（Student Management PRD §2）：读 = VIEW（所有能看 Student 菜单的角色），
   // 改单人访问、停用 / 启用、改邮箱、发链接都按 CREATE 处理，只有 Student 为 Full 的角色（Admin、Operation Admin）可用
   if (first === 'reporting') {
-    return { kind: 'menu', menus: ['reporting'], action: verb === 'GET' || verb === 'HEAD' ? 'VIEW' : 'CREATE' };
+    return {
+      kind: 'menu',
+      menus: ['reporting'],
+      action: verb === 'GET' || verb === 'HEAD' ? 'VIEW' : 'CREATE',
+    };
   }
   if (first === 'students') {
     return {
       kind: 'menu',
       menus: ['student'],
       action: verb === 'GET' || verb === 'HEAD' ? 'VIEW' : 'CREATE',
+    };
+  }
+  if (first === 'orders') {
+    return {
+      kind: 'menu',
+      menus: ['order'],
+      action: verb === 'GET' || verb === 'HEAD' ? 'VIEW' : 'EDIT_EXISTING',
     };
   }
   // Settings › Learning Access & Experiments（PRD §7）：只读角色可看；全局开关与紧急关闭只给 Settings 为 Full 的角色

@@ -17,11 +17,11 @@ import ResetPasswordPage from './backoffice/pages/ResetPasswordPage'
 import SignInPage from './backoffice/pages/SignInPage'
 import HelpDeskPage from './backoffice/pages/HelpDeskPage'
 import { StudentManagementPage } from './backoffice/pages/StudentManagementPage'
+import { OrderManagementPage } from './backoffice/pages/OrderManagementPage'
 import { LearningAccessPage } from './backoffice/pages/LearningAccessPage'
 import {
   EmployeeAccountSettingsPage,
   MenuGuard,
-  PlaceholderPage,
   SettingsEntryPage,
   SettingsIndexPage,
 } from './backoffice/pages/ModulePages'
@@ -162,7 +162,7 @@ function App() {
                   </MenuGuard>
                 }
               />
-              <Route path="order" element={<PlaceholderPage menu="order" />} />
+              <Route path="order" element={<OrderManagementPage />} />
               <Route path="reporting" element={<MenuGuard menu="reporting"><ReportingPage /></MenuGuard>} />
               <Route path="student" element={<StudentManagementPage />} />
               <Route
