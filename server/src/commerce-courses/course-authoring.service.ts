@@ -638,38 +638,27 @@ export class CourseAuthoringService {
           where: { lessonId_language: { lessonId, language } },
           select: { id: true },
         });
-        const code = existing
-          ? undefined
-          : await this.freeApplicationCode(courseId, lesson, tx);
-        await tx.applicationTest.upsert({
-          where: { lessonId_language: { lessonId, language } },
-          create: {
-            lessonId,
-            courseId,
-            language,
-            code: code as string,
-            scenario: required(
-              body.scenario,
-              'Application question is required.',
-            ),
-            referenceAnswer: required(
-              body.referenceAnswer,
-              'Application reference answer is required.',
-            ),
-            enabled: true,
-          },
-          update: {
-            scenario: required(
-              body.scenario,
-              'Application question is required.',
-            ),
-            referenceAnswer: required(
-              body.referenceAnswer,
-              'Application reference answer is required.',
-            ),
-            enabled: true,
-          },
-        });
+        const data = {
+          scenario: required(body.scenario, 'Application question is required.'),
+          referenceAnswer: required(
+            body.referenceAnswer,
+            'Application reference answer is required.',
+          ),
+          enabled: true,
+        };
+        if (existing) {
+          await tx.applicationTest.update({ where: { id: existing.id }, data });
+        } else {
+          await tx.applicationTest.create({
+            data: {
+              ...data,
+              lessonId,
+              courseId,
+              language,
+              code: await this.freeApplicationCode(courseId, lesson, tx),
+            },
+          });
+        }
       }
       return { enabled: body.enabled };
     });
