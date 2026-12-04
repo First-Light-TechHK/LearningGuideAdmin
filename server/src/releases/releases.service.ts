@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { Prisma, type Page, type TutorTeachingCard } from '@prisma/client';
 import { lockCourseRow } from '../prisma/course-lock';
+import { AI_CHAT } from '../common/tutor-running-solution';
 import { PrismaService } from '../prisma/prisma.service';
 import { IndexingService } from '../knowledge/indexing.service';
 import { FilesService } from '../files/files.service';
@@ -166,7 +167,7 @@ export class ReleasesService {
             })
         : null;
       const base = cleanProfessorQaPackage(
-        dto.teachingPackage ?? teachingPackageBase(previous?.snapshotData),
+        teachingPackageBase(previous?.snapshotData),
       );
       const managed = await tx.tutorTeachingCard.findMany({
         where: { courseId },
@@ -310,7 +311,12 @@ export class ReleasesService {
         });
         if (source) {
           await tx.courseAiConfig.create({
-            data: { ...source, courseId, releaseId: created.id },
+            data: {
+              ...source,
+              courseId,
+              releaseId: created.id,
+              runningSolution: AI_CHAT,
+            },
           });
         }
       }

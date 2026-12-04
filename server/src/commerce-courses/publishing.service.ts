@@ -30,6 +30,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
+import { lockCourse } from './course-write';
 
 export interface VersionLabelResult {
   label: string;
@@ -110,6 +111,7 @@ export function nextVersionLabel(
 export const HISTORY_ACTIONS = {
   PUBLISH: 'PUBLISH',
   DELETE_DRAFT: 'DELETE_DRAFT',
+  DELETE_COURSE: 'DELETE_COURSE',
   RESTORE: 'RESTORE',
   EXPORT_PACKAGE: 'EXPORT_PACKAGE',
   IMPORT_PACKAGE: 'IMPORT_PACKAGE',
@@ -166,11 +168,15 @@ export class PublishingService {
    * 读取工作区（草稿）并计算完成度：先拍一份快照（只读），再走和线上版本相同的规则，
    * 所以课程详情、Publish 门禁和导出检查对同一份内容给出同样的 issues。
    */
-  async completenessForDraft(courseId: string): Promise<CourseCompleteness> {
-    const [snapshot, trial, brokenAssetIds] = await Promise.all([
-      captureVersionSnapshot(this.prisma, courseId),
-      this.trial.get(courseId),
-      loadBrokenAssetIds(this.prisma, courseId),
+  async completenessForDraft(
+    courseId: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+    currentSnapshot?: VersionSnapshot,
+  ): Promise<CourseCompleteness> {
+    const snapshot = currentSnapshot ?? (await captureVersionSnapshot(db, courseId));
+    const [trial, brokenAssetIds] = await Promise.all([
+      this.trial.get(courseId, db),
+      loadBrokenAssetIds(db, courseId),
     ]);
     return computeCompleteness(
       snapshotToCompletenessInput(snapshot, completenessTrial(trial), {
@@ -226,19 +232,36 @@ export class PublishingService {
         blockers: completeness.publishBlockers,
         blockerCodes: completeness.publishBlockerCodes,
         incompleteLessons: completeness.incompleteLessons,
+        issues: completeness.issues,
       });
     }
 
-    const source = this.resolveSource(course);
     // 锁住课程行后再取上一版本号、拍快照：两人同时点发布时第二个请求等第一个提交，
     // 然后看到草稿已发布返回 NO_DRAFT，不会撞 (courseId, versionNo) 唯一键变成 500。
     const version = await this.prisma.$transaction(
       async (tx) => {
         const [locked] = await tx.$queryRaw<
-          { hasDraft: boolean; liveVersionId: string | null; revision: number }[]
+          {
+            hasDraft: boolean;
+            liveVersionId: string | null;
+            liveStatus: 'ONLINE' | 'OFFLINE' | 'HIDDEN';
+            archivedAt: Date | null;
+            revision: number;
+            draftSourceType: string | null;
+            draftSourceEnvironment: string | null;
+            draftSourceVersionLabel: string | null;
+          }[]
         >`
-          SELECT "hasDraft", "liveVersionId", "revision" FROM "CommerceCourse"
+          SELECT "hasDraft", "liveVersionId", "liveStatus", "archivedAt", "revision",
+            "draftSourceType", "draftSourceEnvironment", "draftSourceVersionLabel"
+          FROM "CommerceCourse"
           WHERE id = ${courseId} FOR UPDATE`;
+        if (locked?.archivedAt) {
+          throw new ConflictException({
+            code: 'COURSE_ARCHIVED',
+            message: 'Archived course cannot be published',
+          });
+        }
         if (!locked?.hasDraft) {
           throw new ConflictException({
             code: 'NO_DRAFT',
@@ -247,6 +270,22 @@ export class PublishingService {
         }
         assertPublishRevision(course.revision, locked.revision);
         const snapshot = await captureVersionSnapshot(tx, courseId);
+        const lockedCompleteness = await this.completenessForDraft(
+          courseId,
+          tx,
+          snapshot,
+        );
+        if (!lockedCompleteness.canPublish) {
+          throw new ConflictException({
+            code: 'PUBLISH_BLOCKED',
+            message: lockedCompleteness.publishBlockers.join(' '),
+            blockers: lockedCompleteness.publishBlockers,
+            blockerCodes: lockedCompleteness.publishBlockerCodes,
+            incompleteLessons: lockedCompleteness.incompleteLessons,
+            issues: lockedCompleteness.issues,
+          });
+        }
+        const source = this.resolveSource(locked);
         const contentHash = await snapshotContentHash(tx, snapshot);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
         if (
@@ -299,7 +338,7 @@ export class PublishingService {
           data: {
             liveVersionId: created.id,
             // 首次发布后为 Offline；之后发布保持当前状态（PRD §17）
-            liveStatus: course.liveVersionId ? course.liveStatus : 'OFFLINE',
+            liveStatus: locked.liveVersionId ? locked.liveStatus : 'OFFLINE',
             lifecycleStatus: 'LIVE',
             hasDraft: false,
             draftSourceType: null,
@@ -343,18 +382,10 @@ export class PublishingService {
    * Notification P0：课程第一次变为 ONLINE 时发 COURSE_NEW_LAUNCH（eventKey=course+线上版本）。
    * PRD 第 5 节：开关只有模板的 On/Off，发布时的 notifyLearners 勾选不参与。异步执行，不阻塞状态变更。
    */
-  private async emitCourseNewLaunchIfFirstOnline(
+  private async emitCourseNewLaunch(
     courseId: string,
     versionId: string,
   ): Promise<void> {
-    const onlineCount = await this.prisma.courseAuthoringActivity.count({
-      where: {
-        courseId,
-        action: HISTORY_ACTIONS.CHANGE_STATUS,
-        detail: { path: ['to'], equals: 'ONLINE' },
-      },
-    });
-    if (onlineCount !== 1) return;
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
@@ -405,11 +436,15 @@ export class PublishingService {
     return this.prisma.$transaction(
       async (tx) => {
         const [course] = await tx.$queryRaw<
-          { liveVersionId: string | null; hasDraft: boolean }[]
+          {
+            liveVersionId: string | null;
+            hasDraft: boolean;
+            archivedAt: Date | null;
+          }[]
         >`
-          SELECT "liveVersionId", "hasDraft" FROM "CommerceCourse"
+          SELECT "liveVersionId", "hasDraft", "archivedAt" FROM "CommerceCourse"
           WHERE id = ${courseId} FOR UPDATE`;
-        if (!course)
+        if (!course || course.archivedAt)
           throw new NotFoundException({
             code: 'COURSE_NOT_FOUND',
             message: 'Course not found',
@@ -483,8 +518,16 @@ export class PublishingService {
     // 标记草稿、写快照、记历史在同一事务里：中途失败不会留下"有草稿但内容没恢复"的半成品。
     await this.prisma.$transaction(
       async (tx) => {
-        await tx.$queryRaw`
-          SELECT id FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
+        const [locked] = await tx.$queryRaw<
+          { id: string; archivedAt: Date | null }[]
+        >`
+          SELECT id, "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
+        if (!locked || locked.archivedAt) {
+          throw new NotFoundException({
+            code: 'COURSE_NOT_FOUND',
+            message: 'Course not found',
+          });
+        }
         await tx.commerceCourse.update({
           where: { id: courseId },
           data: {
@@ -522,28 +565,40 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { id: true, liveVersionId: true, liveStatus: true },
-    });
-    if (!course)
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
+    const { from, liveVersionId, firstOnlineTransition } = await this.prisma.$transaction(async (tx) => {
+      await lockCourse(tx, courseId);
+      const course = await tx.commerceCourse.findUnique({
+        where: { id: courseId },
+        select: { liveVersionId: true, liveStatus: true },
       });
-    if (!course.liveVersionId) {
-      throw new ConflictException({
-        code: 'NOT_PUBLISHED',
-        message: 'Publish the course first.',
-      });
-    }
-    const from = course.liveStatus;
-    await this.prisma.$transaction([
-      this.prisma.commerceCourse.update({
+      if (!course) {
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
+      }
+      if (!course.liveVersionId) {
+        throw new ConflictException({
+          code: 'NOT_PUBLISHED',
+          message: 'Publish the course first.',
+        });
+      }
+      const from = course.liveStatus;
+      const priorOnlineCount =
+        status === 'ONLINE' && from !== 'ONLINE'
+          ? await tx.courseAuthoringActivity.count({
+              where: {
+                courseId,
+                action: HISTORY_ACTIONS.CHANGE_STATUS,
+                detail: { path: ['to'], equals: 'ONLINE' },
+              },
+            })
+          : 0;
+      await tx.commerceCourse.update({
         where: { id: courseId },
         data: { liveStatus: status },
-      }),
-      this.prisma.courseAuthoringActivity.create({
+      });
+      await tx.courseAuthoringActivity.create({
         data: {
           courseId,
           actorEmployeeId,
@@ -551,13 +606,16 @@ export class PublishingService {
           detail: { from, to: status, reason },
           reason,
         },
-      }),
-    ]);
-    if (status === 'ONLINE' && from !== 'ONLINE') {
-      void this.emitCourseNewLaunchIfFirstOnline(
-        courseId,
-        course.liveVersionId,
-      ).catch((error) => {
+      });
+      return {
+        from,
+        liveVersionId: course.liveVersionId,
+        firstOnlineTransition:
+          status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
+      };
+    });
+    if (firstOnlineTransition) {
+      void this.emitCourseNewLaunch(courseId, liveVersionId).catch((error) => {
         this.logger.warn(
           `COURSE_NEW_LAUNCH event could not be prepared: ${
             error instanceof Error ? error.message : String(error)

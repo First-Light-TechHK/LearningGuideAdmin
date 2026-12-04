@@ -96,6 +96,9 @@ export interface PackageTrial {
     lessonRef: string;
     videoCutoffSeconds?: number | null;
     textCutoffLearningPoint?: string | null;
+    /** Per-language cutoffs for bilingual course packages. Values are stable TEXT learning-point codes. */
+    videoCutoffByLanguage?: Record<string, number | null>;
+    textCutoffByLanguage?: Record<string, string | null>;
     status?: TrialRowStatus;
   }[];
 }

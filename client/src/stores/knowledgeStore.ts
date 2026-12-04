@@ -8,7 +8,6 @@ import {
   type ExternalCourseStatus,
   type PageNode,
   type SyncSummary,
-  type TagItem,
 } from '../api/knowledge'
 
 /** 编辑器草稿状态（§3.3：编辑期间每 5 秒自动保存，离开编辑页/切页立即保存） */
@@ -39,11 +38,6 @@ interface KnowledgeState {
   externalCoursesError: string | null
   selectedExternalId: string | null
   syncing: boolean
-
-  // 全局 Tag 词库（§3.3.3 方案 B）
-  tags: TagItem[]
-  /** 词库加载中标志，防止多个 TagManager 同时发起请求 */
-  tagsLoading: boolean
 
   loadCourses: () => Promise<void>
   toggleExpand: (courseId: string) => Promise<void>
@@ -78,12 +72,6 @@ interface KnowledgeState {
   tocScrollTarget: string | null
   scrollToHeading: (heading: string) => void
   clearTocScrollTarget: () => void
-
-  /** Tag 词库：加载 / 新增 / 删除 / 改色 */
-  loadTags: () => Promise<void>
-  createTag: (name: string, color?: string) => Promise<TagItem>
-  deleteTag: (name: string) => Promise<void>
-  updateTagColor: (name: string, color: string) => Promise<void>
 }
 
 /**
@@ -155,9 +143,6 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   externalCoursesError: null,
   selectedExternalId: null,
   syncing: false,
-
-  tags: [],
-  tagsLoading: false,
 
   async loadCourses() {
     set({ loading: true })
@@ -517,37 +502,4 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   clearTocScrollTarget() {
     set({ tocScrollTarget: null })
   },
-
-  async loadTags() {
-    // 防止多个 TagManager 同时发起请求（并发去重）
-    if (get().tagsLoading) return
-    set({ tagsLoading: true })
-    try {
-      const tags = await knowledgeApi.listTags()
-      set({ tags })
-    } catch {
-      // 加载失败不抛错，TagManager 仍可用（新 tag 走 createTag）
-    } finally {
-      set({ tagsLoading: false })
-    }
-  },
-  async createTag(name, color) {
-    const tag = await knowledgeApi.createTag(name, color)
-    await get().loadTags()
-    return tag
-  },
-  async deleteTag(name) {
-    await knowledgeApi.deleteTag(name)
-    // 删除后刷新词库
-    await get().loadTags()
-  },
-  async updateTagColor(name, color) {
-    await knowledgeApi.updateTagColor(name, color)
-    await get().loadTags()
-  },
 }))
-
-/** 从树数据中按 pageId 找 Page */
-export function findPage(detail: CourseDetail | undefined, pageId: string): PageNode | undefined {
-  return detail?.pages.find((p) => p.id === pageId)
-}

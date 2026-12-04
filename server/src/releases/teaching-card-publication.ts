@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import { expandReferenceCard } from './reference-card-content';
 
 interface ApprovedCard {
   id: string;
@@ -47,16 +48,28 @@ export function mergeApprovedCards(
   );
   for (const entry of managed) {
     if (entry.deletedAt || !entry.approved || !entry.reviewerId) continue;
-    const approved = entry.approved as Prisma.JsonObject;
+    const approved = expandReferenceCard(
+      entry.approved,
+      entry.id,
+    ) as Prisma.JsonObject;
     if (typeof approved.conceptId !== 'string')
       throw new BadRequestException('INVALID_TEACHING_CARD');
     const conceptId = approved.conceptId;
     const bilingual = approved.bilingual as Prisma.JsonObject;
-    if (!glossary.has(conceptId))
+    const current = glossary.get(conceptId);
+    const label = bilingual.conceptLabel as Prisma.JsonObject;
+    const previousLabel = current?.label as Prisma.JsonObject | undefined;
+    if (
+      !current ||
+      (approved.type === 'ref_obj' &&
+        (previousLabel?.en !== label.en ||
+          (label.zh && previousLabel?.zh !== label.zh)))
+    )
       glossary.set(conceptId, {
+        ...current,
         conceptId,
-        label: bilingual.conceptLabel,
-        aliases: { en: [], zh: [] },
+        label,
+        aliases: current?.aliases ?? { en: [], zh: [] },
       });
     cards.push({ ...approved, cardId: entry.id, reviewerId: entry.reviewerId });
   }

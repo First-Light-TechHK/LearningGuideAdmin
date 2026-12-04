@@ -44,22 +44,32 @@ describe('AiConfigService — Online & Release（§4.2.6/§5.2）', () => {
 
   let service: AiConfigService;
 
-  it('Running Solution 按 Course 和 Release 读取，缺省保持 Jack', async () => {
-    mockPrisma.courseAiConfig.findUnique.mockResolvedValueOnce({
-      runningSolution: 'dialogue-yong',
-    });
-    expect(await service.resolveRunningSolution('c1', 'r1')).toBe(
-      'dialogue-yong',
-    );
-    expect(mockPrisma.courseAiConfig.findUnique).toHaveBeenCalledWith({
-      where: { courseId_releaseId: { courseId: 'c1', releaseId: 'r1' } },
-      select: { runningSolution: true },
-    });
-    mockPrisma.courseAiConfig.findUnique.mockResolvedValueOnce(null);
-    expect(await service.resolveRunningSolution('c1', 'r2')).toBe(
-      'grounded-jack',
-    );
-  });
+  it.each(['ai-chat', 'dialogue-yong', 'grounded-jack'] as const)(
+    'writes and returns AI-Chat when config is saved with %s',
+    async (runningSolution) => {
+      mockKnowledge.getCourse.mockResolvedValue({
+        id: 'c1',
+        aiTestReleaseId: 'r1',
+      });
+      mockPrisma.courseAiConfig.upsert.mockResolvedValue({});
+      const view = await service.saveConfig({
+        courseId: 'c1',
+        mode: 'MAIN',
+        llmProvider: 'openrouter',
+        llmModel: 'deepseek/deepseek-v4.1-flash',
+        runningSolution,
+      });
+      expect(view.runningSolution).toBe('ai-chat');
+      const [[args]] = mockPrisma.courseAiConfig.upsert.mock.calls as [
+        Prisma.CourseAiConfigUpsertArgs,
+      ][];
+      expect(args.where).toEqual({
+        courseId_releaseId: { courseId: 'c1', releaseId: 'r1' },
+      });
+      expect(args.create.runningSolution).toBe('ai-chat');
+      expect(args.update.runningSolution).toBe('ai-chat');
+    },
+  );
 
   it('一轮配置只读一次，Prompt 与模型使用同一 Release 快照', async () => {
     mockPrisma.courseAiConfig.findUnique.mockResolvedValueOnce({

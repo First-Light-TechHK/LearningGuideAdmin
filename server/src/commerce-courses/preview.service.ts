@@ -90,6 +90,7 @@ export class PreviewService {
           lesson.localizations.find(
             (entry) => entry.language === defaultLanguage,
           ) ?? lesson.localizations[0];
+        const previewLanguage = loc?.language ?? defaultLanguage;
         const lessonComplete = completenessByLesson.get(lesson.id);
         const trialRow = trialByLesson.get(lesson.id);
         const exhibits = lesson.exhibits.map((exhibit) => {
@@ -102,11 +103,11 @@ export class PreviewService {
             title: pickLocalized(
               localized,
               'title',
-              defaultLanguage,
+              previewLanguage,
               exhibit.code,
             ),
             description:
-              pickLocalized(localized, 'description', defaultLanguage, '') ||
+              pickLocalized(localized, 'description', previewLanguage, '') ||
               null,
             triggers: lesson.triggers
               .filter(
@@ -120,6 +121,17 @@ export class PreviewService {
               })),
           };
         });
+        const langReadings = lesson.readings.filter(
+          (reading) => reading.language === previewLanguage,
+        );
+        const englishReadings = lesson.readings.filter(
+          (reading) => reading.language === 'en-GB',
+        );
+        const previewReadings = langReadings.length
+          ? langReadings
+          : englishReadings.length
+            ? englishReadings
+            : lesson.readings;
         return {
           id: lesson.id,
           code: lesson.code,
@@ -130,7 +142,7 @@ export class PreviewService {
           videoDurationSeconds: loc?.videoDurationSeconds ?? null,
           textHtml: loc?.textHtml ?? null,
           learningPoints: lesson.learningPoints
-            .filter((lp) => lp.language === defaultLanguage)
+            .filter((lp) => lp.language === previewLanguage)
             .map((lp) => ({
               code: lp.code,
               title: lp.title,
@@ -138,14 +150,12 @@ export class PreviewService {
               timeSeconds: lp.timeSeconds,
             })),
           exhibits,
-          readings: lesson.readings
-            .filter((reading) => reading.language === defaultLanguage)
-            .map((reading) => ({
-              type: reading.type,
-              title: reading.title,
-              author: reading.author,
-              whyRecommended: reading.whyRecommended,
-            })),
+          readings: previewReadings.map((reading) => ({
+            type: reading.type,
+            title: reading.title,
+            author: reading.author,
+            whyRecommended: reading.whyRecommended,
+          })),
           knowledgeTest: lessonComplete?.understandingComplete
             ? {
                 enabled: lesson.questions.length > 0,

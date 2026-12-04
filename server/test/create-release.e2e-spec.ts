@@ -47,22 +47,16 @@ describe('POST /api/courses/:id/release', () => {
     },
   );
 
-  it('passes an explicit teaching package through to publishing', async () => {
-    const body = {
-      revisionNotes: 'V1',
-      teachingPackage: { cards: [], glossary: [] },
-    };
-    await request(app.getHttpServer()).post(path).send(body).expect(201);
-    expect(publish).toHaveBeenCalledWith('c1', body);
-  });
-
-  it.each([null, []])(
-    'rejects teaching packages that are not objects',
+  it.each([null, { cards: [], glossary: [] }])(
+    'rejects the retired field before publishing',
     async (teachingPackage) => {
-      await request(app.getHttpServer())
+      const response = await request(app.getHttpServer())
         .post(path)
         .send({ revisionNotes: 'V1', teachingPackage })
         .expect(400);
+      expect(response.body).toMatchObject({
+        message: '创建版本仅支持填写修订说明',
+      });
       expect(publish).not.toHaveBeenCalled();
     },
   );

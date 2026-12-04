@@ -38,12 +38,18 @@ import {
   validateQuestions,
 } from './evaluation-contract';
 import { EvaluationSnapshot } from './evaluation-execution';
+import {
+  AI_CHAT,
+  historicalRunningSolution,
+  isRunningSolution,
+  type RunningSolutionInput,
+} from '../common/tutor-running-solution';
 
 export interface EvaluationConfig {
   courseId: string;
   releaseId: string;
   model: string;
-  runningSolution: 'grounded-jack' | 'dialogue-yong';
+  runningSolution: RunningSolutionInput;
   locale?: EvaluationLocale;
   modes: EvaluationMode[];
   kind: EvaluationKind;
@@ -67,6 +73,12 @@ type Row = {
 };
 const unpack = (row: Row): EvaluationTask => ({
   ...row.payload,
+  config: {
+    ...row.payload.config,
+    runningSolution: historicalRunningSolution(
+      row.payload.config.runningSolution,
+    ),
+  },
   id: row.id,
   owner: row.owner,
   status: row.status,
@@ -153,7 +165,7 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
   ) {
     if (
       !config ||
-      !['grounded-jack', 'dialogue-yong'].includes(config.runningSolution) ||
+      !isRunningSolution(config.runningSolution) ||
       (config.locale !== undefined &&
         !['zh-CN', 'en-GB'].includes(config.locale)) ||
       !Array.isArray(config.modes) ||
@@ -174,7 +186,7 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
       config.modes.includes('SOCRATIC')
     )
       assertTutorReleaseReady(release, 'wiki');
-    config = { ...config, runningSolution: 'dialogue-yong' };
+    config = { ...config, runningSolution: AI_CHAT };
     if (!this.configs.availableModels().includes(config.model))
       throw new BadRequestException('MODEL_UNAVAILABLE');
     const snapshots = restart?.snapshots ?? (await this.snapshot(config));
@@ -385,7 +397,11 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
               message: result.question,
               history: previous.flatMap((r) => [
                 { role: 'user' as const, content: r.question },
-                { role: 'assistant' as const, content: r.answer },
+                {
+                  role: 'assistant' as const,
+                  content: r.answer,
+                  ...(r.lectureTrace ? { lectureTrace: r.lectureTrace } : {}),
+                },
               ]),
             },
             controller.signal,
@@ -393,6 +409,9 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
               batch: true,
               locale: task.config.locale,
               snapshot: task.snapshots[result.mode]!,
+            },
+            (runtime) => {
+              result.lectureTrace = runtime.lectureTrace;
             },
           )) {
             result.answer += delta;

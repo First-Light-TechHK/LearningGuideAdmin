@@ -1,11 +1,16 @@
 import type { PrismaService } from '../prisma/prisma.service';
-import type { FilesService } from '../files/files.service';
+import { FilesService } from '../files/files.service';
+import { Test } from '@nestjs/testing';
 import { request as expressRequest, type Response } from 'express';
+import request from 'supertest';
+import type { App } from 'supertest/types';
 import * as XLSX from 'xlsx';
-import type { ReleasePackagesService } from './release-packages.service';
+import { AllExceptionsFilter } from '../common/filters/all-exceptions.filter';
+import { ReleasePackagesService } from './release-packages.service';
 import { ReleasesController } from './releases.controller';
-import type { ReleasesService } from './releases.service';
+import { ReleasesService } from './releases.service';
 import { TeachingCardsService } from './teaching-cards.service';
+import { prepareSheetRow, sheetReferences } from './teaching-sheet-rows';
 import {
   readTeachingWorkbook,
   readTeachingWorkbookSheets,
@@ -25,6 +30,7 @@ const question = {
   type: 'professor_qa',
   approvedPayload: {
     question: 'Why model a state?',
+    similarQuestions: ['Why represent a state?', '为什么对状态建模？'],
     answerMd: 'See [Flow](refobj:f1).',
   },
 };
@@ -32,6 +38,103 @@ const question = {
 function readWorkbook(bytes: Buffer) {
   return XLSX.read(bytes, { type: 'buffer' });
 }
+
+it('returns the matching upload limit through the teaching HTTP error envelope', async () => {
+  const module = await Test.createTestingModule({
+    controllers: [ReleasesController],
+    providers: [
+      ReleasesService,
+      TeachingCardsService,
+      ReleasePackagesService,
+      FilesService,
+    ].map((provide) => ({ provide, useValue: {} })),
+  }).compile();
+  const app = module.createNestApplication();
+  app.useLogger(false);
+  app.useGlobalFilters(new AllExceptionsFilter());
+  try {
+    await app.init();
+    const api = request(app.getHttpServer() as App);
+    const mib = 1024 * 1024;
+    await api
+      .post('/courses/course/teaching-cards/sheets/workbook/preview')
+      .attach('file', Buffer.alloc(16 * mib + 2), 'entries.xlsx')
+      .expect(400)
+      .expect({
+        success: false,
+        data: null,
+        error: {
+          code: 'TEACHING_SHEET_INVALID',
+          message: 'TEACHING_SHEET_INVALID',
+          details: { issues: [{ code: 'fileSize', limit: 16 }] },
+        },
+      });
+    await api
+      .post('/courses/course/teaching-cards/reference-documents/latex/preview')
+      .expect(404);
+    await api
+      .post('/courses/course/teaching-cards/import/references')
+      .expect(404);
+  } finally {
+    await app.close();
+  }
+});
+
+it('matches case-insensitive legacy headers and skips the old excerpt column', async () => {
+  const book = XLSX.utils.book_new();
+  const sheet = XLSX.utils.aoa_to_sheet([
+    [' DEFINITION   NAME ', 'TEXTBOOK EXCERPT (Optional)', 'definition'],
+    ['State', 'Quoted passage.', 'The state represents a condition.'],
+  ]);
+  const header = sheet.B1 as XLSX.CellObject;
+  header.c = [{ a: 'Editor', t: 'Formatting and notes are presentation.' }];
+  XLSX.utils.book_append_sheet(book, sheet, 'DEFINITIONS');
+  const bytes = XLSX.write(book, {
+    type: 'buffer',
+    bookType: 'xlsx',
+  }) as Buffer;
+  const result = await readTeachingWorkbookSheets(bytes);
+  expect(result.sheets[0]).toMatchObject({
+    kind: 'concept',
+    rows: [
+      {
+        values: ['State', '', 'The state represents a condition.'],
+      },
+    ],
+  });
+});
+
+it('preserves existing questions for legacy headers and clears them for an empty new cell', async () => {
+  const book = readWorkbook(teachingWorkbook('professor_qa', [], false));
+  book.Sheets['Professor Q&A'] = XLSX.utils.aoa_to_sheet([
+    ['Student question', 'Professor answer'],
+    ['Why model a state?', 'Answer.'],
+  ]);
+  const legacy = XLSX.write(book, {
+    type: 'buffer',
+    bookType: 'xlsx',
+  }) as Buffer;
+  const updated = teachingWorkbook(
+    'professor_qa',
+    [['Why model a state?', '', 'Answer.']],
+    false,
+  );
+  for (const [buffer, expected] of [
+    [legacy, ['Why represent a state?', '为什么对状态建模？']],
+    [updated, []],
+  ] as const) {
+    const [row] = await readTeachingWorkbook('professor_qa', buffer);
+    const { draft } = prepareSheetRow(
+      'professor_qa',
+      row,
+      sheetReferences(undefined),
+      question,
+    );
+    if (!('question' in draft.approvedPayload))
+      throw new Error('Expected a professor Q&A draft');
+    expect(draft.approvedPayload.similarQuestions).toEqual(expected);
+  }
+});
 
 it('writes English headers and only the requested sheets from the teaching workspace', async () => {
   const entries = [
@@ -107,8 +210,8 @@ it('writes English headers and only the requested sheets from the teaching works
       expect(
         XLSX.utils.sheet_to_json(book.Sheets.Definitions, { header: 1 }),
       ).toEqual([
-        ['Definition name', 'Textbook excerpt', 'Definition'],
-        ['State', 'A state describes a system.', 'The condition of a system.'],
+        ['Definition name', 'Definition'],
+        ['State', 'The condition of a system.'],
       ]);
     }
     if (selection.includes('professor_qa')) {
@@ -120,6 +223,12 @@ it('writes English headers and only the requested sheets from the teaching works
         'Student question',
         'Why model a state?',
       ]);
+      expect(rows[0]).toEqual([
+        'Student question',
+        'Professor answer',
+        'Similar Questions (optional)',
+      ]);
+      expect(rows[1][2]).toBe('Why represent a state?\n为什么对状态建模？');
       expect(rows[1][1]).toBe('See {{ref:L1-F01}}.');
       expect(
         sheets
@@ -166,7 +275,7 @@ it('uses sheet names independently of position and reads the old single-sheet fo
     rows: [
       {
         row: 2,
-        values: ['Question?', 'See {{ref:L1-F01}}.'],
+        values: ['Question?', '', 'See {{ref:L1-F01}}.'],
         dependencies: deps,
       },
     ],
@@ -175,6 +284,15 @@ it('uses sheet names independently of position and reads the old single-sheet fo
     kind: 'concept',
     invalid: true,
     rows: [],
+    issues: [
+      {
+        code: 'headerUnknown',
+        sheet: 'Definitions',
+        cell: 'A1',
+        actual: 'Wrong heading',
+      },
+      { code: 'headerMissing', sheet: 'Definitions', field: 'Definition name' },
+    ],
   });
   XLSX.utils.book_set_sheet_visibility(book, 'Definitions', 1);
   const hidden = await readTeachingWorkbookSheets(
@@ -204,7 +322,22 @@ it('does not misclassify a new workbook with only an unsupported sheet as a lega
     readTeachingWorkbookSheets(
       XLSX.write(future, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
     ),
-  ).rejects.toThrow('TEACHING_SHEET_INVALID');
+  ).rejects.toMatchObject({
+    issues: [{ code: 'noTeachingSheets', actual: 'Future content' }],
+  });
+});
+
+it('reports unreadable and oversized workbooks with a file-level reason', async () => {
+  await expect(
+    readTeachingWorkbookSheets(Buffer.from('invalid')),
+  ).rejects.toMatchObject({
+    issues: [{ code: 'workbookUnreadable' }],
+  });
+  await expect(
+    readTeachingWorkbookSheets(Buffer.alloc(100 * 1024 * 1024 + 1)),
+  ).rejects.toMatchObject({
+    issues: [{ code: 'fileSize', limit: 100 }],
+  });
 });
 
 it('writes selections in a single transaction and rolls back the first sheet if the second fails', async () => {

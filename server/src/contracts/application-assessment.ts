@@ -35,6 +35,7 @@ export interface ApplicationAssessmentRequest {
   locale: 'en-GB' | 'zh-CN';
   userId: string;
   evaluationId: string;
+  releaseId?: string;
 }
 
 export interface ApplicationFeedback {
@@ -60,8 +61,24 @@ export interface ApplicationAssessmentResult {
   releaseId: string;
 }
 
+const feedbackFields = {
+  schemaVersion: { type: 'string', enum: [APPLICATION_FEEDBACK_VERSION] },
+  overallBand: { type: 'string', enum: APPLICATION_RESPONSE_BANDS },
+  whatYouDidWell: { type: 'array', items: { type: 'string' } },
+  areasToImprove: { type: 'array', items: { type: 'string' } },
+  needsReview: { type: 'boolean' },
+  reviewReason: { type: ['string', 'null'] },
+};
+
+export const APPLICATION_FEEDBACK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: Object.keys(feedbackFields),
+  properties: feedbackFields,
+};
+
 export class InvalidApplicationFeedbackError extends Error {
-  constructor() {
+  constructor(readonly field: string) {
     super('INVALID_APPLICATION_FEEDBACK');
   }
 }
@@ -81,33 +98,34 @@ function feedbackList(value: unknown, maximum: number): value is string[] {
 }
 
 export function parseApplicationFeedback(value: unknown): ApplicationFeedback {
-  const invalid = () => {
-    throw new InvalidApplicationFeedbackError();
+  const invalid = (field: string): never => {
+    throw new InvalidApplicationFeedbackError(field);
   };
-  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    invalid('object');
   const record = value as Record<string, unknown>;
-  const keys = [
-    'schemaVersion',
-    'overallBand',
-    'whatYouDidWell',
-    'areasToImprove',
-    'needsReview',
-    'reviewReason',
-  ];
-  if (
-    Object.keys(record).length !== keys.length ||
-    !keys.every((key) => Object.hasOwn(record, key)) ||
-    record.schemaVersion !== APPLICATION_FEEDBACK_VERSION ||
-    !APPLICATION_RESPONSE_BANDS.some((band) => band === record.overallBand) ||
-    !feedbackList(record.whatYouDidWell, 3) ||
-    !feedbackList(record.areasToImprove, 2) ||
-    typeof record.needsReview !== 'boolean' ||
-    (record.needsReview
-      ? !shortText(record.reviewReason) || record.overallBand !== 'needs_review'
-      : record.reviewReason !== null)
-  ) {
-    invalid();
+  for (const key of APPLICATION_FEEDBACK_SCHEMA.required) {
+    if (!Object.hasOwn(record, key)) invalid(key);
   }
+  if (
+    Object.keys(record).length !== APPLICATION_FEEDBACK_SCHEMA.required.length
+  )
+    invalid('unexpected_field');
+  if (record.schemaVersion !== APPLICATION_FEEDBACK_VERSION)
+    invalid('schemaVersion');
+  if (!APPLICATION_RESPONSE_BANDS.some((band) => band === record.overallBand))
+    invalid('overallBand');
+  if (!feedbackList(record.whatYouDidWell, 3)) invalid('whatYouDidWell');
+  if (!feedbackList(record.areasToImprove, 2)) invalid('areasToImprove');
+  if (typeof record.needsReview !== 'boolean') invalid('needsReview');
+  if (record.needsReview && record.overallBand !== 'needs_review')
+    invalid('overallBand');
+  if (
+    record.needsReview
+      ? !shortText(record.reviewReason)
+      : record.reviewReason !== null
+  )
+    invalid('reviewReason');
   return {
     schemaVersion: APPLICATION_FEEDBACK_VERSION,
     overallBand: record.overallBand as ApplicationResponseBand,

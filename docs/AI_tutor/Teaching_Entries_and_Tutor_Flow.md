@@ -31,7 +31,17 @@ flowchart TD
 | **定义** `concept` | 概念名称、定义正文、可选原文摘录。 | 在所选 Release 内匹配名称和已有词表别名。精确命中用于定义问法，正文索引可召回未点名概念的问法。选中的定义和已有课文锚点进入 Prompt。 |
 | **误区** `misreading` | 与定义共用表单和 JSON 结构。触发词描述学生常见的错误说法，核心知识和解释记录如何纠正，原文摘录提供依据。 | 在概念理解或解释应用类输入中，按触发词、适用条件、排除条件和主题筛选。系统识别为提问时会排除误区条目，避免把提问当成错误断言。误区用于提供纠正线索，单独命中时还需要定义等主条目才能走教学包生成路径。 |
 | **教授问答** `professor_qa` | 学生主问题、教授答复 Markdown、可选引用。主问题参与精确匹配。 | 唯一且适用的精确问法优先。启用语义检索的 Lecture 在同版索引内并行查全文和生成查询向量，按主问题和答复段的名次融合候选。完整覆盖时根据教授答案生成，部分覆盖时采用已核实的原文片段，并用课程材料补充。无可用候选时继续原有课程材料路径。[手测与启用](Professor_QA_Retrieval_Implementation_Plan.md#手动试跑与运行配置) |
-| **引用对象** `ref_obj` | 需要课程内编号、名称、摘要和一项图片或 LaTeX。名称和摘要支持中文、英文或混排，已有双语条目默认回填英文。手工编辑时可实时预览「编号 · 名称」。旧导入模板仍可使用。对象 ID 与条目 ID 相同，旧编号可作为别名。公式存在 JSON 中，图片存在文件存储中，条目保存文件名。 | 可通过 `[标题](refobj:对象ID)` 按 ID 引用，也可按课程编号、旧编号、名称和摘要中的线索匹配。追问“这张图”时可利用历史里的同一 Release 对象。按编号展示唯一对象时，中文对话优先使用已有的中文摘要。解释型请求可把对象和相关 Wiki 段落交给模型。 |
+| **引用对象** `ref_obj` | 需要课程内编号、名称、解释，以及一张图片或一项公式。名称和解释各保存一份，可填写中文、英文或混排。手工编辑时预览「编号 · 名称」。对象 ID 与条目 ID 相同，旧编号继续作为系统映射。 | 可通过 `[标题](refobj:对象ID)` 按 ID 引用，也可按课程编号、旧编号、名称和解释中的线索匹配。追问“这张图”时可利用历史里的同一 Release 对象。解释型请求可把对象和相关 Wiki 段落交给模型。 |
+
+Teaching Entries 的批量上传、下载、模板和示例使用同一份 Excel 工作簿。第一步可选一至四种条目，对应 `Definitions`、`Professor Q&A`、`Image References`、`Formula References`。上传只解析选中的业务工作表，下载将选中的业务工作表放入同一份文件。
+
+`Definitions` 使用 `Definition name` 和 `Definition`。旧文件的 `Textbook excerpt` 列会跳过，已有来源可在编辑器维护。教授问答的 `Similar Questions` 为选填，在同一单元格中每行填写一个问题。更新时省略该列会保留旧问法，在该列留空会清除旧问法。导入按表头文本匹配字段，支持调整列顺序、大小写、加粗和填色。
+
+图片和公式使用 `Course reference number`、`Name`、`Explanation`，最后一列分别为 `Image` 或 `Formula`。公式列填写源码并保留换行。图片请在 Excel 中选择「置于单元格中」。每份工作簿最多 100 MB，每张图片最多 8 MB。选择大文件后，页面显示分块上传和读取进度。预览确认只提交选中行。
+
+预览显示工作表、单元格及行的问题。有误的行不能保存，其他有效行仍可选择。定义或问答引用同一份工作簿中新建或更新的对象时，需要把该对象也勾选。Word 和 Markdown 文件可用于其他适用的知识页面流程，教学条目的批量入口接受 Excel 工作簿。
+
+先部署支持新旧结构的 Server，再切换客户端。新客户端保存引用时写入单值字段，Release 教学包和 ZIP 保留现有传输格式。既有工作区可按课程预检。在 Server 目录运行 `npx --no-install ts-node scripts/migrate-reference-content.ts <course-id>` 查看候选和冲突，确认后加 `--apply` 转换该课程的现有条目。
 
 后台搜索按课程加载条目后，在浏览器对草稿的名称、编号、主问题和引用别名做文本过滤。学员端的教学条目匹配在服务端对已发布教学包执行。Wiki 正文另有一条检索路径，长正文的向量和关键词检索针对 `KnowledgeChunk`，教学条目则按上表的规则匹配。 [编辑器与列表搜索](../../client/src/components/knowledge/TeachingCardsPanel.tsx) · [教学条目匹配](../../server/src/ai/tutor/lecture-teaching.ts) · [引用匹配](../../server/src/ai/tutor/lecture-exhibits.ts) · [图片存储](../../server/src/files/files.service.ts)
 
@@ -68,7 +78,7 @@ flowchart TD
     SSE --> Finish["调用方展示回答<br/>Portal 在完成后保存本轮问题和答复"]
 ```
 
-Portal 调用 `/api/ai-tutor`，服务端再请求 `/api/user/ai/chat-stream`。Backoffice 的普通试跑走 `/api/ai/chat-stream`。目前两个入口都绑定到 `AiChatYongService`。Socratic 走 Wiki 和对应模式的 Prompt。教学包分支的服务端直出包括满足条件的编号展示及澄清文本，主题分类只在满足候选、输入长度等条件时辅助匹配。运行日志可按 `requestId` 核对 Release、模型、选中条目、证据和输出对象。 [Tutor 路由绑定](../../server/src/ai/ai.module.ts#L96) · [对话实现](../../server/src/ai/ai-chat-yong.service.ts)
+Portal 调用 `/api/ai-tutor`，服务端再请求 `/api/user/ai/chat-stream`。Backoffice 的普通试跑走 `/api/ai/chat-stream`。目前两个入口都绑定到 `AiChatService`。Socratic 走 Wiki 和对应模式的 Prompt。教学包分支的服务端直出包括满足条件的编号展示及澄清文本，主题分类只在满足候选、输入长度等条件时辅助匹配。运行日志可按 `requestId` 核对 Release、模型、选中条目、证据和输出对象。 [Tutor 路由绑定](../../server/src/ai/ai.module.ts#L96) · [对话实现](../../server/src/ai/ai-chat.service.ts)
 
 ## 4. Wiki 正文如何检索
 
@@ -97,7 +107,7 @@ flowchart TD
 - 对概念之外的具体追问，在当前 Release 回查上一问对应的教授 QA。只评估已确认的条目和本轮所需的摘录；缺少例子、原因或其他有效证据时按完整目标查 Wiki 并校验返回片段。找不到对应证据时说明情况。题号、图片和公式等明确指向继续由各自的路径处理。
 - 学员要求讲稿原话时使用核验过的关联原文或本轮找到的讲稿片段。找不到实际原文时说明情况。定义正文仍可作为课程解释。
 
-用 `teaching.definitionRouting` 核对定义意图和主条目，用 `followUpRouting` 核对其它追问的意图、上一问的摘要哈希、QA 和补查结果。回归检查实际选中的条目、送入模型的证据、讲稿是否按需要调用，以及编号是否对应本轮提供的来源。 [追问目标](../../server/src/ai/tutor/lecture-follow-up.ts) · [Lecture 路由回归](../../server/src/ai/ai-chat-yong.service.spec.ts)
+用 `teaching.definitionRouting` 核对定义意图和主条目，用 `followUpRouting` 核对其它追问的意图、上一问的摘要哈希、QA 和补查结果。回归检查实际选中的条目、送入模型的证据、讲稿是否按需要调用，以及编号是否对应本轮提供的来源。 [追问目标](../../server/src/ai/tutor/lecture-follow-up.ts) · [Lecture 路由回归](../../server/src/ai/ai-chat.service.spec.ts)
 
 ## 5. 一轮请求中的并行与串行
 
@@ -110,4 +120,4 @@ flowchart TD
 | 教学包与生成 | 教学包先匹配，再决定采用教授依据、澄清、进入 Wiki，或生成。主题匹配不确定且满足条件时，先等待主题分类模型的结果，再决定是否需要生成回答。 |
 | 旁路任务 | Tutor 日志异步写入。Release 创建后的 Wiki 索引也异步构建，创建响应可以先返回。 |
 
-[Portal 对话入口](../../../LearningGuidePortal-dev/app/api/ai-tutor/route.ts) · [Tutor 配置与上下文并行](../../server/src/ai/ai-chat-yong.service.ts#L430) · [Wiki 多查询](../../server/src/ai/tutor/course-context.ts#L134) · [Wiki 两路 SQL](../../server/src/ks/prisma-knowledge.client.ts#L146)
+[Portal 对话入口](../../../LearningGuidePortal-dev/app/api/ai-tutor/route.ts) · [Tutor 配置与上下文并行](../../server/src/ai/ai-chat.service.ts#L430) · [Wiki 多查询](../../server/src/ai/tutor/course-context.ts#L134) · [Wiki 两路 SQL](../../server/src/ks/prisma-knowledge.client.ts#L146)

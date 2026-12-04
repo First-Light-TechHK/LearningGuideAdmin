@@ -55,7 +55,6 @@ function statusText(locale: ReturnType<typeof useLocale>, status: NotificationLo
 /** Tab 3：发送日志（B06）。筛选、列、详情侧栏、Test 标记、180 天说明。 */
 export function SendLogTab({
   templates,
-  broadcasts,
 }: {
   templates: NotificationTemplate[]
   broadcasts: NotificationBroadcast[]
@@ -80,9 +79,9 @@ export function SendLogTab({
       setLoading(true)
       const [kind, id] = notification.split(':')
       const result = await notificationsApi.sendLog({
+        category: 'subscription',
         recipient: recipient.trim() || undefined,
         template: kind === 'template' ? id : undefined,
-        broadcast: kind === 'broadcast' ? id : undefined,
         channel: channel || undefined,
         status: status || undefined,
         from: from || undefined,
@@ -135,14 +134,9 @@ export function SendLogTab({
           aria-label={t(locale, 'notification.sendLog.notification')}
         >
           <option value="">{t(locale, 'notification.sendLog.allNotifications')}</option>
-          {templates.map((template) => (
+          {templates.filter((template) => template.category === 'subscription').map((template) => (
             <option key={template.id} value={`template:${template.id}`}>
               {template.name ?? template.en.title ?? template.id}
-            </option>
-          ))}
-          {broadcasts.map((broadcast) => (
-            <option key={broadcast.id} value={`broadcast:${broadcast.id}`}>
-              {broadcast.titleEn}
             </option>
           ))}
         </select>

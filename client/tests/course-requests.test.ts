@@ -131,6 +131,20 @@ describe('request bodies', () => {
     })
   })
 
+  test('the selected content language owns both point rows even when their titles use different languages', () => {
+    const body = videoPointsBody('en-GB', [
+      { id: 'p1', code: 'V1', title: 'English title', timeText: '0:17' },
+      { id: 'p2', code: 'V2', title: '中文标题', timeText: '0:17' },
+    ])
+    assert.deepEqual(body, {
+      language: 'en-GB',
+      points: [
+        { id: 'p1', code: 'V1', title: 'English title', timeSeconds: 17 },
+        { id: 'p2', code: 'V2', title: '中文标题', timeSeconds: 17 },
+      ],
+    })
+  })
+
   test('triggers send a blank exhibit as null and a blank time as null', () => {
     assert.deepEqual(triggersBody('zh-CN', [{ exhibitId: '', timeText: '' }, { exhibitId: 'e1', timeText: '1:00' }]), {
       language: 'zh-CN',

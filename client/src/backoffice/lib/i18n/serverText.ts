@@ -10,6 +10,7 @@ import { t } from "./messages";
  * 新增后端中文报错时要在这里加译文，tests/i18n-guard.test.ts 会扫描后端源码检查。
  */
 export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> = [
+  ["Type 列请填写 Knowledge（知识测试）或 Application（应用测试）。","Type must be Knowledge or Application"],
   ["版本不存在","The release does not exist."],
   ["目标课程不存在","The target course does not exist."],
   ["目标课程的外部课程标识与源课程不一致","The source and target courses have different external identifiers."],
@@ -45,7 +46,7 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["测试版本已变化，请刷新后重试", "The test release has changed. Refresh and try again."],
   ["课程在你打开后已被他人修改，请刷新后查看最新内容。", "This course was changed by someone else after you opened it. Refresh to see the changes."],
   ["上线版本已变化，请刷新后重试", "The live release has changed. Refresh and try again."],
-  ["Yong 方案不可用", "The Yong running solution is unavailable."],
+  ["AI-Chat 不可用", "AI-Chat is unavailable."],
   ["LLM 上游生成失败", "The model could not complete this response."],
   ["LLM 上游连接中断", "The model connection was interrupted."],
   ["所选知识库版本没有可用正文", "The selected release has no usable course content."],
@@ -77,6 +78,7 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["发布版本不存在", "The release does not exist."],
   ["该版本为上线版本（Live），不可删除", "This is the live version and cannot be deleted."],
   ["releaseId 为必填项", "releaseId is required."],
+  ["创建版本仅支持填写修订说明", "Only revision notes are accepted when creating a release."],
   ["revisionNotes 为必填项", "Revision notes are required."],
   ["apiKey 密文格式非法", "The stored API key is not valid."],
   ["未选择文件（multipart 字段名须为 file）", "No file was selected."],

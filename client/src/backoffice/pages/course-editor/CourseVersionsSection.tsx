@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { CourseDetail, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
+import type { CourseDetail, CourseIssue, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
 import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities';
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
@@ -11,6 +11,7 @@ import { failureCode } from '../../lib/courseErrors';
 import { useReportFailure } from './feedback';
 import { t } from '../../lib/i18n/messages';
 import { serverText } from '../../lib/i18n/serverText';
+import { formatCourseIssue, type IssueFormatCourse } from '../../lib/courseIssues';
 import { useResizableColumns } from '../../components/resizableColumns';
 import { Field, Modal } from './shared';
 import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, liveStatusLabel, primaryBtn } from './shared-utils';
@@ -26,6 +27,37 @@ function fmtDay(value: string, locale: string): string {
 }
 
 const asLoc = (locale: string): 'zh-CN' | 'en-GB' => (locale.startsWith('zh') ? 'zh-CN' : 'en-GB');
+
+function publishIssueDetails(
+  locale: string,
+  issues: CourseIssue[],
+  onNavigate: (issue: CourseIssue) => void,
+  danger = false,
+  course?: IssueFormatCourse,
+) {
+  if (issues.length === 0) return null;
+  return (
+    <div style={{ marginTop: 8, borderTop: danger ? '1px solid #F1C6B6' : '1px solid #E7D9B5', paddingTop: 8 }}>
+      <strong>{L(locale, '具体需要处理的内容', 'Specific items to review')}</strong>
+      <div
+        data-testid={danger ? 'publish-blocked-issue-list' : 'publish-issue-detail-list'}
+        style={{ maxHeight: 220, overflowY: 'auto', marginTop: 4, paddingRight: 4 }}
+      >
+        {issues.map((issue, index) => (
+          <button
+            key={`${issue.lessonId}-${issue.language}-${issue.field}-${index}`}
+            type="button"
+            data-testid={danger ? 'publish-blocked-issue' : 'publish-issue-detail'}
+            onClick={() => onNavigate(issue)}
+            style={{ display: 'block', width: '100%', marginTop: 5, padding: '4px 2px', border: 0, background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' }}
+          >
+            {formatCourseIssue(locale, issue, { course })} <span aria-hidden="true">→</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 /** PRD §15.5：来源显示为 `Sandbox X.Y` 或 `Restored from Version N`。 */
 function versionSourceLabel(version: CourseVersion, locale: string): string {
@@ -49,6 +81,7 @@ export function CourseVersionsSection({
   setBusy,
   onReload,
   onNotice,
+  onNavigateToIssue = () => {},
 }: {
   locale: string;
   course: CourseDetail;
@@ -60,6 +93,7 @@ export function CourseVersionsSection({
   setBusy: (value: boolean) => void;
   onReload: () => Promise<void>;
   onNotice: (message: string) => void;
+  onNavigateToIssue?: (issue: CourseIssue) => void;
 }) {
   const navigate = useNavigate();
   // 发布 / 删草稿 / 导入导出 / 上下线 / 恢复版本按账号级课程动作逐项判定（旧服务端回退角色矩阵）。
@@ -72,7 +106,7 @@ export function CourseVersionsSection({
   const [previewOpeningId, setPreviewOpeningId] = useState<string | null>(null);
   const reportFailure = useReportFailure();
   const [publishOpen, setPublishOpen] = useState(false);
-  const [blocked, setBlocked] = useState<{ codes: string[]; lessons: IncompleteLesson[] } | null>(null);
+  const [blocked, setBlocked] = useState<{ codes: string[]; lessons: IncompleteLesson[]; issues: CourseIssue[] } | null>(null);
   const [notifyLearners, setNotifyLearners] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [restoreVersion, setRestoreVersion] = useState<CourseVersion | null>(null);
@@ -138,7 +172,8 @@ export function CourseVersionsSection({
       const details = result.details ?? {};
       const codes = Array.isArray(details.blockerCodes) ? (details.blockerCodes as string[]) : (course.completeness.publishBlockerCodes ?? []);
       const lessons = Array.isArray(details.incompleteLessons) ? (details.incompleteLessons as IncompleteLesson[]) : (course.completeness.incompleteLessons ?? []);
-      setBlocked({ codes, lessons });
+      const issues = Array.isArray(details.issues) ? (details.issues as CourseIssue[]) : (course.completeness.issues ?? []);
+      setBlocked({ codes, lessons, issues });
     } else {
       setPublishOpen(false);
       reportFailure(L(locale, '发布失败', 'Publish failed'), result);
@@ -316,8 +351,9 @@ export function CourseVersionsSection({
   // 能不能发布服务器已经在课程详情里说了：打开对话框就列出原因（不自己判断）；被拒时（竞争）用 PUBLISH_BLOCKED 的内容。
   const serverBlocked = course.completeness.canPublish
     ? null
-    : { codes: course.completeness.publishBlockerCodes ?? [], lessons: course.completeness.incompleteLessons ?? [] };
+    : { codes: course.completeness.publishBlockerCodes ?? [], lessons: course.completeness.incompleteLessons ?? [], issues: course.completeness.issues ?? [] };
   const shownBlocked = blocked ?? serverBlocked;
+  const publishableIssues = course.completeness.issues ?? [];
   const gaps = [
     !course.completeness.steps.courseInformation.complete ? L(locale, '课程信息', 'Course Information') : null,
     ...(course.completeness.incompleteLessons ?? []).map(
@@ -778,10 +814,11 @@ export function CourseVersionsSection({
             <dt>{t(asLoc(locale), 'course.ui.confirm.content')}</dt>
             <dd>{L(locale, `已完成 ${course.completeness.completedSteps}/3 步`, `${course.completeness.completedSteps} of 3 steps complete`)}</dd>
           </dl>
-          {!shownBlocked && gaps.length > 0 && (
+          {!shownBlocked && (gaps.length > 0 || publishableIssues.length > 0) && (
             <div className="course-ui-dNote">
-              <strong>{L(locale, '部分字段为空', 'Some fields are empty')}</strong>
+              <strong>{L(locale, '部分课程内容需要处理', 'Some course content needs attention')}</strong>
               {gaps.map((gap) => <div key={gap}>{gap}</div>)}
+              {publishIssueDetails(locale, publishableIssues, (issue) => { setPublishOpen(false); onNavigateToIssue(issue); }, false, course)}
               <div style={{ marginTop: 4 }}>{L(locale, '仍可发布。', 'You can still publish.')}</div>
             </div>
           )}
@@ -802,6 +839,7 @@ export function CourseVersionsSection({
                   })}
                 </div>
               ))}
+              {publishIssueDetails(locale, shownBlocked.issues, (issue) => { setPublishOpen(false); onNavigateToIssue(issue); }, true, course)}
             </div>
           )}
           <label style={{ display: 'block', fontSize: 13 }}>

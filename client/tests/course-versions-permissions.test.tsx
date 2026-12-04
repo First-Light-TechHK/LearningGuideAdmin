@@ -11,7 +11,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
 import { rememberAccountFeatures, rememberEnvironment } from '../src/backoffice/lib/capabilities'
 import { CourseVersionsSection } from '../src/backoffice/pages/course-editor/CourseVersionsSection'
-import { employee } from './support/helpdesk-fake'
+import { employee, installFakeServer } from './support/helpdesk-fake'
 
 beforeEach(() => {
   rememberEnvironment({ versionNumberingMode: 'sandbox' })
@@ -107,6 +107,195 @@ test('GRAPHIC_DESIGNER 被授予 course.publish：发布按钮出现（账号开
   // 未授予 import/export：对应按钮不渲染
   assert.equal(screen.queryByText('Import package'), null)
   assert.equal(screen.queryByTestId('export-open'), null)
+})
+
+test('PUBLISH_BLOCKED 从服务端 issues 显示课时、语言、字段和具体原因', async () => {
+  const server = installFakeServer()
+  server.on('POST', '/api/backoffice/courses/c1/publish', {
+    error: 'PUBLISH_BLOCKED',
+    details: {
+      blockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [
+        { code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'video', message: 'Video is required' },
+        { code: 'LEARNING_POINT_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'videoLearningPoints', message: 'At least 1 learning point' },
+        { code: 'CHOOSE_EXHIBIT', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'triggers[0].exhibitId', rowKey: '0', message: 'Choose an exhibit' },
+      ],
+    },
+  })
+  try {
+    const course = {
+      ...COURSE,
+      completeness: {
+        ...COURSE.completeness,
+        canPublish: false,
+        publishBlockerCodes: ['LESSON_STUDY'],
+        incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      },
+    }
+    renderVersions('ADMIN', { course })
+    fireEvent.click(screen.getByTestId('publish-open'))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Publish' }).at(-1)!)
+    const issues = await screen.findAllByTestId('publish-blocked-issue')
+    const list = screen.getByTestId('publish-blocked-issue-list')
+    assert.equal(list.style.overflowY, 'auto')
+    assert.equal(list.style.maxHeight, '220px')
+    assert.equal(issues.length, 3)
+    assert.match(issues[0].textContent ?? '', /L001.*Lesson 1.*Chinese.*Video.*required/i)
+    assert.match(issues[1].textContent ?? '', /L001.*Lesson 1.*Chinese.*Video learning points.*learning point/i)
+    assert.match(issues[2].textContent ?? '', /L001.*Lesson 1.*Chinese.*Exhibit trigger.*Row 1.*Exhibit.*Choose an exhibit/i)
+  } finally {
+    server.restore()
+  }
+})
+
+test('可发布确认把非空但超出视频时长的学习点说明为待修正内容并显示实际填写与视频时长', () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.publish'] })
+  const course = {
+    ...COURSE,
+    lessons: [
+      {
+        id: 'lesson-1',
+        code: 'L001',
+        sortOrder: 1,
+        localizations: [
+          { language: 'en-GB', title: 'Lesson 1', description: '', textHtml: null, video: null, videoDurationSeconds: 497 },
+        ],
+        exhibits: [],
+        readings: [],
+        questions: [],
+        applicationTest: null,
+        learningPoints: [
+          { id: 'lp-1', language: 'en-GB', code: 'V1', title: 'Point 1', source: 'VIDEO', timeSeconds: 498 },
+        ],
+        triggers: [],
+      },
+    ],
+    completeness: {
+      ...COURSE.completeness,
+      canPublish: true,
+      publishBlockerCodes: [],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [{
+        code: 'BEYOND_VIDEO_LENGTH',
+        step: 'COURSE_CONTENT',
+        part: 'STUDY',
+        lessonId: 'lesson-1',
+        lessonCode: 'L001',
+        lessonPosition: 1,
+        language: 'en-GB',
+        field: 'videoLearningPoints[V1].timeSeconds',
+        rowKey: 'V1',
+        message: 'Beyond video length (8:17)',
+      }],
+    },
+  }
+  renderVersions('ADMIN', { course })
+  fireEvent.click(screen.getByTestId('publish-open'))
+  assert.ok(screen.getByText('Some course content needs attention'))
+  assert.equal(screen.queryByText('Some fields are empty'), null)
+  assert.match(screen.getByTestId('publish-issue-detail').textContent ?? '', /L001.*Lesson 1.*English.*Video learning point.*V1.*Time: Entered 8:18, video is 8:17/i)
+  assert.ok(screen.getByText('You can still publish.'))
+  assert.equal(screen.queryByTestId('publish-blocked'), null)
+})
+
+test('可发布确认本地化试看与阅读结构化字段，且点击可跳转到对应 issue', () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.publish'] })
+  const clicked: unknown[] = []
+  const course = {
+    ...COURSE,
+    completeness: {
+      ...COURSE.completeness,
+      canPublish: true,
+      publishBlockerCodes: [],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [
+        {
+          code: 'REQUIRED',
+          step: 'COURSE_CONTENT',
+          part: 'STUDY',
+          lessonId: 'lesson-1',
+          lessonCode: 'L001',
+          lessonPosition: 1,
+          field: 'readings[0].author',
+          rowKey: '0',
+          message: 'Required',
+        },
+        {
+          code: 'TRIAL_VIDEO_CUTOFF',
+          step: 'TRIAL',
+          lessonId: 'lesson-1',
+          lessonCode: 'L001',
+          lessonPosition: 1,
+          field: 'trial.cutoff.video',
+          message: 'Video trial cut-off is required.',
+        },
+      ],
+    },
+  }
+  render(
+    <MemoryRouter>
+      <EmployeeContext.Provider value={employee('ADMIN')}>
+        <CourseVersionsSection
+          locale="zh-CN"
+          course={course as never}
+          versions={VERSIONS}
+          history={null}
+          historyPage={1}
+          setHistoryPage={() => {}}
+          busy={false}
+          setBusy={() => {}}
+          onReload={async () => {}}
+          onNotice={() => {}}
+          onNavigateToIssue={(issue) => clicked.push(issue)}
+        />
+      </EmployeeContext.Provider>
+    </MemoryRouter>,
+  )
+  fireEvent.click(screen.getByTestId('publish-open'))
+  assert.ok(screen.getByText('部分课程内容需要处理'))
+  assert.ok(screen.getByText('仍可发布。'))
+  const detailList = screen.getByTestId('publish-issue-detail-list')
+  assert.equal(detailList.style.overflowY, 'auto')
+  assert.equal(detailList.style.maxHeight, '220px')
+  const details = screen.getAllByTestId('publish-issue-detail')
+  assert.equal(details.length, 2)
+  assert.match(details[0].textContent ?? '', /L001 · 第 1 课 · 推荐阅读 · 第 1 行 · 作者：必填/)
+  assert.match(details[1].textContent ?? '', /L001 · 第 1 课 · 视频试看截止点：请填写视频试看截止点。/)
+  fireEvent.click(details[1])
+  assert.equal(clicked.length, 1)
+  assert.equal(screen.queryByRole('dialog'), null)
+})
+
+test('长列表（20+ 项）在发布阻断弹窗内滚动，不把弹窗标题与按钮顶出视口', () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.publish'] })
+  const manyIssues = Array.from({ length: 24 }, (_, index) => ({
+    code: 'REQUIRED',
+    step: 'COURSE_CONTENT',
+    part: 'STUDY',
+    lessonId: `lesson-${index + 1}`,
+    lessonCode: `L${String(index + 1).padStart(3, '0')}`,
+    lessonPosition: index + 1,
+    language: 'zh-CN',
+    field: 'video',
+    message: 'Video is required',
+  }))
+  const course = {
+    ...COURSE,
+    completeness: {
+      ...COURSE.completeness,
+      canPublish: false,
+      publishBlockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [],
+      issues: manyIssues,
+    },
+  }
+  renderVersions('ADMIN', { course })
+  fireEvent.click(screen.getByTestId('publish-open'))
+  const list = screen.getByTestId('publish-blocked-issue-list')
+  assert.equal(list.style.overflowY, 'auto')
+  assert.equal(list.style.maxHeight, '220px')
+  assert.equal(list.querySelectorAll('[data-testid="publish-blocked-issue"]').length, 24)
 })
 
 test('Admin 被收回 course.publish：发布/删草稿隐藏；有 course.export 时才显示导出', () => {

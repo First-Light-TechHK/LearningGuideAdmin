@@ -133,7 +133,10 @@ describe('Commerce course workflow (e2e)', () => {
       ]);
       expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
       const conflict: ErrorResponse = both.find((r) => r.status === 409)!;
-      expect(conflict.body.error.code).toBe('NO_DRAFT');
+      // Concurrent requests may both read the same revision (second gets NO_DRAFT after
+      // the first commits) or the second DraftRevision claim may advance it first
+      // (the stale preflight gets COURSE_CHANGED). Both paths must still create one version.
+      expect(['NO_DRAFT', 'COURSE_CHANGED']).toContain(conflict.body.error.code);
       expect(
         await prisma.courseVersion.count({ where: { courseId: id } }),
       ).toBe(1);

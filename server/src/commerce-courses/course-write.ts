@@ -22,14 +22,15 @@ export const CLEARED_DRAFT = {
   draftSourceVersionLabel: null,
 } as const;
 
-/** 锁住课程行直到事务结束；课程不存在时返回 404。 */
+/** 锁住未归档的课程行直到事务结束；找不到可写课程时返回 404。 */
 export async function lockCourse(
   tx: CourseTx,
   courseId: string,
 ): Promise<void> {
   const rows = await tx.$queryRaw<
     Array<{ id: string }>
-  >`SELECT id FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
+  >`SELECT id FROM "CommerceCourse"
+      WHERE id = ${courseId} AND "archivedAt" IS NULL FOR UPDATE`;
   if (rows.length === 0) {
     throw new NotFoundException({
       code: 'COURSE_NOT_FOUND',

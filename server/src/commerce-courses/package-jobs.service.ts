@@ -1063,9 +1063,17 @@ export class PackageJobsService {
       // 从包新建：按 Course ID（Excel 中的 Course ID 字段）判断是否已存在
       const existing = await this.prisma.commerceCourse.findFirst({
         where: { code: manifest.course.code },
-        select: { id: true, code: true, liveVersionId: true },
+        select: { id: true, code: true, liveVersionId: true, archivedAt: true },
       });
       if (existing) {
+        if (existing.archivedAt) {
+          await releaseClaim();
+          throw new PackageError(
+            'PACKAGE_CONFLICT',
+            409,
+            `Course ${existing.code} was previously deleted. Course IDs cannot be reused.`,
+          );
+        }
         if (existing.liveVersionId && recoverInvalidLive) {
           const valid = await this.prisma.courseVersion.findFirst({ where: { id: existing.liveVersionId, courseId: existing.id }, select: { id: true } });
           if (valid) { await releaseClaim(); throw new PackageError('RECOVERY_NOT_APPLICABLE', 409, 'The current live version is valid; recovery is refused.'); }
@@ -1290,13 +1298,13 @@ export class PackageJobsService {
     if (!manifest || job.courseId || job.kind !== 'IMPORT') return null;
     const existing = await this.prisma.commerceCourse.findFirst({
       where: { code: manifest.course.code },
-      select: { id: true, code: true, liveVersionId: true },
+      select: { id: true, code: true, liveVersionId: true, archivedAt: true },
     });
     if (!existing) return null;
     return {
       existingCourseCode: existing.code,
       existingCourseId: existing.id,
-      live: Boolean(existing.liveVersionId),
+      live: Boolean(existing.liveVersionId || existing.archivedAt),
     };
   }
 

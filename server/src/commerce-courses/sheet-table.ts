@@ -25,11 +25,24 @@ function withoutBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+/** 先按严格 UTF-8 解码；若 Excel 按中文 Windows 默认 GBK/GB18030 保存，则回退 GB18030。 */
+function decodeCsvBuffer(buffer: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(buffer);
+    } catch {
+      return buffer.toString('utf8');
+    }
+  }
+}
+
 /** 读不出来就抛错；调用方换成自己的 400。 */
 export function readSheetTable(buffer: Buffer): SheetTable {
   const workbook = isBinaryWorkbook(buffer)
     ? XLSX.read(buffer, { type: 'buffer' })
-    : XLSX.read(withoutBom(buffer.toString('utf8')), { type: 'string' });
+    : XLSX.read(withoutBom(decodeCsvBuffer(buffer)), { type: 'string' });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   if (!sheet) throw new Error('No sheet');
   const grid = XLSX.utils.sheet_to_json<unknown[]>(sheet, {

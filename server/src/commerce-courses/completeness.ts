@@ -11,6 +11,7 @@
  */
 
 import { parseTextStructure, stripHtml } from './text-structure';
+import { trialCutoffFor } from './trial-cutoffs';
 
 export interface ContentLessonLocalization {
   language: string;
@@ -97,6 +98,9 @@ export interface ContentTrialRow {
   status?: string | null;
   videoCutoffSeconds?: number | null;
   textCutoffLearningPointId?: string | null;
+  videoCutoffByLanguage?: Record<string, number | null> | null;
+  textCutoffByLanguage?: Record<string, string | null> | null;
+  learningPoints?: Array<{ id: string; language: string }>;
 }
 
 export interface CompletenessInput {
@@ -104,6 +108,7 @@ export interface CompletenessInput {
   coverAssetId?: string | null;
   learningMode: string;
   learningLanguages: string[];
+  defaultContentLanguage?: string;
   localizations: ContentLocalization[];
   lessons: ContentLesson[];
   trialEnabled: boolean;
@@ -577,12 +582,14 @@ function trialIssues(
     field: string,
     message: string,
     at?: LessonContext,
+    language?: string,
   ) =>
     issues.push({
       code,
       step: 'TRIAL',
       field,
       message,
+      ...(language ? { language } : {}),
       ...(at
         ? {
             lessonId: at.lesson.id,
@@ -622,6 +629,8 @@ function trialIssues(
       'Trial lessons must start from Lesson 1 and be consecutive.',
     );
   }
+  const defaultLanguage = input.defaultContentLanguage ?? input.learningLanguages[0] ?? 'en-GB';
+  const languages = input.learningLanguages.length ? input.learningLanguages : [defaultLanguage];
   for (const row of trialRows) {
     const at = ordered.find(({ lesson }) => lesson.id === row.lessonId);
     if (row.status === 'LOCKED')
@@ -638,23 +647,25 @@ function trialIssues(
         'Trial cut-off needs re-confirmation.',
         at,
       );
-    if (
-      MODE_HAS_VIDEO(input.learningMode) &&
-      (row.videoCutoffSeconds ?? 0) <= 0
-    )
-      add(
-        'TRIAL_VIDEO_CUTOFF',
-        'trial.cutoff.video',
-        'Video trial cut-off is required.',
-        at,
-      );
-    if (MODE_HAS_TEXT(input.learningMode) && !row.textCutoffLearningPointId)
-      add(
-        'TRIAL_TEXT_CUTOFF',
-        'trial.cutoff.text',
-        'Text trial cut-off is required.',
-        at,
-      );
+    for (const language of languages) {
+      const videoCutoff = trialCutoffFor(row.videoCutoffByLanguage, language, defaultLanguage, row.videoCutoffSeconds);
+      const videoDuration = at?.lesson.localizations.find((loc) => loc.language === language)?.videoDurationSeconds;
+      if (
+        MODE_HAS_VIDEO(input.learningMode) &&
+        (videoCutoff === null || !Number.isInteger(videoCutoff) || videoCutoff <= 0 ||
+          (videoDuration != null && videoCutoff > videoDuration))
+      ) {
+        add('TRIAL_VIDEO_CUTOFF', 'trial.cutoff.video', 'Video trial cut-off must be within the video duration.', at, language);
+      }
+      const textCutoff = trialCutoffFor(row.textCutoffByLanguage, language, defaultLanguage, row.textCutoffLearningPointId);
+      if (
+        MODE_HAS_TEXT(input.learningMode) &&
+        (!textCutoff || (row.learningPoints &&
+          !row.learningPoints.some((lp) => lp.language === language && lp.id === textCutoff)))
+      ) {
+        add('TRIAL_TEXT_CUTOFF', 'trial.cutoff.text', 'Text trial cut-off is required.', at, language);
+      }
+    }
   }
   return issues;
 }

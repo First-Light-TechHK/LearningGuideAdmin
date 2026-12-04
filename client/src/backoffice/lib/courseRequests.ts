@@ -65,7 +65,7 @@ export function understandingImportForm(file: Blob, language: string, lessonId?:
   return form;
 }
 
-export type PointDraft = { id?: string; code?: string; title: string; timeText: string };
+export type PointDraft = { id?: string; code?: string; clientId?: string; title: string; timeText: string };
 
 /**
  * 时间输入框里的文字 → 要发给服务器的值：
@@ -105,7 +105,7 @@ export function triggersBody(language: string, rows: TriggerDraft[]) {
   };
 }
 
-export type ReadingDraft = { id?: string; type: string; title: string; author: string; whyRecommended: string };
+export type ReadingDraft = { id?: string; clientId?: string; type: string; title: string; author: string; whyRecommended: string };
 
 /** 推荐阅读：只有一份英文列表，整份发出，已有的行带 id，新行不带，不发语言。 */
 export function readingsBody(rows: ReadingDraft[]) {

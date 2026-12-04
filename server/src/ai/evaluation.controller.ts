@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AiChatService } from './ai-chat.service';
+import { AI_CHAT, isRunningSolution } from '../common/tutor-running-solution';
 import { pipeSseWithAbort } from './sse-stream';
 import { ChatStreamDto } from './dto/chat-stream.dto';
 import type { EvaluationSnapshot } from './evaluation-execution';
@@ -73,7 +74,7 @@ export class EvaluationController {
       !Array.isArray(config.modes) ||
       config.modes.length !== 1 ||
       !['LECTURE', 'SOCRATIC'].includes(config.modes[0]) ||
-      !['grounded-jack', 'dialogue-yong'].includes(config.runningSolution) ||
+      !isRunningSolution(config.runningSolution) ||
       (config.locale !== undefined &&
         !['zh-CN', 'en-GB'].includes(config.locale))
     )
@@ -84,7 +85,7 @@ export class EvaluationController {
     const id = randomUUID();
     this.sessions.set(id, {
       owner,
-      config: { ...config, runningSolution: 'dialogue-yong' },
+      config: { ...config, runningSolution: AI_CHAT },
       snapshot: snapshots[config.modes[0]]!,
       expires: Date.now() + 30 * 60 * 1000,
       busy: false,
@@ -107,6 +108,7 @@ export class EvaluationController {
       throw new BadRequestException('SESSION_EXPIRED_START_NEW_TEST');
     if (session.busy) throw new BadRequestException('SESSION_BUSY');
     session.busy = true;
+    let runtime: unknown;
     try {
       await pipeSseWithAbort(
         (signal) =>
@@ -124,8 +126,12 @@ export class EvaluationController {
               locale: session.config.locale,
               batch: false,
             },
+            (result) => {
+              runtime = result;
+            },
           ),
         res,
+        () => runtime,
       );
     } finally {
       session.busy = false;

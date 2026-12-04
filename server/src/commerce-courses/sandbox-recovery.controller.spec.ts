@@ -1,3 +1,4 @@
+import { routeAccess } from '../backoffice/nest/route-access';
 import { SandboxResetController } from './sandbox-reset.controller';
 
 describe('Sandbox recovery endpoint', () => {
@@ -19,8 +20,7 @@ describe('Sandbox recovery endpoint', () => {
 });
 
 describe('Sandbox recovery route authorization', () => {
-  it('is registered as employee-admin only', async () => {
-    const { routeAccess } = await import('../backoffice/nest/route-access');
+  it('is registered as employee-admin only', () => {
     expect(routeAccess('POST', '/api/backoffice/sandbox/reset/recover-live/job1')).toEqual({kind: 'employeeAdmin'});
   });
 });

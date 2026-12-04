@@ -4,6 +4,7 @@ import { prepareReviewedLecture } from '../ai/tutor/lecture-teaching';
 import { mergeApprovedCards } from './teaching-card-publication';
 import type { PrismaService } from '../prisma/prisma.service';
 import { TeachingCardsService } from './teaching-cards.service';
+import { migrateReferenceContent } from './reference-card-content';
 
 const draft = {
   type: 'concept',
@@ -73,6 +74,72 @@ function setup() {
 }
 
 describe('teaching entry types', () => {
+  it('stores a single name and explanation while publishing a v1-compatible reference', async () => {
+    const { service, cards } = setup();
+    const content = {
+      code: 'L3-F02',
+      name: '状态向量',
+      explanation: '每个分量代表一个种群。',
+      kind: 'latex',
+      value: 'x+y',
+    };
+    await service.save(
+      'c',
+      undefined,
+      undefined,
+      {
+        type: 'ref_obj',
+        approvedPayload: content,
+        referenceAliases: ['Former-02'],
+      },
+      'editor',
+    );
+    const data = cards.create.mock.calls[0][0].data;
+    expect(data.approved).toEqual({
+      type: 'ref_obj',
+      approvedPayload: content,
+      referenceAliases: ['Former-02'],
+    });
+    const authored = mergeApprovedCards(
+      {
+        cards: [],
+        glossary: [
+          {
+            conceptId: data.id,
+            label: { en: 'Old name', zh: '' },
+            aliases: { en: [], zh: [] },
+          },
+        ],
+      },
+      [data],
+    )!;
+    const pkg = compileTeachingPackage({
+      courseId: 'c',
+      releaseId: 'r',
+      snapshot: { pages: [] },
+      authored,
+    });
+    const [card] = pkg.cards;
+    expect(card.bilingual.summary).toEqual({ en: content.explanation, zh: '' });
+    expect(card.approvedPayload).toMatchObject({
+      aliases: ['Former-02'],
+      refObjects: [{ id: data.id, code: content.code, value: content.value }],
+    });
+    expect(
+      migrateReferenceContent(
+        {
+          ...card,
+          bilingual: {
+            ...card.bilingual,
+            conceptLabel: { en: '', zh: content.name },
+            summary: { en: '', zh: content.explanation },
+          },
+        },
+        data.id,
+      ),
+    ).toEqual(data.approved);
+  });
+
   it('saves the main question, professor answer and references from a legacy payload', async () => {
     const { service, cards } = setup();
     const ref = {
@@ -107,6 +174,105 @@ describe('teaching entry types', () => {
       question: '主问题？',
       answerMd,
       refObjects: [ref],
+    });
+  });
+
+  it('normalizes each line of similar questions and publishes the list', async () => {
+    const { service, cards } = setup();
+    const approvedPayload = {
+      question: 'What is a state?',
+      answerMd: 'The condition of the system at a given time.',
+      similarQuestions: ['How do we define a state?', '状态是什么？'],
+    };
+    await service.save(
+      'c',
+      undefined,
+      undefined,
+      {
+        type: 'professor_qa',
+        approvedPayload: {
+          ...approvedPayload,
+          similarQuestions: [
+            ' How do we define a state? \r\n\r\n状态是什么？ ',
+            ' ',
+          ],
+        },
+      },
+      'editor',
+    );
+    const data = cards.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({
+      draft: { approvedPayload },
+      approved: { approvedPayload },
+    });
+    const pkg = compileTeachingPackage({
+      courseId: 'c',
+      releaseId: 'r',
+      snapshot: { pages: [] },
+      authored: mergeApprovedCards(undefined, [data])!,
+    });
+    expect(pkg.cards[0]).toMatchObject({
+      approvedPayload,
+      bilingual: { triggers: { en: [approvedPayload.question], zh: [] } },
+    });
+  });
+
+  it('rejects similar questions containing non-text items', async () => {
+    const { service, cards } = setup();
+    await expect(
+      service.save(
+        'c',
+        undefined,
+        undefined,
+        {
+          type: 'professor_qa',
+          approvedPayload: {
+            question: 'Q',
+            answerMd: 'A',
+            similarQuestions: ['Another question?', 42],
+          },
+        },
+        'editor',
+      ),
+    ).rejects.toThrow('INVALID_TEACHING_CARD');
+    expect(cards.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps similar questions when omitted and clears them on explicit updates', async () => {
+    const { service, cards } = setup();
+    const draft = {
+      type: 'professor_qa',
+      approvedPayload: { question: 'What is a state?', answerMd: 'Answer.' },
+    };
+    const similarQuestions = ['How do we define a state?'];
+    cards.findFirst.mockResolvedValueOnce({
+      revision: 1,
+      draft: {
+        ...draft,
+        approvedPayload: { ...draft.approvedPayload, similarQuestions },
+      },
+    });
+    await service.save('c', 'qa', 1, draft, 'editor');
+    const first = cards.update.mock.calls[0][0].data;
+    expect(first).toMatchObject({
+      draft: { approvedPayload: { similarQuestions } },
+      approved: { approvedPayload: { similarQuestions } },
+    });
+
+    cards.findFirst.mockResolvedValueOnce({ revision: 2, draft: first.draft });
+    await service.save(
+      'c',
+      'qa',
+      2,
+      {
+        ...draft,
+        approvedPayload: { ...draft.approvedPayload, similarQuestions: [] },
+      },
+      'editor',
+    );
+    expect(cards.update.mock.calls[1][0].data).toMatchObject({
+      draft: { approvedPayload: { similarQuestions: [] } },
+      approved: { approvedPayload: { similarQuestions: [] } },
     });
   });
 

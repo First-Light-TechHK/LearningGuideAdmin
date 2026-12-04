@@ -310,14 +310,16 @@ export function createNotificationsService(deps: {
   }
 
   async function sendLog(raw: Record<string, unknown>) {
-    return portal.get(`/send-log?${sendLogQuery(raw)}`);
+    const params = new URLSearchParams(sendLogQuery(raw));
+    params.set('category', 'subscription');
+    return portal.get(`/send-log?${params.toString()}`);
   }
 
   /** 日志 ID 由 Portal 生成，格式不在这里约束；只挡住空值、过长和 `.` / `..`。 */
   async function sendLogDetail(rawId: string) {
     if (typeof rawId !== 'string' || rawId.length > 120 || /^\.*$/.test(rawId))
       throw invalid('id is not valid');
-    return portal.get(`/send-log/${encodeURIComponent(rawId)}`);
+    return portal.get(`/send-log/${encodeURIComponent(rawId)}?category=subscription`);
   }
 
   return {

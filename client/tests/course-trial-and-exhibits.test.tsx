@@ -1,0 +1,237 @@
+import './support/dom'
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { afterEach, beforeEach, test } from 'node:test'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+
+import type { CourseDetail, TrialSettings } from '../src/backoffice/contracts/course'
+import { EmployeeContext } from '../src/backoffice/employeeSession'
+import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
+import { employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
+const baseDetail = JSON.parse(read('./fixtures/course-completeness-low3.detail.json')) as CourseDetail
+
+beforeEach(() => {
+  window.sessionStorage.clear()
+})
+
+afterEach(cleanup)
+
+function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings): FakeServer {
+  const server = installFakeServer()
+  const id = detail.id
+  server.on('GET', `/api/backoffice/courses/${id}`, { data: detail })
+  server.on('GET', `/api/backoffice/courses/${id}/trial`, { data: trial })
+  server.on('GET', `/api/backoffice/courses/${id}/versions`, { data: [] })
+  server.on('GET', `/api/backoffice/courses/${id}/history`, { data: { items: [], total: 0, page: 1, pages: 1 } })
+  server.on('GET', '/api/backoffice/courses/categories', { data: [] })
+  render(
+    <MemoryRouter initialEntries={[`/en-GB/course/${id}`]}>
+      <EmployeeContext.Provider value={employee('ADMIN')}>
+        <Routes>
+          <Route path="/:locale/course/:courseId" element={<CourseEditorPage />} />
+        </Routes>
+      </EmployeeContext.Provider>
+    </MemoryRouter>,
+  )
+  return server
+}
+
+test('BUG-0402: bilingual trial cut-offs enable Save immediately without blur, map canonical fields to defaultContentLanguage, and allow disabling trial', async () => {
+  const detail: CourseDetail = structuredClone(baseDetail)
+  detail.learningMode = 'VIDEO_AND_TEXT'
+  detail.defaultContentLanguage = 'en-GB'
+  detail.learningLanguages = ['en-GB', 'zh-CN']
+  const lesson = detail.lessons[0]
+
+  const trial: TrialSettings = {
+    enabled: true,
+    learningMode: 'VIDEO_AND_TEXT',
+    learningLanguages: ['en-GB', 'zh-CN'],
+    defaultContentLanguage: 'en-GB',
+    rows: [
+      {
+        lessonId: lesson.id,
+        code: lesson.code,
+        index: 1,
+        title: 'Lesson EN',
+        videoDurationSeconds: 180,
+        inTrial: true,
+        videoCutoffSeconds: null,
+        textCutoffLearningPointId: null,
+        textCutoffCode: null,
+        status: 'READY',
+        learningPoints: [
+          { id: 'tp-en-1', language: 'en-GB', code: 'T1', title: 'EN Point 1' },
+          { id: 'tp-zh-1', language: 'zh-CN', code: 'T1', title: '中文学习点 1' },
+        ],
+        localizations: [
+          { language: 'en-GB', title: 'Lesson EN', videoAssetId: 'v-en', videoDurationSeconds: 180 },
+          { language: 'zh-CN', title: '中文课时', videoAssetId: 'v-zh', videoDurationSeconds: 600 },
+        ],
+        videoCutoffByLanguage: null,
+        textCutoffByLanguage: null,
+      },
+    ],
+  }
+
+  const server = renderEditorWithTrial(detail, trial)
+  try {
+    fireEvent.click(await screen.findByTestId('course-tab-trial'))
+    await screen.findByTestId('trial-root')
+
+    // Switch top content language dropdown to zh-CN while defaultContentLanguage stays en-GB.
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+
+    const saveBtn = () => screen.getByTestId('trial-save') as HTMLButtonElement
+    assert.equal(saveBtn().disabled, true, 'Save is disabled until all learning languages have cut-offs')
+
+    // EN cut-off (duration 3:00)
+    fireEvent.click(screen.getByTestId('trial-lang-en-GB'))
+    assert.match(screen.getByTestId('trial-table').textContent ?? '', /3:00/)
+    const enVideoInput = document.querySelector<HTMLInputElement>('input[data-issue-field="trial.cutoff.video"]')!
+    const enTextSelect = document.querySelector<HTMLSelectElement>('select[data-issue-field="trial.cutoff.text"]')!
+    fireEvent.focus(enVideoInput)
+    fireEvent.change(enVideoInput, { target: { value: '1:30' } })
+    fireEvent.change(enTextSelect, { target: { value: 'tp-en-1' } })
+
+    // Still disabled because zh-CN is not filled yet
+    assert.equal(saveBtn().disabled, true)
+
+    // Switch to ZH pill without blurring EN input; input resets cleanly and shows ZH duration 10:00
+    fireEvent.click(screen.getByTestId('trial-lang-zh-CN'))
+    assert.match(screen.getByTestId('trial-table').textContent ?? '', /10:00/)
+    const zhVideoInput = document.querySelector<HTMLInputElement>('input[data-issue-field="trial.cutoff.video"]')!
+    assert.equal(zhVideoInput.value, '', 'switching cutoff language does not carry over previous language text')
+    const zhTextSelect = document.querySelector<HTMLSelectElement>('select[data-issue-field="trial.cutoff.text"]')!
+    fireEvent.change(zhTextSelect, { target: { value: 'tp-zh-1' } })
+    fireEvent.focus(zhVideoInput)
+    fireEvent.change(zhVideoInput, { target: { value: '5:00' } })
+
+    // Save MUST be enabled immediately on change (without requiring blur!)
+    assert.equal(saveBtn().disabled, false)
+
+    server.on('PUT', `/api/backoffice/courses/${detail.id}/trial`, { data: trial })
+    fireEvent.click(saveBtn())
+    await waitFor(() => assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${detail.id}/trial`).length, 1))
+
+    const sent = server.callsTo('PUT', `/api/backoffice/courses/${detail.id}/trial`)[0].body as {
+      enabled: boolean
+      rows: Array<{
+        lessonId: string
+        videoCutoffSeconds: number | null
+        textCutoffLearningPointId: string | null
+        videoCutoffByLanguage: Record<string, number | null>
+        textCutoffByLanguage: Record<string, string | null>
+      }>
+    }
+    assert.equal(sent.enabled, true)
+    assert.equal(sent.rows[0].videoCutoffSeconds, 90, 'canonical videoCutoffSeconds belongs to defaultContentLanguage en-GB')
+    assert.equal(sent.rows[0].textCutoffLearningPointId, 'tp-en-1', 'canonical textCutoffLearningPointId belongs to defaultContentLanguage en-GB')
+    assert.deepEqual(sent.rows[0].videoCutoffByLanguage, { 'en-GB': 90, 'zh-CN': 300 })
+    assert.deepEqual(sent.rows[0].textCutoffByLanguage, { 'en-GB': 'tp-en-1', 'zh-CN': 'tp-zh-1' })
+
+    // Clear ZH cutoff so Save disables, then disable trial checkbox -> Save must re-enable!
+    fireEvent.change(zhVideoInput, { target: { value: '' } })
+    assert.equal(saveBtn().disabled, true)
+    const trialCheckbox = screen.getByLabelText('Trial enabled') as HTMLInputElement
+    fireEvent.click(trialCheckbox)
+    assert.equal(saveBtn().disabled, false, 'disabling trial must never be blocked by missing cut-offs')
+  } finally {
+    server.restore()
+  }
+})
+
+test('BUG-0400: image exhibit without thumbnail falls back to media preview, and failed exhibit creation shows error alert instead of success toast', async () => {
+  const detail: CourseDetail = structuredClone(baseDetail)
+  detail.lessons[0].exhibits = [
+    {
+      id: 'ex-img-1',
+      code: 'E001',
+      type: 'IMAGE',
+      mediaAssetId: 'media-img-1',
+      thumbnailAssetId: null,
+      media: { id: 'media-img-1', kind: 'IMAGE', originalName: 'chart.png' },
+      thumbnail: null,
+      localized: { 'en-GB': { title: 'Chart', description: 'Desc' } },
+    },
+  ]
+
+  const trial: TrialSettings = {
+    enabled: false,
+    learningMode: detail.learningMode,
+    learningLanguages: detail.learningLanguages,
+    defaultContentLanguage: detail.defaultContentLanguage,
+    rows: [],
+  }
+
+  // Stub XMLHttpRequest for uploadFileWithProgress
+  const OriginalXHR = globalThis.XMLHttpRequest
+  class FakeXHR {
+    status = 201
+    statusText = 'Created'
+    responseText = JSON.stringify({ success: true, data: { id: 'uploaded-img-2', kind: 'IMAGE', originalName: 'photo.png' }, message: '操作成功' })
+    withCredentials = false
+    timeout = 0
+    upload: { onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null } = { onprogress: null }
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    ontimeout: (() => void) | null = null
+    onabort: (() => void) | null = null
+    open() {}
+    getResponseHeader() { return null }
+    abort() {}
+    send() {
+      setTimeout(() => {
+        this.onload?.()
+      }, 0)
+    }
+  }
+  Object.defineProperty(globalThis, 'XMLHttpRequest', {
+    configurable: true,
+    writable: true,
+    value: FakeXHR,
+  })
+
+  const server = renderEditorWithTrial(detail, trial)
+  try {
+    fireEvent.click(await screen.findByTestId('course-tab-content'))
+    const row = await screen.findByTestId('exhibit-row')
+    const img = row.querySelector('img')
+    assert.ok(img, 'IMAGE exhibit with null thumbnail must fall back to rendering media image')
+    assert.equal(img?.getAttribute('src'), `/api/backoffice/courses/${detail.id}/media/media-img-1`)
+
+    // Simulate POST /exhibits failing (e.g. 409 COURSE_STALE) after /media succeeded
+    server.on('POST', `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}/exhibits`, {
+      status: 409,
+      error: 'COURSE_STALE',
+    })
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][multiple]')!
+    const file = new File([new Uint8Array([137, 80, 78, 71])], 'photo.png', { type: 'image/png' })
+    fireEvent.change(fileInput, { target: { files: [file] } })
+
+    const failure = await screen.findByTestId('course-failure')
+    assert.equal(failure.getAttribute('data-stale'), 'true')
+    const toast = await screen.findByTestId('course-toast')
+    assert.match(toast.className, /isError/, 'failed exhibit upload must show error toast, never green success toast')
+
+    const createdCalls = server.callsTo('POST', `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}/exhibits`)
+    assert.equal(createdCalls.length, 1)
+    assert.deepEqual(createdCalls[0].body, {
+      type: 'IMAGE',
+      mediaAssetId: 'uploaded-img-2',
+      thumbnailAssetId: 'uploaded-img-2',
+      localized: {},
+    })
+  } finally {
+    Object.defineProperty(globalThis, 'XMLHttpRequest', {
+      configurable: true,
+      writable: true,
+      value: OriginalXHR,
+    })
+    server.restore()
+  }
+})

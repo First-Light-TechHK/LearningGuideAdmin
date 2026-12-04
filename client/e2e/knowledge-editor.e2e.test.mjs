@@ -63,6 +63,13 @@ async function open(contentMd = '测试正文\n\n末尾', releases = [], locale 
   return { context, page, errors, uploads }
 }
 
+async function chooseTeachingType(page, field, type) {
+  const picker = page.getByRole('combobox', { name: field }).and(page.locator(':enabled'))
+  await picker.press('ArrowDown')
+  await page.locator('.ant-select-dropdown:visible').getByText(type, { exact: true }).click()
+}
+
+
 async function currentMarkdown(page) {
   await page.locator('.cm-content').focus()
   await page.keyboard.press('Control+a')
@@ -254,24 +261,21 @@ test('professor answer inserts one approved reference on confirmation, independe
   const draft = {
     type: 'ref_obj', topic: '*', conceptId: 'square', canonicalPoint: 'Square',
     bilingual: { conceptLabel: { zh: '平方', en: 'Squared distance' }, summary: { zh: '', en: 'Square' }, triggers: { en: [], zh: [] } },
-    approvedPayload: { code: 'L1-F01', displayName: 'Squared distance', refObjects: [{kind:'latex',value:'x^2'}] },
+    approvedPayload: { code: 'L1-F01', refObjects: [{ id: 'square', label: 'L1-F01 · Squared distance', kind: 'latex', value: 'x^2', requires: [] }] },
     useWhen:['*'], doNotUseWhen:[], links:[], evidence:[], priority:10,
   }
   let references = []
   try {
     await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: { success: true, data: [
-      { id:'square', revision:3, approvedRevision:1, draft, approved:{...draft,bilingual:{...draft.bilingual,conceptLabel:{zh:'平方',en:'Square'}}} },
+      { id:'square', revision:3, approvedRevision:1, draft, approved: { ...draft, approvedPayload: { ...draft.approvedPayload, refObjects: [{ ...draft.approvedPayload.refObjects[0], label: 'L1-F01 · Square' }] } } },
     ] } }))
     await page.route('**/api/courses/k1/teaching-references', route => route.fulfill({json:{success:true,data:references}}))
-    await page.getByRole('tab', {name:'Teaching entries'}).click()
+    await page.getByRole('tab', {name:'Teaching Entries'}).click()
     await page.getByRole('textbox',{name:'Search entries'}).fill('squared distance')
     await page.getByRole('button', {name:/Squared distance.*Saved/}).click()
     await page.getByText('Save this entry again to include this revision in the next release.').waitFor()
     await page.getByRole('button', {name:'Add entry'}).click()
-    await page.waitForURL(url => url.searchParams.has('draftId'))
-    await page.locator('.teaching-select-row .ant-select:not(.ant-select-disabled)').first().click()
-    await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content')
-      .filter({ hasText: 'Professor Q&A' }).click()
+    await chooseTeachingType(page, 'Entry type', 'Professor Q&A')
     const answer = page.getByRole('textbox', {name:'Professor answer'})
     await answer.fill('Use the formula.')
     const openPicker = page.locator('.teaching-answer-insert')
@@ -282,9 +286,10 @@ test('professor answer inserts one approved reference on confirmation, independe
     await page.keyboard.press('Escape')
     await dialog.waitFor({state:'hidden'})
     assert.equal(await answer.inputValue(), 'Use the formula.')
-    references = [{ id:'square',label:'Square',kind:'latex',code:'L1-F01',value:'x^2',requires:[] }]
+    references = [{ id: 'square', label: 'L1-F01 · Square', kind: 'latex', code: 'L1-F01', value: 'x^2', requires: [] }]
     await page.setViewportSize({ width:390,height:660 })
     await openPicker.click()
+    assert.ok(await page.locator('.teaching-columns').evaluate(el => el.scrollTop > 0))
     await dialog.getByRole('radio', {name:/Square/}).check()
     await dialog.locator('.katex').waitFor()
     assert.equal(await answer.inputValue(), 'Use the formula.')
@@ -292,18 +297,17 @@ test('professor answer inserts one approved reference on confirmation, independe
     const bounds = await insert.boundingBox()
     assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y + bounds.height <= 660)
     await insert.click()
-    assert.equal(await answer.inputValue(), 'Use the formula.\n\n[Square](refobj:square)')
+    assert.equal(await answer.inputValue(), 'Use the formula.\n\n[L1-F01 · Square](refobj:square)')
   } finally { await context.close() }
 })
 
 test('long bilingual entry titles have padding and cannot overlap the saved badge', async () => {
   const { context, page } = await open()
-  const longName = '状态的标量缩放 · Scaling multiplication of a state'
-  const title = 'L3-F04 · ' + longName
+  const title = 'L3-F04 · 状态的标量缩放 · Scaling multiplication of a state'
   const draft = {
     type:'ref_obj', topic:'*', conceptId:'scaling', canonicalPoint:'scaling',
-    bilingual:{conceptLabel:{zh:'状态的标量缩放',en:longName},summary:{en:'Scaling',zh:'缩放'},triggers:{en:[],zh:[]}},
-    approvedPayload:{code:'L3-F04',refObjects:[{kind:'latex',value:'aX'}]},useWhen:['*'],doNotUseWhen:[],links:[],evidence:[],priority:10,
+    bilingual:{conceptLabel:{zh:'状态的标量缩放',en:'Scaling multiplication of a state'},summary:{en:'Scaling',zh:'缩放'},triggers:{en:[],zh:[]}},
+    approvedPayload:{code:'L3-F04',refObjects:[{kind:'latex',label:title,value:'aX'}]},useWhen:['*'],doNotUseWhen:[],links:[],evidence:[],priority:10,
   }
   try {
     const rows = Array.from({length:14},(_,i)=>({id:'row-'+i,revision:2,approvedRevision:1,draft,approved:draft}))
@@ -324,8 +328,9 @@ test('long bilingual entry titles have padding and cannot overlap the saved badg
       const dims = await row.evaluate(el=>{
         const box = el.getBoundingClientRect()
         const text = el.querySelector('.teaching-entry-title').getBoundingClientRect()
+        const content = el.querySelector('.teaching-entry-text').getBoundingClientRect()
         const badge = el.querySelector('.ant-tag').getBoundingClientRect()
-        return {top:text.top-box.top, bottom:box.bottom-text.bottom, gap:badge.left-text.right, title:el.querySelector('.teaching-entry-title').textContent}
+        return {top:text.top-box.top, bottom:box.bottom-content.bottom, gap:badge.left-text.right, title:el.querySelector('.teaching-entry-title').textContent}
       })
       assert.equal(dims.title,title)
       assert.ok(dims.top >= 7 && dims.bottom >= 7 && dims.gap >= 7,JSON.stringify(dims))
@@ -338,15 +343,21 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
   try {
     const rows = Array.from({ length: 45 }, (_, index) => ({
       id: 'entry-' + index, revision: 1, approved: null, approvedRevision: null,
-      draft: { type: 'ref_obj', bilingual: { conceptLabel: { zh: '状态向量', en: 'Four-dimensional state vector for a model with several independently measured populations '.repeat(3) } },
+      draft: { type: 'ref_obj', bilingual: { conceptLabel: { zh: '状态向量', en: 'Four-dimensional state vector in a predator–prey model with several variables' } },
         approvedPayload: { code: 'L3-F' + index, refObjects: [] } },
     }))
     await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: { success: true, data: rows } }))
     await page.getByRole('tab', { name: '教学条目' }).click()
     const list = page.locator('.teaching-list')
-    const last = list.locator('.teaching-list-entry').filter({ hasText: 'L3-F44' })
-    await last.hover()
-    await page.getByRole('tooltip').filter({ hasText: 'L3-F44' }).waitFor()
+    const entry = list.getByRole('button', { name: /^L3-F44 ·/ })
+    const title = entry.locator('.teaching-entry-title')
+    assert.ok(await title.evaluate(el => el.scrollHeight > el.clientHeight))
+    await entry.hover()
+    const tooltip = page.getByRole('tooltip').filter({ hasText: 'L3-F44' })
+    await tooltip.waitFor()
+    const bounds = await tooltip.boundingBox()
+    const viewport = page.viewportSize()
+    assert.ok(bounds && viewport && bounds.y >= 0 && bounds.y + bounds.height <= viewport.height)
     assert.ok(await list.evaluate(el => el.scrollTop > 0))
     const baseline = await page.evaluate(() => document.documentElement.scrollHeight)
     const heights = page.evaluate(() => new Promise(resolve => {
@@ -366,71 +377,46 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
   } finally { await context.close() }
 })
 
-test('previews two formula documents, filters by lesson and saves only selected drafts', async () => {
+test('imports two selected reference sheets through a single Excel upload session', async () => {
   const { context, page } = await open()
   let submitted
+  let chunks = 0
   try {
-    await page.route('**/api/courses/k1/teaching-cards/reference-documents/latex/preview', route => route.fulfill({ json: {
-      success: true, data: { markdown: '### L1-F01 状态 · State\n$$\nx\n$$\n\n解释\n\nExplanation' },
-    } }))
-    await page.route('**/api/courses/k1/teaching-cards/import/references', route => {
-      submitted = route.request().postDataJSON().items
-      assert.equal(route.request().method(), 'POST')
+    const routeBase = '**/api/courses/k1/teaching-cards/transfer'
+    await page.route(routeBase, route => {
+      assert.deepEqual(route.request().postDataJSON().kinds, ['image', 'latex'])
+      return route.fulfill({ json: { success: true, data: { id: 'example', chunkSize: 5242880 } } })
+    })
+    await page.route(routeBase + '/example/chunks/0', route => {
+      chunks++
+      assert.equal(route.request().method(), 'PUT')
+      return route.fulfill({ json: { success: true, data: { received: 1 } } })
+    })
+    await page.route(routeBase + '/example/finish', route => route.fulfill({ json: { success: true, data: { state: 'reading' } } }))
+    await page.route(routeBase + '/example', route => route.fulfill({ json: { success: true, data: { state: 'ready', review: {
+      stamp: 'stamp', skippedSheets: ['Definitions'], sheets: [
+        { kind: 'image', name: 'Image References', targets: [], rows: [{ row: 2, values: ['L3-I01', 'Diagram', 'Explanation', ''], status: 'new', issues: [], targetId: null }] },
+        { kind: 'latex', name: 'Formula References', targets: [], rows: [{ row: 2, values: ['L3-F01', 'Equation', 'Explanation', 'x+y'], status: 'new', issues: [], targetId: null }] },
+      ],
+    } } } }))
+    await page.route(routeBase + '/example/apply', route => {
+      submitted = route.request().postDataJSON().selection
       return route.fulfill({ json: { success: true, data: { saved: submitted.length } } })
     })
     await page.getByRole('tab', { name: '教学条目' }).click()
-    const dialog = await beginReferenceImport(page, '公式引用')
-    await dialog.locator('input[type=file]').setInputFiles([
-      { name: 'State.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from('fixture') },
-      { name: 'Formula.md', mimeType: 'text/markdown', buffer: Buffer.from('### L3-F01 变化 · Change\n$$\nx+y\n$$\n\n解释\n\nExplanation') },
-    ])
+    await page.getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '上传教学条目' })
+    await dialog.getByRole('checkbox', { name: /图片引用/ }).check()
+    await dialog.getByRole('checkbox', { name: /公式引用/ }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    assert.equal(await dialog.locator('input[type=file]').getAttribute('accept'), '.xlsx')
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'Entries.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from('fixture') })
     await dialog.getByRole('button', { name: '预览文件' }).click()
-    const search = dialog.getByRole('searchbox')
-    await search.waitFor()
-    assert.equal(await dialog.locator('.teaching-transfer-row').count(), 2)
-    assert.equal(submitted, undefined)
-    await search.fill('Lesson 3')
-    await dialog.getByRole('button', { name: '仅勾选筛选结果' }).click()
-    await dialog.getByRole('button', { name: '保存所选草稿（1）' }).click()
+    await dialog.getByRole('checkbox', { name: /L3-I01/ }).uncheck()
+    await dialog.getByRole('button', { name: '导入 1 条' }).click()
     await dialog.waitFor({ state: 'hidden' })
-    assert.equal(submitted.length, 1)
-    assert.equal(submitted[0].draft.type, 'ref_obj')
-    assert.equal(submitted[0].draft.approvedPayload.code, 'L3-F01')
-    assert.deepEqual(submitted[0].draft.approvedPayload.refObjects, [{ kind: 'latex', value: 'x+y' }])
-  } finally { await context.close() }
-})
-
-async function beginReferenceImport(page, kind) {
-  await page.getByRole('button', { name: '导入', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByRole('radio', { name: new RegExp(kind) }).check()
-  await dialog.getByRole('button', { name: '下一步' }).click()
-  return dialog
-}
-
-test('reimporting the same Word image bytes skips the existing reference draft', async () => {
-  const { context, page } = await open()
-  const oldAsset = '00000000-0000-0000-0000-000000000001.png'
-  const newAsset = '00000000-0000-0000-0000-000000000002.png'
-  const draft = {
-    type: 'ref_obj', bilingual: { conceptLabel: { zh: '星座', en: 'Stars' }, summary: { zh: '图注', en: 'Caption' } },
-    approvedPayload: { code: 'Exhibit 1.1', refObjects: [{ id: 'entry', kind: 'image', value: oldAsset }] },
-  }
-  try {
-    await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: { success: true, data: [
-      { id: 'entry', revision: 3, draft, approved: draft, approvedRevision: 2 },
-    ] } }))
-    await page.route('**/api/files/images/k1/*.png', route => route.fulfill({ contentType: 'image/png', body: png }))
-    await page.route('**/api/courses/k1/teaching-cards/reference-documents/image/preview', route => route.fulfill({ json: {
-      success: true, data: { title: 'Figures', markdown: ['## Exhibit 1.1 星座 · Stars', '![](/api/files/images/k1/' + newAsset + ')', '图注', 'Caption'].join('\n\n') },
-    } }))
-    await page.getByRole('tab', { name: '教学条目' }).click()
-    const dialog = await beginReferenceImport(page, '图片引用')
-    await dialog.locator('input[type=file]').setInputFiles({ name: 'Figures.docx', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture') })
-    await dialog.getByRole('button', { name: '预览文件' }).click()
-    await dialog.getByText('内容相同，跳过').waitFor()
-    assert.ok(await dialog.getByRole('checkbox').isDisabled())
-    assert.ok(await dialog.getByRole('button', { name: '保存所选草稿（0）' }).isDisabled())
+    assert.deepEqual(submitted, [{ kind: 'latex', row: 2 }])
+    assert.equal(chunks, 1)
   } finally { await context.close() }
 })
 
@@ -568,8 +554,7 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
     })
     await page.getByRole('tab', { name: '教学条目' }).click()
     await page.getByRole('button', { name: '新建条目' }).click()
-    await page.getByRole('combobox', { name: '条目类型' }).press('ArrowDown')
-    await page.getByText('引用对象', { exact: true }).last().click()
+    await chooseTeachingType(page, '条目类型', '引用对象')
     await page.getByRole('textbox', { name: '课程内编号' }).fill('L1-F01')
     await page.getByRole('textbox', { name: '名称', exact: true }).fill('Addition')
     await page.getByRole('textbox', { name: '摘要', exact: true }).fill('Add the components.')
@@ -590,11 +575,15 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
   } finally { await context.close() }
 })
 
-for (const [locale, tab, add] of [['zh-CN', '教学条目', '新建条目'], ['en-GB', 'Teaching entries', 'Add entry']]) {
+for (const [locale, tab, add, expectedTypes] of [
+  ['zh-CN', '教学条目', '新建条目', ['定义', '误区', '教授问答', '引用对象']],
+  ['en-GB', 'Teaching Entries', 'Add entry', ['Definition', 'Misconception', 'Professor Q&A', 'Reference object']],
+]) {
   test(`teaching layout and type width stay stable in ${locale}`, async () => {
     const { context, page } = await open(undefined, [], locale)
     try {
       await page.getByRole('tab', { name: tab, exact: true }).click()
+      await page.getByRole('heading', { name: tab, exact: true }).waitFor()
       await page.getByRole('button', { name: add }).click()
       const sidebar = page.locator('.teaching-sidebar')
       const editor = page.locator('.teaching-editor')
@@ -608,7 +597,7 @@ for (const [locale, tab, add] of [['zh-CN', '教学条目', '新建条目'], ['e
       await type.click()
       await menu.first().waitFor()
       const labels = await menu.allTextContents()
-      assert.equal(labels.length, 4)
+      assert.deepEqual(labels, expectedTypes)
       for (const label of labels) {
         const option = menu.filter({ hasText: label }).first()
         await option.scrollIntoViewIfNeeded()
@@ -644,12 +633,11 @@ test('incomplete teaching drafts survive tab, workspace, history, course and rel
     await page.route('**/api/courses/k2', route => route.fulfill(result({ ...course, id: 'k2', title: '另一门课', pages: [] })))
     await tab('教学条目').click()
     await add.click()
-    await page.getByRole('combobox', { name: '条目类型' }).press('ArrowDown')
-    await page.getByText('引用对象', { exact: true }).last().click()
+    await chooseTeachingType(page, '条目类型', '引用对象')
     await page.getByRole('textbox', { name: '搜索条目' }).fill('L1')
     await formula.fill('a+b')
     const localUrl = page.url()
-    await page.setViewportSize({ width: 1440, height: 620 })
+    await page.setViewportSize({ width: 1440, height: 480 })
     const scroll = page.locator('.teaching-editor-body')
     await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
     const offset = await scroll.evaluate(el => el.scrollTop)
@@ -669,8 +657,7 @@ test('incomplete teaching drafts survive tab, workspace, history, course and rel
     await page.getByRole('combobox', { name: '课程', exact: true }).press('ArrowDown')
     await page.locator('.ant-select-item-option-content').filter({ hasText: '另一门课' }).click()
     await add.click()
-    await page.getByRole('combobox', { name: '条目类型' }).press('ArrowDown')
-    await page.getByText('教授问答', { exact: true }).last().click()
+    await chooseTeachingType(page, '条目类型', '教授问答')
     await page.getByRole('textbox', { name: '学生问题' }).fill('另一条草稿')
     await page.goBack()
     await page.goBack()
@@ -736,10 +723,9 @@ test('knowledge page autosaves during editing after five seconds', async () => {
 test('sign-out clears teaching drafts and a different employee cannot resume them', async () => {
   const { context, page } = await open(undefined, [], 'en-GB')
   try {
-    await page.getByRole('tab', { name: 'Teaching entries' }).click()
+    await page.getByRole('tab', { name: 'Teaching Entries' }).click()
     await page.getByRole('button', { name: 'Add entry' }).click()
-    await page.getByRole('combobox', { name: 'Entry type' }).press('ArrowDown')
-    await page.getByText('Professor Q&A', { exact: true }).last().click()
+    await chooseTeachingType(page, 'Entry type', 'Professor Q&A')
     const question = page.getByRole('textbox', { name: 'Student question' })
     await question.fill('Private unfinished question')
     const url = page.url()
@@ -753,8 +739,7 @@ test('sign-out clears teaching drafts and a different employee cannot resume the
       employee: { employeeId: 'e2', role: 'ADMIN', loginEmail: 'other@example.com', displayName: 'Other', accountStatus: 'ACTIVE', emailVerification: 'VERIFIED' },
     } } }))
     await page.goto(url)
-    await page.getByRole('combobox', { name: 'Entry type' }).press('ArrowDown')
-    await page.getByText('Professor Q&A', { exact: true }).last().click()
+    await chooseTeachingType(page, 'Entry type', 'Professor Q&A')
     assert.equal(await question.inputValue(), '')
   } finally { await context.close() }
 })

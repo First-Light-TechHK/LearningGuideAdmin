@@ -41,12 +41,31 @@ let storageOverride: Storage | null | undefined;
 /** 写入失败后（配额满等）本次页面会话停用持久化，避免每键都撞墙。 */
 let persistenceDisabled = false;
 let warned = false;
+let draftStoreVersion = 0;
+const draftStoreListeners = new Set<() => void>();
+
+function notifyDraftStore(): void {
+  draftStoreVersion += 1;
+  for (const listener of draftStoreListeners) listener();
+}
+
+export function getDraftStoreVersion(): number {
+  return draftStoreVersion;
+}
+
+export function subscribeDraftStore(listener: () => void): () => void {
+  draftStoreListeners.add(listener);
+  return () => {
+    draftStoreListeners.delete(listener);
+  };
+}
 
 /** 测试注入：传一个 Storage 假实现；传 null 模拟"存储不可用"；传 undefined 恢复默认（window.sessionStorage）。 */
 export function setDraftStorageForTests(storage: Storage | null | undefined): void {
   storageOverride = storage;
   persistenceDisabled = false;
   warned = false;
+  notifyDraftStore();
 }
 
 function defaultStorage(): Storage | null {
@@ -196,7 +215,9 @@ export function writeDraft<T>(identity: DraftIdentity, value: { base: T; draft: 
     return false;
   }
   if (serialized.length > MAX_DRAFT_LENGTH) return false;
-  return safeSet(storage, draftKey(identity), serialized);
+  if (!safeSet(storage, draftKey(identity), serialized)) return false;
+  notifyDraftStore();
+  return true;
 }
 
 export function removeDraft(identity: DraftIdentity): void {
@@ -204,6 +225,7 @@ export function removeDraft(identity: DraftIdentity): void {
   if (!storage) return;
   try {
     storage.removeItem(draftKey(identity));
+    notifyDraftStore();
   } catch {
     /* 存储不可用：没有可删的 */
   }
@@ -212,13 +234,18 @@ export function removeDraft(identity: DraftIdentity): void {
 /** 退出登录 / 换账号：清掉两种存储里的全部课程编辑器草稿（防御式）。 */
 export function clearEditorDrafts(storages?: Storage[]): void {
   const targets = storages ?? defaultStorages();
+  let removed = false;
   for (const storage of targets) {
     try {
-      for (const key of samePrefixKeys(storage, DRAFT_KEY_PREFIX)) storage.removeItem(key);
+      for (const key of samePrefixKeys(storage, DRAFT_KEY_PREFIX)) {
+        storage.removeItem(key);
+        removed = true;
+      }
     } catch {
       /* 该存储不可用：跳过 */
     }
   }
+  if (removed) notifyDraftStore();
 }
 
 function defaultStorages(): Storage[] {
@@ -243,12 +270,14 @@ function defaultStorages(): Storage[] {
 export function sweepEditorDrafts(now = Date.now()): void {
   const storage = getStorage();
   if (!storage) return;
+  let removed = false;
   const entries: Array<{ key: string; updatedAt: number }> = [];
   for (const key of samePrefixKeys(storage, DRAFT_KEY_PREFIX)) {
     let raw: string | null = null;
     try {
       raw = storage.getItem(key);
     } catch {
+      if (removed) notifyDraftStore();
       return;
     }
     let drop = raw === null;
@@ -271,20 +300,28 @@ export function sweepEditorDrafts(now = Date.now()): void {
       }
     }
     try {
-      if (drop) storage.removeItem(key);
-      else entries.push({ key, updatedAt });
+      if (drop) {
+        storage.removeItem(key);
+        removed = true;
+      } else {
+        entries.push({ key, updatedAt });
+      }
     } catch {
       /* 存储不可用：放弃清理 */
+      if (removed) notifyDraftStore();
       return;
     }
   }
-  if (entries.length <= MAX_ENTRIES) return;
-  entries.sort((left, right) => left.updatedAt - right.updatedAt);
-  for (const entry of entries.slice(0, entries.length - MAX_ENTRIES)) {
-    try {
-      storage.removeItem(entry.key);
-    } catch {
-      return;
+  if (entries.length > MAX_ENTRIES) {
+    entries.sort((left, right) => left.updatedAt - right.updatedAt);
+    for (const entry of entries.slice(0, entries.length - MAX_ENTRIES)) {
+      try {
+        storage.removeItem(entry.key);
+        removed = true;
+      } catch {
+        break;
+      }
     }
   }
+  if (removed) notifyDraftStore();
 }

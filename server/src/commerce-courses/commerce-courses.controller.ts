@@ -140,6 +140,12 @@ export class CommerceCoursesController {
     return this.courses.detail(id);
   }
 
+  @Delete(':id')
+  @HttpCode(200)
+  deleteCourse(@Param('id') id: string, @Req() request: BackofficeRequest) {
+    return this.courses.archiveCourse(id, actor(request));
+  }
+
   @Get(':id/versions')
   versions(@Param('id') id: string) {
     return this.publishing.listVersions(id);
@@ -228,7 +234,10 @@ export class CommerceCoursesController {
         'Preview token does not match this course.',
       );
     }
-    const media = await this.portalProjection.getPreviewCoverBytes(id);
+    const media = await this.portalProjection.getPreviewCoverBytes(
+      id,
+      payload.versionId ?? undefined,
+    );
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new PackageError('COURSE_MEDIA_NOT_FOUND', 404, 'Cover not found.');
     }
@@ -655,14 +664,14 @@ export class CommerceCoursesController {
   @UseInterceptors(FileInterceptor('file'))
   importUnderstanding(
     @Param('id') id: string,
-    @Body() body: { language?: string; lessonId?: string },
+    @Body() body: { language?: string; lessonId?: string } | undefined,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body.language || 'en-GB',
+      body?.language || 'en-GB',
       file,
-      body.lessonId,
+      body?.lessonId,
     );
   }
 

@@ -1,4 +1,4 @@
-import type { Lesson } from '../../../contracts/course';
+import type { Lesson, LessonLocalization } from '../../../contracts/course';
 import type { PointDraft, ReadingDraft, TriggerDraft } from '../../../lib/courseRequests';
 import { fmtTimeInput } from '../shared-utils';
 import { keepIfDirty } from './merge';
@@ -15,21 +15,30 @@ export type LessonDraft = {
   textHtml: string;
 };
 
+export const SHARED_LESSON_DRAFT_KEYS = ['titleEn', 'titleZh', 'descEn', 'descZh', 'readingRows'] as const;
+
+let draftRowSequence = 0;
+
+export function newLessonDraftRowId(): string {
+  draftRowSequence += 1;
+  return `draft-row-${Date.now()}-${draftRowSequence}`;
+}
+
 export function emptyLessonDraft(): LessonDraft {
   return { titleEn: '', titleZh: '', descEn: '', descZh: '', videoLps: [], triggerRows: [], readingRows: [], textHtml: '' };
 }
 
-function loc(lesson: Lesson | undefined, language: string) {
+export function exactLoc(lesson: Lesson | undefined, language: string): LessonLocalization | undefined {
   if (!lesson || !Array.isArray(lesson.localizations)) return undefined;
-  return lesson.localizations.find((item) => item.language === language) ?? lesson.localizations[0];
+  return lesson.localizations.find((item) => item.language === language);
 }
 
 /** 服务器快照 → 当前内容语言下的完整草稿。 */
 export function lessonDraftOf(lesson: Lesson | undefined, language: string): LessonDraft {
   if (!lesson) return emptyLessonDraft();
-  const en = loc(lesson, 'en-GB');
-  const zh = loc(lesson, 'zh-CN');
-  const currentLoc = loc(lesson, language);
+  const en = exactLoc(lesson, 'en-GB');
+  const zh = exactLoc(lesson, 'zh-CN');
+  const currentLoc = exactLoc(lesson, language);
   return {
     titleEn: en?.title ?? '',
     titleZh: zh?.title ?? '',
@@ -89,9 +98,15 @@ export function parseLessonDraft(raw: unknown): LessonDraft | null {
   if (!strings.every((key) => isString(raw[key]))) return null;
   if (!Array.isArray(raw.videoLps) || !Array.isArray(raw.triggerRows) || !Array.isArray(raw.readingRows)) return null;
   const videoLps: PointDraft[] = [];
-  for (const row of raw.videoLps) {
-    if (!isRecord(row) || !isString(row.title) || !isString(row.timeText) || !optionalStrings(row, ['id', 'code'])) return null;
-    videoLps.push({ id: row.id as string | undefined, code: row.code as string | undefined, title: row.title, timeText: row.timeText });
+  for (const [index, row] of raw.videoLps.entries()) {
+    if (!isRecord(row) || !isString(row.title) || !isString(row.timeText) || !optionalStrings(row, ['id', 'code', 'clientId'])) return null;
+    videoLps.push({
+      id: row.id as string | undefined,
+      code: row.code as string | undefined,
+      clientId: (row.clientId as string | undefined) ?? (row.id ? undefined : `legacy-point-${index}`),
+      title: row.title,
+      timeText: row.timeText,
+    });
   }
   const triggerRows: TriggerDraft[] = [];
   for (const row of raw.triggerRows) {
@@ -99,19 +114,20 @@ export function parseLessonDraft(raw: unknown): LessonDraft | null {
     triggerRows.push({ exhibitId: row.exhibitId, timeText: row.timeText });
   }
   const readingRows: ReadingDraft[] = [];
-  for (const row of raw.readingRows) {
+  for (const [index, row] of raw.readingRows.entries()) {
     if (
       !isRecord(row) ||
       !isString(row.type) ||
       !isString(row.title) ||
       !isString(row.author) ||
       !isString(row.whyRecommended) ||
-      !optionalStrings(row, ['id'])
+      !optionalStrings(row, ['id', 'clientId'])
     ) {
       return null;
     }
     readingRows.push({
       id: row.id as string | undefined,
+      clientId: (row.clientId as string | undefined) ?? (row.id ? undefined : `legacy-reading-${index}`),
       type: row.type,
       title: row.title,
       author: row.author,

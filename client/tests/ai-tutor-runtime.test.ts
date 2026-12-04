@@ -1,7 +1,7 @@
 import './support/dom'
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { aiApi, chatStream, type AiConfigView } from '../src/api/ai'
+import { AI_CHAT, aiApi, chatStream, type AiConfigView } from '../src/api/ai'
 import { knowledgeApi } from '../src/api/knowledge'
 import { useAiStore } from '../src/stores/aiStore'
 import { clearWorkspaceSessions } from '../src/stores/workspaceSession'
@@ -9,7 +9,7 @@ import { clearWorkspaceSessions } from '../src/stores/workspaceSession'
 const initial = useAiStore.getState()
 const originalFetch = globalThis.fetch
 const originalAi = { ...aiApi }, originalKnowledge = { ...knowledgeApi }
-const config = (releaseId: string) => ({ releaseId, welcomeMsg: 'Welcome', main: {}, lecture: {}, socratic: {}, assessment: {} }) as AiConfigView
+const config = (releaseId: string) => ({ releaseId, runningSolution: AI_CHAT, welcomeMsg: 'Welcome', main: {}, lecture: {}, socratic: {}, assessment: {} }) as AiConfigView
 const encoder = new TextEncoder()
 const response = (parts: string[]) => new Response(new ReadableStream({ start(c) {
   for (const part of parts) c.enqueue(encoder.encode(part))
@@ -57,6 +57,23 @@ test('失败片段保留显示，下一轮只携带完整成功历史和屏幕 R
   assert.deepEqual(sent?.history, [])
   assert.equal(sent?.expectedReleaseId, 'r1')
   assert.equal(useAiStore.getState().messages.at(-1)?.status, 'complete')
+})
+
+test('SSE 的 Lecture 来源信息随对应答复回传，且两端使用相同语言输入', async () => {
+  useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: config('r1'), mode: 'LECTURE' })
+  let sent: { history: unknown[]; locale: string } | undefined
+  globalThis.fetch = async (_url, init) => {
+    sent = JSON.parse(String(init?.body))
+    return response(['data: {"delta":"approved"}\n\n', 'data: {"done":true,"runtime":{"lectureTrace":"signed-source"}}\n\n'])
+  }
+  await useAiStore.getState().send('q', 'zh-CN')
+  assert.equal(useAiStore.getState().messages.at(-1)?.lectureTrace, 'signed-source')
+  await useAiStore.getState().send('出处？', 'zh-CN')
+  assert.deepEqual(sent?.history, [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: 'approved', lectureTrace: 'signed-source' },
+  ])
+  assert.equal(sent?.locale, 'zh-CN')
 })
 
 test('取消正在生成的回答保留片段，关闭读取且状态为 aborted', async () => {
@@ -178,18 +195,24 @@ test('Set Live 与两个 Online 入口共用课程锁，其他课程仍可操作
   assert.deepEqual(calls, ['live:c1', 'online:c2'])
 })
 
- test('saving either running solution preserves messages and reload history', async () => {
-  const messages = [{ role: 'user' as const, content: 'keep', createdAt: 'now' }]
-  useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: { ...config('r1'), runningSolution: 'grounded-jack' }, messages })
-  aiApi.saveConfig = async (payload) => ({ ...config('r1'), runningSolution: payload.runningSolution })
-  for (const runningSolution of ['dialogue-yong', 'grounded-jack'] as const) {
-    useAiStore.getState().patchForm({ runningSolution })
+for (const previousSolution of ['dialogue-yong', 'grounded-jack']) {
+  test(`AI-Chat restores scoped v3 history for ${previousSolution}`, async () => {
+    const messages = [{ role: 'user' as const, content: 'keep', createdAt: 'now' }]
+    localStorage.setItem(`aitutor.chat.v3.${JSON.stringify(['e1', 'c1', 'r1', previousSolution])}`, JSON.stringify(messages))
+    localStorage.setItem(`aitutor.chat.v3.${JSON.stringify(['other', 'c1', 'r1', previousSolution])}`, '[]')
+    useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1' })
+    aiApi.getConfig = async () => config('r1')
+    knowledgeApi.listReleases = async () => []
+
+    await useAiStore.getState().refreshActiveCourse()
+
+    assert.deepEqual(useAiStore.getState().messages, messages)
+    assert.deepEqual(JSON.parse(localStorage.getItem('aitutor.chat.v4.["e1","c1","r1"]')!), messages)
+    aiApi.saveConfig = async (payload) => {
+      assert.equal(payload.runningSolution, AI_CHAT)
+      return config('r1')
+    }
     assert.equal(await useAiStore.getState().save(), true)
-    assert.equal(useAiStore.getState().messages, messages)
-  }
-  assert.deepEqual(JSON.parse(localStorage.getItem('aitutor.chat.v4.["e1","c1","r1"]')!), messages)
-  aiApi.getConfig = async () => ({ ...config('r1'), runningSolution: 'dialogue-yong' })
-  knowledgeApi.listReleases = async () => []
-  await useAiStore.getState().refreshActiveCourse()
-  assert.equal(useAiStore.getState().messages, messages)
-})
+    assert.deepEqual(useAiStore.getState().messages, messages)
+  })
+}

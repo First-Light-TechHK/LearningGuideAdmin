@@ -17,7 +17,8 @@ type Fake = {
 };
 
 function buildService(fake: Fake): PublishingService {
-  const prisma = {
+  const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([{ id: COURSE_ID }]),
     commerceCourse: {
       update: jest.fn(),
       findUnique: jest.fn((args: { select: Record<string, unknown> }) =>
@@ -42,7 +43,11 @@ function buildService(fake: Fake): PublishingService {
       ),
     },
     courseAuthoringActivity: {
-      create: jest.fn(),
+      create: jest.fn(async ({ data }: { data: { detail?: unknown } }) => {
+        const detail = data.detail as { to?: string } | undefined;
+        if (detail?.to === 'ONLINE') fake.onlineCount += 1;
+        return {};
+      }),
       count: jest.fn().mockResolvedValue(fake.onlineCount),
       findFirst: jest
         .fn()
@@ -52,7 +57,10 @@ function buildService(fake: Fake): PublishingService {
             : { detail: fake.lastPublishDetail },
         ),
     },
-    $transaction: jest.fn((ops: unknown[]) => Promise.resolve(ops)),
+  };
+  const prisma = {
+    ...tx,
+    $transaction: jest.fn((operation: (client: typeof tx) => unknown) => operation(tx)),
   };
   return new PublishingService(
     prisma as unknown as PrismaService,
@@ -93,7 +101,7 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
 
   const goOnline = (fake: Partial<Fake>) =>
     buildService({
-      onlineCount: 1,
+      onlineCount: 0,
       lastPublishDetail: { notifyLearners: true },
       liveStatus: 'OFFLINE',
       ...fake,
@@ -125,8 +133,18 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
 
-  it('sends nothing the second time the course goes ONLINE', async () => {
+  it('sends nothing when an earlier ONLINE transition is already in the audit', async () => {
     await goOnline({ onlineCount: 2 });
+    await flush();
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing for an ONLINE no-op retry', async () => {
+    await buildService({
+      onlineCount: 1,
+      lastPublishDetail: { notifyLearners: true },
+      liveStatus: 'ONLINE',
+    }).changeStatus(COURSE_ID, { status: 'ONLINE', reason: 'Retry' }, null);
     await flush();
     expect(fetchStub).not.toHaveBeenCalled();
   });

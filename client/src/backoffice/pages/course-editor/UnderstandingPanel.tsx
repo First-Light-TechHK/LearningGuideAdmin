@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { ImportTemplateHelp } from './ImportTemplateHelp';
+import { useEffect, useRef, useState } from 'react';
 
-import type { Lesson } from '../../contracts/course';
+import type { CourseIssue, Lesson } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
 import { courseErrorText } from '../../lib/courseErrors';
+import { issueLine } from '../../lib/courseIssues';
 import { understandingImportForm } from '../../lib/courseRequests';
 import { useReportFailure } from './feedback';
-import { Field, Modal } from './shared';
+import { Field, IssueText, Modal } from './shared';
 import { L, buttonStyle, card, inputStyle, languageLabel, primaryBtn } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { t } from '../../lib/i18n/messages';
@@ -27,6 +29,9 @@ export function UnderstandingPanel({
   onSaved,
   onNotice,
   canEdit,
+  issues,
+  issueFocus,
+  onIssueFocused,
 }: {
   locale: string;
   courseId: string;
@@ -37,6 +42,9 @@ export function UnderstandingPanel({
   onSaved: () => Promise<void>;
   onNotice: (message: string) => void;
   canEdit: boolean;
+  issues?: CourseIssue[];
+  issueFocus?: CourseIssue | null;
+  onIssueFocused?: () => void;
 }) {
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(true);
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -48,6 +56,61 @@ export function UnderstandingPanel({
   const [singleResult, setSingleResult] = useState<{ added: number; errors: Array<{ row: number; message: string }> } | null>(null);
   const [singleBusy, setSingleBusy] = useState(false);
   const reportFailure = useReportFailure();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const issue = issueFocus;
+    if (!issue || issue.step !== 'COURSE_CONTENT') return;
+    if (issue.lessonId && issue.lessonId !== lesson.id) return;
+    const isUnderstanding =
+      issue.part === 'UNDERSTANDING' ||
+      issue.field === 'knowledge' ||
+      issue.field.startsWith('knowledge[') ||
+      issue.field === 'application' ||
+      issue.field.startsWith('application.');
+    if (!isUnderstanding) return;
+    const frame = window.requestAnimationFrame(() => {
+      const root = rootRef.current;
+      if (!root) return;
+      let target: HTMLElement | null = null;
+      if (issue.field === 'knowledge') {
+        target =
+          root.querySelector<HTMLElement>('[data-testid="add-question"]') ??
+          root.querySelector<HTMLElement>('[data-testid="knowledge-enabled"]');
+      } else if (issue.field.startsWith('knowledge[')) {
+        const match = issue.field.match(/^knowledge\[([^\]]+)\]\.(question|referenceAnswer)$/);
+        const rowKey = issue.rowKey ?? match?.[1];
+        const fieldPart = match?.[2];
+        if (rowKey) {
+          const row = Array.from(root.querySelectorAll<HTMLElement>('[data-issue-row]')).find(
+            (element) => element.dataset.issueRow === rowKey,
+          );
+          if (row && fieldPart) {
+            target = row.querySelector<HTMLElement>(`[data-issue-field="${fieldPart}"]`);
+          }
+          target ??= row ?? null;
+        }
+        target ??=
+          root.querySelector<HTMLElement>('[data-testid="add-question"]') ??
+          root.querySelector<HTMLElement>('[data-testid="knowledge-enabled"]');
+      } else if (issue.field === 'application') {
+        target = root.querySelector<HTMLElement>('[data-testid="application-enabled"]');
+      } else if (issue.field === 'application.scenario') {
+        target =
+          root.querySelector<HTMLElement>('[data-testid="application-scenario"]') ??
+          root.querySelector<HTMLElement>('[data-testid="application-enabled"]');
+      } else if (issue.field === 'application.referenceAnswer') {
+        target =
+          root.querySelector<HTMLElement>('[data-testid="application-answer"]') ??
+          root.querySelector<HTMLElement>('[data-testid="application-enabled"]');
+      }
+      const focusTarget = target ?? root;
+      focusTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      focusTarget.focus({ preventScroll: true });
+      onIssueFocused?.();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [issueFocus, lesson.id, onIssueFocused]);
 
   const applyDraft = (draft: UnderstandingDraft) => {
     setKnowledgeEnabled(draft.knowledgeEnabled);
@@ -186,8 +249,21 @@ export function UnderstandingPanel({
     setDraftServerChanged(false);
   }
 
+  const panelIssues = (issues ?? []).filter(
+    (issue) => issue.step === 'COURSE_CONTENT' && (!issue.lessonId || issue.lessonId === lesson.id),
+  );
+  const line = (field: string) => issueLine(locale, panelIssues, { field });
+  const knowledgeIssue = line('knowledge');
+  const applicationIssue = line('application');
+  const applicationScenarioIssue = line('application.scenario');
+  const applicationAnswerIssue = line('application.referenceAnswer');
+  const lessonTitle =
+    lesson.localizations.find((item) => item.language === language)?.title?.trim() ||
+    lesson.localizations.find((item) => item.title?.trim())?.title ||
+    lesson.code;
+
   return (
-    <div>
+    <div ref={rootRef} data-issue-focus="understanding" tabIndex={-1}>
       {draftRestored && (
         <div
           data-testid="draft-restored"
@@ -209,21 +285,31 @@ export function UnderstandingPanel({
             <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '按添加顺序排列；新题加在末尾；不支持调整顺序。', 'Questions stay in add order; new questions go to the end; order cannot be changed.')}</p>
           </div>
           <label style={{ fontSize: 14 }}>
-            <input type="checkbox" checked={knowledgeEnabled} onChange={(event) => setKnowledgeEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
+            <input type="checkbox" data-testid="knowledge-enabled" checked={knowledgeEnabled} onChange={(event) => setKnowledgeEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
           </label>
         </div>
 
         {knowledgeEnabled && (
           <>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
-              <button type="button" style={primaryBtn} onClick={addQuestion}>+ {L(locale, '添加题目', 'Add question')}</button>
+              <button type="button" data-testid="add-question" style={primaryBtn} onClick={addQuestion}>+ {L(locale, '添加题目', 'Add question')}</button>
               <button type="button" style={buttonStyle} onClick={() => setSingleImportOpen(true)}>{L(locale, '从表格导入', 'Import from sheet')}</button>
               <button type="button" style={buttonStyle} onClick={downloadTemplate}>{L(locale, '下载模板', 'Download template')}</button>
+              <ImportTemplateHelp locale={locale} kind="questions" />
             </div>
+            <IssueText>{knowledgeIssue}</IssueText>
 
             <div style={{ marginTop: 12 }}>
-              {questions.map((question, index) => (
-                <div key={`${question.code}-${index}`} style={{ border: '1px solid #E8EDF5', borderRadius: 10, padding: 12, marginTop: 10 }}>
+              {questions.map((question, index) => {
+                const fallbackKey = !lesson.questions[index]?.code ? String(index + 1) : null;
+                const questionIssue =
+                  line(`knowledge[${question.code}].question`) ??
+                  (fallbackKey ? line(`knowledge[${fallbackKey}].question`) : null);
+                const answerIssue =
+                  line(`knowledge[${question.code}].referenceAnswer`) ??
+                  (fallbackKey ? line(`knowledge[${fallbackKey}].referenceAnswer`) : null);
+                return (
+                <div key={`${question.code}-${index}`} data-issue-row={question.code} style={{ border: '1px solid #E8EDF5', borderRadius: 10, padding: 12, marginTop: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
                     <span style={{ fontSize: 12, color: '#5A6577', fontWeight: 600 }}>Q{index + 1} · {question.code}</span>
                     <button type="button" style={{ ...buttonStyle, padding: '4px 8px', color: '#b42318' }} onClick={() => setQuestions((current) => current.filter((_, i) => i !== index))}>
@@ -231,13 +317,30 @@ export function UnderstandingPanel({
                     </button>
                   </div>
                   <Field label={L(locale, '题目 *', 'Question *')} hint={`${question.question.length} / 200`}>
-                    <input data-new-question={index === questions.length - 1 ? 'true' : 'false'} value={question.question} onChange={(event) => setQuestions((current) => current.map((item, i) => i === index ? { ...item, question: event.target.value } : item))} style={inputStyle} />
+                    <input
+                      data-new-question={index === questions.length - 1 ? 'true' : 'false'}
+                      data-issue-field="question"
+                      aria-invalid={questionIssue ? true : undefined}
+                      value={question.question}
+                      onChange={(event) => setQuestions((current) => current.map((item, i) => i === index ? { ...item, question: event.target.value } : item))}
+                      style={{ ...inputStyle, ...(questionIssue ? { borderColor: '#b42318' } : {}) }}
+                    />
+                    <IssueText>{questionIssue}</IssueText>
                   </Field>
                   <Field label={L(locale, '参考答案 *', 'Reference answer *')} hint={`${question.referenceAnswer.length} / 600`}>
-                    <textarea rows={4} value={question.referenceAnswer} onChange={(event) => setQuestions((current) => current.map((item, i) => i === index ? { ...item, referenceAnswer: event.target.value } : item))} style={inputStyle} />
+                    <textarea
+                      rows={4}
+                      data-issue-field="referenceAnswer"
+                      aria-invalid={answerIssue ? true : undefined}
+                      value={question.referenceAnswer}
+                      onChange={(event) => setQuestions((current) => current.map((item, i) => i === index ? { ...item, referenceAnswer: event.target.value } : item))}
+                      style={{ ...inputStyle, ...(answerIssue ? { borderColor: '#b42318' } : {}) }}
+                    />
+                    <IssueText>{answerIssue}</IssueText>
                   </Field>
                 </div>
-              ))}
+                );
+              })}
               {questions.length === 0 && <p style={{ opacity: 0.7, marginTop: 10 }}>{L(locale, '暂无题目。', 'No questions yet.')}</p>}
             </div>
             <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveKnowledge()}>{L(locale, '保存知识测试', 'Save Knowledge Test')}</button>
@@ -249,16 +352,35 @@ export function UnderstandingPanel({
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
           <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '应用测试', 'Application Test')}</h2>
           <label style={{ fontSize: 14 }}>
-            <input type="checkbox" checked={applicationEnabled} onChange={(event) => setApplicationEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
+            <input type="checkbox" data-testid="application-enabled" checked={applicationEnabled} onChange={(event) => setApplicationEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
           </label>
         </div>
+        <IssueText>{applicationIssue}</IssueText>
         {applicationEnabled && (
           <>
             <Field label={L(locale, '题目 *', 'Question *')}>
-              <textarea rows={7} value={applicationScenario} onChange={(event) => setApplicationScenario(event.target.value)} style={inputStyle} />
+              <textarea
+                rows={7}
+                data-testid="application-scenario"
+                data-issue-field="scenario"
+                aria-invalid={applicationScenarioIssue ? true : undefined}
+                value={applicationScenario}
+                onChange={(event) => setApplicationScenario(event.target.value)}
+                style={{ ...inputStyle, ...(applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
+              />
+              <IssueText>{applicationScenarioIssue}</IssueText>
             </Field>
             <Field label={L(locale, '参考答案 *', 'Reference answer *')} hint={L(locale, '学员提交且 AI 评估完成后展示给学员。', 'Shown to learners after AI review.')}>
-              <textarea rows={7} value={applicationAnswer} onChange={(event) => setApplicationAnswer(event.target.value)} style={inputStyle} />
+              <textarea
+                rows={7}
+                data-testid="application-answer"
+                data-issue-field="referenceAnswer"
+                aria-invalid={applicationAnswerIssue ? true : undefined}
+                value={applicationAnswer}
+                onChange={(event) => setApplicationAnswer(event.target.value)}
+                style={{ ...inputStyle, ...(applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
+              />
+              <IssueText>{applicationAnswerIssue}</IssueText>
             </Field>
             <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{L(locale, '保存应用测试', 'Save Application Test')}</button>
           </>
@@ -267,13 +389,14 @@ export function UnderstandingPanel({
 
       {singleImportOpen && (
         <Modal title={L(locale, '导入题目', 'Import questions')} onClose={() => { setSingleImportOpen(false); setSingleFile(null); setSingleResult(null); }}>
-          <p style={{ fontSize: 13, color: '#5A6577' }}>{L(locale, '课时', 'Lesson')} {lesson.sortOrder} · {lesson.localizations[0]?.title ?? lesson.code} · {languageLabel(locale, language)}</p>
+          <p style={{ fontSize: 13, color: '#5A6577' }}>{L(locale, '课时', 'Lesson')} {lesson.sortOrder} · {lessonTitle} · {languageLabel(locale, language)}</p>
           <Field label={L(locale, '上传 .xlsx 或 .csv', 'Upload .xlsx or .csv')}>
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setSingleFile(event.target.files?.[0] ?? null); setSingleResult(null); }} />
           </Field>
-          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
             <button type="button" style={primaryBtn} disabled={!singleFile || singleBusy} onClick={() => void runSingleImport()}>{singleBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
             <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template`, '_blank')}>{L(locale, '下载模板', 'Download template')}</button>
+            <ImportTemplateHelp locale={locale} kind="questions" />
           </div>
           {singleResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>

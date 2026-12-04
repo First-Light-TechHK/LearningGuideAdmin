@@ -1,0 +1,431 @@
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+  type OnModuleDestroy,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { CourseStorageService } from '../commerce-courses/storage.service';
+import { FilesService } from '../files/files.service';
+import { TeachingCardsService } from './teaching-cards.service';
+import {
+  readTeachingWorkbookSheets,
+  selectedWorkbookKinds,
+  TEACHING_SHEET_BYTES,
+  TEACHING_WORKBOOK_ROW_LIMIT,
+  type WorkbookKind,
+  type WorkbookSheet,
+  isTextSheet,
+} from './teaching-import-files';
+import {
+  TeachingImportError,
+  type TeachingImportIssue,
+} from './teaching-import-issues';
+import { transferHash } from './teaching-sheet-rows';
+
+export const TEACHING_CHUNK_BYTES = 5 * 1024 * 1024;
+const sessionTtl = 60 * 60 * 1000;
+type State =
+  | 'uploading'
+  | 'waiting'
+  | 'reading'
+  | 'ready'
+  | 'failed'
+  | 'saving'
+  | 'saved'
+  | 'cancelled';
+type Review = Awaited<
+  ReturnType<TeachingCardsService['previewTeachingWorkbook']>
+> & { skippedSheets: string[] };
+type Upload = {
+  id: string;
+  courseId: string;
+  employeeId: string;
+  bytes: number;
+  kinds: WorkbookKind[];
+  state: State;
+  updatedAt: number;
+  chunks: Map<number, string>;
+  writes: Set<number>;
+  sheets?: WorkbookSheet[];
+  review?: Review;
+  issues?: TeachingImportIssue[];
+  saved?: number;
+  signature?: string;
+};
+
+@Injectable()
+export class TeachingWorkbookUploadService implements OnModuleDestroy {
+  private readonly active = new Map<string, Upload>();
+  private readonly timer = setInterval(
+    () => this.expire(),
+    5 * 60 * 1000,
+  ).unref();
+  private reading = false;
+
+  constructor(
+    private readonly storage: CourseStorageService,
+    private readonly files: FilesService,
+    private readonly cards: TeachingCardsService,
+  ) {}
+
+  onModuleDestroy() {
+    clearInterval(this.timer);
+  }
+
+  private key(session: Upload, item: string) {
+    return this.storage.stagingKey('teaching-workbook-' + session.id, item);
+  }
+
+  private async clean(session: Upload) {
+    await this.storage
+      .clearStagingPrefix('teaching-workbook-' + session.id)
+      .catch(() => undefined);
+  }
+
+  private expire() {
+    for (const session of this.active.values()) {
+      if (
+        Date.now() - session.updatedAt < sessionTtl ||
+        session.writes.size ||
+        ['reading', 'saving'].includes(session.state)
+      )
+        continue;
+      this.active.delete(session.id);
+      void this.clean(session);
+    }
+  }
+
+  private session(courseId: string, employeeId: string, id: string) {
+    this.expire();
+    const session = this.active.get(id);
+    if (
+      !session ||
+      session.courseId !== courseId ||
+      session.employeeId !== employeeId
+    )
+      throw new TeachingImportError([{ code: 'workbookSessionExpired' }]);
+    session.updatedAt = Date.now();
+    return session;
+  }
+
+  start(
+    courseId: string,
+    employeeId: string,
+    fileName: unknown,
+    bytes: unknown,
+    requested: unknown,
+  ) {
+    if (typeof fileName !== 'string' || !/\.xlsx$/i.test(fileName.trim()))
+      throw new TeachingImportError([{ code: 'fileType', expected: '.xlsx' }]);
+    if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0)
+      throw new TeachingImportError([{ code: 'workbookUnreadable' }]);
+    if (bytes > TEACHING_SHEET_BYTES)
+      throw new TeachingImportError([
+        { code: 'fileSize', limit: TEACHING_SHEET_BYTES / (1024 * 1024) },
+      ]);
+    this.expire();
+    if (
+      [...this.active.values()].filter(
+        (s) => !['failed', 'saved'].includes(s.state),
+      ).length >= 12
+    )
+      throw new ServiceUnavailableException('TEACHING_TRANSFER_BUSY');
+    const kinds = selectedWorkbookKinds(requested);
+    const id = randomUUID();
+    this.active.set(id, {
+      id,
+      courseId,
+      employeeId,
+      bytes,
+      kinds,
+      chunks: new Map(),
+      writes: new Set(),
+      state: 'uploading',
+      updatedAt: Date.now(),
+    });
+    return { id, chunkSize: TEACHING_CHUNK_BYTES };
+  }
+
+  async append(
+    courseId: string,
+    employeeId: string,
+    id: string,
+    index: number,
+    bytes: Buffer | undefined,
+  ) {
+    const session = this.session(courseId, employeeId, id);
+    const expected = Math.min(
+      TEACHING_CHUNK_BYTES,
+      session.bytes - index * TEACHING_CHUNK_BYTES,
+    );
+    if (
+      !Number.isSafeInteger(index) ||
+      index < 0 ||
+      expected <= 0 ||
+      bytes?.length !== expected
+    )
+      throw new TeachingImportError([{ code: 'workbookChunkInvalid' }]);
+    const hash = transferHash(bytes);
+    if (session.chunks.get(index) === hash)
+      return { received: session.chunks.size };
+    if (
+      session.state !== 'uploading' ||
+      session.chunks.has(index) ||
+      session.writes.has(index)
+    )
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    session.writes.add(index);
+    try {
+      await this.storage.putStaging(this.key(session, 'chunk/' + index), bytes);
+      session.chunks.set(index, hash);
+      return { received: session.chunks.size };
+    } finally {
+      session.writes.delete(index);
+    }
+  }
+
+  finish(courseId: string, employeeId: string, id: string) {
+    const session = this.session(courseId, employeeId, id);
+    if (session.state !== 'uploading') return { state: session.state };
+    if (session.chunks.size !== Math.ceil(session.bytes / TEACHING_CHUNK_BYTES))
+      throw new TeachingImportError([{ code: 'workbookChunkMissing' }]);
+    session.state = 'waiting';
+    this.readNext();
+    return { state: session.state };
+  }
+
+  private readNext() {
+    if (this.reading) return;
+    const next = [...this.active.values()].find(
+      (session) => session.state === 'waiting',
+    );
+    if (!next) return;
+    this.reading = true;
+    next.state = 'reading';
+    setImmediate(() => {
+      void this.prepare(next).finally(() => {
+        this.reading = false;
+        this.readNext();
+      });
+    });
+  }
+
+  private async prepare(session: Upload) {
+    try {
+      const bytes = Buffer.allocUnsafe(session.bytes);
+      for (let i = 0; i < session.chunks.size; i++) {
+        const key = this.key(session, 'chunk/' + i);
+        const chunk = await this.storage.getStaging(key);
+        if (transferHash(chunk) !== session.chunks.get(i))
+          throw new TeachingImportError([{ code: 'workbookChunkInvalid' }]);
+        chunk.copy(bytes, i * TEACHING_CHUNK_BYTES);
+        await this.storage.removeStaging(key);
+      }
+      const { sheets, skippedSheets } = await readTeachingWorkbookSheets(
+        bytes,
+        session.kinds,
+      );
+      for (const sheet of sheets)
+        for (const row of sheet.rows) {
+          if (!row.image?.bytes) continue;
+          const staged = this.key(session, 'image/' + row.row);
+          await this.storage.putStaging(staged, row.image.bytes);
+          row.image = { ...row.image, bytes: undefined, staged };
+        }
+      if (session.state !== 'reading') return;
+      session.sheets = sheets;
+      session.review = {
+        ...(await this.cards.previewTeachingWorkbook(session.courseId, sheets)),
+        skippedSheets,
+      };
+      if (session.state === 'reading') session.state = 'ready';
+    } catch (error) {
+      if (session.state !== 'cancelled') {
+        session.state = 'failed';
+        session.issues =
+          error instanceof TeachingImportError
+            ? error.issues
+            : [{ code: 'workbookPreviewFailed' }];
+      }
+    } finally {
+      if (session.state === 'cancelled' || session.state === 'failed')
+        await this.clean(session);
+      if (session.state === 'cancelled') this.active.delete(session.id);
+      session.updatedAt = Date.now();
+    }
+  }
+
+  status(courseId: string, employeeId: string, id: string) {
+    const session = this.session(courseId, employeeId, id);
+    return {
+      state: session.state,
+      review: session.review,
+      issues: session.issues,
+      saved: session.saved,
+    };
+  }
+
+  async image(courseId: string, employeeId: string, id: string, row: number) {
+    const session = this.session(courseId, employeeId, id);
+    const image = session.sheets
+      ?.find((sheet) => sheet.kind === 'image')
+      ?.rows.find((candidate) => candidate.row === row)?.image;
+    if (!image?.staged || !['ready', 'saving'].includes(session.state))
+      throw new NotFoundException();
+    return {
+      bytes: await this.storage.getStaging(image.staged),
+      extension: image.extension,
+    };
+  }
+
+  async cancel(courseId: string, employeeId: string, id: string) {
+    const session = this.session(courseId, employeeId, id);
+    if (session.state === 'saving' || session.writes.size)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    const reading = session.state === 'reading';
+    session.state = 'cancelled';
+    if (!reading) {
+      this.active.delete(id);
+      await this.clean(session);
+    }
+    return { cancelled: true };
+  }
+
+  async apply(
+    courseId: string,
+    employeeId: string,
+    id: string,
+    selection: unknown,
+    updatesOnly: boolean,
+  ) {
+    const session = this.session(courseId, employeeId, id);
+    if (
+      !Array.isArray(selection) ||
+      !selection.length ||
+      selection.length > TEACHING_WORKBOOK_ROW_LIMIT
+    )
+      throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+    const signature = transferHash(JSON.stringify([updatesOnly, selection]));
+    if (session.state === 'saved' && signature === session.signature)
+      return { saved: session.saved };
+    if (session.state !== 'ready' || !session.sheets || !session.review)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    const reviewed = new Map(
+      session.review.sheets.flatMap((sheet) =>
+        sheet.rows.map(
+          (row) => [sheet.kind + ':' + row.row, { row, sheet }] as const,
+        ),
+      ),
+    );
+    const picks = (selection as unknown[]).map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+      const { kind, row, id, revision, binding } = item as Record<
+        string,
+        unknown
+      >;
+      if (
+        typeof kind !== 'string' ||
+        !session.kinds.includes(kind as WorkbookKind) ||
+        typeof row !== 'number' ||
+        !Number.isSafeInteger(row) ||
+        (id !== undefined && typeof id !== 'string') ||
+        (revision !== undefined && typeof revision !== 'number') ||
+        (binding !== undefined && typeof binding !== 'string')
+      )
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+      const expected = reviewed.get(kind + ':' + row);
+      if (
+        !expected ||
+        !['new', 'update', 'choose', 'rename', 'recreate'].includes(
+          expected.row.status,
+        )
+      )
+        throw new ConflictException('TEACHING_SHEET_CHANGED');
+      if (
+        !isTextSheet(kind as WorkbookKind) &&
+        (expected.row.targetId ?? undefined) !== id
+      )
+        throw new ConflictException('TEACHING_SHEET_CHANGED');
+      const planned =
+        'binding' in expected.row ? expected.row.binding : undefined;
+      if (planned !== binding)
+        throw new ConflictException('TEACHING_SHEET_CHANGED');
+      return { kind: kind as WorkbookKind, row, id, revision, binding };
+    });
+    const selected = new Set(picks.map((pick) => pick.kind + ':' + pick.row));
+    const ids = picks.flatMap((pick) => (pick.id ? [pick.id] : []));
+    if (
+      selected.size !== picks.length ||
+      new Set(ids).size !== ids.length ||
+      (updatesOnly && picks.some((pick) => !pick.id))
+    )
+      throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+    for (const pick of picks) {
+      const found = reviewed.get(pick.kind + ':' + pick.row)!;
+      const requires = 'requires' in found.row ? found.row.requires : undefined;
+      const missing = requires?.find((required) => !selected.has(required.key));
+      if (missing)
+        throw new TeachingImportError([
+          {
+            code: 'workbookReferenceSelection',
+            sheet: found.sheet.name,
+            actual: missing.code,
+          },
+        ]);
+    }
+    session.state = 'saving';
+    const assets: string[] = [];
+    try {
+      const images =
+        session.sheets.find((sheet) => sheet.kind === 'image')?.rows ?? [];
+      for (const row of images) {
+        if (
+          !selected.has('image:' + row.row) ||
+          !row.image?.staged ||
+          !row.image.asset
+        )
+          continue;
+        const data = await this.storage.getStaging(row.image.staged);
+        if (transferHash(data) !== row.image.hash)
+          throw new TeachingImportError([
+            {
+              code: 'imageInvalid',
+              sheet: 'Image References',
+              cell: row.cells?.[3] ?? undefined,
+            },
+          ]);
+        await this.files.stageReleaseImage(courseId, row.image.asset, data);
+        assets.push(row.image.asset);
+      }
+      const { saved, usedAssets } = await this.cards.applyTransferWorkbook(
+        courseId,
+        session.sheets,
+        picks,
+        updatesOnly,
+        employeeId,
+        session.review.stamp,
+      );
+      session.saved = saved;
+      session.signature = signature;
+      session.state = 'saved';
+      session.sheets = undefined;
+      session.review = undefined;
+      for (const asset of assets)
+        if (!usedAssets.includes(asset))
+          await this.files.discardReleaseImage(courseId, asset);
+      await this.clean(session);
+      return { saved };
+    } catch (error) {
+      session.state = 'ready';
+      for (const asset of assets)
+        await this.files.discardReleaseImage(courseId, asset);
+      if (error instanceof HttpException) throw error;
+      throw new TeachingImportError([{ code: 'workbookSaveFailed' }]);
+    }
+  }
+}

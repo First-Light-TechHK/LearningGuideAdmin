@@ -9,6 +9,8 @@ export function historyActionLabel(action: string, locale: string): string {
       return zh ? '发布' : 'Publish'
     case 'DELETE_DRAFT':
       return zh ? '删除草稿' : 'Delete draft'
+    case 'DELETE_COURSE':
+      return zh ? '删除课程' : 'Delete course'
     case 'RESTORE':
       return zh ? '恢复版本' : 'Restore'
     case 'EXPORT_PACKAGE':

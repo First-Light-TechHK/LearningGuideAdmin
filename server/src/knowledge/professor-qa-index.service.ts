@@ -8,7 +8,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { EmbeddingService } from '../ai/embedding/embedding.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { qaGeneration, qaParts } from './professor-qa-parts';
+import { qaGenerations, qaParts } from './professor-qa-parts';
 
 @Injectable()
 export class ProfessorQaIndexService implements OnModuleInit, OnModuleDestroy {
@@ -45,13 +45,15 @@ export class ProfessorQaIndexService implements OnModuleInit, OnModuleDestroy {
   }
 
   async buildNext(onlyRelease?: string): Promise<boolean> {
-    const generation = qaGeneration(this.embedding.model);
+    const generations = qaGenerations(this.embedding.model);
+    const generation = generations[0];
     const lease = randomUUID();
     const [job] = await this.db.$queryRaw<{ releaseId: string }[]>`
       WITH candidate AS (
         SELECT j."releaseId" FROM "ProfessorQaIndex" j
         JOIN "Release" r ON r.id=j."releaseId" JOIN "Course" c ON c.id=r."courseId"
-        WHERE j."activeGeneration" IS DISTINCT FROM ${generation} AND j."nextAttempt" <= now()
+        WHERE (j."activeGeneration" IS NULL OR j."activeGeneration" NOT IN (${Prisma.join(generations)}))
+          AND j."nextAttempt" <= now()
           AND (${onlyRelease ?? null}::text IS NULL OR r.id=${onlyRelease ?? null})
         ORDER BY CASE WHEN r.id IN (c."currentReleaseId", c."aiTestReleaseId") THEN 0 ELSE 1 END,
                  j."nextAttempt", j."releaseId"
@@ -70,14 +72,16 @@ export class ProfessorQaIndexService implements OnModuleInit, OnModuleDestroy {
       const snapshot = release.snapshotData as unknown as {
         teachingPackage: { cards: Parameters<typeof qaParts>[0] };
       };
-      const rows = qaParts(snapshot.teachingPackage.cards);
+      const cards = snapshot.teachingPackage.cards;
+      const rows = qaParts(cards);
       for (let start = 0; start < rows.length; start += 20) {
         if (this.stopped) return true;
         const batch = rows.slice(start, start + 20);
         const hits = await this.db.$queryRaw<{ hash: string; vec: string }[]>`
           SELECT DISTINCT ON (p."contentHash") p."contentHash" AS hash, p.embedding::text AS vec
           FROM "ProfessorQaPart" p JOIN "Release" r ON r.id=p."releaseId"
-          WHERE r."courseId"=${release.courseId} AND generation=${generation}
+          WHERE r."courseId"=${release.courseId}
+            AND generation IN (${Prisma.join(generations)})
             AND p."contentHash" IN (${Prisma.join(batch.map((row) => row.hash))})`;
         const vectors = new Map(hits.map((hit) => [hit.hash, hit.vec]));
         const missing = [

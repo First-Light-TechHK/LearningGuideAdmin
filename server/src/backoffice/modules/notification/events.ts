@@ -61,7 +61,7 @@ export async function emitNotificationEvent(
   }
 }
 
-/** 课程首次发布 → COURSE_NEW_LAUNCH。失败只记录，不影响发布。 */
+/** 课程首次真实转为 Online → COURSE_NEW_LAUNCH。失败只记录，不影响状态变更。 */
 export async function notifyCourseNewLaunch(
   input: {
     courseId: string;

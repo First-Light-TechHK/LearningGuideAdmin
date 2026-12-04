@@ -298,6 +298,7 @@ export function rebuild(
     const editorRefs = new Set(refs.keys());
     const activeCards = content.editor.cards.filter((card) => !card.deletedAt);
     for (const card of activeCards) {
+      if (card.draft.type === 'ref_obj') editorRefs.add(card.id);
       const payload = card.draft.approvedPayload;
       if (!payload || typeof payload !== 'object' || Array.isArray(payload))
         continue;

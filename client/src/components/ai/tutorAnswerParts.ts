@@ -90,7 +90,7 @@ function groupedLine(line: string) {
   return /^\s*(?:[-*+]\s|\d+[.)]\s|\||>)/.test(line);
 }
 
-export function tutorAnswerParts(text: string, _jackLecture = false): TutorAnswerParts {
+export function tutorAnswerParts(text: string): TutorAnswerParts {
   const sources: string[] = [];
   const keep = (name: string) => {
     const clean = name.trim().replace(/^\*\*|\*\*$/g, "").replace(/&#x20;$/i, "").trim();

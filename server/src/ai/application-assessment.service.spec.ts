@@ -1,3 +1,8 @@
+import { validateSync } from 'class-validator';
+import { ApplicationAssessmentDto } from './dto/application-assessment.dto';
+import { Logger } from '@nestjs/common';
+import { APPLICATION_FEEDBACK_SCHEMA } from '../contracts/application-assessment';
+import { OpenRouterHttpError } from './providers/openrouter.provider';
 import { ApplicationAssessmentService } from './application-assessment.service';
 import { applicationReference } from './application-reference';
 import type {
@@ -48,10 +53,10 @@ function setup(output = JSON.stringify(feedback)) {
       baseUrl: 'https://provider.example.test',
     }),
   };
-  const stream = jest.fn().mockImplementation(async function* () {
-    yield await Promise.resolve(output);
-  });
-  const providers = { get: jest.fn().mockReturnValue({ stream }) };
+  const completeStructured = jest
+    .fn()
+    .mockResolvedValue({ content: output, finishReason: 'stop' });
+  const providers = { get: jest.fn().mockReturnValue({ completeStructured }) };
   const limits = { assertAllowed: jest.fn().mockResolvedValue(undefined) };
   const service = new ApplicationAssessmentService(
     knowledge as unknown as KnowledgeClient,
@@ -59,7 +64,7 @@ function setup(output = JSON.stringify(feedback)) {
     providers as unknown as ProviderRegistry,
     limits as unknown as RateLimitService,
   );
-  return { service, knowledge, configs, stream, limits };
+  return { service, knowledge, configs, completeStructured, limits };
 }
 const input = {
   externalCourseId: 'modeling-life',
@@ -101,8 +106,27 @@ describe('application reference selection', () => {
   });
 });
 describe('application assessment orchestration', () => {
+  it.each([
+    ['one character', '推', true],
+    ['4,000 Chinese characters', '推'.repeat(4000), true],
+    ['4,001 Chinese characters', '推'.repeat(4001), false],
+    ['4,000 UTF-16 code units with emojis', '🦅'.repeat(2000), true],
+    [
+      '4,001 UTF-16 code units with a trailing newline',
+      '🦅'.repeat(2000) + '\n',
+      false,
+    ],
+  ])('validates a learner answer with %s', (_label, answer, valid) => {
+    const request = Object.assign(new ApplicationAssessmentDto(), {
+      ...input,
+      answer,
+      evaluationId: '84969580-8001-4bf4-af59-5eb24c737869',
+    });
+    expect(validateSync(request).length === 0).toBe(valid);
+  });
+
   it('uses the existing live release, provider and original answer/reference', async () => {
-    const { service, configs, limits, stream } = setup();
+    const { service, configs, limits, completeStructured } = setup();
     const result = await service.evaluate(input);
     expect(configs.resolveRuntime.mock.calls[0]).toEqual([
       'course',
@@ -114,7 +138,7 @@ describe('application assessment orchestration', () => {
       'portal',
       'user',
     ]);
-    expect(stream).toHaveBeenCalledTimes(1);
+    expect(completeStructured).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({
       status: 'evaluated',
       yourAnswer: input.answer,
@@ -145,19 +169,116 @@ describe('application assessment orchestration', () => {
       { id: 'course', aiTutorOnline: false },
       { id: 'course', aiTutorOnline: true, currentReleaseId: null },
     ]) {
-      const { service, knowledge, stream } = setup();
+      const { service, knowledge, completeStructured } = setup();
       knowledge.getCourseByExternalId.mockResolvedValue(course);
       await expect(service.evaluate(input)).rejects.toThrow();
-      expect(stream).not.toHaveBeenCalled();
+      expect(completeStructured).not.toHaveBeenCalled();
     }
   });
   it('propagates provider failure without returning feedback', async () => {
-    const { service, stream } = setup();
-    stream.mockImplementation(async function* () {
-      yield await Promise.reject(new Error('provider down'));
-    });
+    const { service, completeStructured } = setup();
+    completeStructured.mockRejectedValue(new Error('provider down'));
     await expect(service.evaluate(input)).rejects.toThrow(
       'APPLICATION_EVALUATION_FAILED',
     );
+  });
+  it('grades one sentence and logs schema errors without logging the submitted answer', async () => {
+    const answer = 'Two-thirds are hawks, and one-third are doves.';
+    const requestId = 'e7b8c604-889d-419c-baf5-a69324c3313d';
+    const warning = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    try {
+      const { service, completeStructured } = setup(
+        JSON.stringify({
+          ...feedback,
+          overallBand: 'needs_review',
+          needsReview: true,
+          reviewReason: 'Stability was not explained.',
+        }),
+      );
+      expect(
+        (await service.evaluate({ ...input, answer }, requestId)).status,
+      ).toBe('needs_review');
+      expect(completeStructured).toHaveBeenCalledWith(
+        expect.objectContaining({
+          schema: APPLICATION_FEEDBACK_SCHEMA,
+        }),
+      );
+      completeStructured.mockResolvedValueOnce({
+        content: JSON.stringify({
+          ...feedback,
+          overallBand: 'needs_review',
+          needsReview: true,
+        }),
+        finishReason: 'stop',
+      });
+      await expect(
+        service.evaluate({ ...input, answer }, requestId),
+      ).rejects.toThrow('APPLICATION_EVALUATION_FAILED');
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining('"field":"reviewReason"'),
+      );
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(requestId));
+      expect(warning).not.toHaveBeenCalledWith(expect.stringContaining(answer));
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('uses the bound Release after publication and rejects one belonging to another course', async () => {
+    const { service, knowledge, configs } = setup();
+    knowledge.getCourseByExternalId.mockResolvedValue({
+      id: 'course',
+      aiTutorOnline: true,
+      currentReleaseId: 'new-live',
+    });
+    expect(await service.currentRelease(input.externalCourseId)).toEqual({
+      releaseId: 'new-live',
+    });
+    expect(
+      (await service.evaluate({ ...input, releaseId: 'live' })).releaseId,
+    ).toBe('live');
+    expect(configs.resolveRuntime).toHaveBeenCalledWith(
+      'course',
+      'live',
+      'ASSESSMENT',
+    );
+    knowledge.getRelease.mockResolvedValue({ ...release, courseId: 'foreign' });
+    await expect(
+      service.evaluate({ ...input, releaseId: 'live' }),
+    ).rejects.toThrow();
+  });
+
+  it('retries a transient provider 503 once and stops on upstream throttling', async () => {
+    const { service, completeStructured } = setup();
+    completeStructured.mockRejectedValueOnce(new OpenRouterHttpError(503, ''));
+    await expect(service.evaluate(input)).resolves.toMatchObject({
+      status: 'evaluated',
+    });
+    expect(completeStructured).toHaveBeenCalledTimes(2);
+    completeStructured
+      .mockClear()
+      .mockRejectedValue(new OpenRouterHttpError(429, ''));
+    await expect(service.evaluate(input)).rejects.toThrow(
+      'APPLICATION_EVALUATION_FAILED',
+    );
+    expect(completeStructured).toHaveBeenCalledTimes(1);
+  });
+  it('counts course preparation inside the deadline and skips generation after timeout', async () => {
+    const controller = new AbortController();
+    const timeout = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(controller.signal);
+    const { service, knowledge, completeStructured } = setup();
+    knowledge.getRelease.mockImplementation(() => new Promise(() => undefined));
+    try {
+      const result = service.evaluate(input);
+      controller.abort();
+      await expect(result).rejects.toThrow('APPLICATION_EVALUATION_FAILED');
+      expect(completeStructured).not.toHaveBeenCalled();
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });

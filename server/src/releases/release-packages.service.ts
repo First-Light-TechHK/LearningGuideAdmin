@@ -15,11 +15,13 @@ import {
 import { IndexingService } from '../knowledge/indexing.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockCourseRow } from '../prisma/course-lock';
+import { AI_CHAT } from '../common/tutor-running-solution';
 import {
   TEACHING_PACKAGE_COMPILER,
   type TeachingPackageCompiler,
 } from '../ks/contract/teaching-package-compiler';
 import { teachingReferenceCatalogue } from '../ks/contract/teaching-references';
+import { expandReferenceCard } from './reference-card-content';
 import {
   mergeApprovedCards,
   teachingPackageBase,
@@ -66,6 +68,11 @@ export class ReleasePackagesService {
     if (!r) throw new NotFoundException('版本不存在');
     const snapshot = r.snapshotData as Prisma.JsonObject;
     const content = contentOf(snapshot);
+    content.editor.cards = content.editor.cards.map((card) => ({
+      ...card,
+      draft: expandReferenceCard(card.draft, card.id),
+      approved: expandReferenceCard(card.approved, card.id),
+    }));
     if (canonical(published(content)) !== canonical(snapshot.pages))
       invalid('发布页面与编辑快照不一致');
     if (snapshot.teachingPackage && !content.teachingPackageInput)
@@ -292,7 +299,12 @@ export class ReleasePackagesService {
           });
           if (config)
             await tx.courseAiConfig.create({
-              data: { ...config, courseId, releaseId },
+              data: {
+                ...config,
+                courseId,
+                releaseId,
+                runningSolution: AI_CHAT,
+              },
             });
         }
         return releaseId;

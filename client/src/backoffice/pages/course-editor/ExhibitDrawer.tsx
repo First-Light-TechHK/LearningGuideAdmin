@@ -38,7 +38,9 @@ export function ExhibitDrawer({
 }) {
   const [type, setType] = useState(exhibit?.type ?? 'IMAGE');
   const [media, setMedia] = useState<Asset | null>(exhibit?.media ?? null);
-  const [thumbnail, setThumbnail] = useState<Asset | null>(exhibit?.thumbnail ?? null);
+  const [thumbnail, setThumbnail] = useState<Asset | null>(
+    exhibit?.thumbnail ?? (exhibit?.type === 'IMAGE' ? exhibit.media ?? null : null),
+  );
   const [source, setSource] = useState(exhibit?.sourceText ?? '');
   const [localized, setLocalized] = useState<Record<string, { title: string; description: string }>>(() => {
     const base: Record<string, { title: string; description: string }> = {};
@@ -103,8 +105,10 @@ export function ExhibitDrawer({
     }
     if (thumbnailOnly) setThumbnail(uploaded.data);
     else {
+      const nextType = kindToType(uploaded.data.kind);
       setMedia(uploaded.data);
-      setType(kindToType(uploaded.data.kind));
+      setType(nextType);
+      if (nextType === 'IMAGE' && !thumbnail) setThumbnail(uploaded.data);
     }
   }
 
@@ -123,7 +127,7 @@ export function ExhibitDrawer({
     const payload = {
       type,
       mediaAssetId: media.id,
-      thumbnailAssetId: thumbnail?.id ?? null,
+      thumbnailAssetId: thumbnail?.id ?? (type === 'IMAGE' ? media.id : null),
       sourceText: source.trim() || null,
       localized,
     };

@@ -1,8 +1,10 @@
 import { comparisonSubjects } from './course-context';
 import { definitionFollowUp } from './definition-request';
+import { asksForAnswerSource } from './lecture-turn-source';
 
 export function lectureFollowUpKind(message: string) {
   const text = message.normalize('NFKC').trim();
+  if (asksForAnswerSource(text)) return 'source' as const;
   const kind = definitionFollowUp(text);
   if (kind) return kind;
   if (
@@ -12,7 +14,7 @@ export function lectureFollowUpKind(message: string) {
   )
     return 'example' as const;
   if (
-    /^(?:那|那么)?(?:它为什么|为什么(?:单位|数值|两者|这样)(?:重要|有用)|为什么(?:呢|会这样)|(?:and )?why(?: is that)?[?!.]*$)/iu.test(
+    /^(?:那|那么)?(?:它为什么|为什么(?:单位|数值|两者|这样)(?:重要|有用)|为什么(?:呢|会这样)|(?:and )?why(?: is that|.{0,65}\b(?:part|section)\b)?[?!.]*$)/iu.test(
       text,
     )
   )
@@ -24,14 +26,19 @@ export function lectureFollowUpKind(message: string) {
   )
     return 'condition' as const;
   if (
-    /^(?:你刚才说的.{0,30}(?:出处|原文|讲稿)|(?:请|可以)?(?:引用|给我|展示)(?:(?:教授|老师)(?:的)?(?:问答)?)?(?:原话|原文)|(?:please )?quote (?:the )?(?:professor|original))/iu.test(
+    /^(?:你刚才说的.{0,30}(?:出处|原文|讲稿)|(?:请|可以)?(?:引用|给我|展示)(?:(?:教授|老师)(?:的)?(?:问答)?)?(?:原话|原文)|(?:(?:请)?(?:查看|显示)(?:中文|英文)?原文)|(?:(?:please )?show (?:me )?the original\b)|(?:please )?quote (?:the )?(?:professor|original|lecture|script|transcript|it\b|that\b))/iu.test(
       text,
     )
   )
     return 'quotation' as const;
   if (/^(?:那)?这个呢[?。!]*$|^what about (?:that|it)[?!.]*$/iu.test(text))
     return 'clarify' as const;
-  if (/^(?:那|那么)它/iu.test(text)) return 'explain' as const;
+  if (
+    /^(?:那|那么)它|^(?:can you |could you |please )?explain (?:the )?.{1,65}\b(?:part|section)\b[?!.]*$/iu.test(
+      text,
+    )
+  )
+    return 'explain' as const;
 }
 
 const units = [
@@ -71,6 +78,8 @@ export function followUpEvidenceMatches(
 export function resolveLectureFollowUp(
   message: string,
   history: readonly { role: string; content: string }[],
+  resolvedAnchor?: string,
+  ambiguousAnchor = false,
 ) {
   const requested = lectureFollowUpKind(message);
   if (!requested) return;
@@ -78,7 +87,8 @@ export function resolveLectureFollowUp(
   const index = turns.findLastIndex(
     (turn) => !lectureFollowUpKind(turn.content),
   );
-  const anchor = index < 0 ? '' : turns[index].content.trim();
+  const anchor =
+    resolvedAnchor ?? (index < 0 ? '' : turns[index].content.trim());
   const changes = turns
     .slice(index + 1)
     .filter((turn) => {
@@ -96,6 +106,7 @@ export function resolveLectureFollowUp(
     .slice(-3)
     .map((turn) => turn.content.slice(0, 240));
   const ambiguous =
+    ambiguousAnchor ||
     !anchor ||
     anchor.split(/[?？；;]/u).filter((part) => part.trim()).length > 1 ||
     (comparisonSubjects(anchor).length > 1 &&
@@ -114,7 +125,9 @@ export function resolveLectureFollowUp(
         ? /(?:教授(?:的)?(?:问答|原话|原文)|\bprofessor\b)/iu.test(message) &&
           !/讲稿|教材|lecture (?:script|notes)|transcript/iu.test(message)
           ? ('professor_qa' as const)
-          : ('course_context' as const)
+          : /讲稿|教材|\b(?:lecture|script|transcript)\b/iu.test(message)
+            ? ('course_context' as const)
+            : undefined
         : undefined,
     target: [anchor.slice(0, 4200), ...changes, message.slice(0, 2400)]
       .filter(Boolean)

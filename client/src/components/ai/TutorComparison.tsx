@@ -2,12 +2,12 @@ import './evaluation.css'
 import { useEffect, useRef, useState } from 'react'
 import { App, Button, Input, Select, Space, Alert } from '../ui'
 import { http } from '../../api/client'
-import { chatStream } from '../../api/ai'
+import { AI_CHAT, chatStream } from '../../api/ai'
 import { TutorMarkdown } from './TutorMarkdown'
 import { evaluationText } from './evaluationText'
 
-export type ComparisonConfig = { courseId: string; releaseId: string; model: string; runningSolution: 'grounded-jack' | 'dialogue-yong'; modes: Array<'LECTURE' | 'SOCRATIC'>; kind: 'single' | 'multi' }
-type Turn = { question: string; answer: string; status: 'running' | 'success' | 'failed'; error?: string; latencyMs: number }
+export type ComparisonConfig = { courseId: string; releaseId: string; model: string; runningSolution: typeof AI_CHAT; modes: Array<'LECTURE' | 'SOCRATIC'>; kind: 'single' | 'multi' }
+type Turn = { question: string; answer: string; status: 'running' | 'success' | 'failed'; error?: string; latencyMs: number; lectureTrace?: string }
 type Route = { id: string; config: ComparisonConfig; turns: Turn[] }
 type Props = { initial: ComparisonConfig; models: string[]; releases: Array<{ id: string; versionTag: string }>; en: boolean }
 
@@ -56,9 +56,10 @@ export function TutorComparison({ initial, models, releases, en }: Props) {
         session = (await http.post<{ id: string }>('/ai/evaluation/sessions', route.config, { signal: controller.signal })).data.id
         sessions.current.set(route.id, session)
       }
-      const history = previous.filter((r) => r.status === 'success').flatMap((r) => [{ role: 'user' as const, content: r.question }, { role: 'assistant' as const, content: r.answer }])
+      const history = previous.filter((r) => r.status === 'success').flatMap((r) => [{ role: 'user' as const, content: r.question }, { role: 'assistant' as const, content: r.answer.slice(0, 48000), ...(r.lectureTrace ? { lectureTrace: r.lectureTrace } : {}) }])
       await chatStream({ courseId: route.config.courseId, mode: route.config.modes[0], message: question, history }, (event) => {
         if ('delta' in event) { turn.answer += event.delta; update(route.id, (r) => ({ ...r, turns: [...previous, { ...turn }] })) }
+        else if ('done' in event && event.lectureTrace) turn.lectureTrace = event.lectureTrace
       }, controller.signal, `/api/ai/evaluation/sessions/${session}/answer`)
       turn.status = 'success'
     } catch (e) {

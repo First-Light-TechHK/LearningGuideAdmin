@@ -6,6 +6,7 @@ import { ReleasesController } from './releases.controller';
 import { ReleasesService } from './releases.service';
 import { TeachingCardsService } from './teaching-cards.service';
 import { ReleasePackagesService } from './release-packages.service';
+import { TeachingWorkbookUploadService } from './teaching-workbook-upload.service';
 import {
   TEACHING_PACKAGE_COMPILER,
   type TeachingPackageCompiler,
@@ -24,6 +25,7 @@ export class ReleasesModule {
         ReleasePackagesService,
         ProfessorQaIndexService,
         TeachingCardsService,
+        TeachingWorkbookUploadService,
         { provide: TEACHING_PACKAGE_COMPILER, useValue: compiler },
       ],
     };

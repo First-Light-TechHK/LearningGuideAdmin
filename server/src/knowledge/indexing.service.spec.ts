@@ -10,7 +10,7 @@ describe('IndexingService', () => {
   function setup(contentMd = 'Body') {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'r1' }]),
-      $executeRawUnsafe: jest.fn(),
+      $executeRawUnsafe: jest.fn<Promise<number>, [string]>(),
       knowledgeChunk: { deleteMany: jest.fn() },
     };
     const prisma = {
@@ -102,5 +102,17 @@ describe('IndexingService', () => {
     expect(error).toHaveBeenCalledWith(
       expect.stringContaining('releaseId=r1 stage=database batch=2'),
     );
+  });
+
+  it('indexes a Chinese passage directly without writing an English projection', async () => {
+    const content = '欧拉法把变化率乘以步长后加到当前状态。';
+    const { indexing, tx, embedding } = setup(content);
+    embedding.embedTexts.mockResolvedValue([[1]]);
+    await indexing.indexRelease('r1');
+    expect(indexing.status('r1', 1)).toBe('ready');
+    expect(embedding.embedTexts).toHaveBeenCalledWith([content], 'r1');
+    const sql = tx.$executeRawUnsafe.mock.calls[0]?.[0];
+    expect(sql).toContain(content);
+    expect(sql).not.toContain('searchTextEn');
   });
 });

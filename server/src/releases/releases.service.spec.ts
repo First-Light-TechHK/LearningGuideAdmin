@@ -140,7 +140,12 @@ describe('ReleasesService', () => {
       courseId_releaseId: { courseId: 'c1', releaseId: 'live' },
     });
     expect(mockTx.courseAiConfig.create).toHaveBeenCalledWith({
-      data: { ...source, courseId: 'c1', releaseId: 'r9' },
+      data: {
+        ...source,
+        courseId: 'c1',
+        releaseId: 'r9',
+        runningSolution: 'ai-chat',
+      },
     });
     expect(mockTx.course.update).toHaveBeenCalledWith({
       where: { id: 'c1' },
@@ -268,17 +273,6 @@ describe('ReleasesService', () => {
       where: { id: 'c1' },
       data: { editingReleaseId: next.id },
     });
-    const explicitCard = { ...card, cardId: 'explicit-definition' };
-    const explicit = await service.publish('c1', {
-      revisionNotes: 'explicit package',
-      teachingPackage: { ...input, cards: [explicitCard] },
-    });
-    expect(explicit.snapshotData).toMatchObject({
-      teachingPackage: {
-        cards: [{ cardId: explicitCard.cardId }, { cardId: saved.id }],
-      },
-    });
-
     mockTx.release.create.mockClear();
     mockTx.tutorTeachingCard.findMany.mockResolvedValue([
       { ...saved, approved: { ...card, evidence: ['missing'] } },
@@ -856,12 +850,13 @@ describe('ReleasesService', () => {
     expect(pageFiles[0]).not.toMatch(/[\\:*?"<>|]/);
     expect(pageFiles[0]).toBe('page_with_slash.md');
   });
-  it('restores the original answer without retired fields or derived alternate questions', async () => {
+  it('restores the answer and similar questions while filtering retired fields', async () => {
     const original = {
       type: 'professor_qa',
       approvedPayload: {
         question: 'Q',
         answerMd: 'A',
+        similarQuestions: ['What about Q?'],
         variants: ['Q', 'other'],
         keywords: ['k'],
       },
@@ -869,7 +864,11 @@ describe('ReleasesService', () => {
     };
     const expected = {
       type: 'professor_qa',
-      approvedPayload: { question: 'Q', answerMd: 'A' },
+      approvedPayload: {
+        question: 'Q',
+        answerMd: 'A',
+        similarQuestions: ['What about Q?'],
+      },
       bilingual: { triggers: { en: ['Q', 'keep'], zh: [] } },
     };
     mockTx.course.findUnique.mockResolvedValue({ editingReleaseId: null });

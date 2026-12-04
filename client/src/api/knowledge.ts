@@ -73,13 +73,6 @@ export interface ReleaseDetail
   }
 }
 
-/** 全局 Tag 词库项（§5.1.6 / §3.3.3 方案 B） */
-export interface TagItem {
-  id: string
-  name: string
-  color: string
-}
-
 // 外部源同步（§3.2.2 / §5.1.4）
 export interface ExternalCourseStatus {
   externalId: string
@@ -106,8 +99,6 @@ export const knowledgeApi = {
     http.get<Course[]>('/courses').then((r) => r.data),
   getCourse: (id: string) =>
     http.get<CourseDetail>(`/courses/${id}`).then((r) => r.data),
-  updateCourse: (id: string, data: Partial<Course>) =>
-    http.put<Course>(`/courses/${id}`, data).then((r) => r.data),
   deleteCourse: (id: string) =>
     http.delete(`/courses/${id}`).then((r) => r.data),
 
@@ -120,8 +111,6 @@ export const knowledgeApi = {
     http
       .post<PageNode>(`/courses/${courseId}/pages`, data, { timeout: 120_000 })
       .then((r) => r.data),
-  getPage: (id: string) =>
-    http.get<PageNode>(`/pages/${id}`).then((r) => r.data),
   updatePage: (
     id: string,
     data: { title?: string; contentMd?: string; sectionTags?: Record<string, string[]>; sortOrder?: number },
@@ -144,20 +133,10 @@ export const knowledgeApi = {
       })
       .then((r) => r.data),
 
-  // 全局 Tag 词库（§5.1.6 / §3.3.3 方案 B）
-  listTags: () => http.get<TagItem[]>('/tags').then((r) => r.data),
-  createTag: (name: string, color?: string) =>
-    http.post<TagItem>('/tags', { name, color }).then((r) => r.data),
-  updateTagColor: (name: string, color: string) =>
-    http.put<TagItem>(`/tags/${encodeURIComponent(name)}`, { color }).then((r) => r.data),
-  deleteTag: (name: string) =>
-    http.delete(`/tags/${encodeURIComponent(name)}`).then((r) => r.data),
-
   // 发布与版本（§5.1.3）
-  publish: (courseId: string, revisionNotes: string, teachingPackage?: Record<string, unknown>) =>
+  publish: (courseId: string, revisionNotes: string) =>
     http.post<ReleaseDetail>(`/courses/${courseId}/release`, {
       revisionNotes,
-      ...(teachingPackage ? { teachingPackage } : {}),
     }).then((r) => r.data),
   listReleases: (courseId: string) =>
     http.get<ReleaseSummary[]>(`/courses/${courseId}/releases`).then((r) => r.data),

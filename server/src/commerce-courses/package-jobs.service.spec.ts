@@ -266,11 +266,11 @@ describe('PackageJobsService — 分块拼包后直接校验（不做 Excel 转�
     const validationReached = new Promise<void>((resolve) => {
       validationStarted = resolve;
     });
-    const validate = jest
-      .spyOn(svc as never, 'runValidationFromFile')
-      .mockImplementation(async () => {
-        validationStarted();
-      });
+    const validate = jest.fn(() => {
+      validationStarted();
+      return Promise.resolve();
+    });
+    svc['runValidationFromFile'] = validate;
     await svc.completePackageUpload('j1');
     await validationReached;
     expect(storage.getStaging).toHaveBeenCalledTimes(2);

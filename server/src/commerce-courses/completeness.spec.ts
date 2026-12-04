@@ -337,6 +337,24 @@ describe('computeCompleteness', () => {
   });
 
   describe('Study, video', () => {
+    it('keeps video requirements language-scoped and does not reject distinct points at the same time', () => {
+      const result = computeCompleteness(
+        baseInput({
+          learningLanguages: ['en-GB', 'zh-CN'],
+          lessons: withLesson((lesson) => {
+            lesson.learningPoints!.push({
+              language: 'en-GB', source: 'VIDEO', code: 'V2', title: 'Second', timeSeconds: 30,
+            });
+          }),
+        }),
+      );
+      const videoIssues = result.issues.filter((item) => item.part === 'STUDY' && item.field.startsWith('video'));
+      expect(videoIssues.filter((item) => item.language === 'en-GB')).toEqual([]);
+      expect(videoIssues.filter((item) => item.language === 'zh-CN').map((item) => item.field)).toEqual(
+        expect.arrayContaining(['video', 'videoLearningPoints']),
+      );
+    });
+
     it('flags a missing video and a video whose length cannot be read', () => {
       const noVideo = computeCompleteness(
         baseInput({
@@ -1012,5 +1030,29 @@ describe('computeCompleteness', () => {
       expect(result.steps.trial.complete).toBe(false);
       expect(find(result.issues, { step: 'TRIAL' })).toBeDefined();
     });
+  });
+});
+
+describe('trial publication checks across languages', () => {
+  it('uses legacy cut-offs only for the default language and reports the missing alternate language', () => {
+    const input = baseInput({ learningLanguages: ['zh-CN', 'en-GB'] });
+    const result = computeCompleteness({ ...input, defaultContentLanguage: 'en-GB' });
+    expect(result.issues.filter(issue => issue.step === 'TRIAL')).toEqual([
+      expect.objectContaining({ field: 'trial.cutoff.video', language: 'zh-CN' }),
+      expect.objectContaining({ field: 'trial.cutoff.text', language: 'zh-CN' }),
+    ]);
+  });
+
+  it('does not count an obsolete scalar when the default-language map explicitly clears it', () => {
+    const input = baseInput();
+    Object.assign(input.trialRows[0], {
+      videoCutoffByLanguage: { 'en-GB': null },
+      textCutoffByLanguage: { 'en-GB': null },
+    });
+    const result = computeCompleteness(input);
+    expect(result.issues.filter(issue => issue.step === 'TRIAL')).toEqual([
+      expect.objectContaining({ field: 'trial.cutoff.video', language: 'en-GB' }),
+      expect.objectContaining({ field: 'trial.cutoff.text', language: 'en-GB' }),
+    ]);
   });
 });

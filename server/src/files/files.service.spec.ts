@@ -584,11 +584,11 @@ ODE & Ordinary differential equation
 
   it('DOCX 含未支持的公式时明确提示，避免导入看似完整的残缺页面', async () => {
     const buffer = await docxWithEquation(
-      '<m:oMath><m:groupChr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr></m:oMath>',
+      '<m:oMath><m:phant><m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant></m:oMath>',
     );
     await expect(
       service.convertFile(mkFile('expression.docx', buffer)),
-    ).rejects.toThrow('Word 公式结构（groupChr）');
+    ).rejects.toThrow('Word 公式结构（phant）');
   });
 
   const docxWithImages = async () => {

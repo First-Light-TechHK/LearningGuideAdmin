@@ -205,7 +205,7 @@ test("D2: the answer and its sources use the shared class names, nothing page-sp
 });
 
 
-test("historical overescaped answers renders fractions and equations without rewriting the input",()=>{
+test("historical overescaped feedback renders fractions and equations without rewriting the input",()=>{
  const text=String.raw`正确给出了比例，即鹰占 \\(\\frac{2}{3}\\)，鸽子占 \\(\\frac{1}{3}\\)。等式为 \\(2 - 2.5x = 1 - x\\)。`;
  const before=JSON.stringify(text),html=render(text);assert.equal((html.match(/class="katex"/g)||[]).length,3);assert.equal(html.includes("katex-error"),false);assert.equal(JSON.stringify(text),before);
 });

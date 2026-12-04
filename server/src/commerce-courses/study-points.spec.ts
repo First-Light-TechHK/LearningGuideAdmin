@@ -45,6 +45,18 @@ describe('parseVideoPoints', () => {
     expect(row).toMatchObject({ id: 'abc', code: 'V3' });
   });
 
+  it('allows different learning points at the same video time', () => {
+    expect(
+      parseVideoPoints([
+        { code: 'V1', title: 'First', timeSeconds: 17 },
+        { code: 'V2', title: 'Second', timeSeconds: 17 },
+      ]),
+    ).toMatchObject([
+      { code: 'V1', title: 'First', timeSeconds: 17 },
+      { code: 'V2', title: 'Second', timeSeconds: 17 },
+    ]);
+  });
+
   it('names the row of a time that is not a whole number', () => {
     for (const bad of ['abc', -1, 1.5, true, {}]) {
       const found = refusal(() =>

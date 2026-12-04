@@ -221,9 +221,6 @@ export function toggleWrap(view: EditorView, before: string, after: string = bef
   view.focus()
 }
 
-/** 兼容旧名（部分调用点可能仍引用） */
-export const wrapSelection = toggleWrap
-
 /**
  * 切换行前缀（如 `# ` / `- ` / `> `）。
  * 选区中若已有同类前缀 → 全部移除（空行不写入前缀）；否则逐行添加。

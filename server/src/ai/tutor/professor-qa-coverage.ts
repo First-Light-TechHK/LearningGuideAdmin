@@ -9,12 +9,14 @@ export interface ProfessorAnswer {
   cardId: string;
   question: string;
   answerMd: string;
+  similarQuestions?: string[];
 }
 
 export interface ProfessorEvidence {
   cardId: string;
   coverage: 'full' | 'partial';
   scope: string;
+  equivalent?: boolean;
   excerpts: string[];
   missingRequirements: string[];
 }
@@ -98,14 +100,13 @@ function supportedExcerpts(
 
 export function qaRollout(
   courseId: string,
-  admin: boolean,
   live = process.env.TUTOR_QA_LIVE_COURSES,
   shadow = process.env.TUTOR_QA_SHADOW_COURSES,
 ): 'on' | 'off' | 'shadow' {
   const includes = (list?: string) =>
     list?.split(',').some((id) => id.trim() === courseId);
   if (includes(shadow)) return 'shadow';
-  return admin || live === undefined || includes(live) ? 'on' : 'off';
+  return live === undefined || includes(live) ? 'on' : 'off';
 }
 
 export async function assessProfessorAnswer(
@@ -117,13 +118,20 @@ export async function assessProfessorAnswer(
   signal?: AbortSignal,
   previousQuestion?: string,
   report?: (reason: string, missing?: string[]) => void,
-  followUp?: {
-    request: string;
-    requiredRole?: (typeof evidenceRoles)[number];
-    previousAnswer?: string;
-    anotherExample?: boolean;
-  },
+  assessment?:
+    | {
+        request: string;
+        requiredRole?: (typeof evidenceRoles)[number];
+        previousAnswer?: string;
+        anotherExample?: boolean;
+      }
+    | { checkEquivalence: true; requiresDefinition?: boolean },
 ): Promise<ProfessorEvidence | undefined> {
+  const followUp =
+    assessment && 'request' in assessment ? assessment : undefined;
+  const ordered =
+    assessment && 'checkEquivalence' in assessment ? assessment : undefined;
+  const checkEquivalence = ordered?.checkEquivalence;
   // 只提交完整答案，按召回顺序保留优先候选的全部限制条件。
   let remaining = 36000;
   const available = candidates.filter(({ answerMd }) => {
@@ -159,6 +167,12 @@ export async function assessProfessorAnswer(
             'Use full only when the quoted evidence covers every requested requirement. Use partial only for an independently answerable part; for a comparison this can be the supported side. If the only requested conclusion cannot be established, or there is only topic overlap, ambiguity, conflict or a mismatch of premises, use none.',
             'For partial, use exact text from the current question for the supported scope and for each missing requirement, so course passages for the remaining parts can be retrieved. Check all applicable conditions, negations, numbers, units and exceptions, including those elsewhere in the question. For full use the entire question.',
             'Each excerpts array contains only verbatim passages needed for that part, with the complete sentences, attached qualifications, exceptions, units and relevant formulas. For an explicit quotation request select the requested original passage, the entire answer only if requested. The final tutor will see only these passages. For none use null cardId, empty support and missingRequirements containing the precise terms from the student question that need a course passage.',
+            ...(checkEquivalence
+              ? [
+                  'Also include equivalent in the JSON. Set it to true only if the entire current question asks for the same outcome under the same conditions as the published question or one of its similarQuestions. Similar questions are author-provided wording. Only approved answer text is evidence.',
+                  'For a partial match use the complete span for each remaining question, including the subject and qualifiers, so each can be answered on its own.',
+                ]
+              : []),
             ...(followUp
               ? [
                   'For a follow-up, assess the new request against the specific question carried forward. Later conditions replace conflicting older conditions. A related topic by itself is insufficient. An example must illustrate the requested relationship. If a different example is requested, reject evidence that repeats the preceding example, even in translation. When requiredRole is supplied, support must include it. The preceding reply may locate a claim or an earlier example; it is not evidence.',
@@ -227,7 +241,7 @@ export async function assessProfessorAnswer(
             verdict.support,
             scope,
             card.answerMd,
-            followUp?.requiredRole,
+            ordered?.requiresDefinition ? 'definition' : followUp?.requiredRole,
             followUp?.request,
           )
         : undefined;
@@ -291,6 +305,11 @@ export async function assessProfessorAnswer(
     return {
       cardId: card.cardId,
       coverage: verdict.coverage,
+      ...(checkEquivalence &&
+      verdict.coverage === 'full' &&
+      verdict.equivalent === true
+        ? { equivalent: true }
+        : {}),
       scope,
       excerpts,
       missingRequirements,

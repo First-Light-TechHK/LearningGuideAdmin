@@ -1,5 +1,10 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { nextVersionLabel, parseChangeStatusBody } from './publishing.service';
+import {
+  assertPublishRevision,
+  nextVersionLabel,
+  parseChangeStatusBody,
+  PublishingService,
+} from './publishing.service';
 
 describe('nextVersionLabel', () => {
   it('starts Sandbox at 1.1', () => {
@@ -123,16 +128,37 @@ describe('parseChangeStatusBody', () => {
 describe('export live-version integrity', () => {
   it.each([null, { id: 'v1', courseId: 'other' }])('reports a missing or foreign live version as an integrity error', async (version) => {
     const prisma = { commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'c1', code: 'C1', liveVersionId: 'v1' }) }, courseVersion: { findUnique: jest.fn().mockResolvedValue(version) } };
-    const { PublishingService } = await import('./publishing.service');
     const service = new PublishingService(prisma as never, {} as never, {} as never);
     await expect(service.assertExportable('c1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'LIVE_VERSION_INTEGRITY_ERROR' }) });
   });
 });
 
 describe('publish revision gate', () => {
-  it('rejects a course changed after the pre-publish validation', async () => {
-    const { assertPublishRevision } = await import('./publishing.service');
+  it('rejects a course changed after the pre-publish validation', () => {
     expect(() => assertPublishRevision(4, 5)).toThrow(ConflictException);
     expect(() => assertPublishRevision(4, 4)).not.toThrow();
+  });
+
+  it('returns the structured completeness issues when publication is blocked', async () => {
+    const issue = {
+      code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY',
+      lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1,
+      language: 'zh-CN', field: 'video', message: 'Video is required',
+    };
+    const service = new PublishingService(
+      { commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'c1', code: 'C1', liveVersionId: null, liveStatus: 'HIDDEN', hasDraft: true, draftSourceType: null, draftSourceEnvironment: null, draftSourceVersionLabel: null, archivedAt: null, revision: 1 }) } } as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, 'completenessForDraft').mockResolvedValue({
+      canPublish: false,
+      publishBlockers: ['Lesson content is incomplete'],
+      publishBlockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [issue],
+    } as never);
+    await expect(service.publish('c1', null)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'PUBLISH_BLOCKED', issues: [issue] }),
+    });
   });
 });

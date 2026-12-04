@@ -1,11 +1,19 @@
-import { referenceNamePreview, type ReferenceDraft, type TeachingEntry, type TeachingText } from '../../api/teachingCards'
+import katex from 'katex'
+import { referenceNamePreview, type ReferenceDraft, type TeachingEntry, type TeachingImportIssue, type TeachingText, type WordMathSelection } from '../../api/teachingCards'
 
 export type Candidate = {
   file: string; line: number; lesson: string; code: string; names: TeachingText; summary: TeachingText
-  kind: 'image' | 'latex'; value: string; issue?: 'missingAsset' | 'multipleAssets'
+  kind: 'image' | 'latex'; value: string; issue?: 'missingAsset' | 'multipleAssets' | 'invalidFormula'
   displayName?: string; aliases?: string[]
+  diagnostic?: TeachingImportIssue
+  warning?: TeachingImportIssue
+  warningAccepted?: boolean
+  wordMath?: WordMathSelection
+  wordMathFingerprint?: string
+  paragraph?: number
 }
 export const normalizeCode = (value: string) => value.trim().normalize('NFKC').replace(/\s+/g, ' ').toLowerCase()
+export const referenceText = ({ en, zh }: TeachingText) => en.trim() || zh.trim()
 
 export function parseReferences(markdown: string, file: string, courseId: string): Candidate[] {
   const rows: Candidate[] = []
@@ -61,23 +69,44 @@ export function parseReferences(markdown: string, file: string, courseId: string
   return rows
 }
 
-export function matchReference(row: Candidate, entries: TeachingEntry[], deleted: string[]) {
+export function matchReference(row: Candidate, entries: TeachingEntry[], deleted: string[]): {
+  status: 'conflict' | 'new' | 'recreate' | 'same' | 'update'; target?: TeachingEntry; diagnostic?: TeachingImportIssue
+} {
   const code = normalizeCode(row.code)
   const matches = entries.filter(e => [e.draft, e.approved].some(d => d?.type === 'ref_obj' &&
     [d.approvedPayload.code ?? '', ...(d.approvedPayload.aliases ?? [])].some(c => normalizeCode(c) === code)))
   const target = matches[0]
   const asset = target?.draft.approvedPayload.refObjects?.[0]
-  const name = row.names.en.trim() || row.names.zh.trim()
-  const summaryText = row.summary.en.trim() || row.summary.zh.trim()
+  const name = referenceText(row.names)
+  const summaryText = referenceText(row.summary)
   const label = (row.displayName ?? target?.draft.approvedPayload.displayName) || referenceNamePreview(target?.draft.approvedPayload.code ?? row.code, name)
-  if (row.issue || !row.value.trim() || !code || code.length > 80 || !name || !summaryText ||
-    Math.max(row.names.zh.length, row.names.en.length) > 100 || Math.max(row.summary.zh.length, row.summary.en.length) > 2000 ||
-    label.length > 350 || /[[\]\r\n\\]/.test(label) || (row.kind === 'latex' && (row.value.length > 2000 || /[$<>]/.test(row.value))) ||
-    matches.length > 1 || (target && asset?.kind !== row.kind)) return { status: 'conflict' as const, target }
+  const conflict = (code?: string, field?: string, limit?: number) => ({
+    status: 'conflict' as const, target,
+    diagnostic: code ? { code, field, limit, paragraph: row.paragraph, reference: row.code.trim() || undefined } : undefined,
+  })
+  if (row.diagnostic || row.issue || (row.warning && !row.warningAccepted)) return conflict()
+  if (!code || /[\r\n]/.test(row.code)) return conflict('wordFieldValue', 'Course reference number')
+  if (row.code.trim().normalize('NFKC').length > 80) return conflict('wordFieldLength', 'Course reference number', 80)
+  if (!name || !summaryText) return conflict('wordFieldMissing', name ? 'Explanation' : 'Name')
+  if (Math.max(row.names.zh.length, row.names.en.length) > 100) return conflict('wordFieldLength', 'Name', 100)
+  if (Math.max(row.summary.zh.length, row.summary.en.length) > 2000) return conflict('wordFieldLength', 'Explanation', 2000)
+  if (label.length > 350 || /[[\]\r\n\\]/.test(label)) return conflict('wordFieldValue', 'Name')
+  if (!row.value.trim()) return conflict('wordFieldMissing', row.kind === 'latex' ? 'Formula' : 'Image')
+  if (row.kind === 'latex') {
+    if (row.value.length > 2000) return conflict('wordFieldLength', 'Formula', 2000)
+    try {
+      if (/[$<>]/.test(row.value)) return conflict('wordLatexInvalid', 'Formula')
+      katex.renderToString(row.value, { displayMode: true, throwOnError: true, trust: false, maxExpand: 100 })
+    } catch {
+      return conflict('wordLatexInvalid', 'Formula')
+    }
+  }
+  if (matches.length > 1 || (target && asset?.kind !== row.kind)) return conflict()
   if (!target) return { status: deleted.some(c => normalizeCode(c) === code) ? 'recreate' as const : 'new' as const, target }
   const { conceptLabel, summary } = target.draft.bilingual
-  const same = asset?.value === row.value && conceptLabel.en === name && conceptLabel.zh === row.names.zh.trim() &&
-    summary.en === summaryText && summary.zh === row.summary.zh.trim() &&
+  const same = asset?.value === row.value && referenceText(conceptLabel) === name &&
+    (!row.wordMathFingerprint || row.wordMathFingerprint === target.draft.wordMathFingerprint) &&
+    referenceText(summary) === summaryText &&
     (row.displayName === undefined || row.displayName === (target.draft.approvedPayload.displayName ?? '')) &&
     (row.aliases ?? []).every(alias => [target.draft.approvedPayload.code ?? '', ...(target.draft.approvedPayload.aliases ?? [])]
       .some(number => normalizeCode(number) === normalizeCode(alias)))
@@ -87,5 +116,6 @@ export function matchReference(row: Candidate, entries: TeachingEntry[], deleted
 export function referenceDraft(row: Candidate, target?: TeachingEntry): ReferenceDraft {
   return { type: 'ref_obj', bilingual: { conceptLabel: row.names, summary: row.summary },
     approvedPayload: { code: target?.draft.approvedPayload.code ?? row.code, displayName: row.displayName ?? target?.draft.approvedPayload.displayName, aliases:row.aliases,
+      name: referenceText(row.names), explanation: referenceText(row.summary), kind: row.kind, value: row.value,
       refObjects: [{ kind: row.kind, value: row.value }] } }
 }

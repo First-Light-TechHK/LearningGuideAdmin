@@ -16,6 +16,7 @@ import {
 import { createNotificationsService } from '../modules/notification/notificationsService';
 import {
   createPortalNotificationsClient,
+  notificationTimeoutMs,
   NotificationsError,
   type PortalNotificationsClient,
 } from '../modules/notification/portalNotificationsClient';
@@ -278,6 +279,17 @@ describe('notification service', () => {
       events,
     };
   }
+
+  it('keeps Admin send-log list and detail scoped to subscription records', async () => {
+    const { service, fetches } = serviceOverPortal(200, { ok: true });
+    await service.sendLog({ recipient: 'learner@example.test', category: 'support' });
+    await service.sendLogDetail('log-1');
+    const list = new URL(fetches[0]);
+    const detail = new URL(fetches[1]);
+    assert.equal(list.searchParams.get('category'), 'subscription');
+    assert.equal(list.searchParams.get('recipient'), 'learner@example.test');
+    assert.equal(detail.searchParams.get('category'), 'subscription');
+  });
 
   it('passes a Portal validation_failed message through as 400 INVALID_INPUT (NTF-BO-017)', async () => {
     const message =
@@ -690,8 +702,7 @@ describe('notification events', () => {
 });
 
 describe('notification broadcast timeouts', () => {
-  it('allows the 20,000-recipient send more time without changing other requests', async () => {
-    const { notificationTimeoutMs } = await import('../modules/notification/portalNotificationsClient');
+  it('allows the 20,000-recipient send more time without changing other requests', () => {
     assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'send'}),120000);
     assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'update'}),8000);
     assert.equal(notificationTimeoutMs('GET','/broadcasts',undefined),8000);

@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
+import { readBuildCommit } from './build-identity';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
@@ -34,7 +35,6 @@ describe('HealthController', () => {
 
 describe('build identity', () => {
   it('reads only a valid immutable artifact, ignoring runtime APP_VERSION', async () => {
-    const { readBuildCommit } = await import('./build-identity');
     const fs = await import('node:fs');
     const os = await import('node:os');
     const path = await import('node:path');

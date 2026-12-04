@@ -58,6 +58,16 @@ function entryTitle(draft: TeachingDraft, locale: string) {
 }
 
 function editableDraft(next: TeachingDraft): TeachingDraft {
+  if (next.type === 'ref_obj') {
+    const { bilingual } = next
+    const { conceptLabel, summary } = bilingual
+    if ((!conceptLabel.en && conceptLabel.zh) || (!summary.en && summary.zh)) {
+      return { ...next, bilingual: { ...bilingual,
+        conceptLabel: { ...conceptLabel, en: conceptLabel.en || conceptLabel.zh },
+        summary: { ...summary, en: summary.en || summary.zh },
+      } }
+    }
+  }
   if (next.type !== 'professor_qa' || next.approvedPayload.question !== undefined) return next
   const questions = [...next.bilingual.triggers.zh, ...next.bilingual.triggers.en]
   return { ...next, approvedPayload: { ...next.approvedPayload, question: questions[0] ?? '' } }
@@ -286,7 +296,9 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     const prepared: TeachingDraft = {
       ...draft,
       approvedPayload: draft.type === 'professor_qa' ? {
-        question: draft.approvedPayload.question, answerMd: draft.approvedPayload.answerMd, refObjects: draft.approvedPayload.refObjects,
+        question: draft.approvedPayload.question,
+        similarQuestions: items(draft.approvedPayload.similarQuestions ?? []),
+        answerMd: draft.approvedPayload.answerMd, refObjects: draft.approvedPayload.refObjects,
       } : draft.type === 'concept' ? { ...draft.approvedPayload, definitionName: required.definitionName,
         answerMd: definitionBody(draft),
       } : draft.approvedPayload,
@@ -298,7 +310,11 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       },
     }
     if (draft.type === 'ref_obj') {
-      prepared.approvedPayload = { ...draft.approvedPayload }
+      const ref = draft.approvedPayload.refObjects?.[0]
+      prepared.approvedPayload = { ...draft.approvedPayload,
+        name: required.referenceName, explanation: required.referenceSummary,
+        kind: ref?.kind, value: ref?.value,
+      }
       delete prepared.approvedPayload.displayName
     }
     session.saving.setState({ [key]: true })
@@ -315,7 +331,9 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
 
   const search = useWorkspaceValue<string>(session, scope + 'search') ?? ''
   const listScroll = useWorkspaceScroll(session, scope + 'listScroll', !loading && !loadError)
-  const editorScroll = useWorkspaceScroll(session, scope + 'scroll.' + slot, !!draft && !loading && !loadError)
+  const editorReady = !!draft && !loading && !loadError
+  const editorScroll = useWorkspaceScroll(session, scope + 'scroll.' + slot, editorReady)
+  const compactScroll = useWorkspaceScroll(session, scope + 'compactScroll.' + slot, editorReady)
   const [pickerSlot, setPickerSlot] = useState<string | null>(null)
   const payload = draft?.approvedPayload
   const asset = payload?.refObjects?.[0]
@@ -335,11 +353,13 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       : Object.hasOwn(required, key) || key === 'formula' || key === 'referenceLabel'
     const invalid = showMissing && (missing.includes(key))
     const attrs = { 'aria-label': label(key), required: mandatory, 'aria-invalid': invalid || undefined, status: invalid ? 'error' as const : undefined }
+    const hint = key === 'formula' || key === 'similarQuestions' ? key + 'Hint' : undefined
+    const hintId = hint ? `teaching-${key}-hint` : undefined
     return (
     <label key={instance} style={{ display: 'grid', gap: 4 }}>
       {caption(key, mandatory)}
-      {key === 'formula' && <Typography.Text type="secondary" id="teaching-formula-hint">{label('formulaHint')}</Typography.Text>}
-      {rows ? <Input.TextArea {...attrs} aria-describedby={key === 'formula' ? 'teaching-formula-hint' : undefined} rows={rows} value={value} onChange={(event) => change(event.target.value)} disabled={!editable || busy} />
+      {hint && <Typography.Text type="secondary" id={hintId}>{label(hint)}</Typography.Text>}
+      {rows ? <Input.TextArea {...attrs} aria-describedby={hintId} rows={rows} value={value} onChange={(event) => change(event.target.value)} disabled={!editable || busy} />
         : <Input {...attrs} value={value} onChange={(event) => change(event.target.value)} disabled={!editable || busy} />}
     </label>
     )
@@ -428,8 +448,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       : row.type === 'ref_obj' && row.approvedPayload.refObjects?.[0]?.kind === kind,
   ).map(entry => ({ id: entry.id, title: entryTitle(entry.draft, locale) }))
   const closeTransfer = () => setTransferMode(null)
-  const refreshAfterImport = () => {
-    closeTransfer()
+  const refreshAfterImport = (close = true) => {
+    if (close) closeTransfer()
     setListRetry(value => value + 1)
   }
 
@@ -450,7 +470,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       {open && rows.length > 0 && <div className="teaching-group-content">{children ?? rows.map(renderEntry)}</div>}
     </section>
   }
-  return <div className="teaching-workspace"><div className="teaching-columns">
+  return <div className="teaching-workspace"><div ref={compactScroll} className="teaching-columns">
     <Panel className="teaching-sidebar">
       <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:4}}>
         {caption('course')}
@@ -535,6 +555,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
           disabled={!editable || busy} missing={showMissing ? missing : []} update={update} />
           : draft.type === 'professor_qa' ? <>
           {field('studentQuestion', payload?.question ?? '', question => setPayload({ question }))}
+          {field('similarQuestions', payload?.similarQuestions?.join('\n') ?? '', value => setPayload({ similarQuestions: splitLines(value) }), 2)}
           {field('professorAnswer', payload?.answerMd ?? '', answerMd => setPayload({ answerMd }), 5)}
           {editable && <Button className="teaching-answer-insert" disabled={busy} onClick={() => setPickerSlot(slot)}>{label('insert')}</Button>}
         </> : draft.type === 'ref_obj' ? <>

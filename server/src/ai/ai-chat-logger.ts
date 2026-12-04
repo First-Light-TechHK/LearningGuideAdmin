@@ -1,6 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import type {
+  ApprovedLocale,
+  TranslationFailure,
+} from '../common/approved-translation';
 import type { AiRateLimitChannel } from './rate-limit.service';
 import type { passageSource } from './tutor/course-context';
 
@@ -32,12 +36,25 @@ export interface AiChatLogEntry {
   latencyMs: number;
   status: AiChatStatus;
   promptHash?: string;
+  retrieval?: { languages: Array<'en' | 'zh' | 'original'>; fallback: boolean };
   followUpRouting?: {
     kind:
-      'example' | 'explain' | 'reason' | 'condition' | 'quotation' | 'clarify';
+      | 'example'
+      | 'explain'
+      | 'reason'
+      | 'condition'
+      | 'quotation'
+      | 'source'
+      | 'clarify';
     anchorHash?: string;
     anchorQaId?: string;
-    result: 'professor_qa' | 'course_context' | 'clarify' | 'unavailable';
+    result:
+      | 'professor_qa'
+      | 'definition'
+      | 'course_context'
+      | 'source'
+      | 'clarify'
+      | 'unavailable';
     reason?: string;
   };
   evidence?: {
@@ -60,6 +77,23 @@ export interface AiChatLogEntry {
     turnCategory: string;
     qaId?: string;
     qaCoverage?: 'full' | 'partial';
+    orderedLecture?: {
+      matches: Array<{
+        cardId: string;
+        source:
+          'qa_question' | 'qa_similar_question' | 'qa_retrieval' | 'definition';
+        coverage: 'full' | 'partial';
+      }>;
+      translations?: Array<{
+        cardId: string;
+        sourceLocale: ApprovedLocale;
+        targetLocale: ApprovedLocale;
+        route: 'inline' | 'notice';
+        failure?: TranslationFailure;
+      }>;
+      gapCount: number;
+      wiki?: 'used' | 'unavailable';
+    };
     definitionRouting?: {
       intent:
         | 'definition'
@@ -158,6 +192,7 @@ export class AiChatLogger {
         latencyMs: entry.latencyMs,
         status: entry.status,
         ...(entry.promptHash ? { promptHash: entry.promptHash } : {}),
+        ...(entry.retrieval ? { retrieval: entry.retrieval } : {}),
         ...(entry.followUpRouting
           ? { followUpRouting: entry.followUpRouting }
           : {}),

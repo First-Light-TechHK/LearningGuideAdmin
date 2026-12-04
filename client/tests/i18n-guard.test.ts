@@ -16,7 +16,7 @@ const server = join(client, '..', 'server', 'src')
 const HAN = /\p{Script=Han}/u
 
 // 中文界面允许的英文：产品固定用词（AGENTS.md）、技术名词和文件格式。其它英文词要翻译。
-const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
+const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'LaTeX', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
 
 function latinWords(text: string): string[] {
   return (text.replace(/\{[^}]*\}/g, ' ').replace(/`[^`]*`/g, ' ').match(/[A-Za-z]{2,}/g) ?? [])

@@ -1,4 +1,4 @@
-import { buildCoursePackage } from './exporter';
+import { buildCoursePackage, readExportMedia } from './exporter';
 
 describe('buildCoursePackage — 草稿导出不携带软删除课时', () => {
   it('queries only lessons with archivedAt=null (PRD §22)', async () => {
@@ -23,7 +23,6 @@ describe('export media diagnostics', () => {
     [{ name: 'NoSuchBucket', message: 'sensitive-bucket' }, /storage unavailable/i],
     [{ name: 'AccessDenied', message: 'sensitive-bucket' }, /storage unavailable/i],
   ])('distinguishes missing files from unavailable storage without leaking internals', async (error, expected) => {
-    const { readExportMedia } = await import('./exporter');
     const storage = { getMedia: jest.fn().mockRejectedValue(error) };
     await expect(readExportMedia(storage as never, 'secret-key', 'media/video.mp4')).rejects.toThrow(expected);
   });

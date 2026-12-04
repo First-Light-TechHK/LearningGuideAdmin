@@ -115,7 +115,7 @@ export function comparisonSubjects(question: string): string[] {
 }
 
 export async function publishedQuestionContext(
-  knowledge: KnowledgeClient,
+  knowledge: Pick<KnowledgeClient, 'retrieveChunks'>,
   release: KnowledgeRelease,
   question: PublishedQuestion,
   request: string,
@@ -206,7 +206,7 @@ export function assertTutorReleaseReady(
 
 /** 小包沿用母版完整 Release；大包保留有预算的检索与来源回归。 */
 export async function buildTutorContext(
-  knowledge: KnowledgeClient,
+  knowledge: Pick<KnowledgeClient, 'retrieveChunks'>,
   release: KnowledgeRelease,
   query: string,
   summaryTopics: string[] = [],
@@ -262,7 +262,7 @@ export async function loadTutorRelease(
 }
 
 async function buildRetrievedContext(
-  knowledge: KnowledgeClient,
+  knowledge: Pick<KnowledgeClient, 'retrieveChunks'>,
   releaseId: string,
   query: string,
   summaryTopics: string[] = [],

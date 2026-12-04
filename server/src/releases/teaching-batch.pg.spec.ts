@@ -16,7 +16,7 @@ import {
   sheetReferences,
 } from './teaching-sheet-rows';
 
-it('generates separate Word templates that enter the current conversion path', async () => {
+it('generates importable Word templates with the same structure as downloads', async () => {
   const stored = new Map<string, Buffer>();
   const files = new FilesService(
     {
@@ -24,42 +24,45 @@ it('generates separate Word templates that enter the current conversion path', a
         Promise.resolve(stored.set(key, bytes)),
     } as never,
     {
-      course: { findUnique: () => Promise.resolve({ id: 'lesson' }) },
+      course: { findUniqueOrThrow: () => Promise.resolve({ id: 'lesson' }) },
       knowledgeImageAsset: { create: () => Promise.resolve({}) },
     } as never,
   );
   async function convert(kind: 'latex' | 'image') {
     const buffer = await referenceWordTemplate(kind);
-    return files.convertFile(
+    return files.previewReferenceDocument(
       {
         originalname: 'example.docx',
         buffer,
         size: buffer.length,
       } as Express.Multer.File,
       'lesson',
+      kind,
+      'editor',
     );
   }
   const formula = await convert('latex');
   const image = await convert('image');
-  expect(formula.markdown).toContain('### L3-F01');
-  expect(formula.markdown).toMatch(/\$\$\n\\frac\{dx\}\{dt\}=F\(x,t\)\n\$\$/);
-  expect(image.markdown).toContain('### Exhibit 3.1');
-  expect(image.markdown).toMatch(
-    /!\[.*\]\(\/api\/files\/images\/lesson\/.+\.png\)/,
-  );
-  expect(image.markdown).not.toContain('$$');
+  expect(formula.rows).toEqual([
+    expect.objectContaining({
+      code: 'L3-F01',
+      value: '\\frac{dx}{dt}=F(x,t)',
+    }),
+  ]);
+  expect(image.rows).toEqual([
+    expect.objectContaining({
+      code: 'Exhibit 3.1',
+    }),
+  ]);
+  expect(image.rows?.[0].value).toMatch(/\.png$/);
   expect(stored.size).toBe(1);
 });
 
 it('reads only the declared headers, keeps multiline text and identifies row numbers', async () => {
-  const values = [
-    'State',
-    'A state describes a system.',
-    'First line.\nSecond line.',
-  ];
+  const values = ['State', '', 'First line.\nSecond line.'];
   const book = teachingWorkbook('concept', [values], true);
   expect(await readTeachingWorkbook('concept', book)).toEqual([
-    { row: 2, values, errors: [] },
+    { row: 2, values, errors: [], cells: ['A2', null, 'B2'] },
   ]);
   await expect(readTeachingWorkbook('professor_qa', book)).rejects.toThrow(
     'TEACHING_SHEET_INVALID',
@@ -73,26 +76,25 @@ it('reads only the declared headers, keeps multiline text and identifies row num
 });
 
 const url = process.env.RELEASE_WORKSPACE_TEST_DATABASE_URL;
-it('round-trips the two-field definition format without matching a passage', async () => {
+it('ignores legacy excerpts and preserves an existing definition source during import', async () => {
   const values = ['State', '', 'A state describes the system at a given time.'];
   const book = XLSX.read(teachingWorkbook('concept', [], false), {
     type: 'buffer',
   });
-  XLSX.utils.sheet_add_aoa(book.Sheets.Definitions, [[values[0], values[2]]], {
-    origin: 'A2',
-  });
+  book.Sheets.Definitions = XLSX.utils.aoa_to_sheet([
+    ['Definition name', 'Textbook excerpt', 'Definition'],
+    [values[0], '{{ref:no-longer-available}}', values[2]],
+  ]);
   const bytes = XLSX.write(book, {
     type: 'buffer',
     bookType: 'xlsx',
   }) as Buffer;
   const [row] = await readTeachingWorkbook('concept', bytes);
   expect(row?.values).toEqual(values);
-  expect(row.sourceOmitted).toBe(true);
   expect(
-    prepareSheetRow('concept', row, [], sheetReferences(undefined)),
+    prepareSheetRow('concept', row, sheetReferences(undefined)),
   ).toMatchObject({
     issues: [],
-    sourcePage: null,
     draft: {
       evidence: [],
       approvedPayload: { definitionName: 'State', answerMd: values[2] },
@@ -103,8 +105,7 @@ it('round-trips the two-field definition format without matching a passage', asy
     approvedPayload: { sourcePageId: 'origin' },
   };
   expect(
-    prepareSheetRow('concept', row, [], sheetReferences(undefined), previous)
-      .draft,
+    prepareSheetRow('concept', row, sheetReferences(undefined), previous).draft,
   ).toMatchObject(previous);
   const [transferred] = await readTeachingWorkbook(
     'concept',
@@ -114,11 +115,10 @@ it('round-trips the two-field definition format without matching a passage', asy
     prepareSheetRow(
       'concept',
       transferred,
-      [],
       sheetReferences(undefined),
       previous,
     ).draft,
-  ).toMatchObject({ evidence: [] });
+  ).toMatchObject(previous);
 });
 (url ? describe : describe.skip)(
   'transactional teaching workbook import',
@@ -126,7 +126,7 @@ it('round-trips the two-field definition format without matching a passage', asy
     const db = new PrismaService({ datasourceUrl: url });
     afterAll(() => db.$disconnect());
 
-    it('binds a Lesson 3 excerpt and object, handles edited rows and exports the published version', async () => {
+    it('binds a Lesson 3 object, retains editor excerpts and exports the published version', async () => {
       const rollback = new Error('rollback fixtures');
       await expect(
         db.$transaction(
@@ -177,13 +177,14 @@ it('round-trips the two-field definition format without matching a passage', asy
             const definitions = [
               [
                 'Vector field',
-                excerpt,
+                '',
                 'A rule assigns a change vector to each point. See {{ref:L3-F01}}.',
               ],
             ];
             const questions = [
               [
                 "Do 'state' and 'state variable' mean the same thing?",
+                '',
                 'The state describes the condition. State variables measure that condition. See {{ref:L3-F01}}.',
               ],
             ];
@@ -201,7 +202,6 @@ it('round-trips the two-field definition format without matching a passage', asy
               );
               expect(preview.rows[0]).toMatchObject({
                 status: 'new',
-                sourcePage: kind === 'concept' ? 'Vector Fields' : null,
               });
               expect(
                 await cards.importTeachingSheet(
@@ -223,7 +223,7 @@ it('round-trips the two-field definition format without matching a passage', asy
                 row: 3,
                 values:
                   kind === 'concept'
-                    ? ['Bad', 'Missing passage', 'Copied text.']
+                    ? ['Bad', '', 'Copied text. {{ref:missing}}']
                     : ['Bad', '{{ref:missing}}'],
                 errors: [],
               };
@@ -237,7 +237,7 @@ it('round-trips the two-field definition format without matching a passage', asy
                 row: 4,
                 values:
                   kind === 'concept'
-                    ? ['Temporary', excerpt, 'Valid explanation.']
+                    ? ['Temporary', '', 'Valid explanation.']
                     : ['Temporary', 'Valid answer.'],
                 errors: [],
               };
@@ -267,11 +267,65 @@ it('round-trips the two-field definition format without matching a passage', asy
               (row) => (row.draft as Prisma.JsonObject).type === 'concept',
             )!;
             expect(definition.draft).toMatchObject({
+              evidence: [],
               approvedPayload: {
-                sourcePageId: page.id,
                 answerMd: expect.stringContaining(
                   'refobj:' + reference.id,
                 ) as string,
+              },
+            });
+            const current = definition.draft as Prisma.JsonObject;
+            await cards.save(
+              course.id,
+              definition.id,
+              definition.revision,
+              {
+                ...current,
+                evidence: [excerpt],
+                approvedPayload: {
+                  ...(current.approvedPayload as Prisma.JsonObject),
+                  sourcePageId: page.id,
+                },
+              },
+              'expert',
+            );
+            const edit = {
+              row: 2,
+              values: ['Vector field', '', 'A new explanation.'],
+              errors: [],
+            };
+            const review = await cards.previewTeachingSheet(
+              course.id,
+              'concept',
+              [edit],
+            );
+            await cards.importTeachingSheet(
+              course.id,
+              'concept',
+              [
+                {
+                  ...edit,
+                  id: definition.id,
+                  revision: review.targets[0].revision,
+                  binding:
+                    'binding' in review.rows[0]
+                      ? review.rows[0].binding
+                      : undefined,
+                },
+              ],
+              true,
+              'expert',
+              review.stamp,
+            );
+            expect(
+              (await cards.list(course.id)).find(
+                (row) => row.id === definition.id,
+              )?.draft,
+            ).toMatchObject({
+              evidence: [excerpt],
+              approvedPayload: {
+                sourcePageId: page.id,
+                answerMd: edit.values[2],
               },
             });
 

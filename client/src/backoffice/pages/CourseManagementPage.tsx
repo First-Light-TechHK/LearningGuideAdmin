@@ -88,6 +88,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   const permissions = useCoursePermissions()
   const canPublish = permissions.publish
   const canCreate = permissions.create
+  const canDelete = permissions.delete
   const canImport = permissions.import
   const canExport = permissions.export
   const accountFeatures = cachedAccountFeatures()
@@ -109,6 +110,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   const [importMenuOpen, setImportMenuOpen] = useState(false)
   const [actionMenuId, setActionMenuId] = useState<string | null>(null)
   const [statusCourse, setStatusCourse] = useState<CourseList['courses'][number] | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<CourseList['courses'][number] | null>(null)
   const [statusTarget, setStatusTarget] = useState<'ONLINE' | 'HIDDEN' | 'OFFLINE'>('ONLINE')
   const [statusReason, setStatusReason] = useState('')
   const [packageFile, setPackageFile] = useState<File | null>(null)
@@ -381,6 +383,25 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setStatusReason('')
       await load()
     } else setMessage(L(`状态更新失败：${result.message ?? result.error}`, `Status update failed: ${result.message ?? result.error}`))
+  }
+
+  async function confirmDeleteCourse() {
+    if (!deleteTarget) return
+    const target = deleteTarget
+    setBusy(true)
+    setMessage(null)
+    const result = await boRequest(`/api/backoffice/courses/${target.id}`, {
+      method: 'DELETE',
+    })
+    setBusy(false)
+    if (result.success) {
+      setDeleteTarget(null)
+      setMessage(L(`已删除课程 ${target.code}。`, `Deleted course ${target.code}.`))
+      await load()
+    } else {
+      setDeleteTarget(null)
+      setMessage(courseFailureNotice(locale, L('删除失败', 'Delete failed'), result))
+    }
   }
 
   async function onPickFile(file: File) {
@@ -719,6 +740,59 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
         </div>
       )}
 
+      {deleteTarget && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setDeleteTarget(null) }}
+          className="modalBackdrop course-ui-scrim" style={{ zIndex: 50 }}
+        >
+          <div role="dialog" aria-modal="true" aria-labelledby="delete-course-title" className="course-ui-dialog" style={{ width: 'min(480px, 100%)' }}>
+            <h2 id="delete-course-title" className="modalTitle" style={{ margin: 0 }}>{L('删除课程', 'Delete course')}</h2>
+            <div className="course-ui-dRule" aria-hidden="true" />
+            <p style={{ margin: '8px 0 0', fontSize: 13, fontWeight: 600 }}>{deleteTarget.code} · {deleteTarget.title}</p>
+            {deleteTarget.published && deleteTarget.liveStatus === 'ONLINE' && (
+              <div
+                data-testid="delete-course-online-warning"
+                style={{
+                  marginTop: 12,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  border: '1px solid #FECDCA',
+                  background: '#FEF3F2',
+                  color: '#B42318',
+                  fontSize: 13,
+                  lineHeight: 1.5,
+                }}
+              >
+                {L(
+                  '该课程当前处于「在线」状态。删除后将立即下线，学员端将不再展示，并同步从运营位移除。',
+                  'This course is currently Online. Deleting it will immediately take it offline, hide it from learners, and remove it from Operations placements.',
+                )}
+              </div>
+            )}
+            <p style={{ margin: '12px 0 0', fontSize: 13, color: '#475467', lineHeight: 1.55 }}>
+              {L(
+                '确认删除该课程？删除后课程将从课程概览中移除，且无法在后台恢复；课程编号不会被复用，已存在的学员历史记录仍可保留。',
+                'Delete this course? It will be removed from Course Overview and cannot be restored in BackOffice. Its course ID will not be reused, and existing learner history is preserved.',
+              )}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}>
+              <button type="button" className="button buttonGhost" disabled={busy} onClick={() => setDeleteTarget(null)}>{L('取消', 'Cancel')}</button>
+              <button
+                type="button"
+                data-testid="confirm-delete-course"
+                className="button"
+                disabled={busy}
+                style={{ background: '#B42318', borderColor: '#B42318', color: '#fff' }}
+                onClick={() => void confirmDeleteCourse()}
+              >
+                {busy ? L('删除中…', 'Deleting…') : L('删除课程', 'Delete course')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {loading && <p className="cardBody">{t(locale, 'common.loading')}</p>}
 
       {list && (
@@ -737,7 +811,9 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
               </tr>
             </thead>
             <tbody>
-              {list.courses.map((course) => (
+              {list.courses.map((course, rowIndex) => {
+                const openUp = list.courses.length > 2 && rowIndex >= list.courses.length - 2
+                return (
                 <tr key={course.id}>
                   <td>
                     <button type="button" onClick={() => openCourse(course.id)} style={{ fontWeight: 600, background: 'none', border: 0, padding: 0, color: 'var(--cl-text)', cursor: 'pointer', textAlign: 'left', fontSize: 13.5 }}>{course.title}</button>
@@ -777,6 +853,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                     <div style={{ position: 'relative', display: 'inline-block' }}>
                       <button
                         type="button"
+                        data-testid={`course-actions-${course.id}`}
                         className="button buttonGhost"
                         onClick={() => setActionMenuId((current) => (current === course.id ? null : course.id))}
                       >
@@ -784,10 +861,11 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                       </button>
                       {actionMenuId === course.id && (
                         <div
+                          data-testid={`course-actions-menu-${course.id}`}
                           style={{
                             position: 'absolute',
                             right: 0,
-                            top: 'calc(100% + 4px)',
+                            ...(openUp ? { bottom: 'calc(100% + 4px)' } : { top: 'calc(100% + 4px)' }),
                             zIndex: 20,
                             minWidth: 170,
                             background: '#fff',
@@ -822,12 +900,32 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                           >
                             {exportingId === course.id ? L('导出中…', 'Exporting…') : L('导出', 'Export')}
                           </button>}
+                          {canDelete && (
+                            <>
+                              <div style={{ height: 1, background: '#EEF1F6', margin: '2px 4px' }} aria-hidden="true" />
+                              <button
+                                type="button"
+                                className="button buttonGhost"
+                                data-testid={`course-delete-${course.id}`}
+                                disabled={busy}
+                                style={{
+                                  justifyContent: 'flex-start',
+                                  color: '#B42318',
+                                  borderColor: '#F3D0CD',
+                                }}
+                                onClick={() => { setActionMenuId(null); setDeleteTarget(course) }}
+                              >
+                                {L('删除', 'Delete')}
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
                   </td>
                 </tr>
-              ))}
+                )
+              })}
               {list.courses.length === 0 && (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', padding: 24, opacity: 0.7 }}>

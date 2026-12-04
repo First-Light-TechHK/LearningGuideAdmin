@@ -10,7 +10,7 @@ import { CourseStorageService } from './storage.service';
 import { pickSummaryLocalization, summaryTitle } from './course-summary';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
 import { syncTextPointsInTx } from './text-points';
-import { runCourseWrite, type CourseTx } from './course-write';
+import { lockCourse, runCourseWrite, type CourseTx } from './course-write';
 import {
   assertCategoryBinding,
   COURSE_LANGUAGES,
@@ -298,7 +298,7 @@ export class CommerceCoursesService {
         },
       },
     });
-    if (!course)
+    if (!course || course.archivedAt)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
@@ -317,13 +317,72 @@ export class CommerceCoursesService {
   async assertExists(id: string) {
     const found = await this.prisma.commerceCourse.findUnique({
       where: { id },
-      select: { id: true },
+      select: { id: true, archivedAt: true },
     });
-    if (!found)
+    if (!found || found.archivedAt)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
       });
+  }
+
+  /**
+   * 软删除课程（PRD §22 / §8）：置 liveStatus=OFFLINE + archivedAt，清理运营位并写审计历史；
+   * 不物理删除且不复用 Course ID，已存在的 Portal 历史记录仍可解析。
+   */
+  async archiveCourse(id: string, actorEmployeeId: string | null) {
+    return this.prisma.$transaction(async (tx) => {
+      await lockCourse(tx, id);
+      const course = await tx.commerceCourse.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          code: true,
+          liveStatus: true,
+          liveVersionId: true,
+          archivedAt: true,
+        },
+      });
+      if (!course || course.archivedAt) {
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
+      }
+      const archivedAt = new Date();
+      await tx.commerceCourse.update({
+        where: { id },
+        data: {
+          archivedAt,
+          liveStatus: 'OFFLINE',
+        },
+      });
+      await tx.popularCourseEntry.deleteMany({
+        where: { courseId: id },
+      });
+      await tx.discoveryBanner.updateMany({
+        where: { courseId: id },
+        data: { courseId: null, enabled: false },
+      });
+      await tx.courseAuthoringActivity.create({
+        data: {
+          courseId: id,
+          actorEmployeeId,
+          action: HISTORY_ACTIONS.DELETE_COURSE,
+          detail: {
+            courseCode: course.code,
+            fromLiveStatus: course.liveStatus,
+            published: Boolean(course.liveVersionId),
+          },
+        },
+      });
+      return {
+        deleted: true,
+        id: course.id,
+        code: course.code,
+        archivedAt: archivedAt.toISOString(),
+      };
+    });
   }
 
   // ===== 编辑工作区（草稿�?=====

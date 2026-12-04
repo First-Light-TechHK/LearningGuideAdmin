@@ -1,19 +1,32 @@
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
-import {
-  Document,
-  HeadingLevel,
-  ImageRun,
-  Math as WordMath,
-  MathFraction,
-  MathRun,
-  Packer,
-  Paragraph,
-} from 'docx';
 import JSZip from 'jszip';
 import { Readable } from 'node:stream';
 import sharp from 'sharp';
 import * as XLSX from 'xlsx';
 import type { SheetRow } from './teaching-sheet-rows';
+import { referenceDocument } from './teaching-reference-document';
+import { prepareKnowledgeImage } from '../files/knowledge-image';
+import { referenceImageBytes } from './teaching-reference-limits';
+import {
+  embedTeachingImages,
+  formatFormulaColumn,
+  readTeachingImages,
+} from './teaching-xlsx-images';
+import { sheetParts } from './teaching-xlsx-package';
+import {
+  attachTeachingEquations,
+  embedTeachingEquations,
+  formulaSourceSheet,
+  formulaSourceVersion,
+  prepareTeachingEquations,
+  type FormulaSource,
+} from './teaching-xlsx-formulas';
+import { cellKey } from './teaching-sheet-rows';
+import { createHash } from 'node:crypto';
+import {
+  TeachingImportError,
+  type TeachingImportIssue,
+} from './teaching-import-issues';
 
 const sheetDefinitions = {
   concept: {
@@ -23,19 +36,58 @@ const sheetDefinitions = {
   },
   professor_qa: {
     name: 'Professor Q&A',
-    zh: ['学生问题', '教授回答'],
-    en: ['Student question', 'Professor answer'],
+    zh: ['学生问题', '相似问题', '教授回答'],
+    en: ['Student question', 'Similar Questions', 'Professor answer'],
   },
 };
 
 export type SheetKind = keyof typeof sheetDefinitions;
 export const teachingSheetKinds = Object.keys(sheetDefinitions) as SheetKind[];
+const workbookDefinitions = {
+  ...sheetDefinitions,
+  image: {
+    name: 'Image References',
+    en: ['Course reference number', 'Name', 'Explanation', 'Image'],
+    zh: ['课程引用编号', '名称', '解释', '图片'],
+  },
+  latex: {
+    name: 'Formula References',
+    en: ['Course reference number', 'Name', 'Explanation', 'Formula'],
+    zh: ['课程引用编号', '名称', '解释', '公式'],
+  },
+};
+export type WorkbookKind = keyof typeof workbookDefinitions;
+export const workbookKinds = Object.keys(workbookDefinitions) as WorkbookKind[];
+export const isTextSheet = (kind: WorkbookKind): kind is SheetKind =>
+  kind === 'concept' || kind === 'professor_qa';
+export const workbookRowLimit = (kind: WorkbookKind) =>
+  kind === 'image' ? 300 : TEACHING_BATCH_LIMIT;
 export const TEACHING_BATCH_LIMIT = 500;
-export const TEACHING_WORKBOOK_ROW_LIMIT = 1000;
-export const TEACHING_SHEET_BYTES = 16 * 1024 * 1024;
+export const TEACHING_WORKBOOK_ROW_LIMIT = 1800;
+export const TEACHING_SHEET_BYTES = 100 * 1024 * 1024;
+const archiveParts = 2048;
+const archiveMib = 256;
 const dependencySheet = '_TeachingReferences';
 const maximumDependencies = 1000;
 const workbookFormat = 1;
+const workbookColumns = [0, 2, 1] as const;
+const definitionColumns = [0, 2] as const;
+
+const optionalNotes = {
+  en: 'Optional. Enter one similar question per line in this cell. Leaving it blank clears existing similar questions on update.',
+  zh: '选填。在同一个单元格中每行填写一个相似问题。更新时留空会清除已有相似问题。',
+};
+
+function headingKey(value: unknown) {
+  return typeof value === 'string'
+    ? value
+        .normalize('NFKC')
+        .trim()
+        .replace(/\s*\((?:optional|选填)\)$/i, '')
+        .replace(/\s+/g, ' ')
+        .toLowerCase()
+    : '';
+}
 
 export function sheetKind(kind: unknown): SheetKind {
   if (typeof kind === 'string' && Object.hasOwn(sheetDefinitions, kind))
@@ -56,27 +108,86 @@ export function selectedSheetKinds(kinds: unknown): SheetKind[] {
   return teachingSheetKinds.filter((kind) => selected.includes(kind));
 }
 
-type SheetOutput = { kind: SheetKind; rows: readonly string[][] };
+export function selectedWorkbookKinds(kinds: unknown): WorkbookKind[] {
+  if (
+    !Array.isArray(kinds) ||
+    !kinds.length ||
+    kinds.length > workbookKinds.length ||
+    !kinds.every(
+      (kind: unknown) =>
+        typeof kind === 'string' && Object.hasOwn(workbookDefinitions, kind),
+    ) ||
+    new Set(kinds).size !== kinds.length
+  )
+    throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+  return workbookKinds.filter((kind) => kinds.includes(kind));
+}
+
+export type SheetOutput = {
+  kind: WorkbookKind;
+  rows: readonly string[][];
+  images?: readonly { row: number; bytes: Buffer; extension: string }[];
+  wordMath?: ReadonlyMap<number, string>;
+};
 
 function writeWorkbook(
   sheets: readonly SheetOutput[],
   chinese: boolean,
   dependencies?: ReadonlyMap<string, string>,
   format?: number,
+  equations: Awaited<ReturnType<typeof prepareTeachingEquations>> = [],
 ) {
   const book = XLSX.utils.book_new();
+  const nativeRows = new Set(equations.map(({ row }) => row));
   if (format !== undefined) book.Custprops = { TeachingWorkbookFormat: format };
   for (const { kind, rows } of sheets) {
-    const definition = sheetDefinitions[kind];
-    const minimal = kind === 'concept' && rows.length === 0;
-    const header = definition[chinese ? 'zh' : 'en'];
-    const sheet = XLSX.utils.aoa_to_sheet(
-      minimal ? [[header[0], header[2]]] : [header, ...rows],
+    const definition = workbookDefinitions[kind];
+    const language = chinese ? 'zh' : 'en';
+    const columns =
+      kind === 'concept'
+        ? definitionColumns
+        : kind === 'professor_qa'
+          ? workbookColumns
+          : [0, 1, 2, 3];
+    const header = columns.map(
+      (column) =>
+        definition[language][column] +
+        (kind === 'professor_qa' && column === 1
+          ? chinese
+            ? '（选填）'
+            : ' (optional)'
+          : ''),
     );
-    sheet['!cols'] = Array.from(
-      { length: minimal ? 2 : header.length },
-      (_, i) => ({ wch: i === 0 ? 35 : 65 }),
-    );
+    const sheet = XLSX.utils.aoa_to_sheet([
+      header,
+      ...rows.map((row, index) =>
+        row.length === 2
+          ? row
+          : columns.map((column) =>
+              kind === 'latex' && column === 3 && nativeRows.has(index)
+                ? ''
+                : row[column],
+            ),
+      ),
+    ]);
+    if (kind === 'professor_qa') {
+      const optional = sheet['C1'] as XLSX.CellObject;
+      optional.c = [{ a: 'Teaching Entries', t: optionalNotes[language] }];
+      optional.c.hidden = true;
+    }
+    sheet['!cols'] = Array.from({ length: header.length }, (_, i) => ({
+      wch: i === 0 ? 35 : kind === 'latex' && i === 3 ? 85 : 65,
+    }));
+    if (kind === 'latex') {
+      if (!rows.length) {
+        sheet.D2 = { t: 's', v: '', z: '@' };
+        sheet['!ref'] = 'A1:D2';
+      }
+      for (let index = 0; index < rows.length; index++) {
+        const cell = sheet['D' + (index + 2)] as XLSX.CellObject | undefined;
+        if (cell) cell.z = '@';
+      }
+    }
     XLSX.utils.book_append_sheet(book, sheet, definition.name);
   }
   if (dependencies?.size) {
@@ -89,7 +200,26 @@ function writeWorkbook(
     );
     XLSX.utils.book_set_sheet_visibility(book, dependencySheet, 1);
   }
-  return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  if (equations.length) {
+    XLSX.utils.book_append_sheet(
+      book,
+      XLSX.utils.aoa_to_sheet([
+        [formulaSourceVersion],
+        ...equations.map(({ code, key, source }) => [
+          cellKey(code),
+          key,
+          source,
+        ]),
+      ]),
+      formulaSourceSheet,
+    );
+    XLSX.utils.book_set_sheet_visibility(book, formulaSourceSheet, 2);
+  }
+  return XLSX.write(book, {
+    type: 'buffer',
+    bookType: 'xlsx',
+    compression: true,
+  }) as Buffer;
 }
 
 export function teachingWorkbook(
@@ -108,21 +238,94 @@ export function teachingWorkbookSheets(
   return writeWorkbook(sheets, false, dependencies, workbookFormat);
 }
 
-async function openTeachingWorkbook(bytes: Buffer) {
-  if (bytes.length > TEACHING_SHEET_BYTES) throw new Error();
+export async function writeTeachingTransferWorkbook(
+  sheets: readonly SheetOutput[],
+  dependencies?: ReadonlyMap<string, string>,
+) {
+  const images = sheets.find((sheet) => sheet.kind === 'image')?.images;
+  const formulas = sheets.find((sheet) => sheet.kind === 'latex');
+  const equations = formulas
+    ? await prepareTeachingEquations(formulas.rows, formulas.wordMath)
+    : [];
+  const bytes = writeWorkbook(
+    sheets,
+    false,
+    dependencies,
+    workbookFormat,
+    equations,
+  );
+  if (!images?.length && !formulas) return bytes;
   const zip = await JSZip.loadAsync(bytes);
-  if (!zip.file('xl/workbook.xml') || Object.keys(zip.files).length > 128)
-    throw new Error();
+  if (formulas) await formatFormulaColumn(zip, workbookDefinitions.latex.name);
+  if (images?.length)
+    await embedTeachingImages(
+      zip,
+      workbookDefinitions.image.name,
+      images.map(({ row, ...image }) => ({ ...image, cell: 'D' + (row + 2) })),
+    );
+  if (equations.length)
+    await embedTeachingEquations(
+      zip,
+      workbookDefinitions.latex.name,
+      equations,
+    );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+async function openTeachingWorkbook(
+  bytes: Buffer,
+  selected?: readonly WorkbookKind[],
+) {
+  if (bytes.length > TEACHING_SHEET_BYTES)
+    throw new TeachingImportError([
+      { code: 'fileSize', limit: TEACHING_SHEET_BYTES / (1024 * 1024) },
+    ]);
+  const zip = await JSZip.loadAsync(bytes);
+  if (!zip.file('xl/workbook.xml'))
+    throw new TeachingImportError([{ code: 'workbookUnreadable' }]);
+  if (Object.keys(zip.files).length > archiveParts)
+    throw new TeachingImportError([
+      { code: 'archiveEntries', limit: archiveParts },
+    ]);
   let total = 0;
   for (const entry of Object.values(zip.files)) {
     if (entry.dir) continue;
     if (entry.name !== entry.unsafeOriginalName) throw new Error();
     for await (const chunk of new Readable().wrap(entry.nodeStream())) {
       total += (chunk as Buffer).length;
-      if (total > 64 * 1024 * 1024) throw new Error();
+      if (total > archiveMib * 1024 * 1024)
+        throw new TeachingImportError([
+          { code: 'archiveSize', limit: archiveMib },
+        ]);
     }
   }
-  const book = XLSX.read(bytes, { type: 'buffer', dense: false });
+  const sheetNames = selected
+    ? [...(await sheetParts(zip)).sheets.keys()]
+    : undefined;
+  const recognized = selected?.map((kind) =>
+    workbookDefinitions[kind].name.toLowerCase(),
+  );
+  const includes =
+    sheetNames && recognized
+      ? sheetNames.filter(
+          (name) =>
+            name === dependencySheet ||
+            (name === formulaSourceSheet && selected?.includes('latex')) ||
+            recognized.includes(name.trim().toLowerCase()) ||
+            (sheetNames.length === 1 &&
+              !workbookKinds.some(
+                (kind) =>
+                  workbookDefinitions[kind].name.toLowerCase() ===
+                  name.trim().toLowerCase(),
+              )),
+        )
+      : undefined;
+  const book = XLSX.read(bytes, {
+    ...(includes && { sheets: includes }),
+    type: 'buffer',
+    dense: false,
+    sheetStubs: true,
+  });
   const dependencies = new Map<string, string>();
   if (book.Sheets[dependencySheet]) {
     const [header, ...entries] = XLSX.utils.sheet_to_json<unknown[]>(
@@ -133,7 +336,9 @@ async function openTeachingWorkbook(bytes: Buffer) {
       header?.[0] !== 'teaching-references-v1' ||
       entries.length > maximumDependencies
     )
-      throw new Error();
+      throw new TeachingImportError([
+        { code: 'referenceManifest', sheet: dependencySheet, cell: 'A1' },
+      ]);
     for (const [code, hash] of entries) {
       if (
         typeof code !== 'string' ||
@@ -143,15 +348,44 @@ async function openTeachingWorkbook(bytes: Buffer) {
         !/^[a-f0-9]{64}$/.test(hash) ||
         dependencies.has(code)
       )
-        throw new Error();
+        throw new TeachingImportError([
+          { code: 'referenceManifest', sheet: dependencySheet },
+        ]);
       dependencies.set(code, hash);
     }
   }
-  return { book, dependencies };
+  const sources = new Map<string, FormulaSource>();
+  const sourceSheet = book.Sheets[formulaSourceSheet];
+  if (sourceSheet) {
+    const [header, ...entries] = XLSX.utils.sheet_to_json<unknown[]>(
+      sourceSheet,
+      {
+        header: 1,
+        blankrows: false,
+      },
+    );
+    if (
+      header?.[0] === formulaSourceVersion &&
+      entries.length <= TEACHING_BATCH_LIMIT
+    ) {
+      for (const [code, hash, value] of entries)
+        if (
+          typeof code === 'string' &&
+          code.length <= 80 &&
+          typeof hash === 'string' &&
+          /^[a-f0-9]{64}$/.test(hash) &&
+          typeof value === 'string' &&
+          value.length <= 2000
+        )
+          sources.set(code, { key: hash, value });
+    }
+  }
+  return { book, dependencies, zip, sources };
 }
 
 function readTeachingSheet(
-  kind: SheetKind,
+  kind: WorkbookKind,
+  name: string,
   sheet: XLSX.WorkSheet,
   dependencies: Map<string, string>,
 ) {
@@ -160,24 +394,56 @@ function readTeachingSheet(
   const keys = Object.keys(sheet)
     .filter((key) => !key.startsWith('!'))
     .map((key) => XLSX.utils.decode_cell(key));
-  const { zh, en } = sheetDefinitions[kind];
-  const headers = [zh, en];
-  if (kind === 'concept')
-    headers.push(...headers.map(([name, , body]) => [name, body]));
-  const header = headers.find((names) =>
-    names.every((name, c) => {
-      const cell = cellAt(0, c);
-      return cell?.v === name && !cell.f;
-    }),
-  );
-  if (!header || keys.some(({ c }) => c >= header.length)) throw new Error();
-  const minimal = kind === 'concept' && header.length === 2;
+  const { zh, en } = workbookDefinitions[kind];
+  const headingColumns = keys
+    .filter(({ r, c }) => r === 0 && cellAt(r, c)?.t !== 'z')
+    .map(({ c }) => c);
+  const columns = new Map<number, number>();
+  const issues: TeachingImportIssue[] = [];
+  for (const c of headingColumns) {
+    const cell = cellAt(0, c);
+    const key = headingKey(cell?.v);
+    const column = en.findIndex(
+      (name, i) => headingKey(name) === key || headingKey(zh[i]) === key,
+    );
+    const location = { sheet: name, cell: XLSX.utils.encode_cell({ r: 0, c }) };
+    if (cell?.f || cell?.F) issues.push({ ...location, code: 'headerText' });
+    else if (column < 0)
+      issues.push({
+        ...location,
+        code: 'headerUnknown',
+        actual: typeof cell?.v === 'string' ? cell.v.slice(0, 120) : '',
+      });
+    else if (columns.has(column))
+      issues.push({ ...location, code: 'headerDuplicate', field: en[column] });
+    else columns.set(column, c);
+  }
+  for (const column of isTextSheet(kind) ? [0, 2] : [0, 1, 2, 3]) {
+    if (!columns.has(column))
+      issues.push({ code: 'headerMissing', sheet: name, field: en[column] });
+  }
+  const physicalColumns = new Set(columns.values());
+  if (!issues.length) {
+    const orphan = keys.find(
+      ({ r, c }) => !physicalColumns.has(c) && cellAt(r, c)?.t !== 'z',
+    );
+    if (orphan)
+      issues.push({
+        code: 'valueWithoutHeader',
+        sheet: name,
+        cell: XLSX.utils.encode_cell(orphan),
+      });
+  }
+  if (issues.length) throw new TeachingImportError(issues);
+  const minimal = !columns.has(1);
   const rows = [...new Set(keys.map(({ r }) => r).filter((r) => r > 0))]
     .sort((a, b) => a - b)
     .map((r) => {
-      const cells = minimal
-        ? [cellAt(r, 0), undefined, cellAt(r, 1)]
-        : header.map((_, c) => cellAt(r, c));
+      const cells = en.map((_, column) => {
+        if (kind === 'concept' && column === 1) return undefined;
+        const c = columns.get(column);
+        return c === undefined ? undefined : cellAt(r, c);
+      });
       const errors = cells.flatMap((cell, c) =>
         cell &&
         (cell.f ||
@@ -195,14 +461,22 @@ function readTeachingSheet(
         row: r + 1,
         values,
         errors,
-        ...(minimal ? { sourceOmitted: true } : {}),
+        cells: en.map((_, column) => {
+          const c = columns.get(column);
+          return c === undefined ? null : XLSX.utils.encode_cell({ r, c });
+        }),
+        ...(kind === 'professor_qa' &&
+          minimal && { similarQuestionsOmitted: true }),
         ...(dependencies.size ? { dependencies } : {}),
       };
     })
     .filter(
       (row) => row.errors.length || row.values.some((value) => value.trim()),
     );
-  if (rows.length > TEACHING_BATCH_LIMIT) throw new Error();
+  if (rows.length > workbookRowLimit(kind))
+    throw new TeachingImportError([
+      { code: 'sheetRowLimit', sheet: name, limit: workbookRowLimit(kind) },
+    ]);
   return rows;
 }
 
@@ -213,32 +487,47 @@ export async function readTeachingWorkbook(kind: SheetKind, bytes: Buffer) {
       book.SheetNames.length !== 1 &&
       (book.SheetNames.length !== 2 || book.SheetNames[1] !== dependencySheet)
     )
-      throw new Error();
+      throw new TeachingImportError([
+        { code: 'unexpectedSheets', expected: sheetDefinitions[kind].name },
+      ]);
     return readTeachingSheet(
       kind,
+      book.SheetNames[0],
       book.Sheets[book.SheetNames[0]],
       dependencies,
     );
-  } catch {
-    throw new BadRequestException('TEACHING_SHEET_INVALID');
+  } catch (error) {
+    if (error instanceof TeachingImportError) throw error;
+    throw new TeachingImportError([{ code: 'workbookUnreadable' }]);
   }
 }
 
 export type WorkbookSheet = {
-  kind: SheetKind;
+  kind: WorkbookKind;
   name: string;
   rows: SheetRow[];
   invalid?: true;
+  issues?: TeachingImportIssue[];
 };
 
-export async function readTeachingWorkbookSheets(bytes: Buffer) {
+export async function readTeachingWorkbookSheets(
+  bytes: Buffer,
+  selected?: readonly WorkbookKind[],
+  validateImages = true,
+) {
   try {
-    const { book, dependencies } = await openTeachingWorkbook(bytes);
+    const { book, dependencies, zip, sources } = await openTeachingWorkbook(
+      bytes,
+      selected,
+    );
     const format = (
       book.Custprops as { TeachingWorkbookFormat?: unknown } | undefined
     )?.TeachingWorkbookFormat;
-    if (format !== undefined && format !== workbookFormat) throw new Error();
-    const names = book.SheetNames.filter((name) => name !== dependencySheet);
+    if (format !== undefined && format !== workbookFormat)
+      throw new TeachingImportError([{ code: 'workbookVersion' }]);
+    const names = book.SheetNames.filter(
+      (name) => name !== dependencySheet && name !== formulaSourceSheet,
+    );
     const sheets: WorkbookSheet[] = [];
     const skippedSheets: string[] = [];
     for (const name of names) {
@@ -250,34 +539,64 @@ export async function readTeachingWorkbookSheets(bytes: Buffer) {
         skippedSheets.push(name);
         continue;
       }
-      const kind = teachingSheetKinds.find(
+      const kind = workbookKinds.find(
         (key) =>
-          sheetDefinitions[key].name.toLowerCase() ===
+          workbookDefinitions[key].name.toLowerCase() ===
           name.trim().toLowerCase(),
       );
+      if (kind && selected && !selected.includes(kind)) {
+        skippedSheets.push(name);
+        continue;
+      }
       const sheet = book.Sheets[name];
       if (kind) {
-        if (sheets.some((entry) => entry.kind === kind)) throw new Error();
+        const duplicate = sheets.find((entry) => entry.kind === kind);
+        if (duplicate) {
+          duplicate.invalid = true;
+          duplicate.rows = [];
+          duplicate.issues = [
+            ...(duplicate.issues ?? []),
+            { code: 'sheetDuplicate', sheet: name, expected: duplicate.name },
+          ];
+          continue;
+        }
         try {
+          const rows = readTeachingSheet(kind, name, sheet, dependencies);
+          if (kind === 'image' && validateImages && rows.length)
+            await attachImages(zip, name, sheet, rows);
+          const issues =
+            kind === 'latex'
+              ? await attachTeachingEquations(zip, name, rows, sources)
+              : [];
           sheets.push({
             kind,
             name,
-            rows: readTeachingSheet(kind, sheet, dependencies),
+            rows,
+            ...(issues.length && { issues }),
           });
-        } catch {
-          sheets.push({ kind, name, rows: [], invalid: true });
+        } catch (error) {
+          if (!(error instanceof TeachingImportError)) throw error;
+          sheets.push({
+            kind,
+            name,
+            rows: [],
+            invalid: true,
+            issues: error.issues,
+          });
         }
       } else if (format === undefined && names.length === 1) {
         // Older one-sheet uploads accept arbitrary names when the headings identify the type.
         for (const candidate of teachingSheetKinds) {
+          if (selected && !selected.includes(candidate)) continue;
           try {
             sheets.push({
               kind: candidate,
               name,
-              rows: readTeachingSheet(candidate, sheet, dependencies),
+              rows: readTeachingSheet(candidate, name, sheet, dependencies),
             });
             break;
-          } catch {
+          } catch (error) {
+            if (!(error instanceof TeachingImportError)) throw error;
             /* Try the next legacy heading layout. */
           }
         }
@@ -285,73 +604,183 @@ export async function readTeachingWorkbookSheets(bytes: Buffer) {
         skippedSheets.push(name);
       }
     }
+    if (selected)
+      for (const kind of selected) {
+        const name = workbookDefinitions[kind].name;
+        if (!sheets.some((sheet) => sheet.kind === kind))
+          sheets.push({
+            kind,
+            name,
+            rows: [],
+            invalid: true,
+            issues: [{ code: 'sheetMissing', sheet: name }],
+          });
+      }
+    if (!sheets.length)
+      throw new TeachingImportError([
+        { code: 'noTeachingSheets', actual: names.join(', ').slice(0, 160) },
+      ]);
     if (
-      !sheets.length ||
       sheets.reduce((total, sheet) => total + sheet.rows.length, 0) >
-        TEACHING_WORKBOOK_ROW_LIMIT
+      TEACHING_WORKBOOK_ROW_LIMIT
     )
-      throw new Error();
+      throw new TeachingImportError([
+        { code: 'workbookRowLimit', limit: TEACHING_WORKBOOK_ROW_LIMIT },
+      ]);
     return { sheets, skippedSheets };
-  } catch {
-    throw new BadRequestException('TEACHING_SHEET_INVALID');
+  } catch (error) {
+    if (error instanceof TeachingImportError) throw error;
+    throw new TeachingImportError([{ code: 'workbookUnreadable' }]);
   }
+}
+
+async function attachImages(
+  zip: JSZip,
+  name: string,
+  sheet: XLSX.WorkSheet,
+  rows: SheetRow[],
+) {
+  const { cells, floating } = await readTeachingImages(zip, name);
+  const decoded = new Map<string, SheetRow['image']>();
+  for (const row of rows) {
+    const cell = row.cells?.[3];
+    if (!cell) continue;
+    const path = cells.get(cell);
+    const file = zip.file(path ?? '');
+    const source = sheet[cell] as XLSX.CellObject | undefined;
+    row.errors = row.errors.filter((index) => index !== 3);
+    let issue = !file
+      ? source?.f
+        ? 'imageLink'
+        : cells.has(cell)
+          ? 'imageInvalid'
+          : floating
+            ? 'imageFloating'
+            : 'imageRequired'
+      : undefined;
+    if (file && path) {
+      if (!decoded.has(path)) {
+        const bytes = await file.async('nodebuffer');
+        if (bytes.length > referenceImageBytes) issue = 'imageSize';
+        else {
+          try {
+            const image = await prepareKnowledgeImage(bytes);
+            if (image.bytes.equals(bytes))
+              decoded.set(path, {
+                bytes,
+                extension: image.extension,
+                hash: createHash('sha256').update(bytes).digest('hex'),
+              });
+          } catch (error) {
+            if (!(error instanceof BadRequestException)) throw error;
+          }
+        }
+      }
+      row.image = decoded.get(path);
+      if (!row.image) issue ??= 'imageInvalid';
+    }
+    if (issue)
+      row.issues = [
+        {
+          column: 3,
+          code: issue,
+          cell,
+          detail: issue === 'imageSize' ? '8' : undefined,
+        },
+      ];
+  }
+}
+
+export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
+  const formula = [
+    'L3-F01',
+    'State vector',
+    'The two variables at the same time.',
+    'x(t)=\\begin{bmatrix}\nS(t) \\\\\nT(t)\n\\end{bmatrix}',
+  ];
+  const sheets: SheetOutput[] = [];
+  for (const kind of kinds) {
+    if (kind === 'image') {
+      const bytes = await sharp(
+        Buffer.from(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="250" height="110"><rect width="250" height="110" fill="#f4f7fb"/><path d="M28 16v73h196 M44 76l55-20 55 6 59-39" fill="none" stroke="#335a88" stroke-width="3"/></svg>',
+        ),
+      )
+        .png()
+        .toBuffer();
+      sheets.push({
+        kind,
+        rows: [
+          [
+            'L3-I01',
+            'State space',
+            'A diagram of the direction of change.',
+            '',
+          ],
+        ],
+        images: [{ row: 0, bytes, extension: 'png' }],
+      });
+    } else if (kind === 'latex') {
+      sheets.push({
+        kind,
+        rows: [
+          formula,
+          [
+            'L3-F02',
+            'Coupled state variables',
+            'Two equations aligned within one formula object.',
+            '\\begin{aligned}x(t)&=S(t)+T(t)\\\\y(t)&=S(t)-T(t)\\end{aligned}',
+          ],
+        ],
+      });
+    } else if (kind === 'concept')
+      sheets.push({
+        kind,
+        rows: [['State', 'The condition of a system at a given time.']],
+      });
+    else {
+      const examples = [
+        kinds.includes('latex') && '{{ref:L3-F01}}',
+        kinds.includes('image') && '{{ref:L3-I01}}',
+      ].filter(Boolean);
+      sheets.push({
+        kind,
+        rows: [
+          [
+            'How can a state be described?',
+            'How do we describe a system state?',
+            ['Use one value for each variable.', ...examples].join('\n\n'),
+          ],
+        ],
+      });
+    }
+  }
+  return writeTeachingTransferWorkbook(sheets);
 }
 
 export async function referenceWordTemplate(kind: 'latex' | 'image') {
   const formula = kind === 'latex';
-  const content = formula
-    ? new Paragraph({
-        children: [
-          new WordMath({
-            children: [
-              new MathFraction({
-                numerator: [new MathRun('dx')],
-                denominator: [new MathRun('dt')],
-              }),
-              new MathRun('=F(x,t)'),
-            ],
-          }),
-        ],
-      })
-    : new Paragraph({
-        children: [
-          new ImageRun({
-            type: 'png',
-            data: await sharp(
-              Buffer.from(
-                '<svg xmlns="http://www.w3.org/2000/svg" width="250" height="110"><rect width="250" height="110" fill="#f4f7fb"/><path d="M28 16v73h196 M44 76l55-20 55 6 59-39" fill="none" stroke="#335a88" stroke-width="3"/></svg>',
-              ),
-            )
-              .png()
-              .toBuffer(),
-            transformation: { width: 250, height: 110 },
-          }),
-        ],
-      });
-  return Packer.toBuffer(
-    new Document({
-      sections: [
-        {
-          children: [
-            new Paragraph({
-              heading: HeadingLevel.HEADING_1,
-              text: 'Lesson 3',
-            }),
-            new Paragraph({
-              heading: HeadingLevel.HEADING_3,
-              text: formula
-                ? 'L3-F01 一般动力系统 · General dynamic system'
-                : 'Exhibit 3.1 状态空间 · State space',
-            }),
-            new Paragraph(
-              formula
-                ? 'Describes how the system state changes over time.'
-                : 'Shows how to read the direction of change in a state-space diagram.',
+  return referenceDocument(kind, [
+    {
+      code: formula ? 'L3-F01' : 'Exhibit 3.1',
+      names: { en: formula ? 'General dynamic system' : 'State space', zh: '' },
+      summary: {
+        en: formula
+          ? 'Describes how the system state changes over time.'
+          : 'Shows how to read the direction of change in a state-space diagram.',
+        zh: '',
+      },
+      kind,
+      value: formula ? '\\frac{dx}{dt}=F(x,t)' : 'state-space.png',
+      bytes: formula
+        ? undefined
+        : await sharp(
+            Buffer.from(
+              '<svg xmlns="http://www.w3.org/2000/svg" width="250" height="110"><rect width="250" height="110" fill="#f4f7fb"/><path d="M28 16v73h196 M44 76l55-20 55 6 59-39" fill="none" stroke="#335a88" stroke-width="3"/></svg>',
             ),
-            content,
-          ],
-        },
-      ],
-    }),
-  );
+          )
+            .png()
+            .toBuffer(),
+    },
+  ]);
 }

@@ -91,6 +91,7 @@ export function createLectureReferenceStream(
   appendUnused = true,
   releaseId?: string,
   sourceNumbers?: ReadonlySet<number>,
+  approvedImageUrls?: ReadonlySet<string>,
 ) {
   const objects = new Map(
     references.map((reference) => [reference.id, reference]),
@@ -109,8 +110,11 @@ export function createLectureReferenceStream(
     `^\\[[ \\t]*(?:${token}[ \\t]*[,，][ \\t]*)*(?:S?\\d*[ \\t]*|\\[{0,2}(?:r|re|ref(?::[a-z0-9-]{0,80}\\]{0,2})?)?)$`,
     'i',
   );
+  const inlineImage = /^!\|?\[[^\]\r\n]*\]\(([^)\r\n]*)\)/;
+  const referenceImage = /^!\|?\[[^\]\r\n]*\]\[[^\]\r\n]*\]/;
+  const partialImage =
+    /^!\|?(?:\[[^\]\r\n]*(?:\](?:\([^)\r\n]*|\[[^\]\r\n]*)?)?)?$/;
   let pending = '';
-  let pendingBang = false;
   let proseTail = '';
   let previousOutput = '';
   let mathOpen = false;
@@ -153,28 +157,40 @@ export function createLectureReferenceStream(
   }
   return {
     objectIds,
-    write(chunk: string, preserveImages = false) {
-      const raw = (pendingBang ? '!' : '') + chunk;
-      pendingBang = raw.endsWith('!');
-      // Only the server can render an image for a reviewed answer.
-      const text = pendingBang ? raw.slice(0, -1) : raw;
-      let input =
-        pending + (preserveImages ? text : text.replaceAll('![', '['));
+    write(chunk: string) {
+      let input = pending + chunk;
       pending = '';
       let output = '';
       while (input) {
-        const start = input.indexOf('[');
+        const start = input.search(/!|\[/);
         if (start < 0) {
           output += writeProse(input, output);
           break;
         }
         output += writeProse(input.slice(0, start), output);
         input = input.slice(start);
+        if (input.startsWith('!')) {
+          const inline = inlineImage.exec(input);
+          const image = inline ?? referenceImage.exec(input);
+          if (image) {
+            if (inline && approvedImageUrls?.has(inline[1]))
+              output += writeProse(inline[0], output);
+            input = input.slice(image[0].length);
+            continue;
+          }
+          if (partialImage.test(input)) {
+            pending = input;
+            break;
+          }
+          output += writeProse('!', output);
+          input = input.slice(1);
+          continue;
+        }
         const match = citation.exec(input);
         if (!match) {
           if (input.length <= 512 && partial.test(input)) {
             pending = input;
-            return output;
+            break;
           }
           output += '[';
           input = input.slice(1);
@@ -231,10 +247,8 @@ export function createLectureReferenceStream(
     },
     requestedObjects,
     finish(selected: LectureReference[] = [], answer = '') {
-      const tail =
-        (/ref:/i.test(pending) ? '' : pending) + (pendingBang ? '!' : '');
+      const tail = /ref:|^!\|?\[/i.test(pending) ? '' : pending;
       pending = '';
-      pendingBang = false;
       const pendingObjects = new Map(requestedObjects);
       for (const ref of appendUnused ? [...references, ...selected] : selected)
         pendingObjects.set(ref.id, ref);

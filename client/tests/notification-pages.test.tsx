@@ -380,7 +380,7 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
   }) as typeof fetch
   render(
     <MemoryRouter>
-      <SendLogTab templates={[template()]} broadcasts={[]} />
+      <SendLogTab templates={[template()]} broadcasts={[broadcast()]} />
     </MemoryRouter>,
   )
 
@@ -400,8 +400,12 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
   const testLine = screen.getByText('Renewal payment failed').parentElement as HTMLElement
   assert.equal(within(testLine).getByText('Test').closest('div'), testLine)
   assert.match(requested, /send-log\?/)
+  assert.match(requested, /category=subscription/)
   assert.match(requested, /from=\d{4}-\d{2}-\d{2}/)
   assert.match(requested, /to=\d{4}-\d{2}-\d{2}/)
+  const filter = screen.getByLabelText('Notification') as HTMLSelectElement
+  assert.equal(filter.querySelector('option[value="broadcast:b1"]'), null)
+  assert.ok(filter.querySelector('option[value="template:SUB_RENEWAL_REMINDER"]'))
 })
 
 test('editor heading and breadcrumb keep the fixed name when the English title changes (A-02)', () => {

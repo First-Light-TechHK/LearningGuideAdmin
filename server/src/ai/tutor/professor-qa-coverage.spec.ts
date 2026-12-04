@@ -289,15 +289,13 @@ describe('professor question retrieval', () => {
   it('defaults learner courses to the admin path and preserves explicit rollout lists', () => {
     const env = jest.replaceProperty(process, 'env', {});
     try {
-      expect(qaRollout('another-course', false)).toBe('on');
-      expect(qaRollout('another-course', true)).toBe('on');
+      expect(qaRollout('another-course')).toBe('on');
     } finally {
       env.restore();
     }
-    expect(qaRollout('one', false, '', '')).toBe('off');
-    expect(qaRollout('one', false, 'two', 'three')).toBe('off');
-    expect(qaRollout('one', true, '', '')).toBe('on');
-    expect(qaRollout('one', false, 'one', '')).toBe('on');
-    expect(qaRollout('one', true, 'one', 'one')).toBe('shadow');
+    expect(qaRollout('one', '', '')).toBe('off');
+    expect(qaRollout('one', 'two', 'three')).toBe('off');
+    expect(qaRollout('one', 'one', '')).toBe('on');
+    expect(qaRollout('one', 'one', 'one')).toBe('shadow');
   });
 });
