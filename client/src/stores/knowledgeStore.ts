@@ -8,13 +8,13 @@ import {
   type ExternalCourseStatus,
   type PageNode,
   type SyncSummary,
-  type TagItem,
 } from '../api/knowledge'
 
-/** 编辑器草稿状态（§3.3：编辑期间每 5 分钟自动保存，离开编辑页/切页立即保存） */
+/** 编辑器草稿状态（§3.3：编辑期间每 5 秒自动保存，离开编辑页/切页立即保存） */
 export type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
 
 interface PageDraft {
+  workspaceStamp?: string
   pageId: string
   title: string
   contentMd: string
@@ -39,11 +39,6 @@ interface KnowledgeState {
   selectedExternalId: string | null
   syncing: boolean
 
-  // 全局 Tag 词库（§3.3.3 方案 B）
-  tags: TagItem[]
-  /** 词库加载中标志，防止多个 TagManager 同时发起请求 */
-  tagsLoading: boolean
-
   loadCourses: () => Promise<void>
   toggleExpand: (courseId: string) => Promise<void>
   selectPage: (courseId: string, pageId: string) => Promise<void>
@@ -52,12 +47,13 @@ interface KnowledgeState {
   flushSave: () => Promise<boolean>
 
   deleteCourse: (id: string) => Promise<void>
-  createPage: (courseId: string, title: string) => Promise<void>
+  createPage: (courseId: string, title: string, requestId?: string, contentMd?: string) => Promise<PageNode>
   deletePage: (courseId: string, pageId: string) => Promise<void>
+  clearCoursePages: (courseId: string, expectedPageIds: string[]) => Promise<void>
   /** 批量重排 Course 下 Page 顺序（§5.1.2，2026-10-19：左侧树拖拽排序） */
   reorderPages: (courseId: string, orderedIds: string[]) => Promise<void>
 
-  refreshDetail: (courseId: string) => Promise<void>
+  refreshDetail: (courseId: string, fresh?: boolean) => Promise<void>
 
   loadExternalCourses: () => Promise<void>
   /** 切换同步目标；传 null 回到「全部课件」视图（BUG-0227） */
@@ -67,7 +63,7 @@ interface KnowledgeState {
   /** 弹窗 Import（§3.2.3 两步流程）：以转换预览内容建页 → 刷新树并选中新页 */
   importDocument: (
     courseId: string,
-    doc: { title: string; contentMd: string },
+    doc: { title: string; contentMd: string; requestId?: string },
   ) => Promise<void>
 
   afterActivateRelease: (courseId: string) => Promise<void>
@@ -76,23 +72,21 @@ interface KnowledgeState {
   tocScrollTarget: string | null
   scrollToHeading: (heading: string) => void
   clearTocScrollTarget: () => void
-
-  /** Tag 词库：加载 / 新增 / 删除 / 改色 */
-  loadTags: () => Promise<void>
-  createTag: (name: string, color?: string) => Promise<TagItem>
-  deleteTag: (name: string) => Promise<void>
-  updateTagColor: (name: string, color: string) => Promise<void>
 }
 
 /**
  * 自动保存节奏（2026-10-29 用户指定）：
- * - 编辑期间每 5 分钟自动保存一次；
+ * - 编辑期间每 5 秒自动保存一次；
  * - 离开编辑页 / 切换页面 / 切换课程时立即保存（flushSave）。
  */
-const AUTOSAVE_INTERVAL_MS = 5 * 60 * 1000
+const AUTOSAVE_INTERVAL_MS = 5_000
 let autosaveTimer: ReturnType<typeof setInterval> | null = null
 /** 当前在飞的保存请求（串行化，防止乱序 PUT 覆盖新内容） */
 let savingPromise: Promise<boolean> | null = null
+const detailRequests = new Map<string, Promise<void>>()
+const syncRequests = new Map<string, Promise<SyncSummary>>()
+const reorders = new Map<string, { next: string[] | null; done: Promise<void> }>()
+let selectionVersion = 0
 
 function stopAutosave() {
   if (autosaveTimer) {
@@ -150,9 +144,6 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   selectedExternalId: null,
   syncing: false,
 
-  tags: [],
-  tagsLoading: false,
-
   async loadCourses() {
     set({ loading: true })
     try {
@@ -174,13 +165,11 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       return
     }
     set({ expandedCourseIds: [...expandedCourseIds, courseId] })
-    if (!details[courseId]) {
-      const detail = await knowledgeApi.getCourse(courseId)
-      set((s) => ({ details: { ...s.details, [courseId]: detail } }))
-    }
+    if (!details[courseId]) await get().refreshDetail(courseId)
   },
 
   async selectPage(courseId, pageId) {
+    const selection = ++selectionVersion
     // 2026-10-22 修复：重复点击当前 Page 不重置 draft，避免编辑器反复 replaceBlocks
     // 导致目录/正文出现重复 Heading。
     if (
@@ -203,7 +192,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     // 最后一刻再做一次提交：覆盖「最后一次 flush 与 set 之间」的输入（同步、零成本）
     draftFlusher?.()
     const leaving = get().draft
-    if (leaving && leaving.saveState !== 'saved' && leaving.saveState !== 'idle') return
+    if (selection !== selectionVersion || (leaving && leaving.saveState !== 'saved' && leaving.saveState !== 'idle')) return
     // 保存可能真的写了库并刷新了详情：必须在保存之后再取 page，避免用旧 contentMd 作为新页基线
     const page = get().details[courseId]?.pages.find((p) => p.id === pageId)
     if (!page) return
@@ -214,6 +203,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       lastPageIdByCourse: { ...get().lastPageIdByCourse, [courseId]: pageId },
       draft: {
         pageId,
+        workspaceStamp: get().details[courseId]?.updatedAt,
         title: page.title,
         contentMd: page.contentMd,
         sectionTags: page.sectionTags ?? {},
@@ -229,7 +219,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       draft: { ...draft, ...patch, saveState: 'dirty' },
     })
     // 2026-10-29：不再每次编辑都防抖保存（1 次全量序列化 + 1 次写库太贵），
-    // 改为编辑期间每 5 分钟自动保存；离开编辑页/切页时由 flushSave 立即保存。
+    // 改为编辑期间每 5 秒自动保存；离开编辑页/切页时由 flushSave 立即保存。
     startAutosave()
   },
 
@@ -274,9 +264,9 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
           title: snapshot.title,
           contentMd: snapshot.contentMd,
           sectionTags: snapshot.sectionTags,
-        })
+        }, draft.workspaceStamp)
         const courseId = get().selectedCourseId
-        if (courseId) await get().refreshDetail(courseId)
+        if (courseId) await get().refreshDetail(courseId, true)
         return true
       } catch {
         return false
@@ -317,6 +307,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   },
 
   async selectExternal(externalId) {
+    const selection = ++selectionVersion
     if (get().selectedExternalId === externalId) return
     // 与 selectPage 对齐：先提交最新文本、保存失败或仍有未落库内容则阻断，成功后再清本地草稿
     if (!(await get().flushSave())) return
@@ -330,7 +321,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     }
     draftFlusher?.()
     const leaving = get().draft
-    if (leaving && leaving.saveState !== 'saved' && leaving.saveState !== 'idle') return
+    if (selection !== selectionVersion || (leaving && leaving.saveState !== 'saved' && leaving.saveState !== 'idle')) return
     clearLocalDraft(leaving?.pageId)
     set({ selectedExternalId: externalId, selectedPageId: null, draft: null })
   },
@@ -338,43 +329,43 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   async runSync(mode) {
     const { selectedExternalId } = get()
     if (!selectedExternalId) throw new Error(t(currentLocale(), 'knowledge.sync.selectTarget'))
+    const pending = syncRequests.get(selectedExternalId)
+    if (pending) return pending
+    const request = Promise.resolve().then(async () => {
+      const summary = mode === 'structure'
+        ? await knowledgeApi.syncStructure(selectedExternalId)
+        : await knowledgeApi.syncAll(selectedExternalId)
+      await get().loadCourses().catch(() => {})
+      await get().loadExternalCourses()
+      const local = get().externalCourses.find((course) => course.externalId === selectedExternalId)
+      if (local?.localCourseId) await get().refreshDetail(local.localCourseId, true).catch(() => {})
+      return summary
+    })
+    syncRequests.set(selectedExternalId, request)
     set({ syncing: true })
     try {
-      const summary =
-        mode === 'structure'
-          ? await knowledgeApi.syncStructure(selectedExternalId)
-          : await knowledgeApi.syncAll(selectedExternalId)
-      await get().loadCourses()
-      await get().loadExternalCourses()
-      const local = get().externalCourses.find(
-        (e) => e.externalId === selectedExternalId,
-      )
-      if (local?.localCourseId) {
-        await get().refreshDetail(local.localCourseId)
-      }
-      return summary
+      return await request
     } finally {
-      set({ syncing: false })
+      syncRequests.delete(selectedExternalId)
+      set({ syncing: syncRequests.size > 0 })
     }
   },
 
   async importDocument(courseId, doc) {
-    const page = await knowledgeApi.createPage(courseId, {
-      title: doc.title,
-      contentMd: doc.contentMd,
-    })
-    await get().refreshDetail(courseId)
-    await get().selectPage(courseId, page.id)
+    const page = await get().createPage(courseId, doc.title, doc.requestId, doc.contentMd)
+    await get().selectPage(courseId, page.id).catch(() => {})
   },
 
   async afterActivateRelease(courseId) {
     // 2026-10-19 既有裁决：激活版本后服务端已用快照整体替换可编辑内容，
     // 必须丢弃草稿（不得回写激活前的旧内容），并清除本地兜底草稿。
-    const leavingPageId = get().draft?.pageId ?? null
-    stopAutosave()
-    set({ draft: null, selectedPageId: null })
-    clearLocalDraft(leavingPageId)
-    await get().refreshDetail(courseId)
+    if (get().selectedCourseId === courseId) {
+      const leavingPageId = get().draft?.pageId
+      stopAutosave()
+      set({ draft: null, selectedPageId: null })
+      clearLocalDraft(leavingPageId)
+    }
+    await get().refreshDetail(courseId, true)
   },
 
   async deleteCourse(id) {
@@ -393,19 +384,63 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     await get().loadCourses()
   },
 
-  async createPage(courseId, title) {
+  async createPage(courseId, title, requestId, contentMd = '') {
     // 标题单独显示在编辑器上方，正文从空白开始，不再把标题复制成正文首行 H1（BUG-0222）
-    await knowledgeApi.createPage(courseId, { title, contentMd: '' })
-    await get().refreshDetail(courseId)
+    const page = await knowledgeApi.createPage(courseId, { title, contentMd, requestId })
+    set((state) => {
+      const detail = state.details[courseId]
+      const course = detail ?? state.courses.find((course) => course.id === courseId)
+      if (!course) return state
+      const pages = detail?.pages ?? []
+      const nextPages = pages.some(({ id }) => id === page.id)
+        ? pages.map((item) => item.id === page.id ? page : item)
+        : [...pages, page]
+      return { details: { ...state.details, [courseId]: { ...course, pages: nextPages } } }
+    })
+    // POST 已成功：目录刷新失败不能再报创建失败，否则重试会写入第二个页面。
+    await get().refreshDetail(courseId, true).catch(() => {})
+    return page
   },
 
   async deletePage(courseId, pageId) {
     await knowledgeApi.deletePage(pageId)
     clearLocalDraft(pageId)
-    await get().refreshDetail(courseId)
+    set((state) => {
+      const detail = state.details[courseId]
+      return detail ? { details: { ...state.details, [courseId]: { ...detail, pages: detail.pages.filter((page) => page.id !== pageId) } } } : state
+    })
     if (get().selectedPageId === pageId) {
       set({ draft: null, selectedPageId: null })
     }
+    await get().refreshDetail(courseId, true).catch(() => {})
+  },
+
+  async clearCoursePages(courseId, expectedPageIds) {
+    if (get().selectedCourseId === courseId) await savingPromise
+    const { deletedPageIds } = await knowledgeApi.clearCoursePages(courseId, expectedPageIds)
+      .catch(async (error: Error & { code?: string }) => {
+        if (error.code === 'CONFLICT') await get().refreshDetail(courseId).catch(() => {})
+        throw error
+      })
+
+    deletedPageIds.forEach(clearLocalDraft)
+    const deleted = new Set(deletedPageIds)
+    set((state) => {
+      const detail = state.details[courseId]
+      const lastPageIdByCourse = { ...state.lastPageIdByCourse }
+      if (deleted.has(lastPageIdByCourse[courseId])) delete lastPageIdByCourse[courseId]
+      const selectedPageDeleted = state.selectedPageId !== null && deleted.has(state.selectedPageId)
+      if (selectedPageDeleted) stopAutosave()
+      return {
+        lastPageIdByCourse,
+        details: detail
+          ? { ...state.details, [courseId]: { ...detail, pages: detail.pages.filter(({ id }) => !deleted.has(id)) } }
+          : state.details,
+        ...(selectedPageDeleted ? { selectedPageId: null, draft: null, tocScrollTarget: null } : {}),
+      }
+    })
+    // 删除已提交，即使刷新失败也要保留更新后的目录，避免误报并重复确认。
+    await get().refreshDetail(courseId, true).catch(() => {})
   },
 
   async reorderPages(courseId, orderedIds) {
@@ -420,17 +455,44 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       })
       set((s) => ({ details: { ...s.details, [courseId]: { ...detail, pages } } }))
     }
-    try {
-      await knowledgeApi.reorderPages(courseId, orderedIds)
-    } catch (e) {
-      await get().refreshDetail(courseId)
-      throw e
+    const pending = reorders.get(courseId)
+    if (pending) {
+      pending.next = orderedIds
+      return pending.done
     }
+    const queue = { next: orderedIds as string[] | null, done: Promise.resolve() }
+    queue.done = Promise.resolve().then(async () => {
+      try {
+        while (queue.next) {
+          const next = queue.next
+          queue.next = null
+          try {
+            await knowledgeApi.reorderPages(courseId, next)
+          } catch (error) {
+            if (!queue.next) {
+              await get().refreshDetail(courseId, true).catch(() => {})
+              if (!queue.next) throw error
+            }
+          }
+        }
+      } finally {
+        reorders.delete(courseId)
+      }
+    })
+    reorders.set(courseId, queue)
+    return queue.done
   },
 
-  async refreshDetail(courseId) {
-    const detail = await knowledgeApi.getCourse(courseId)
-    set((s) => ({ details: { ...s.details, [courseId]: detail } }))
+  async refreshDetail(courseId, fresh = false) {
+    const pending = detailRequests.get(courseId)
+    if (pending && !fresh) return pending
+    const request = knowledgeApi.getCourse(courseId).then((detail) => {
+      if (detailRequests.get(courseId) === request) set((s) => ({ details: { ...s.details, [courseId]: detail } }))
+    }).finally(() => {
+      if (detailRequests.get(courseId) === request) detailRequests.delete(courseId)
+    })
+    detailRequests.set(courseId, request)
+    return request
   },
 
   tocScrollTarget: null,
@@ -440,37 +502,4 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   clearTocScrollTarget() {
     set({ tocScrollTarget: null })
   },
-
-  async loadTags() {
-    // 防止多个 TagManager 同时发起请求（并发去重）
-    if (get().tagsLoading) return
-    set({ tagsLoading: true })
-    try {
-      const tags = await knowledgeApi.listTags()
-      set({ tags })
-    } catch {
-      // 加载失败不抛错，TagManager 仍可用（新 tag 走 createTag）
-    } finally {
-      set({ tagsLoading: false })
-    }
-  },
-  async createTag(name, color) {
-    const tag = await knowledgeApi.createTag(name, color)
-    await get().loadTags()
-    return tag
-  },
-  async deleteTag(name) {
-    await knowledgeApi.deleteTag(name)
-    // 删除后刷新词库
-    await get().loadTags()
-  },
-  async updateTagColor(name, color) {
-    await knowledgeApi.updateTagColor(name, color)
-    await get().loadTags()
-  },
 }))
-
-/** 从树数据中按 pageId 找 Page */
-export function findPage(detail: CourseDetail | undefined, pageId: string): PageNode | undefined {
-  return detail?.pages.find((p) => p.id === pageId)
-}

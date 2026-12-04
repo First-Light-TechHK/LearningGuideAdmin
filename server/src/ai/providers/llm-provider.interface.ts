@@ -27,6 +27,18 @@ export interface LlmStreamOptions {
   onEvent?: (event: Exclude<LlmStreamEvent, { type: 'delta' }>) => void;
 }
 
+export interface LlmStructuredOptions extends Pick<
+  LlmStreamOptions,
+  'model' | 'messages' | 'apiKey' | 'baseUrl' | 'maxOutputTokens' | 'signal'
+> {
+  schema: Record<string, unknown>;
+}
+
+export interface LlmStructuredResult {
+  content: string;
+  finishReason: string | null;
+}
+
 export class LlmTimeoutError extends Error {
   constructor() {
     super('LLM request timed out');
@@ -56,4 +68,5 @@ export interface LlmProvider extends LlmEventProvider {
   readonly name: string;
   /** 流式对话：逐个产出文本增量（delta），正常结束即迭代完成 */
   stream(opts: LlmStreamOptions): AsyncGenerator<string>;
+  completeStructured?(opts: LlmStructuredOptions): Promise<LlmStructuredResult>;
 }

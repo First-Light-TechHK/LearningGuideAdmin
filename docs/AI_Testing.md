@@ -33,7 +33,7 @@
 - `POST /sessions`：单题交互会话，固定配置，不保存密钥。空闲30分钟或服务重启后需要新测试。
 - `POST /sessions/:id/answer`：SSE，使用message/history及ChatStreamDto要求的courseId/mode；实际配置由服务端会话确定。
 
-config字段：courseId、releaseId、model、runningSolution（grounded-jack/dialogue-yong）、locale、modes（LECTURE/SOCRATIC数组）、kind（single/multi）。questions字段：conversationId、turn、question、notes。
+config字段：courseId、releaseId、model、runningSolution（ai-chat）、locale、modes（LECTURE/SOCRATIC数组）、kind（single/multi）。questions字段：conversationId、turn、question、notes。
 
 ## 验证范围
 
@@ -56,8 +56,6 @@ config字段：courseId、releaseId、model、runningSolution（grounded-jack/di
 - server/src/ai/evaluation.service.spec.ts
 - server/src/ai/ai-chat.service.ts
 - server/src/ai/ai-chat.service.spec.ts
-- server/src/ai/ai-chat-yong.service.ts
-- server/src/ai/ai-chat-yong.service.spec.ts
 - server/src/ai/dto/dialogue-test-stream.dto.ts
 - server/src/ai/rate-limit.service.ts
 - server/src/ai/ai.module.ts

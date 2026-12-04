@@ -1,8 +1,11 @@
+import { employeeWorkspace } from './workspaceSession'
 import { create } from 'zustand'
 import { serverText } from '../backoffice/lib/i18n/serverText'
 import {
+  AI_CHAT,
   aiApi,
   chatStream,
+  type ChatHistoryItem,
   type AiConfigView,
   type AiMode,
   type AiSegmentKey,
@@ -16,6 +19,7 @@ export interface ChatMessage {
   role: 'user' | 'ai'
   content: string
   createdAt: string
+  lectureTrace?: string
   status?: 'streaming' | 'complete' | 'error' | 'aborted'
 }
 
@@ -23,7 +27,7 @@ interface AiForm {
   systemPrompt: string
   welcomeMsg: string
   llmModel: string
-  runningSolution: 'grounded-jack' | 'dialogue-yong'
+  runningSolution: typeof AI_CHAT
 }
 
 interface AiState {
@@ -51,6 +55,7 @@ interface AiState {
   /** 全部 AI Tutor 列表（弹窗数据源） */
   tutors: AiTutorListView[]
   tutorsLoading: boolean
+  pendingCourseActions: Record<string, symbol | undefined>
   /** 当前课程的 Release 列表（按发布时间倒序；头部 Release 选择器数据源，§4.3.1） */
   releases: ReleaseSummary[]
 
@@ -65,31 +70,35 @@ interface AiState {
   save: () => Promise<boolean>
   /** 把当前编辑模式的 System Prompt 恢复为模板默认值（只改编辑区，需 Save 才生效） */
   reset: () => void
-  setOnline: (online: boolean) => Promise<void>
-  setTutorOnline: (courseId: string, online: boolean) => Promise<void>
+  setOnline: (online: boolean) => Promise<boolean>
+  setTutorOnline: (courseId: string, online: boolean) => Promise<boolean>
   openTutorManager: () => Promise<void>
   closeTutorManager: () => void
   /** 切换「测试所选 Release」（§4.3.1，持久化 aiTestReleaseId，并加载该 Release 的配置） */
   selectRelease: (releaseId: string) => Promise<void>
   /** Set Live：把测试所选 Release 设为上线版本（§3.4.4，轻量） */
-  setLive: () => Promise<void>
+  setLive: () => Promise<boolean>
   newChat: () => void
-  send: (text: string) => Promise<void>
+  send: (text: string, locale?: 'zh-CN' | 'en-GB') => Promise<void>
   /** 撤回最后一条用户消息及其 AI 回复，不重新发送（仅前端，localStorage 持久化） */
   undoLastUserMessage: () => void
   /** 重新发送最后一条用户消息（先删 user+ai，再 send 原文） */
-  retryLastUserMessage: () => Promise<boolean>
+  retryLastUserMessage: (locale?: 'zh-CN' | 'en-GB') => Promise<boolean>
   isDirty: () => boolean
 }
 
 /** 版本和员工都属于会话边界；无归属的旧 key 不自动迁入。 */
-const chatKey = (ownerId: string, courseId: string, releaseId: string | null, _runningSolution?: AiForm['runningSolution']) =>
+const chatKey = (ownerId: string, courseId: string, releaseId: string | null) =>
   `aitutor.chat.v4.${JSON.stringify([ownerId, courseId, releaseId])}`
 
-function loadChat(ownerId: string | null, courseId: string, releaseId: string | null, runningSolution: AiForm['runningSolution'] = 'grounded-jack'): ChatMessage[] | null {
+function loadChat(ownerId: string | null, courseId: string, releaseId: string | null): ChatMessage[] | null {
   if (!ownerId) return null
   try {
-    const raw = localStorage.getItem(chatKey(ownerId, courseId, releaseId)) ?? localStorage.getItem(`aitutor.chat.v3.${JSON.stringify([ownerId, courseId, releaseId, runningSolution])}`)
+    const legacyKey = (solution: string) =>
+      `aitutor.chat.v3.${JSON.stringify([ownerId, courseId, releaseId, solution])}`
+    const raw = localStorage.getItem(chatKey(ownerId, courseId, releaseId))
+      ?? localStorage.getItem(legacyKey('dialogue-yong'))
+      ?? localStorage.getItem(legacyKey('grounded-jack'))
     const parsed: unknown = raw ? JSON.parse(raw) : null
     if (!Array.isArray(parsed)) return null
     const messages: ChatMessage[] = parsed.filter((m): m is ChatMessage => Boolean(m &&
@@ -102,9 +111,9 @@ function loadChat(ownerId: string | null, courseId: string, releaseId: string | 
   } catch { return null }
 }
 
-function persistChat(ownerId: string | null, courseId: string, releaseId: string | null, messages: ChatMessage[], runningSolution: AiForm['runningSolution'] = 'grounded-jack') {
+function persistChat(ownerId: string | null, courseId: string, releaseId: string | null, messages: ChatMessage[]) {
   if (!ownerId) return
-  try { localStorage.setItem(chatKey(ownerId, courseId, releaseId, runningSolution), JSON.stringify(messages)) }
+  try { localStorage.setItem(chatKey(ownerId, courseId, releaseId), JSON.stringify(messages)) }
   catch { /* 存储满等异常不影响会话 */ }
 }
 
@@ -113,12 +122,15 @@ function freshChat(welcome: string | null | undefined): ChatMessage[] {
 }
 
 function completeHistory(messages: ChatMessage[], maxTurns: number) {
-  const history: Array<{ role: 'user' | 'assistant'; content: string }> = []
+  const history: ChatHistoryItem[] = []
   for (let i = 0; i < messages.length - 1; i++) {
     const user = messages[i], ai = messages[i + 1]
     if (user.role === 'user' && ai.role === 'ai' && ai.status === 'complete' &&
         user.content.trim() && ai.content.trim()) {
-      history.push({ role: 'user', content: user.content }, { role: 'assistant', content: ai.content })
+      history.push(
+        { role: 'user', content: user.content },
+        { role: 'assistant', content: ai.content.slice(0, 48000), ...(typeof ai.lectureTrace === 'string' ? { lectureTrace: ai.lectureTrace } : {}) },
+      )
       i++
     }
   }
@@ -146,7 +158,7 @@ function buildForm(
       systemPrompt: config?.main.systemPrompt ?? config?.defaultMainSystemPrompt ?? '',
       welcomeMsg: config?.welcomeMsg || templates.LECTURE?.welcomeMsg || '',
       llmModel: config?.model || '',
-      runningSolution: config?.runningSolution ?? 'grounded-jack',
+      runningSolution: AI_CHAT,
     }
   }
   const t = templates[editMode]
@@ -160,7 +172,29 @@ function buildForm(
     systemPrompt: view?.systemPrompt || t?.systemPrompt || '',
     welcomeMsg: config?.welcomeMsg || templates.LECTURE?.welcomeMsg || '',
     llmModel: config?.model || '',
-    runningSolution: config?.runningSolution ?? 'grounded-jack',
+    runningSolution: AI_CHAT,
+  }
+}
+
+async function runCourseAction(courseId: string, action: (isCurrent: () => boolean) => Promise<void>): Promise<boolean> {
+  const { getState, setState } = useAiStore
+  const { ownerId, pendingCourseActions } = getState()
+  if (pendingCourseActions[courseId]) return false
+  const token = Symbol()
+  const isCurrent = () => getState().ownerId === ownerId && getState().pendingCourseActions[courseId] === token
+  setState({ pendingCourseActions: { ...pendingCourseActions, [courseId]: token } })
+  try {
+    await action(isCurrent)
+    return isCurrent()
+  } catch (error) {
+    if (isCurrent()) throw error
+    return false
+  } finally {
+    if (isCurrent()) {
+      const next = { ...getState().pendingCourseActions }
+      delete next[courseId]
+      setState({ pendingCourseActions: next })
+    }
   }
 }
 
@@ -175,7 +209,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   models: [],
   templates: {},
   config: null,
-  form: { systemPrompt: '', welcomeMsg: '', llmModel: '', runningSolution: 'grounded-jack' },
+  form: { systemPrompt: '', welcomeMsg: '', llmModel: '', runningSolution: AI_CHAT },
   initialForm: null,
   saving: false,
   messages: [],
@@ -184,6 +218,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   tutorManagerOpen: false,
   tutors: [],
   tutorsLoading: false,
+  pendingCourseActions: {},
   releases: [],
 
   cancel() { get().controller?.abort() },
@@ -192,8 +227,8 @@ export const useAiStore = create<AiState>((set, get) => ({
     if (get().ownerId !== ownerId) {
       get().cancel()
       set({ ownerId, selectedCourseId: null, config: null, messages: [], error: null,
-        form: { systemPrompt: '', welcomeMsg: '', llmModel: '', runningSolution: 'grounded-jack' }, initialForm: null,
-        courses: [], models: [], templates: {}, releases: [], tutors: [], tutorManagerOpen: false,
+        form: { systemPrompt: '', welcomeMsg: '', llmModel: '', runningSolution: AI_CHAT }, initialForm: null,
+        courses: [], models: [], templates: {}, releases: [], tutors: [], tutorManagerOpen: false, tutorsLoading: false, pendingCourseActions: {},
         controller: null, streaming: false, selectionId: get().selectionId + 1 })
     }
     const [courses, models, prompts] = await Promise.all([
@@ -213,19 +248,22 @@ export const useAiStore = create<AiState>((set, get) => ({
       // config / Release 列表，否则新建的 Release 不会出现在版本下拉中。
       await get().refreshActiveCourse()
     } else if (courses.length > 0) {
-      await get().selectCourse(courses[0].id)
+      const remembered = employeeWorkspace(ownerId).read<string>('ai.course')
+      await get().selectCourse(courses.find(course => course.id === remembered)?.id ?? courses[0].id)
     }
   },
 
   async refreshActiveCourse() {
     const { selectedCourseId, ownerId, config: previousConfig, streaming } = get()
-    if (!selectedCourseId || streaming) return
+    if (!selectedCourseId || streaming || get().pendingCourseActions[selectedCourseId]) return
     try {
       const [config, releases] = await Promise.all([
         aiApi.getConfig(selectedCourseId),
         knowledgeApi.listReleases(selectedCourseId),
       ])
-      if (get().ownerId !== ownerId || get().selectedCourseId !== selectedCourseId) return
+      const current = get()
+      if (current.ownerId !== ownerId || current.selectedCourseId !== selectedCourseId ||
+        current.config !== previousConfig || current.pendingCourseActions[selectedCourseId]) return
       if (get().isDirty()) {
         set({ releases, error: null })
       } else {
@@ -237,7 +275,7 @@ export const useAiStore = create<AiState>((set, get) => ({
           form,
           initialForm: { ...form },
           ...(config.releaseId !== previousConfig?.releaseId ? {
-            messages: loadChat(ownerId, selectedCourseId, config.releaseId, config.runningSolution) ?? freshChat(config.welcomeMsg || templates.LECTURE?.welcomeMsg),
+            messages: loadChat(ownerId, selectedCourseId, config.releaseId) ?? freshChat(config.welcomeMsg || templates.LECTURE?.welcomeMsg),
           } : {}),
           error: null,
         })
@@ -249,7 +287,7 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   async selectCourse(courseId) {
     // 流式回答进行中不切换课程，否则增量会写进另一门课的会话（QA 2026-10-27 A13）
-    if (get().streaming) return
+    if (get().streaming || get().pendingCourseActions[courseId]) return
     const { editMode, templates, ownerId } = get()
     const selectionId = get().selectionId + 1
     set({ selectionId })
@@ -260,7 +298,8 @@ export const useAiStore = create<AiState>((set, get) => ({
       ])
       if (get().ownerId !== ownerId || get().selectionId !== selectionId) return
       const form = buildForm(config, templates, editMode)
-      const stored = loadChat(ownerId, courseId, config.releaseId, config.runningSolution)
+      if (ownerId) employeeWorkspace(ownerId).write('ai.course', courseId)
+      const stored = loadChat(ownerId, courseId, config.releaseId)
       set({
         selectedCourseId: courseId,
         config,
@@ -370,41 +409,35 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   /** §4.2.6 顶部卡片 Online 开关：切换即时生效（当前选中课程） */
   async setOnline(online) {
-    const { selectedCourseId, tutors } = get()
-    if (!selectedCourseId) return
-    try {
-      const next = await aiApi.setOnline(selectedCourseId, online)
-      set({
-        config: next,
-        // 同步弹窗列表中同一课程行的状态（若已加载）
-        tutors: tutors.map((t) =>
-          t.courseId === selectedCourseId ? { ...t, online: next.online } : t,
-        ),
-        error: null,
-      })
-    } catch (e) {
-      set({ error: (e as Error).message })
-      throw e
-    }
+    const { selectedCourseId } = get()
+    return selectedCourseId ? get().setTutorOnline(selectedCourseId, online) : false
   },
 
   /** §4.2.6 弹窗表格行内切换：点即改即存；若为当前课程，同步顶部卡片开关 */
   async setTutorOnline(courseId, online) {
-    const next = await aiApi.setOnline(courseId, online)
-    set((s) => ({
-      tutors: s.tutors.map((t) => (t.courseId === courseId ? { ...t, online: next.online } : t)),
-      config: s.selectedCourseId === courseId ? next : s.config,
-    }))
+    return runCourseAction(courseId, async (isCurrent) => {
+      const next = await aiApi.setOnline(courseId, online)
+      if (!isCurrent()) return
+      set((s) => ({
+        tutors: s.tutors.map((t) => (t.courseId === courseId ? { ...t, online: next.online } : t)),
+        config: s.selectedCourseId === courseId && s.config ? { ...s.config, online: next.online } : s.config,
+      }))
+    })
   },
 
   /** 打开「管理所有 online」弹窗并拉取列表（§4.2.6） */
   async openTutorManager() {
+    if (get().tutorsLoading) {
+      set({ tutorManagerOpen: true })
+      return
+    }
+    const { ownerId } = get()
     set({ tutorManagerOpen: true, tutorsLoading: true })
     try {
       const tutors = await aiApi.listTutors()
-      set({ tutors, tutorsLoading: false })
+      if (get().ownerId === ownerId) set({ tutors, tutorsLoading: false })
     } catch (e) {
-      set({ tutorsLoading: false, error: (e as Error).message })
+      if (get().ownerId === ownerId) set({ tutorsLoading: false, error: (e as Error).message })
     }
   },
 
@@ -414,38 +447,34 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   /** §4.3.1 头部 Release 选择器：切换测试所选 Release 并加载其已保存配置（按当前 editMode） */
   async selectRelease(releaseId) {
-    const { selectedCourseId, streaming, ownerId } = get()
-    if (!selectedCourseId || streaming) return
-    const selectionId = get().selectionId + 1
-    set({ selectionId })
-    try {
+    const { selectedCourseId, streaming } = get()
+    if (!selectedCourseId || streaming || get().config?.releaseId === releaseId) return
+    await runCourseAction(selectedCourseId, async (isCurrent) => {
       const next = await aiApi.setActiveRelease(selectedCourseId, releaseId)
-      if (get().ownerId !== ownerId || get().selectedCourseId !== selectedCourseId || get().selectionId !== selectionId) return
+      if (!isCurrent() || get().selectedCourseId !== selectedCourseId) return
       const { editMode, templates } = get()
       const form = buildForm(next, templates, editMode)
       set({ config: next, form, initialForm: { ...form }, error: null,
-        messages: loadChat(get().ownerId, selectedCourseId, next.releaseId, next.runningSolution) ?? freshChat(form.welcomeMsg) })
-    } catch (e) {
-      set({ error: (e as Error).message })
-      throw e
-    }
+        messages: loadChat(get().ownerId, selectedCourseId, next.releaseId) ?? freshChat(form.welcomeMsg) })
+    })
   },
 
   /** §3.4.4 Set Live：把测试所选 Release 设为上线版本（轻量），并刷新配置/列表 */
   async setLive() {
     const { selectedCourseId, config } = get()
-    if (!selectedCourseId || !config?.releaseId) return
-    try {
-      await knowledgeApi.setLive(selectedCourseId, config.releaseId)
-      const [next, releases] = await Promise.all([
-        aiApi.getConfig(selectedCourseId),
-        knowledgeApi.listReleases(selectedCourseId),
-      ])
-      set({ config: next, releases, error: null })
-    } catch (e) {
-      set({ error: (e as Error).message })
-      throw e
-    }
+    const releaseId = config?.releaseId
+    if (!selectedCourseId || !releaseId || config.isLive || get().streaming) return false
+    return runCourseAction(selectedCourseId, async (isCurrent) => {
+      await knowledgeApi.setLive(selectedCourseId, releaseId)
+      if (!isCurrent()) return
+      set((s) => ({
+        config: s.selectedCourseId === selectedCourseId && s.config
+          ? { ...s.config, isLive: s.config.releaseId === releaseId, hasLiveRelease: true } : s.config,
+        tutors: s.tutors.map((tutor) => tutor.courseId === selectedCourseId ? { ...tutor, hasLiveRelease: true } : tutor),
+      }))
+      const releases = await knowledgeApi.listReleases(selectedCourseId).catch(() => null)
+      if (releases && isCurrent() && get().selectedCourseId === selectedCourseId) set({ releases })
+    })
   },
 
   newChat() {
@@ -453,16 +482,16 @@ export const useAiStore = create<AiState>((set, get) => ({
     if (!selectedCourseId || streaming) return
     const fresh = freshChat(config?.welcomeMsg || get().templates.LECTURE?.welcomeMsg)
     set({ messages: fresh, error: null })
-    persistChat(ownerId, selectedCourseId, config?.releaseId ?? null, fresh, config?.runningSolution)
+    persistChat(ownerId, selectedCourseId, config?.releaseId ?? null, fresh)
   },
 
-  async send(text) {
+  async send(text, locale) {
     const { ownerId, selectedCourseId, config, mode, messages, streaming } = get()
     const content = text.trim()
     if (!ownerId || !selectedCourseId || !config?.releaseId || !content || streaming || get().saving) return
     const releaseId = config.releaseId
     const runningSolution = config.runningSolution
-    const history = completeHistory(messages, mode === 'SOCRATIC' ? 10 : 6)
+    const history = completeHistory(messages, 10)
     const controller = new AbortController()
     let msgs: ChatMessage[] = [...messages,
       { role: 'user', content, createdAt: now() },
@@ -477,9 +506,12 @@ export const useAiStore = create<AiState>((set, get) => ({
     set({ messages: msgs, streaming: true, controller, error: null })
     let completed = false
     try {
-      await chatStream({ courseId: selectedCourseId, expectedReleaseId: releaseId, message: content, mode, history }, (event) => {
+      await chatStream({ courseId: selectedCourseId, expectedReleaseId: releaseId, message: content, mode, history, locale }, (event) => {
         if ('delta' in event) updateLast({ content: msgs[msgs.length - 1].content + event.delta })
-        else if ('done' in event) completed = true
+        else if ('done' in event) {
+          completed = true
+          if (event.lectureTrace) updateLast({ lectureTrace: event.lectureTrace })
+        }
       }, controller.signal)
       if (!completed || !msgs[msgs.length - 1].content.trim()) throw new Error(serverText('AI response was not completed'))
       updateLast({ status: 'complete' })
@@ -488,7 +520,7 @@ export const useAiStore = create<AiState>((set, get) => ({
       if (stillHere() && !controller.signal.aborted) set({ error: (e as Error).message })
     } finally {
       if (get().controller === controller) {
-        persistChat(ownerId, selectedCourseId, releaseId, msgs, config.runningSolution)
+        persistChat(ownerId, selectedCourseId, releaseId, msgs)
         set({ streaming: false, controller: null })
       }
     }
@@ -503,12 +535,12 @@ export const useAiStore = create<AiState>((set, get) => ({
     if (lastUserIdx === -1) return
     const trimmed = messages.slice(0, lastUserIdx)
     set({ messages: trimmed, error: null })
-    persistChat(get().ownerId, selectedCourseId, get().config?.releaseId ?? null, trimmed, get().config?.runningSolution)
+    persistChat(get().ownerId, selectedCourseId, get().config?.releaseId ?? null, trimmed)
   },
 
   /** 重新发送最后一条 user 消息：先删掉 user+ai，再 send 原文。
    * 失败时返回 false，调用方可提示用户；成功则由 send 的 finally 自动落盘。 */
-  async retryLastUserMessage() {
+  async retryLastUserMessage(locale) {
     const { selectedCourseId, messages, streaming } = get()
     if (!selectedCourseId || streaming) return false
     const lastUserIdx = messages.reduce<number>((acc, m, i) => (m.role === 'user' ? i : acc), -1)
@@ -516,9 +548,9 @@ export const useAiStore = create<AiState>((set, get) => ({
     const originalText = messages[lastUserIdx].content
     const trimmed = messages.slice(0, lastUserIdx)
     set({ messages: trimmed, error: null })
-    persistChat(get().ownerId, selectedCourseId, get().config?.releaseId ?? null, trimmed, get().config?.runningSolution)
+    persistChat(get().ownerId, selectedCourseId, get().config?.releaseId ?? null, trimmed)
     try {
-      await get().send(originalText)
+      await get().send(originalText, locale)
       return get().messages.at(-1)?.status === 'complete'
     } catch {
       return false

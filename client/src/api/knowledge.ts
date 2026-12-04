@@ -1,10 +1,20 @@
 import { http } from './client'
-import { notifySessionChanged } from '../backoffice/lib/navigation'
-import { serverText } from '../backoffice/lib/i18n/serverText'
+import { fetchFileDownload } from './fileDownload'
 
 // ============ 类型（与后端 Prisma 模型字段对齐，§2） ============
 
 export type SyncState = 'SYNCED' | 'STALE'
+export interface ReleasePackagePreview {
+  id: string | null
+  versionTag: string
+  sourceCourse: string
+  pages: number
+  cards: number
+  images: number
+  conflicts: string[]
+  types: {type: string; count: number}[]
+  duplicate: boolean
+}
 
 export interface PageNode {
   id: string
@@ -41,6 +51,9 @@ export interface ReleaseSummary {
   isTestSelected: boolean
   /** 是否为当前编辑版本（2026-10-20 新增：`Course.editingReleaseId`；历史弹窗 `editing` 标识） */
   isEditing: boolean
+  hasEditorSnapshot?: boolean
+  indexStatus?: 'building' | 'ready' | 'missing' | 'failed'
+  indexChunkCount?: number
 }
 
 export interface ReleaseDetail
@@ -50,6 +63,7 @@ export interface ReleaseDetail
   isTestSelected?: boolean
   isEditing?: boolean
   snapshotData: {
+    teachingPackage?: { cards: Array<{ approvedPayload?: { refObjects?: import('./teachingCards').TeachingRef[] } }> }
     pages: Array<{
       id: string
       title: string
@@ -57,13 +71,6 @@ export interface ReleaseDetail
       sectionTags: Record<string, string[]> | null
     }>
   }
-}
-
-/** 全局 Tag 词库项（§5.1.6 / §3.3.3 方案 B） */
-export interface TagItem {
-  id: string
-  name: string
-  color: string
 }
 
 // 外部源同步（§3.2.2 / §5.1.4）
@@ -92,8 +99,6 @@ export const knowledgeApi = {
     http.get<Course[]>('/courses').then((r) => r.data),
   getCourse: (id: string) =>
     http.get<CourseDetail>(`/courses/${id}`).then((r) => r.data),
-  updateCourse: (id: string, data: Partial<Course>) =>
-    http.put<Course>(`/courses/${id}`, data).then((r) => r.data),
   deleteCourse: (id: string) =>
     http.delete(`/courses/${id}`).then((r) => r.data),
 
@@ -101,19 +106,18 @@ export const knowledgeApi = {
   // 2026-10-27：contentMd 可能是整份上传文档（数 MB），默认 15s 超时不够，建页/保存单独放宽到 120s
   createPage: (
     courseId: string,
-    data: { title: string; contentMd: string; sectionTags?: Record<string, string[]> },
+    data: { title: string; contentMd: string; sectionTags?: Record<string, string[]>; requestId?: string },
   ) =>
     http
       .post<PageNode>(`/courses/${courseId}/pages`, data, { timeout: 120_000 })
       .then((r) => r.data),
-  getPage: (id: string) =>
-    http.get<PageNode>(`/pages/${id}`).then((r) => r.data),
   updatePage: (
     id: string,
     data: { title?: string; contentMd?: string; sectionTags?: Record<string, string[]>; sortOrder?: number },
+    workspaceStamp?: string,
   ) =>
     http
-      .put<PageNode>(`/pages/${id}`, data, { timeout: 120_000 })
+      .put<PageNode>(`/pages/${id}`, data, { timeout: 120_000, headers: { 'X-Workspace-Stamp': workspaceStamp } })
       .then((r) => r.data),
   /** 批量重排 Course 下 Page 顺序（§5.1.2，2026-10-19 新增，左侧树拖拽排序用） */
   reorderPages: (courseId: string, orderedIds: string[]) =>
@@ -122,21 +126,22 @@ export const knowledgeApi = {
       .then((r) => r.data),
   deletePage: (id: string) =>
     http.delete(`/pages/${id}`).then((r) => r.data),
-
-  // 全局 Tag 词库（§5.1.6 / §3.3.3 方案 B）
-  listTags: () => http.get<TagItem[]>('/tags').then((r) => r.data),
-  createTag: (name: string, color?: string) =>
-    http.post<TagItem>('/tags', { name, color }).then((r) => r.data),
-  updateTagColor: (name: string, color: string) =>
-    http.put<TagItem>(`/tags/${encodeURIComponent(name)}`, { color }).then((r) => r.data),
-  deleteTag: (name: string) =>
-    http.delete(`/tags/${encodeURIComponent(name)}`).then((r) => r.data),
+  clearCoursePages: (courseId: string, expectedPageIds: string[]) =>
+    http
+      .delete<{ deletedPageIds: string[] }>(`/courses/${courseId}/pages`, {
+        data: { expectedPageIds },
+      })
+      .then((r) => r.data),
 
   // 发布与版本（§5.1.3）
   publish: (courseId: string, revisionNotes: string) =>
-    http.post<ReleaseDetail>(`/courses/${courseId}/release`, { revisionNotes }).then((r) => r.data),
+    http.post<ReleaseDetail>(`/courses/${courseId}/release`, {
+      revisionNotes,
+    }).then((r) => r.data),
   listReleases: (courseId: string) =>
     http.get<ReleaseSummary[]>(`/courses/${courseId}/releases`).then((r) => r.data),
+  rebuildReleaseIndex: (releaseId: string) =>
+    http.post<{ id: string }>(`/releases/${releaseId}/rebuild-index`).then((r) => r.data),
   getRelease: (releaseId: string) =>
     http.get<ReleaseDetail>(`/releases/${releaseId}`).then((r) => r.data),
   /** 删除版本（§3.4.5，2026-10-20 新增）：Live / 后台测试所选版本后端返回 409 */
@@ -164,35 +169,16 @@ export const knowledgeApi = {
    * 后端返回 application/zip，客户端触发浏览器下载。
    * 错误处理对齐 axios http 拦截器：401/403 通知会话变更，解析后端统一错误信封。
    */
-  exportRelease: async (
+  exportRelease: (
     releaseId: string,
-  ): Promise<{ blob: Blob; filename: string }> => {
-    const res = await fetch(`/api/releases/${releaseId}/export`, {
-      credentials: 'include',
-      headers: { Accept: 'application/zip' },
-    })
-    if (!res.ok) {
-      // 会话过期 / 被停用（401）或角色刚被改（403）
-      if (res.status === 401 || res.status === 403) notifySessionChanged()
-      // 尝试解析后端统一错误信封 { success:false, error:{ code, message } }
-      let msg = serverText(null)
-      try {
-        const j = (await res.json()) as { error?: { message?: string } }
-        if (j?.error?.message) msg = serverText(j.error.message)
-      } catch {
-        /* 非 JSON 响应体，用默认消息 */
-      }
-      throw new Error(msg)
-    }
-    const blob = await res.blob()
-    const cd = res.headers.get('Content-Disposition') ?? ''
-    const match =
-      cd.match(/filename\*=UTF-8''([^;]+)/i) ||
-      cd.match(/filename="?([^";]+)"?/)
-    const filename = match
-      ? decodeURIComponent(match[1])
-      : `${releaseId}.zip`
-    return { blob, filename }
+    kind: 'export' | 'package' = 'export',
+  ) => fetchFileDownload(`/api/releases/${encodeURIComponent(releaseId)}/${kind}`,
+    releaseId + (kind === 'package' ? '.lgknowledge.zip' : '.zip'), { headers: { Accept: 'application/zip' } }),
+
+  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply') => {
+    const form = new FormData()
+    form.append('file', file)
+    return http.post<ReleasePackagePreview>(`/courses/${courseId}/release-package/${action}`, form, { timeout: 180000 }).then(r => r.data)
   },
 
   // 同步（§5.1.4 / §3.2.2 外部源接管模型）
@@ -215,7 +201,7 @@ export const knowledgeApi = {
   uploadImage: (file: File, courseId: string) => {
     const form = new FormData()
     form.append('file', file)
-    return http.post<{ url: string }>(`/files/images/${encodeURIComponent(courseId)}`, form).then((r) => r.data)
+    return http.post<{ url: string }>(`/files/images/${encodeURIComponent(courseId)}`, form, { timeout: 120000 }).then((r) => r.data)
   },
 }
 
@@ -239,6 +225,12 @@ export const UPLOAD_ALLOWED_EXTENSIONS = [
   '.doc',
   '.xls',
 ] as const
+
+export const IMAGE_UPLOAD_MAX_MIB = 20
+export const IMAGE_UPLOAD_MAX_BYTES = IMAGE_UPLOAD_MAX_MIB * 1024 * 1024
+export const IMAGE_UPLOAD_FORMATS = 'JPEG/JFIF, PNG/APNG, GIF, WebP, AVIF, HEIC/HEIF, TIFF, BMP/DIB, SVG'
+export const IMAGE_UPLOAD_UNIT = 'MiB'
+export const IMAGE_UPLOAD_ACCEPT = '.jpg,.jpeg,.jfif,.png,.gif,.webp,.apng,.avif,.heic,.heif,.tif,.tiff,.bmp,.dib,.svg'
 
 /** §10.1 单文件大小上限 15MB */
 export const UPLOAD_MAX_FILE_SIZE = 15 * 1024 * 1024

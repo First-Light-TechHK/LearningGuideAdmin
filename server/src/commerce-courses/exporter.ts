@@ -16,7 +16,48 @@ import {
   type PackageManifest,
   type PackageReading,
 } from './contracts/manifest';
+import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
 import type { VersionSnapshot } from './version-snapshot';
+
+type AggregateLesson = CourseAggregate['lessons'][number];
+/** Present storage failures without exposing object keys or bucket details. */
+export async function readExportMedia(
+  storage: CourseStorageService,
+  key: string,
+  packagePath: string,
+): Promise<Buffer> {
+  try {
+    return await storage.getMedia(key);
+  } catch (error) {
+    const e = error as { code?: string; name?: string } | null;
+    if (
+      e?.code === 'ENOENT' ||
+      e?.code === 'NoSuchKey' ||
+      e?.name === 'NoSuchKey'
+    ) {
+      throw new Error(
+        `Export failed: media object is missing for ${packagePath}. Restore it from a verified backup and retry.`,
+      );
+    }
+    throw new Error(
+      'Export failed: media storage unavailable. Check the Sandbox storage configuration and retry.',
+    );
+  }
+}
+
+/** 草稿读出来的聚合：测试按语言存，落成包之前先取默认内容语言的那一份。 */
+type DraftAggregate = Omit<CourseAggregate, 'lessons'> & {
+  lessons: Array<
+    Omit<AggregateLesson, 'applicationTest' | 'questions'> & {
+      questions: Array<
+        AggregateLesson['questions'][number] & { language: string }
+      >;
+      applicationTests: Array<
+        NonNullable<AggregateLesson['applicationTest']> & { language: string }
+      >;
+    }
+  >;
+};
 
 /**
  * 从课程聚合生成 .lgcourse.zip（导出）。见设计文档 §4/§5.6。
@@ -28,7 +69,7 @@ export async function buildCoursePackage(
   courseId: string,
   sourceVersion: string,
 ): Promise<Buffer> {
-  const agg = (await prisma.commerceCourse.findUnique({
+  const draft = (await prisma.commerceCourse.findUnique({
     where: { id: courseId },
     include: {
       category: true,
@@ -37,20 +78,40 @@ export async function buildCoursePackage(
       trialRows: true,
       plans: { where: { active: true }, orderBy: { sortOrder: 'asc' } },
       lessons: {
+        // PRD §22：被移除的课时在下一次 Publish 后才从网站消失；草稿包也不能把它们带回目标环境。
+        where: { archivedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: {
           localizations: { include: { video: true } },
-          exhibits: { include: { media: true, thumbnail: true } },
+          exhibits: {
+            include: { media: true, thumbnail: true },
+            orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
+          },
           readings: { orderBy: { sortOrder: 'asc' } },
           questions: { orderBy: { sortOrder: 'asc' } },
-          applicationTest: true,
+          applicationTests: true,
           learningPoints: { orderBy: { sortOrder: 'asc' } },
           triggers: true,
         },
       },
     },
-  })) as unknown as CourseAggregate | null;
-  if (!agg) throw new Error('Course not found');
+  })) as unknown as DraftAggregate | null;
+  if (!draft) throw new Error('Course not found');
+  // 测试按语言存；包格式在 B14 之前仍只带默认内容语言的那一份。
+  const agg: CourseAggregate = {
+    ...draft,
+    lessons: draft.lessons.map((lesson) => ({
+      ...lesson,
+      questions: defaultLanguageRows(
+        lesson.questions,
+        draft.defaultContentLanguage,
+      ),
+      applicationTest: defaultLanguageTest(
+        lesson.applicationTests,
+        draft.defaultContentLanguage,
+      ),
+    })),
+  };
 
   const { course, media } = buildCourseSnapshot(agg);
   const zip = new JSZip();
@@ -135,7 +196,7 @@ export async function buildCoursePackageFromSnapshot(
     if (!assetId) return undefined;
     const asset = assetById.get(assetId);
     if (!asset) throw new Error(`Export failed: media missing for ${path}`);
-    const bytes = await storage.getMedia(asset.storageKey);
+    const bytes = await readExportMedia(storage, asset.storageKey, path);
     zip.file(path, bytes);
     checksums.push(`${CourseStorageService.sha256(bytes)}  ${path}`);
     return path;
@@ -178,10 +239,15 @@ export async function buildCoursePackageFromSnapshot(
                     title: lp.title,
                   })),
                 exhibitTriggers: lesson.triggers
-                  .filter((trigger) => trigger.language === loc.language)
+                  .filter(
+                    (trigger) =>
+                      trigger.language === loc.language &&
+                      trigger.exhibitCode !== null &&
+                      trigger.timeSeconds !== null,
+                  )
                   .map((trigger) => ({
-                    timeSeconds: trigger.timeSeconds,
-                    exhibitRef: trigger.exhibitCode,
+                    timeSeconds: trigger.timeSeconds as number,
+                    exhibitRef: trigger.exhibitCode as string,
                   })),
               }
             : null;
@@ -272,7 +338,15 @@ export async function buildCoursePackageFromSnapshot(
   const cutoffIds = [
     ...new Set(
       course.trialRows
-        .map((row) => row.textCutoffLearningPointId)
+        .flatMap((row) => [
+          row.textCutoffLearningPointId,
+          ...Object.values(
+            (row.textCutoffByLanguage as Record<
+              string,
+              string | null
+            > | null) ?? {},
+          ),
+        ])
         .filter((id): id is string => Boolean(id)),
     ),
   ];
@@ -292,6 +366,27 @@ export async function buildCoursePackageFromSnapshot(
         textCutoffLearningPoint: row.textCutoffLearningPointId
           ? (lpCodeById.get(row.textCutoffLearningPointId) ?? null)
           : null,
+        ...(row.videoCutoffByLanguage &&
+        typeof row.videoCutoffByLanguage === 'object'
+          ? {
+              videoCutoffByLanguage: row.videoCutoffByLanguage as Record<
+                string,
+                number | null
+              >,
+            }
+          : {}),
+        ...((row.textCutoffByLanguage as Record<string, string | null> | null)
+          ? {
+              textCutoffByLanguage: Object.fromEntries(
+                Object.entries(
+                  row.textCutoffByLanguage as Record<string, string | null>,
+                ).map(([language, id]) => [
+                  language,
+                  id ? (lpCodeById.get(id) ?? null) : null,
+                ]),
+              ),
+            }
+          : {}),
         status: row.status,
       }))
       .filter((row) => lessonCodes.has(row.lessonRef)),

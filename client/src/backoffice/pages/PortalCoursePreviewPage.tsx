@@ -64,6 +64,12 @@ function provideEntries(value: unknown): Array<{ title: string; key: string | nu
     .filter((entry) => Boolean(entry.title.trim()))
 }
 
+function formatTimestamp(seconds: number): string {
+  const whole = Math.max(0, Math.round(seconds))
+  const minutes = Math.floor(whole / 60)
+  return `${minutes}:${String(whole % 60).padStart(2, '0')}`
+}
+
 function formatDuration(totalSeconds: number, locale: string): string {
   const minutes = Math.max(0, Math.round(totalSeconds / 60))
   const hours = Math.floor(minutes / 60)
@@ -248,8 +254,17 @@ export function PortalCoursePreviewPage() {
               <div style={{ display: 'grid', gap: 12 }}>
                 {lessons.map((lesson, index) => {
                   const badges = contentBadges(lesson.contents, locale)
-                  const videoSource = lesson.contents.find((content) => content.type === 'video' && content.url)
+                  const videoContents = lesson.contents.filter((content) => content.type === 'video')
+                  const videoSource = videoContents.find((content) => content.url)
+                  const videoPoints = videoContents.filter((content) => content.startSeconds != null || Boolean(content.title?.trim()))
                   const textContents = lesson.contents.filter((content) => content.type === 'text' && content.html)
+                  const videoNodes = Array.from(
+                    new Map(
+                      videoContents
+                        .flatMap((content) => content.nodes ?? [])
+                        .map((node) => [node.id, node]),
+                    ).values(),
+                  )
                   return (
                     <article
                       key={lesson.id}
@@ -288,6 +303,16 @@ export function PortalCoursePreviewPage() {
                           src={previewMediaUrl(videoSource.url)}
                         />
                       )}
+                      {videoPoints.length > 0 && videoPoints.some((point) => point.startSeconds != null) && (
+                        <ul style={{ margin: 0, paddingLeft: 18, color: '#3C4B66', fontSize: 13 }}>
+                          {videoPoints.map((point) => (
+                            <li key={point.id}>
+                              {point.title || lesson.title}
+                              {point.startSeconds != null ? ` · ${formatTimestamp(point.startSeconds)}` : ''}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {textContents.map((content) => (
                         <div
                           key={content.id}
@@ -295,17 +320,14 @@ export function PortalCoursePreviewPage() {
                           dangerouslySetInnerHTML={{ __html: content.html ?? '' }}
                         />
                       ))}
-                      {lesson.contents.some((content) => content.type === 'video' && content.nodes?.length) && (
+                      {videoNodes.length > 0 && (
                         <ul style={{ margin: 0, paddingLeft: 18, color: '#5A6577', fontSize: 13 }}>
-                          {lesson.contents
-                            .filter((content) => content.type === 'video')
-                            .flatMap((content) => content.nodes ?? [])
-                            .map((node) => (
-                              <li key={node.id}>
-                                {node.title}
-                                {node.triggerTime ? ` · ${formatDuration(node.triggerTime, locale)}` : ''}
-                              </li>
-                            ))}
+                          {videoNodes.map((node) => (
+                            <li key={node.id}>
+                              {node.title}
+                              {node.triggerTime ? ` · ${formatTimestamp(node.triggerTime)}` : ''}
+                            </li>
+                          ))}
                         </ul>
                       )}
                     </article>

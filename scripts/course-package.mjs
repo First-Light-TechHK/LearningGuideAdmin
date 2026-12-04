@@ -25,7 +25,7 @@ const { values, positionals } = parseArgs({
     course: { type: 'string' },
     file: { type: 'string' },
     out: { type: 'string' },
-    version: { type: 'string', default: 'working' },
+    version: { type: 'string' },
     conflict: { type: 'string', default: 'CREATE_NEW_COURSE' },
     'dry-run': { type: 'boolean', default: false },
     help: { type: 'boolean', default: false },
@@ -36,7 +36,7 @@ const command = positionals[0];
 
 function usage() {
   console.log(`course-package CLI
-  export --base URL --token T --course <courseId> [--version working|live|version:N] --out file.zip [--cookie "..."]
+  export --base URL --token T --course <courseId> [--version live] --out file.zip [--cookie "..."]
   import --base URL --token T --file file.zip [--conflict ABORT|CREATE_NEW_COURSE|NEW_VERSION] [--dry-run] [--cookie "..."]
 `);
 }
@@ -67,10 +67,13 @@ async function api(path, init = {}) {
 
 async function doExport() {
   if (!values.course || !values.out) throw new Error('export requires --course and --out');
+  if (values.version !== undefined && values.version.trim().toLowerCase() !== 'live') {
+    throw new Error('export supports only the current live version (--version live)');
+  }
   const start = await api(`/api/backoffice/courses/${values.course}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ version: values.version }),
+    body: JSON.stringify({ version: 'live' }),
   });
   if (start.status >= 300) throw new Error(`export start failed: ${start.status} ${JSON.stringify(start.json)}`);
   const jobId = start.json?.data?.jobId;

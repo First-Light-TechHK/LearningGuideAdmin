@@ -2,17 +2,33 @@ import { Injectable, Inject } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import type { PackageManifest, PackageExhibit } from './contracts/manifest';
+import type {
+  PackageManifest,
+  PackageExhibit,
+  PackageValidationIssue,
+  PackageTrial,
+} from './contracts/manifest';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
+import {
+  formatApplicationCode,
+  formatKnowledgeCode,
+  lessonNumber,
+} from './code-allocator';
 import { validateMediaFile } from './media-validate';
-import { applyVersionSnapshot, type VersionSnapshot } from './version-snapshot';
+import { mp4DurationSeconds } from './media-duration';
+import {
+  applyVersionSnapshotInTx,
+  type VersionSnapshot,
+} from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
 
 export interface ImportOptions {
   onConflict: 'ABORT' | 'CREATE_NEW_COURSE' | 'NEW_VERSION';
   reassignCodes: boolean;
   actorEmployeeId: string | null;
+  /** 上传的原始文件名（PRD §16.3 History 显示）。 */
+  sourceFileName?: string | null;
 }
 
 export class ImportError extends Error {
@@ -25,6 +41,129 @@ export class ImportError extends Error {
   }
 }
 
+/** Called inside the import transaction; serializes recovery against publishing. */
+export async function assertRecoverableLivePointer(
+  tx: Prisma.TransactionClient,
+  courseId: string,
+): Promise<void> {
+  const rows = await tx.$queryRaw<Array<{ liveVersionId: string | null }>>`
+    SELECT "liveVersionId" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+  `;
+  const id = rows[0]?.liveVersionId;
+  if (
+    !id ||
+    (await tx.courseVersion.findFirst({
+      where: { id, courseId },
+      select: { id: true },
+    }))
+  ) {
+    throw new ImportError(
+      'RECOVERY_NOT_APPLICABLE',
+      409,
+      'Recovery requires a missing or foreign live version. A healthy or unpublished course cannot use this operation.',
+    );
+  }
+}
+
+/**
+ * 学习点身份 key：`lesson|language|source|code`（与 schema 的 @@unique 顺序一致）。
+ * 同一编号在 VIDEO / TEXT 下是两行，查找时必须带上 source，不能只用 lesson|code。
+ */
+function learningPointKey(
+  lessonCode: string,
+  language: string,
+  source: 'VIDEO' | 'TEXT',
+  code: string,
+): string {
+  return `${lessonCode}|${language}|${source}|${code}`;
+}
+
+interface ResolvedTrialCutoffs {
+  videoCutoffByLanguage: Record<string, number | null>;
+  textCutoffByLanguage: Record<string, string | null>;
+  defaultVideoCutoffSeconds: number | null;
+  defaultTextCutoffLearningPointId: string | null;
+  hasUnresolvedTextCutoff: boolean;
+}
+
+export function resolvePackageTrialCutoffs(
+  row: PackageTrial['lessons'][number],
+  lessonCode: string,
+  defaultLanguage: string,
+  lpIdByKey: Map<string, string>,
+  textPoints: Array<{ lessonCode: string; code: string; id: string }>,
+  textPointIds?: Set<string>,
+): ResolvedTrialCutoffs {
+  const videoCutoffByLanguage = { ...(row.videoCutoffByLanguage ?? {}) };
+  if (
+    !Object.prototype.hasOwnProperty.call(
+      videoCutoffByLanguage,
+      defaultLanguage,
+    ) &&
+    row.videoCutoffSeconds !== undefined
+  ) {
+    videoCutoffByLanguage[defaultLanguage] = row.videoCutoffSeconds;
+  }
+
+  const textRefs = { ...(row.textCutoffByLanguage ?? {}) };
+  const legacyTextLanguages = new Set<string>();
+  if (
+    !Object.prototype.hasOwnProperty.call(textRefs, defaultLanguage) &&
+    row.textCutoffLearningPoint !== undefined
+  ) {
+    textRefs[defaultLanguage] = row.textCutoffLearningPoint;
+    legacyTextLanguages.add(defaultLanguage);
+  }
+  const textCutoffByLanguage: Record<string, string | null> = {};
+  let hasUnresolvedTextCutoff = false;
+  for (const [language, ref] of Object.entries(textRefs)) {
+    if (!ref) {
+      textCutoffByLanguage[language] = null;
+      continue;
+    }
+    const exact = lpIdByKey.get(
+      learningPointKey(lessonCode, language, 'TEXT', ref),
+    );
+    if (exact) {
+      textCutoffByLanguage[language] = exact;
+      continue;
+    }
+    if (legacyTextLanguages.has(language)) {
+      const matches = textPoints.filter(
+        (point) => point.lessonCode === lessonCode && point.code === ref,
+      );
+      if (matches.length === 1) {
+        textCutoffByLanguage[language] = matches[0].id;
+        continue;
+      }
+      if (textPointIds?.has(ref)) {
+        textCutoffByLanguage[language] = ref;
+        continue;
+      }
+    }
+    textCutoffByLanguage[language] = null;
+    hasUnresolvedTextCutoff = true;
+  }
+
+  return {
+    videoCutoffByLanguage,
+    textCutoffByLanguage,
+    defaultVideoCutoffSeconds: Object.prototype.hasOwnProperty.call(
+      videoCutoffByLanguage,
+      defaultLanguage,
+    )
+      ? videoCutoffByLanguage[defaultLanguage]
+      : null,
+    defaultTextCutoffLearningPointId: Object.prototype.hasOwnProperty.call(
+      textCutoffByLanguage,
+      defaultLanguage,
+    )
+      ? textCutoffByLanguage[defaultLanguage]
+      : null,
+    hasUnresolvedTextCutoff,
+  };
+}
+
 interface ImportedMediaMeta {
   assetId: string;
   kind: string;
@@ -33,6 +172,44 @@ interface ImportedMediaMeta {
   mimeType: string;
   size: number;
   originalName: string;
+  /** 视频文件从容器 mvhd 探测到的时长（秒）；非视频或探测失败为 null。 */
+  durationSeconds?: number | null;
+}
+
+/**
+ * 视频时长：包内声明优先；省略（或非法）时用真实文件的 mvhd 探测。
+ * 探测只支持 mp4/mov（ISO BMFF），其他容器返回 null（不猜测）。
+ */
+export function probeVideoDurationSeconds(
+  extension: string,
+  bytes: Buffer,
+): number | null {
+  if (extension !== 'mp4' && extension !== 'mov') return null;
+  const seconds = mp4DurationSeconds(bytes);
+  if (seconds === null || !Number.isFinite(seconds)) return null;
+  const rounded = Math.round(seconds);
+  return rounded > 0 ? rounded : null;
+}
+
+/** 包内 durationSeconds 合法（正数）就用它；否则用探测值（没有就是 null）。 */
+function effectiveVideoDuration(
+  declared: number | undefined,
+  probed: number | null | undefined,
+): number | null {
+  if (
+    typeof declared === 'number' &&
+    Number.isFinite(declared) &&
+    declared > 0
+  ) {
+    return Math.round(declared);
+  }
+  return probed ?? null;
+}
+
+export interface PackageImportResult {
+  courseId: string;
+  /** 导入报告里追加的 warning（例如视频时长探测失败）。 */
+  warnings: PackageValidationIssue[];
 }
 
 /**
@@ -51,7 +228,7 @@ export class PackageImporter {
     manifest: PackageManifest,
     files: Map<string, Buffer>,
     options: ImportOptions,
-  ): Promise<{ courseId: string }> {
+  ): Promise<PackageImportResult> {
     const { course } = manifest;
 
     // 冲突检测：Course ID（课程身份）与 slug（URL 标识）要分开判断。
@@ -66,24 +243,20 @@ export class PackageImporter {
     });
     if (existingByCode) {
       // PRD §9.2 / §16.3：Course ID 已存在时必须拒绝导入；已有课程请使用 Import package。
-      if (
-        options.onConflict === 'ABORT' ||
-        options.onConflict === 'CREATE_NEW_COURSE'
-      ) {
+      // 正常路径由 package-jobs.service 先做冲突判定；这里只处理「确认后、写库前」的竞态。
+      if (options.onConflict === 'ABORT') {
         throw new ImportError(
           'PACKAGE_CONFLICT',
           409,
           `Course ${existingByCode.code} already exists. The Course ID must not already exist in this Admin, or the import is refused.`,
         );
       }
-      // NEW_VERSION 暂未实现，按冲突处理
-      if (options.onConflict === 'NEW_VERSION') {
-        throw new ImportError(
-          'PACKAGE_CONFLICT',
-          409,
-          'NEW_VERSION import not implemented yet.',
-        );
-      }
+      // CREATE_NEW_COURSE / NEW_VERSION 均未实现：按契约返回 422，而不是 409 PACKAGE_CONFLICT。
+      throw new ImportError(
+        'PACKAGE_CONFLICT_STRATEGY_UNSUPPORTED',
+        422,
+        `onConflict=${options.onConflict} is not implemented yet.`,
+      );
     }
     const slugOwner = await this.prisma.commerceCourse.findFirst({
       where: { slug: targetSlug },
@@ -93,15 +266,18 @@ export class PackageImporter {
       targetSlug = await this.uniqueSlug(targetSlug);
     }
 
-    // 分类（自动创建/复用，大小写不敏感）
-    const categoryId = await this.resolveCategory(course.category);
-
     const courseId = randomUUID();
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
 
-    // 1) 媒体转存
+    // 1) 媒体转存（视频顺手按 mvhd 探测时长；探测失败只产生 warning）
+    let warnings: PackageValidationIssue[];
     try {
-      await this.transferMedia(courseId, manifest, files, mediaKeyMap);
+      warnings = await this.transferMedia(
+        courseId,
+        manifest,
+        files,
+        mediaKeyMap,
+      );
     } catch (error) {
       await this.rollbackMedia(courseId, mediaKeyMap);
       throw error;
@@ -110,6 +286,8 @@ export class PackageImporter {
     // 2) DB 写入
     try {
       await this.prisma.$transaction(async (tx) => {
+        // Keep newly created categories in the same transaction as the imported course.
+        const categoryId = await this.resolveCategory(course.category, tx);
         await this.writeCourse(
           tx,
           courseId,
@@ -123,7 +301,7 @@ export class PackageImporter {
       throw error;
     }
 
-    return { courseId };
+    return { courseId, warnings };
   }
 
   /**
@@ -135,12 +313,14 @@ export class PackageImporter {
     manifest: PackageManifest,
     files: Map<string, Buffer>,
     actorEmployeeId: string | null,
-  ): Promise<{ courseId: string }> {
+    sourceFileName?: string | null,
+    recoverInvalidLive = false,
+  ): Promise<PackageImportResult> {
     const existing = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
-      select: { id: true, code: true },
+      select: { id: true, code: true, archivedAt: true },
     });
-    if (!existing)
+    if (!existing || existing.archivedAt)
       throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
     if (existing.code !== manifest.course.code) {
       throw new ImportError(
@@ -150,10 +330,15 @@ export class PackageImporter {
       );
     }
 
-    const categoryId = await this.resolveCategory(manifest.course.category);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
+    let warnings: PackageValidationIssue[];
     try {
-      await this.transferMedia(courseId, manifest, files, mediaKeyMap);
+      warnings = await this.transferMedia(
+        courseId,
+        manifest,
+        files,
+        mediaKeyMap,
+      );
       // 媒体资产必须先落库，applyVersionSnapshot 才能写入视频/展品外键。
       await this.createMediaRows(courseId, mediaKeyMap);
     } catch (error) {
@@ -162,115 +347,168 @@ export class PackageImporter {
     }
 
     try {
-      const snapshot = this.snapshotFromPackage(
-        manifest,
-        categoryId,
-        mediaKeyMap,
-      );
-      await applyVersionSnapshot(this.prisma, courseId, snapshot);
-      await this.prisma.$transaction(async (tx) => {
-        await tx.commerceCourse.update({
-          where: { id: courseId },
-          data: {
-            hasDraft: true,
-            lifecycleStatus: 'WORKING',
-            // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
-            revision: { increment: 1 },
-            revisionBy: null,
-            trialEnabled: Boolean(manifest.course.trial?.enabled),
-            draftSourceType: 'IMPORT',
-            draftSourceEnvironment: manifest.source.environment ?? null,
-            draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
-          },
-        });
-
-        // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
-        const actualLessons = await tx.lesson.findMany({
-          where: { courseId, archivedAt: null },
-          select: { id: true, code: true },
-        });
-        const lessonIdByCode = new Map(
-          actualLessons.map((lesson) => [lesson.code, lesson.id]),
-        );
-        const lessonCodeById = new Map(
-          actualLessons.map((lesson) => [lesson.id, lesson.code]),
-        );
-        const learningPoints = await tx.learningPoint.findMany({
-          where: { lesson: { courseId } },
-          select: { id: true, lessonId: true, code: true },
-        });
-        const lpIdByKey = new Map(
-          learningPoints.map((lp) => [
-            `${lessonCodeById.get(lp.lessonId) ?? ''}|${lp.code}`,
-            lp.id,
-          ]),
-        );
-        const lpIds = new Set(learningPoints.map((lp) => lp.id));
-        const resolveCutoff = (lessonCode: string, ref?: string | null) => {
-          if (!ref) return null;
-          return (
-            lpIdByKey.get(`${lessonCode}|${ref}`) ??
-            (lpIds.has(ref) ? ref : null)
+      await this.prisma.$transaction(
+        async (tx) => {
+          const lockedCourse = await tx.$queryRaw<
+            Array<{ archivedAt: Date | null }>
+          >`
+          SELECT "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+        `;
+          if (!lockedCourse[0] || lockedCourse[0].archivedAt)
+            throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
+          if (recoverInvalidLive)
+            await assertRecoverableLivePointer(tx, courseId);
+          const categoryId = await this.resolveCategory(
+            manifest.course.category,
+            tx,
           );
-        };
+          const snapshot = this.snapshotFromPackage(
+            manifest,
+            categoryId,
+            mediaKeyMap,
+          );
+          await applyVersionSnapshotInTx(tx, courseId, snapshot);
+          await tx.commerceCourse.update({
+            where: { id: courseId },
+            data: {
+              hasDraft: true,
+              ...(recoverInvalidLive
+                ? { liveVersionId: null, liveStatus: 'OFFLINE' as const }
+                : {}),
+              lifecycleStatus: 'WORKING',
+              // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
+              revision: { increment: 1 },
+              revisionBy: null,
+              trialEnabled: Boolean(manifest.course.trial?.enabled),
+              draftSourceType: 'IMPORT',
+              draftSourceEnvironment: manifest.source.environment ?? null,
+              draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
+            },
+          });
 
-        await tx.trialSetting.deleteMany({ where: { courseId } });
-        if (manifest.course.trial?.enabled) {
-          for (const row of manifest.course.trial.lessons ?? []) {
-            const lessonId = lessonIdByCode.get(row.lessonRef);
-            if (!lessonId) continue;
-            await tx.trialSetting.create({
+          // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
+          const actualLessons = await tx.lesson.findMany({
+            where: { courseId, archivedAt: null },
+            select: { id: true, code: true },
+          });
+          const lessonIdByCode = new Map(
+            actualLessons.map((lesson) => [lesson.code, lesson.id]),
+          );
+          const lessonCodeById = new Map(
+            actualLessons.map((lesson) => [lesson.id, lesson.code]),
+          );
+          // 学习点身份 = (lesson, language, source, code)：同一编号在 VIDEO / TEXT 下各有一行，
+          // 试看的文本截止点只能落到 TEXT 行（包规范 §4.2、§14），不能落到同编号的 VIDEO 行。
+          const learningPoints = await tx.learningPoint.findMany({
+            where: { lesson: { courseId } },
+            select: {
+              id: true,
+              lessonId: true,
+              language: true,
+              code: true,
+              source: true,
+            },
+          });
+          const lpIdByKey = new Map<string, string>();
+          const textPoints: Array<{
+            lessonCode: string;
+            code: string;
+            id: string;
+          }> = [];
+          const textPointIds = new Set<string>();
+          for (const lp of learningPoints) {
+            const lessonCode = lessonCodeById.get(lp.lessonId);
+            if (!lessonCode) continue;
+            lpIdByKey.set(
+              learningPointKey(lessonCode, lp.language, lp.source, lp.code),
+              lp.id,
+            );
+            if (lp.source === 'TEXT') {
+              textPoints.push({ lessonCode, code: lp.code, id: lp.id });
+              textPointIds.add(lp.id);
+            }
+          }
+          await tx.trialSetting.deleteMany({ where: { courseId } });
+          if (manifest.course.trial?.enabled) {
+            for (const row of manifest.course.trial.lessons ?? []) {
+              const lessonId = lessonIdByCode.get(row.lessonRef);
+              if (!lessonId) continue;
+              const cutoffs = resolvePackageTrialCutoffs(
+                row,
+                row.lessonRef,
+                manifest.course.defaultContentLanguage,
+                lpIdByKey,
+                textPoints,
+                textPointIds,
+              );
+              const status = cutoffs.hasUnresolvedTextCutoff
+                ? 'RE_CONFIRM'
+                : (row.status ?? 'READY');
+              await tx.trialSetting.create({
+                data: {
+                  courseId,
+                  lessonId,
+                  videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
+                  textCutoffLearningPointId:
+                    cutoffs.defaultTextCutoffLearningPointId,
+                  videoCutoffByLanguage: Object.keys(
+                    cutoffs.videoCutoffByLanguage,
+                  ).length
+                    ? cutoffs.videoCutoffByLanguage
+                    : undefined,
+                  textCutoffByLanguage: Object.keys(
+                    cutoffs.textCutoffByLanguage,
+                  ).length
+                    ? cutoffs.textCutoffByLanguage
+                    : undefined,
+                  status: status as never,
+                },
+              });
+            }
+          }
+
+          await tx.coursePlan.updateMany({
+            where: { courseId, active: true },
+            data: { active: false },
+          });
+          for (const [index, plan] of (
+            manifest.course.pricing ?? []
+          ).entries()) {
+            await tx.coursePlan.create({
               data: {
+                id: randomUUID(),
                 courseId,
-                lessonId,
-                videoCutoffSeconds: row.videoCutoffSeconds ?? null,
-                textCutoffLearningPointId: resolveCutoff(
-                  row.lessonRef,
-                  row.textCutoffLearningPoint,
-                ),
-                status: (row.status ?? 'READY') as never,
+                name: plan.name,
+                scope: 'COURSE',
+                scopeId: courseId,
+                termMonths: plan.termMonths,
+                device: 'WEB',
+                amountMinor: plan.amountMinor,
+                currency: (plan.currency || 'usd').toLowerCase(),
+                stripeLookupKey: plan.lookupKey,
+                sortOrder: index,
+                active: true,
               },
             });
           }
-        }
 
-        await tx.coursePlan.updateMany({
-          where: { courseId, active: true },
-          data: { active: false },
-        });
-        for (const [index, plan] of (manifest.course.pricing ?? []).entries()) {
-          await tx.coursePlan.create({
+          await tx.courseAuthoringActivity.create({
             data: {
-              id: randomUUID(),
               courseId,
-              name: plan.name,
-              scope: 'COURSE',
-              scopeId: courseId,
-              termMonths: plan.termMonths,
-              device: 'WEB',
-              amountMinor: plan.amountMinor,
-              currency: (plan.currency || 'usd').toLowerCase(),
-              stripeLookupKey: plan.lookupKey,
-              sortOrder: index,
-              active: true,
+              actorEmployeeId,
+              action: HISTORY_ACTIONS.IMPORT_PACKAGE,
+              detail: {
+                packageId: manifest.packageId,
+                fileName: sourceFileName ?? null,
+                sourceEnvironment: manifest.source.environment ?? null,
+                sourceVersionLabel: manifest.source.sourceVersion ?? null,
+              },
             },
           });
-        }
-
-        await tx.courseAuthoringActivity.create({
-          data: {
-            courseId,
-            actorEmployeeId,
-            action: HISTORY_ACTIONS.IMPORT_PACKAGE,
-            detail: {
-              packageId: manifest.packageId,
-              sourceEnvironment: manifest.source.environment ?? null,
-              sourceVersionLabel: manifest.source.sourceVersion ?? null,
-            },
-          },
-        });
-      });
-      return { courseId };
+        },
+        { timeout: 60_000 },
+      );
+      return { courseId, warnings };
     } catch (error) {
       await this.rollbackMedia(courseId, mediaKeyMap);
       throw error;
@@ -334,7 +572,12 @@ export class PackageImporter {
                   videoAssetId: loc.video?.file
                     ? (mediaKeyMap.get(loc.video.file)?.assetId ?? null)
                     : null,
-                  videoDurationSeconds: loc.video?.durationSeconds ?? null,
+                  videoDurationSeconds: effectiveVideoDuration(
+                    loc.video?.durationSeconds,
+                    loc.video?.file
+                      ? mediaKeyMap.get(loc.video.file)?.durationSeconds
+                      : undefined,
+                  ),
                   textHtml: loc.text?.html ?? null,
                   textLearningPoints: loc.text?.learningPoints ?? [],
                 }),
@@ -418,20 +661,23 @@ export class PackageImporter {
     return `${root}-${Date.now().toString(36)}`;
   }
 
-  private async resolveCategory(name: string): Promise<string | null> {
+  private async resolveCategory(
+    name: string,
+    db: Pick<Prisma.TransactionClient, 'courseCatalogueEntry'> = this.prisma,
+  ): Promise<string | null> {
     const trimmed = (name ?? '').trim();
     if (!trimmed) return null;
-    const existing = await this.prisma.courseCatalogueEntry.findFirst({
+    const existing = await db.courseCatalogueEntry.findFirst({
       where: { parentId: null, name: { equals: trimmed, mode: 'insensitive' } },
       select: { id: true },
     });
     if (existing) return existing.id;
-    const max = await this.prisma.courseCatalogueEntry.aggregate({
+    const max = await db.courseCatalogueEntry.aggregate({
       where: { parentId: null },
       _max: { sortOrder: true },
     });
     try {
-      const created = await this.prisma.courseCatalogueEntry.create({
+      const created = await db.courseCatalogueEntry.create({
         data: {
           name: trimmed,
           description: '',
@@ -442,7 +688,7 @@ export class PackageImporter {
       });
       return created.id;
     } catch {
-      const again = await this.prisma.courseCatalogueEntry.findFirst({
+      const again = await db.courseCatalogueEntry.findFirst({
         where: {
           parentId: null,
           name: { equals: trimmed, mode: 'insensitive' },
@@ -458,7 +704,7 @@ export class PackageImporter {
     manifest: PackageManifest,
     files: Map<string, Buffer>,
     map: Map<string, ImportedMediaMeta>,
-  ): Promise<void> {
+  ): Promise<PackageValidationIssue[]> {
     const { course } = manifest;
     const store = async (relPath: string) => {
       const bytes = files.get(relPath);
@@ -481,6 +727,11 @@ export class PackageImporter {
           `Invalid media: ${relPath}`,
         );
       }
+      // 视频时长只从真实文件的容器头读取（mp4/mov 的 mvhd），不猜测其他格式。
+      const durationSeconds =
+        validated.kind === 'VIDEO'
+          ? probeVideoDurationSeconds(validated.extension, bytes)
+          : null;
       const assetId = randomUUID();
       const storageKey = this.storage.mediaKey(
         courseId,
@@ -496,6 +747,7 @@ export class PackageImporter {
         mimeType: validated.mimeType,
         size: validated.size,
         originalName: validated.originalName,
+        durationSeconds,
       });
       return { assetId, validated };
     };
@@ -510,6 +762,34 @@ export class PackageImporter {
         if (ex.thumbnail) await store(ex.thumbnail);
       }
     }
+
+    // 包内省略可选 durationSeconds 且文件里读不到时长：导入继续（时长落 null），
+    // 但在导入报告里明确 warning；该课时在补齐时长前不能发布（completeness）。
+    const warnings: PackageValidationIssue[] = [];
+    const warned = new Set<string>();
+    for (const lesson of course.lessons ?? []) {
+      for (const [language, loc] of Object.entries(lesson.localized ?? {})) {
+        const file = loc.video?.file;
+        if (!file) continue;
+        const declared = loc.video?.durationSeconds;
+        const declaredValid =
+          typeof declared === 'number' &&
+          Number.isFinite(declared) &&
+          declared > 0;
+        if (declaredValid) continue;
+        if (map.get(file)?.durationSeconds) continue;
+        const key = `${lesson.code}|${language}|${file}`;
+        if (warned.has(key)) continue;
+        warned.add(key);
+        warnings.push({
+          level: 'warning',
+          code: 'VIDEO_DURATION_UNREADABLE',
+          path: `lessons.${lesson.code}.localized.${language}.video`,
+          message: `Video duration could not be read from ${file} (${language}); the lesson cannot be published until a duration is set.`,
+        });
+      }
+    }
+    return warnings;
   }
 
   /** 导入已有课程时补齐媒体资产行；新建课程在 writeCourse 的事务内创建。 */
@@ -612,7 +892,12 @@ export class PackageImporter {
 
     // 课时
     const lessonIdByCode = new Map<string, string>();
+    // 学习点身份 = (lesson, language, source, code)，见 schema 的 @@unique；
+    // 试看的文本截止点只能绑 TEXT 行，不能绑同编号的 VIDEO 行。
     const lpIdByKey = new Map<string, string>();
+    const textPoints: Array<{ lessonCode: string; code: string; id: string }> =
+      [];
+    const takenKnowledgeCodes = new Set<string>();
     for (const lesson of [...(course.lessons ?? [])].sort(
       (a, b) => a.order - b.order,
     )) {
@@ -632,7 +917,12 @@ export class PackageImporter {
               videoAssetId: loc.video?.file
                 ? (mediaKeyMap.get(loc.video.file)?.assetId ?? null)
                 : null,
-              videoDurationSeconds: loc.video?.durationSeconds ?? null,
+              videoDurationSeconds: effectiveVideoDuration(
+                loc.video?.durationSeconds,
+                loc.video?.file
+                  ? mediaKeyMap.get(loc.video.file)?.durationSeconds
+                  : undefined,
+              ),
               textHtml: loc.text?.html ?? null,
               textLearningPoints: (loc.text?.learningPoints ??
                 []) as unknown as Prisma.InputJsonValue,
@@ -646,9 +936,11 @@ export class PackageImporter {
       for (const ex of lesson.exhibits ?? []) {
         const exhibitId = await this.createExhibit(
           tx,
+          courseId,
           lessonId,
           ex,
           mediaKeyMap,
+          exhibitIdByCode.size + 1,
         );
         exhibitIdByCode.set(ex.code, exhibitId);
       }
@@ -670,7 +962,10 @@ export class PackageImporter {
               sortOrder: order++,
             },
           });
-          lpIdByKey.set(`${lesson.code}|${lp.code}`, createdLp.id);
+          lpIdByKey.set(
+            learningPointKey(lesson.code, language, 'VIDEO', lp.code),
+            createdLp.id,
+          );
         }
         for (const lp of textLps) {
           const createdLp = await tx.learningPoint.create({
@@ -684,7 +979,15 @@ export class PackageImporter {
               sortOrder: order++,
             },
           });
-          lpIdByKey.set(`${lesson.code}|${lp.code}`, createdLp.id);
+          lpIdByKey.set(
+            learningPointKey(lesson.code, language, 'TEXT', lp.code),
+            createdLp.id,
+          );
+          textPoints.push({
+            lessonCode: lesson.code,
+            code: lp.code,
+            id: createdLp.id,
+          });
         }
         for (const trigger of loc.video?.exhibitTriggers ?? []) {
           const exId = exhibitIdByCode.get(trigger.exhibitRef);
@@ -721,14 +1024,26 @@ export class PackageImporter {
         }
       }
 
-      // 知识测试
+      // 知识测试（包格式在 B14 之前不带语言：归默认内容语言；编号在课程内唯一，重复或为空的重新给）
       if (lesson.knowledgeTest?.questions?.length) {
         let order = 0;
+        let sequence = 0;
         for (const q of lesson.knowledgeTest.questions) {
+          let code = q.code;
+          while (!code || takenKnowledgeCodes.has(code)) {
+            sequence += 1;
+            code = formatKnowledgeCode(
+              lessonNumber(lesson.code, lesson.order ?? 0),
+              sequence,
+            );
+          }
+          takenKnowledgeCodes.add(code);
           await tx.knowledgeQuestion.create({
             data: {
               lessonId,
-              code: q.code,
+              courseId,
+              language: course.defaultContentLanguage,
+              code,
               question: q.question,
               referenceAnswer: q.referenceAnswer ?? null,
               sortOrder: order++,
@@ -741,6 +1056,12 @@ export class PackageImporter {
         await tx.applicationTest.create({
           data: {
             lessonId,
+            courseId,
+            language: course.defaultContentLanguage,
+            code: formatApplicationCode(
+              lessonNumber(lesson.code, lesson.order ?? 0),
+              1,
+            ),
             scenario: lesson.applicationTest.scenario,
             referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
             enabled: true,
@@ -749,22 +1070,36 @@ export class PackageImporter {
       }
     }
 
-    // 试用
+    // 试用截止点按语言 + TEXT 学习点 code 解析；旧包的单值字段继续作为默认语言兼容。
     if (course.trial?.enabled) {
       for (const row of course.trial.lessons ?? []) {
         const lessonId = lessonIdByCode.get(row.lessonRef);
         if (!lessonId) continue;
+        const cutoffs = resolvePackageTrialCutoffs(
+          row,
+          row.lessonRef,
+          course.defaultContentLanguage,
+          lpIdByKey,
+          textPoints,
+        );
+        const status = cutoffs.hasUnresolvedTextCutoff
+          ? 'RE_CONFIRM'
+          : (row.status ?? 'READY');
         await tx.trialSetting.create({
           data: {
             courseId,
             lessonId,
-            videoCutoffSeconds: row.videoCutoffSeconds ?? null,
-            textCutoffLearningPointId: row.textCutoffLearningPoint
-              ? (lpIdByKey.get(
-                  `${row.lessonRef}|${row.textCutoffLearningPoint}`,
-                ) ?? null)
-              : null,
-            status: (row.status ?? 'READY') as never,
+            videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
+            textCutoffLearningPointId: cutoffs.defaultTextCutoffLearningPointId,
+            videoCutoffByLanguage: Object.keys(cutoffs.videoCutoffByLanguage)
+              .length
+              ? cutoffs.videoCutoffByLanguage
+              : undefined,
+            textCutoffByLanguage: Object.keys(cutoffs.textCutoffByLanguage)
+              .length
+              ? cutoffs.textCutoffByLanguage
+              : undefined,
+            status: status as never,
           },
         });
       }
@@ -805,15 +1140,19 @@ export class PackageImporter {
 
   private async createExhibit(
     tx: Prisma.TransactionClient,
+    courseId: string,
     lessonId: string,
     ex: PackageExhibit,
     mediaKeyMap: Map<string, ImportedMediaMeta>,
+    sortOrder: number,
   ): Promise<string> {
     const exhibitId = randomUUID();
     await tx.exhibit.create({
       data: {
         id: exhibitId,
         lessonId,
+        courseId,
+        sortOrder,
         code: ex.code,
         type: ex.type,
         mediaAssetId: ex.file

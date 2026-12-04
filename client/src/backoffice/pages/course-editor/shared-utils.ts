@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { issueFieldLabel } from '../../lib/courseIssues';
 import { formatDateTime } from '../../lib/i18n/format';
 
 export const L = (locale: string, zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
@@ -131,8 +132,9 @@ export const card: React.CSSProperties = {
 
 export function fmtDuration(seconds: number | null | undefined): string {
   if (!seconds) return '—';
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds % 60);
+  const total = Math.max(0, Math.round(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
@@ -145,6 +147,47 @@ export function fmtDate(value: string | null | undefined, locale: string): strin
  * 这里把常见句式翻成中文，认不出的保留原文，避免漏信息。
  */
 export function localizeMissing(locale: string, message: string): string {
+  const newFormat = message.match(/^(?:Lesson\s+[^·:]+\s*·\s*)?([^:]+):\s*(.+)$/);
+  const hasLesson = /^Lesson\s+[^·:]+\s*·/.test(message);
+  if (newFormat && (hasLesson || newFormat[1].includes(' · '))) {
+    const [, rawPrefix, rawMsg] = newFormat;
+    const localizedSegments = rawPrefix.split(' · ').map((part) => {
+      if (part === 'zh-CN' || part === 'en-GB' || part === 'en') return languageLabel(locale, part);
+      const step = hasLesson ? 'COURSE_CONTENT' : part.startsWith('trial.') ? 'TRIAL' : 'COURSE_INFORMATION';
+      return issueFieldLabel(locale, { step, field: part });
+    });
+    const translateMsg = (msg: string): string => {
+      if (!locale.startsWith('zh')) return msg;
+      const beyond = msg.match(/^Beyond video length \(([^)]*)\)$/);
+      if (beyond) return `超出视频时长（${beyond[1]}）`;
+      const exact: Record<string, string> = {
+        Required: '必填',
+        'At least 4 items': '至少 4 条',
+        'At most 6 items': '最多 6 条',
+        'This file is missing or damaged. Upload it again.': '文件缺失或已损坏，请重新上传。',
+        'Video is required': '请上传视频',
+        'The video length could not be read. Upload the video again.': '读不到视频时长，请重新上传视频。',
+        'At least 1 learning point': '至少需要 1 个学习点',
+        'Choose an exhibit': '请选择展品',
+        'Text is required': '请填写正文',
+        'No learning points found. Set each learning point title as Heading 1 (H1).': '没有找到学习点。请把每个学习点标题设为一级标题（H1）。',
+        "Title can't be empty": '标题不能为空',
+        'No text under this heading': '该标题下没有正文',
+        'Reference answer missing': '缺少参考答案',
+        'Add at least 1 lesson.': '至少需要添加 1 个课时。',
+        'Add lessons before configuring trial.': '请先添加课时，再设置试看。',
+        'Select at least the first lesson for trial.': '请至少选择第 1 课作为试看课时。',
+        'Trial lessons must start from Lesson 1 and be consecutive.': '试看课时必须从第 1 课开始且连续。',
+        'Trial contains a locked lesson.': '试看中包含未选入的课时。',
+        'Trial cut-off needs re-confirmation.': '试看截止点需要重新确认。',
+        'Video trial cut-off is required.': '请填写视频试看截止点。',
+        'Text trial cut-off is required.': '请选择文本试看截止点。',
+      };
+      return exact[msg] ?? msg;
+    };
+    return `${localizedSegments.join(' · ')}${locale.startsWith('zh') ? '：' : ': '}${translateMsg(rawMsg)}`;
+  }
+
   const body = message.replace(/^Lesson [^:]+:\s*/, '');
   if (!locale.startsWith('zh')) return body;
   const patterns: Array<[RegExp, (match: RegExpMatchArray) => string]> = [
@@ -163,6 +206,8 @@ export function localizeMissing(locale: string, message: string): string {
     ],
     [/^application test needs a question$/, () => '应用测试缺少题目'],
     [/^application test needs a reference answer$/, () => '应用测试缺少参考答案'],
+    [/^Study & Exploration is incomplete\.$/, () => '学习与探索未完成。'],
+    [/^Understanding is incomplete\.$/, () => '理解测试未完成。'],
   ];
   for (const [pattern, format] of patterns) {
     const match = body.match(pattern);
@@ -204,4 +249,25 @@ export function parseTimeInput(value: string): number | null {
 export function useForceRerender() {
   const [, set] = useState(0);
   return useCallback(() => set((value) => value + 1), []);
+}
+
+/**
+ * 壳层断点（backoffice.css @media max-width:1100px）在组件内的等价物：
+ * 父容器给固定高度时，窄屏把编辑页的分栏折叠成单列。课程页没有 courseUi* 类可用，
+ * 又不允许改 backoffice.css，所以用 matchMedia 跟随同一个视口断点，样式仍全部走内联。
+ */
+export function useNarrowLayout(maxWidth = 1100): boolean {
+  const query = `(max-width: ${maxWidth}px)`;
+  const [narrow, setNarrow] = useState(
+    () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches,
+  );
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(query);
+    const update = () => setNarrow(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, [query]);
+  return narrow;
 }

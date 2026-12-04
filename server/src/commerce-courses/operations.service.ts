@@ -3,12 +3,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { HISTORY_ACTIONS } from './publishing.service';
 import { summaryTitle } from './course-summary';
-
-const BANNER_LANGUAGES = ['en-GB', 'zh-CN'] as const;
+import { BANNER_FIELDS, categoryRef } from './localized-fields';
+import { missingLocalized, parseLocalized } from '../common/i18n/localized';
 
 /**
  * Operations（PRD §19）：Popular Courses + Discovery Banner。
@@ -29,7 +29,10 @@ export class OperationsService {
     ]);
     const courses = entries.length
       ? await this.prisma.commerceCourse.findMany({
-          where: { id: { in: entries.map((entry) => entry.courseId) } },
+          where: {
+            id: { in: entries.map((entry) => entry.courseId) },
+            archivedAt: null,
+          },
           include: { category: true, localizations: true, cover: true },
         })
       : [];
@@ -51,7 +54,7 @@ export class OperationsService {
                 },
               )
             : '—',
-          category: course?.category?.name ?? null,
+          category: categoryRef(course?.category),
           liveStatus: course?.liveStatus ?? 'OFFLINE',
           trialEnabled: course?.trialEnabled ?? false,
           coverUrl: course?.cover
@@ -81,7 +84,7 @@ export class OperationsService {
     }
     if (ids.length > 0) {
       const courses = await this.prisma.commerceCourse.findMany({
-        where: { id: { in: ids } },
+        where: { id: { in: ids }, archivedAt: null },
         select: { id: true, liveStatus: true },
       });
       if (courses.length !== ids.length) {
@@ -112,19 +115,22 @@ export class OperationsService {
     const banner = await this.prisma.discoveryBanner.findUnique({
       where: { id: 'singleton' },
     });
-    const course = banner?.courseId
+    const rawCourse = banner?.courseId
       ? await this.prisma.commerceCourse.findUnique({
           where: { id: banner.courseId },
           include: { localizations: true, cover: true },
         })
       : null;
+    const course = rawCourse && !rawCourse.archivedAt ? rawCourse : null;
     const invalid =
       Boolean(banner?.enabled) &&
       (!course || course.liveStatus !== 'ONLINE' || !course.trialEnabled);
     return {
       enabled: banner?.enabled ?? false,
       courseId: banner?.courseId ?? null,
-      localized: (banner?.localized as Record<string, unknown> | null) ?? null,
+      localized: banner?.localized
+        ? parseLocalized(banner.localized, BANNER_FIELDS)
+        : null,
       publishedAt: banner?.publishedAt ?? null,
       publishedBy: banner?.publishedBy ?? null,
       invalid,
@@ -153,12 +159,20 @@ export class OperationsService {
     localized?: Record<string, unknown> | null;
   }) {
     const courseId = body.courseId ?? null;
+    const bannerText = body.localized
+      ? parseLocalized(body.localized, BANNER_FIELDS)
+      : Prisma.DbNull;
     if (courseId) {
       const course = await this.prisma.commerceCourse.findUnique({
         where: { id: courseId },
-        select: { id: true, liveStatus: true, trialEnabled: true },
+        select: {
+          id: true,
+          liveStatus: true,
+          trialEnabled: true,
+          archivedAt: true,
+        },
       });
-      if (!course)
+      if (!course || course.archivedAt)
         throw new NotFoundException({
           code: 'COURSE_NOT_FOUND',
           message: 'Course not found.',
@@ -179,12 +193,12 @@ export class OperationsService {
         id: 'singleton',
         enabled: Boolean(body.enabled),
         courseId,
-        localized: (body.localized ?? null) as Prisma.InputJsonValue,
+        localized: bannerText,
       },
       update: {
         enabled: Boolean(body.enabled),
         courseId,
-        localized: (body.localized ?? null) as Prisma.InputJsonValue,
+        localized: bannerText,
       },
     });
     return this.getBanner();
@@ -228,17 +242,12 @@ export class OperationsService {
             message: 'The featured course must be Online with Trial enabled.',
           });
         }
-        const localized = banner.localized ?? {};
-        for (const language of BANNER_LANGUAGES) {
-          const entry = (localized[language] ?? {}) as Record<string, unknown>;
-          for (const field of ['headline', 'subheading', 'buttonLabel']) {
-            if (typeof entry[field] !== 'string' || !entry[field].trim()) {
-              throw new ConflictException({
-                code: 'OPERATIONS_INVALID',
-                message: `Discovery Banner ${field} is required (${language}).`,
-              });
-            }
-          }
+        const [missing] = missingLocalized(banner.localized, BANNER_FIELDS);
+        if (missing) {
+          throw new ConflictException({
+            code: 'OPERATIONS_INVALID',
+            message: `Discovery Banner ${missing.field} is required (${missing.language}).`,
+          });
         }
       }
     }

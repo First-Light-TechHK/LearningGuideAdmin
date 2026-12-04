@@ -26,9 +26,8 @@ describe('KnowledgeModule embedding port', () => {
       .compile();
     try {
       expect(module.get(EMBEDDING_QUERY_CLIENT)).toBe(embedding);
-      expect(module.get(PrismaKnowledgeClient)).toBeInstanceOf(
-        PrismaKnowledgeClient,
-      );
+      const client = module.get(PrismaKnowledgeClient);
+      expect(client).toBeInstanceOf(PrismaKnowledgeClient);
     } finally {
       await module.close();
     }

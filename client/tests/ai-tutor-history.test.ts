@@ -14,7 +14,7 @@ afterEach(() => {
   localStorage.clear()
 })
 
-test('Socratic sends ten complete turns; Lecture keeps six', async () => {
+test('Socratic and Lecture send ten complete turns', async () => {
   const sent: Array<{ mode: string; history: Array<{ content: string }> }> = []
   globalThis.fetch = async (_input, init) => {
     sent.push(JSON.parse(String(init?.body)) as (typeof sent)[number])
@@ -32,6 +32,6 @@ test('Socratic sends ten complete turns; Lecture keeps six', async () => {
 
   useAiStore.setState({ ownerId: 'employee-1', config: { releaseId: 'r1' } as AiConfigView, selectedCourseId: 'c1', mode: 'LECTURE', messages })
   await useAiStore.getState().send('summary')
-  assert.equal(sent[1]?.history.length, 12)
-  assert.equal(sent[1]?.history[0]?.content, 'q7')
+  assert.equal(sent[1]?.history.length, 20)
+  assert.equal(sent[1]?.history[0]?.content, 'q3')
 })

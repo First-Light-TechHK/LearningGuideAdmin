@@ -1,20 +1,36 @@
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
-import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import JSZip from 'jszip';
 import { MarkItDown } from 'markitdown-ts';
+import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import WordExtractor from 'word-extractor';
 import { latexToMarkdown } from './latex-to-markdown';
+import { prepareDocxMath } from './docx-math';
 import { CourseStorageService } from '../commerce-courses/storage.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockCourseRow } from '../prisma/course-lock';
+import { TeachingImportError } from '../releases/teaching-import-issues';
+import {
+  readReferenceDocument,
+  type ReferenceKind,
+} from '../releases/teaching-reference-document';
+import {
+  referenceImageBytes,
+  referenceTransferLimits,
+} from '../releases/teaching-reference-limits';
+import {
+  MAX_IMAGE_UPLOAD_BYTES,
+  prepareKnowledgeImage,
+} from './knowledge-image';
 
 /**
  * §10.1 白名单。
@@ -39,7 +55,7 @@ export const ALLOWED_EXTENSIONS = [
 export const MAX_FILE_SIZE = 15 * 1024 * 1024;
 const MAX_DOCX_ENTRIES = 2000;
 const MAX_DOCX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
-const MAX_DOCX_IMAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_DOCX_IMAGE_BYTES = referenceImageBytes;
 const IMAGE_CLEANUP_BATCH_SIZE = 200;
 
 export interface ConvertedDocument {
@@ -55,6 +71,16 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   private readonly markitdown = new MarkItDown();
   private cleanupTimer: NodeJS.Timeout | null = null;
   private cleanupRunning = false;
+  private readonly referencePreviews = new Map<
+    string,
+    {
+      courseId: string;
+      employeeId: string;
+      assets: string[];
+      equations: Map<number, { value: string; xml: string }>;
+      at: number;
+    }
+  >();
 
   constructor(
     private readonly storage: CourseStorageService,
@@ -75,11 +101,11 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   }
 
   async storeImage(courseId: string, file: Express.Multer.File) {
-    if (file.size > 5 * 1024 * 1024)
-      throw new BadRequestException('图片不能超过 5MB');
-    const detected = this.detectImage(file.buffer);
-    if (!detected)
-      throw new BadRequestException('仅支持 PNG、JPEG、GIF、WebP 图片');
+    if (
+      file.size > MAX_IMAGE_UPLOAD_BYTES ||
+      file.buffer.length > MAX_IMAGE_UPLOAD_BYTES
+    )
+      throw new BadRequestException('图片不能超过 20 MiB');
     if (
       !(await this.prisma.course.findUnique({
         where: { id: courseId },
@@ -87,16 +113,27 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       }))
     )
       throw new BadRequestException('课程不存在');
+    const { bytes, extension } = await prepareKnowledgeImage(file.buffer);
     const assetId = randomUUID();
-    await this.saveImageAsset(
-      courseId,
-      assetId,
-      detected.extension,
-      file.buffer,
-    );
-    return {
-      url: `/api/files/images/${courseId}/${assetId}.${detected.extension}`,
-    };
+    await this.saveImageAsset(courseId, assetId, extension, bytes);
+    return { url: `/api/files/images/${courseId}/${assetId}.${extension}` };
+  }
+
+  async stageReleaseImage(courseId: string, name: string, bytes: Buffer) {
+    const [assetId, extension] = name.split('.');
+    await this.saveImageAsset(courseId, assetId, extension, bytes);
+  }
+
+  async discardReleaseImage(courseId: string, name: string) {
+    const storageKey = `knowledge-pages/${courseId}/${name}`;
+    try {
+      await this.storage.removeMedia(storageKey);
+      await this.prisma.knowledgeImageAsset.deleteMany({
+        where: { courseId, storageKey },
+      });
+    } catch {
+      this.logger.warn('暂存图片未完成回收，将由图片清理任务重试');
+    }
   }
 
   private async saveImageAsset(
@@ -122,6 +159,9 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     if (this.cleanupRunning) return;
     this.cleanupRunning = true;
     try {
+      for (const [token, preview] of this.referencePreviews)
+        if (preview.at < now.getTime() - 24 * 60 * 60 * 1000)
+          this.referencePreviews.delete(token);
       const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
       const assets = await this.prisma.knowledgeImageAsset.findMany({
         where: { createdAt: { lt: cutoff } },
@@ -135,7 +175,7 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
         byCourse.set(asset.courseId, group);
       }
       for (const [courseId, courseAssets] of byCourse) {
-        const [pages, releases] = await Promise.all([
+        const [pages, releases, teachingCards] = await Promise.all([
           this.prisma.page.findMany({
             where: { courseId },
             select: { contentMd: true },
@@ -144,10 +184,15 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
             where: { courseId },
             select: { snapshotData: true },
           }),
+          this.prisma.tutorTeachingCard.findMany({
+            where: { courseId },
+            select: { draft: true, approved: true },
+          }),
         ]);
         const markdown: string[] = pages.map((page) => page.contentMd);
         for (const release of releases)
           this.collectSnapshotMarkdown(release.snapshotData, markdown);
+        this.collectSnapshotMarkdown(teachingCards, markdown);
         for (const asset of courseAssets) {
           if (markdown.some((content) => content.includes(asset.id))) continue;
           await this.storage.removeMedia(asset.storageKey);
@@ -171,8 +216,26 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (!value || typeof value !== 'object') return;
+    if (
+      'kind' in value &&
+      value.kind === 'image' &&
+      'value' in value &&
+      typeof value.value === 'string' &&
+      /^[a-f0-9-]{36}\.(png|jpg|gif|webp)$/i.test(value.value)
+    )
+      output.push(value.value);
     for (const [key, child] of Object.entries(value)) {
-      if (key === 'contentMd' && typeof child === 'string') output.push(child);
+      if (
+        (key === 'contentMd' || key === 'answerMd') &&
+        typeof child === 'string'
+      )
+        output.push(child);
+      else if (key === 'evidence' && Array.isArray(child))
+        output.push(
+          ...child.filter(
+            (value): value is string => typeof value === 'string',
+          ),
+        );
       else this.collectSnapshotMarkdown(child, output);
     }
   }
@@ -263,18 +326,13 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       } else if (ext === '.doc') {
         // 旧版 Word（OLE 二进制）：markitdown-ts 不支持，改用 word-extractor 提取纯文本
         markdown = (await this.docToMarkdown(file.buffer)).trim();
+      } else if (ext === '.docx') {
+        markdown = await this.docxToMarkdown(file.buffer, courseId);
       } else {
-        if (ext === '.docx') await this.preflightDocx(file.buffer);
         const result = await this.markitdown.convertBuffer(file.buffer, {
           file_extension: ext,
         });
         markdown = result?.markdown?.trim() ?? '';
-        if (ext === '.docx')
-          markdown = await this.persistEmbeddedImages(
-            markdown,
-            file.buffer,
-            courseId,
-          );
       }
     } catch (e) {
       if (e instanceof BadRequestException) throw e;
@@ -295,7 +353,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     return { title, markdown };
   }
 
-  private async preflightDocx(buffer: Buffer): Promise<void> {
+  private async preflightDocx(
+    buffer: Buffer,
+    checkMediaSize = true,
+  ): Promise<JSZip> {
     const zip = await JSZip.loadAsync(buffer);
     const entries = Object.values(zip.files).filter((entry) => !entry.dir);
     if (entries.length > MAX_DOCX_ENTRIES)
@@ -310,7 +371,8 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
           totalBytes += chunk.length;
           if (
             totalBytes > MAX_DOCX_UNCOMPRESSED_BYTES ||
-            (entry.name.startsWith('word/media/') &&
+            (checkMediaSize &&
+              entry.name.startsWith('word/media/') &&
               entryBytes > MAX_DOCX_IMAGE_BYTES)
           ) {
             stream.destroy();
@@ -321,17 +383,259 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
         stream.once('error', reject);
       });
     }
+    return zip;
   }
 
-  private async persistEmbeddedImages(
-    markdown: string,
-    docx: Buffer,
+  async fitsReferenceDocument(buffer: Buffer, kind: ReferenceKind) {
+    if (buffer.length > referenceTransferLimits[kind].bytes) return false;
+    try {
+      await this.preflightDocx(buffer);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async previewReferenceDocument(
+    file: Express.Multer.File,
+    courseId: string,
+    kind: ReferenceKind,
+    employeeId: string,
+  ) {
+    const invalidDocument = 'TEACHING_REFERENCE_DOCUMENT_INVALID';
+    if (!/\.docx$/i.test(file.originalname))
+      throw new TeachingImportError(
+        [{ code: 'fileType', expected: '.docx' }],
+        invalidDocument,
+      );
+    if (file.buffer.length > referenceTransferLimits[kind].bytes)
+      throw new TeachingImportError(
+        [
+          {
+            code: 'fileSize',
+            limit: referenceTransferLimits[kind].bytes / (1024 * 1024),
+          },
+        ],
+        invalidDocument,
+      );
+    await this.prisma.course.findUniqueOrThrow({
+      where: { id: courseId },
+      select: { id: true },
+    });
+    const assets: string[] = [];
+    const equations = new Map<number, { value: string; xml: string }>();
+    try {
+      const zip = await this.preflightDocx(file.buffer, false).catch(
+        (error: unknown) => {
+          if (error instanceof BadRequestException)
+            throw new TeachingImportError(
+              [{ code: 'wordArchiveLimit' }],
+              invalidDocument,
+            );
+          throw new TeachingImportError(
+            [{ code: 'wordUnreadable' }],
+            invalidDocument,
+          );
+        },
+      );
+      const portable = await readReferenceDocument(zip, kind);
+      if (portable?.some((row) => row.kind !== kind))
+        throw new BadRequestException('TEACHING_REFERENCE_WRONG_KIND');
+      let markdown: string | undefined;
+      let rows;
+      if (portable) {
+        rows = [];
+        for (const [index, row] of portable.entries()) {
+          const { bytes, wordMath, assetParagraph, ...details } = row;
+          if (wordMath && !row.diagnostic && !row.issue)
+            equations.set(index, { value: row.value, xml: wordMath });
+          if (bytes && !row.diagnostic && !row.issue) {
+            const format = this.detectImage(bytes);
+            const checked =
+              format && bytes.length <= MAX_DOCX_IMAGE_BYTES
+                ? await prepareKnowledgeImage(bytes).catch((error: unknown) => {
+                    if (error instanceof BadRequestException) return undefined;
+                    throw error;
+                  })
+                : undefined;
+            if (
+              !format ||
+              !checked ||
+              checked.extension !== format.extension ||
+              !bytes.equals(checked.bytes)
+            ) {
+              details.diagnostic = {
+                code: 'wordImageInvalid',
+                reference: row.code,
+                field: 'Image',
+                paragraph: assetParagraph ?? row.paragraph,
+              };
+            } else {
+              details.value = await this.savePreviewImage(
+                courseId,
+                bytes,
+                format.extension,
+                assets,
+              );
+            }
+          }
+          rows.push({
+            ...details,
+            ...(equations.has(index) && {
+              wordMathId: index,
+              wordMathFingerprint: createHash('sha256')
+                .update(wordMath!)
+                .digest('hex'),
+            }),
+          });
+        }
+      } else {
+        markdown = await this.docxToMarkdown(
+          file.buffer,
+          courseId,
+          assets,
+          zip,
+        );
+      }
+      const token = assets.length || equations.size ? randomUUID() : undefined;
+      if (token)
+        this.referencePreviews.set(token, {
+          courseId,
+          employeeId,
+          assets,
+          equations,
+          at: Date.now(),
+        });
+      return { markdown, rows, token };
+    } catch (error) {
+      for (const asset of assets)
+        await this.discardReleaseImage(courseId, asset);
+      if (error instanceof HttpException) throw error;
+      throw new TeachingImportError(
+        [{ code: 'wordUnreadable' }],
+        invalidDocument,
+      );
+    }
+  }
+
+  previewWordMath(
+    courseId: string,
+    employeeId: string,
+    token: string,
+    index: number,
+    value: unknown,
+  ) {
+    const preview = this.referencePreviews.get(token);
+    const equation = preview?.equations.get(index);
+    if (
+      preview?.courseId !== courseId ||
+      preview.employeeId !== employeeId ||
+      !equation ||
+      equation.value !== value
+    )
+      throw new TeachingImportError(
+        [{ code: 'wordPreviewExpired', field: 'Formula' }],
+        'TEACHING_REFERENCE_DOCUMENT_INVALID',
+      );
+    return equation.xml;
+  }
+
+  async finishReferencePreview(
+    courseId: string,
+    token: string,
+    employeeId: string,
+  ) {
+    const preview = this.referencePreviews.get(token);
+    if (
+      !preview ||
+      preview.courseId !== courseId ||
+      preview.employeeId !== employeeId
+    )
+      return;
+    this.referencePreviews.delete(token);
+    if (!preview.assets.length) return;
+    await this.prisma.$transaction(
+      async (tx) => {
+        await lockCourseRow(tx, courseId);
+        const [pages, releases, cards] = await Promise.all([
+          tx.page.findMany({
+            where: { courseId },
+            select: { contentMd: true },
+          }),
+          tx.release.findMany({
+            where: { courseId },
+            select: { snapshotData: true },
+          }),
+          tx.tutorTeachingCard.findMany({
+            where: { courseId },
+            select: { draft: true, approved: true },
+          }),
+        ]);
+        const references = pages.map((page) => page.contentMd);
+        this.collectSnapshotMarkdown(
+          releases.map((release) => release.snapshotData),
+          references,
+        );
+        this.collectSnapshotMarkdown(cards, references);
+        for (const asset of preview.assets) {
+          if (references.some((value) => value.includes(asset))) continue;
+          const storageKey = 'knowledge-pages/' + courseId + '/' + asset;
+          await this.storage.removeMedia(storageKey);
+          await tx.knowledgeImageAsset.deleteMany({
+            where: { courseId, storageKey },
+          });
+        }
+      },
+      { timeout: 30000 },
+    );
+  }
+
+  private async savePreviewImage(
+    courseId: string,
+    bytes: Buffer,
+    extension: string,
+    assets?: string[],
+  ) {
+    const id = randomUUID();
+    await this.saveImageAsset(courseId, id, extension, bytes);
+    const name = id + '.' + extension;
+    assets?.push(name);
+    return name;
+  }
+
+  private async docxToMarkdown(
+    buffer: Buffer,
     courseId?: string,
+    staged?: string[],
+    checkedZip?: JSZip,
   ): Promise<string> {
-    const imageRefs = [
-      ...markdown.matchAll(/!\[([^\]]*)\]\(data:image\/[^)]*\)/g),
-    ];
-    if (!imageRefs.length) return markdown;
+    const zip = checkedZip ?? (await this.preflightDocx(buffer));
+    const math = await prepareDocxMath(zip, buffer);
+    const images: Buffer[] = [];
+    let imageError: Error | undefined;
+    const result = await this.markitdown.convertBuffer(math.buffer, {
+      file_extension: '.docx',
+      // 转换器会截断 data URI；按实际出现的位置放占位地址，避免依赖 XML 顺序猜测对应关系。
+      convertImage: mammoth.images.imgElement(async (image) => {
+        try {
+          const bytes = await image.readAsBuffer();
+          if (bytes.length > MAX_DOCX_IMAGE_BYTES)
+            throw new BadRequestException('DOCX 解压内容超过安全限制');
+          if (!this.detectImage(bytes))
+            throw new BadRequestException('仅支持 PNG、JPEG、GIF、WebP 图片');
+          const index = images.push(bytes) - 1;
+          return { src: `/knowledge-import-images/${index}/image` };
+        } catch (error) {
+          imageError =
+            error instanceof Error ? error : new Error(String(error));
+          throw error;
+        }
+      }),
+    });
+    // mammoth 会将图片回调异常转为 messages，必须显式中断，不能成功导入缺图文档。
+    if (imageError) throw imageError;
+    let markdown = math.restore(result?.markdown?.trim() ?? '');
+    if (!images.length || !markdown) return markdown;
     if (
       !courseId ||
       !(await this.prisma.course.findUnique({
@@ -343,51 +647,17 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
         'DOCX 含图片，请从 Knowledge Pages 课程中导入',
       );
 
-    const zip = await JSZip.loadAsync(docx);
-    const documentXml = await zip.file('word/document.xml')?.async('text');
-    const relationshipsXml = await zip
-      .file('word/_rels/document.xml.rels')
-      ?.async('text');
-    if (!documentXml || !relationshipsXml) return markdown;
-    const relationships = new Map<string, string>();
-    for (const [, raw] of relationshipsXml.matchAll(
-      /<Relationship\b([^>]*?)\/?\s*>/g,
-    )) {
-      const id = /\bId="([^"]+)"/.exec(raw)?.[1];
-      const target = /\bTarget="([^"]+)"/.exec(raw)?.[1];
-      const type = /\bType="([^"]+)"/.exec(raw)?.[1];
-      if (id && target && type?.endsWith('/image')) {
-        relationships.set(
-          id,
-          path.posix.normalize(path.posix.join('word', target)),
-        );
-      }
-    }
-    const imageIds = [
-      ...documentXml.matchAll(
-        /<(?:a:blip\b[^>]*\br:embed|v:imagedata\b[^>]*\br:id)="([^"]+)"[^>]*\/?\s*>/g,
-      ),
-    ].map((match) => match[1]);
-    const images: Buffer[] = [];
-    for (const imageId of imageIds) {
-      const target = relationships.get(imageId);
-      const entry = target ? zip.file(target) : null;
-      if (entry) images.push(await entry.async('nodebuffer'));
-    }
-    if (images.length !== imageRefs.length) {
-      this.logger.warn(
-        `DOCX 图片数量不匹配：Markdown ${imageRefs.length}，DOCX ${images.length}`,
+    for (const [index, bytes] of images.entries()) {
+      const detected = this.detectImage(bytes)!;
+      const asset = await this.savePreviewImage(
+        courseId,
+        bytes,
+        detected.extension,
+        staged,
       );
-    }
-    for (let i = 0; i < Math.min(images.length, imageRefs.length); i++) {
-      const bytes = images[i];
-      const detected = this.detectImage(bytes);
-      if (!detected) continue;
-      const assetId = randomUUID();
-      await this.saveImageAsset(courseId, assetId, detected.extension, bytes);
-      markdown = markdown.replace(
-        imageRefs[i][0],
-        `![${imageRefs[i][1]}](/api/files/images/${courseId}/${assetId}.${detected.extension})`,
+      markdown = markdown.replaceAll(
+        `/knowledge-import-images/${index}/image`,
+        `/api/files/images/${courseId}/${asset}`,
       );
     }
     return markdown;

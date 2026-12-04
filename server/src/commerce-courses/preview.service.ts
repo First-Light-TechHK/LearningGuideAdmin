@@ -2,11 +2,15 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { computeCompleteness } from './completeness';
 import {
-  detailToCompletenessInput,
+  captureVersionSnapshot,
+  completenessTrial,
+  loadBrokenAssetIds,
   snapshotToCompletenessInput,
   type VersionSnapshot,
 } from './version-snapshot';
 import { TrialService } from './trial.service';
+import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
+import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 
 /**
  * 学员视角预览（PRD §10 / §15，对齐 Portal modeling-life 详情页字段）。
@@ -56,116 +60,19 @@ export class PreviewService {
       content = snapshot.course;
       versionLabel = version.versionLabel;
       completeness = computeCompleteness(
-        snapshotToCompletenessInput(snapshot, {
-          trialEnabled: trial.enabled,
-          trialRows: trial.rows.filter((row) => row.inTrial),
+        snapshotToCompletenessInput(snapshot, completenessTrial(trial), {
+          brokenAssetIds: await loadBrokenAssetIds(this.prisma, courseId),
         }),
       );
     } else {
-      const detail = await this.prisma.commerceCourse.findUnique({
-        where: { id: courseId },
-        include: {
-          localizations: true,
-          trialRows: true,
-          lessons: {
-            where: { archivedAt: null },
-            orderBy: { sortOrder: 'asc' },
-            include: {
-              localizations: { include: { video: true } },
-              exhibits: { include: { media: true, thumbnail: true } },
-              readings: { orderBy: { sortOrder: 'asc' } },
-              questions: { orderBy: { sortOrder: 'asc' } },
-              applicationTest: true,
-              learningPoints: { orderBy: { sortOrder: 'asc' } },
-              triggers: true,
-            },
-          },
-        },
-      });
-      if (!detail)
-        throw new NotFoundException({
-          code: 'COURSE_NOT_FOUND',
-          message: 'Course not found',
-        });
-      completeness = computeCompleteness(detailToCompletenessInput(detail));
-      content = {
-        code: detail.code,
-        slug: detail.slug,
-        categoryId: detail.categoryId,
-        coverAssetId: detail.coverAssetId,
-        learningMode: detail.learningMode,
-        defaultContentLanguage: detail.defaultContentLanguage,
-        learningLanguages: (detail.learningLanguages as string[]) ?? [],
-        localizations: detail.localizations.map((loc) => ({
-          language: loc.language,
-          title: loc.title,
-          shortDescription: loc.shortDescription,
-          overview: loc.overview,
-          whatYouLearn: loc.whatYouLearn,
-          provides: loc.provides,
-        })),
-        lessons: detail.lessons.map((lesson) => ({
-          id: lesson.id,
-          code: lesson.code,
-          sortOrder: lesson.sortOrder,
-          localizations: lesson.localizations.map((loc) => ({
-            language: loc.language,
-            title: loc.title,
-            description: loc.description,
-            videoAssetId: loc.videoAssetId,
-            videoDurationSeconds: loc.videoDurationSeconds,
-            textHtml: loc.textHtml,
-            textLearningPoints: loc.textLearningPoints,
-          })),
-          exhibits: lesson.exhibits.map((exhibit) => ({
-            code: exhibit.code,
-            type: exhibit.type,
-            mediaAssetId: exhibit.mediaAssetId,
-            thumbnailAssetId: exhibit.thumbnailAssetId,
-            sourceText: exhibit.sourceText,
-            localized: exhibit.localized,
-          })),
-          learningPoints: lesson.learningPoints.map((lp) => ({
-            language: lp.language,
-            code: lp.code,
-            title: lp.title,
-            source: lp.source,
-            timeSeconds: lp.timeSeconds,
-            anchorHeading: lp.anchorHeading,
-            sortOrder: lp.sortOrder,
-          })),
-          triggers: lesson.triggers.map((trigger) => ({
-            exhibitCode:
-              lesson.exhibits.find(
-                (exhibit) => exhibit.id === trigger.exhibitId,
-              )?.code ?? '',
-            language: trigger.language,
-            timeSeconds: trigger.timeSeconds,
-          })),
-          readings: lesson.readings.map((reading) => ({
-            language: reading.language,
-            type: reading.type,
-            title: reading.title,
-            author: reading.author,
-            whyRecommended: reading.whyRecommended,
-            sortOrder: reading.sortOrder,
-          })),
-          questions: lesson.questions.map((question) => ({
-            code: question.code,
-            question: question.question,
-            referenceAnswer: question.referenceAnswer,
-            sortOrder: question.sortOrder,
-            enabled: question.enabled,
-          })),
-          applicationTest: lesson.applicationTest
-            ? {
-                scenario: lesson.applicationTest.scenario,
-                referenceAnswer: lesson.applicationTest.referenceAnswer,
-                enabled: lesson.applicationTest.enabled,
-              }
-            : null,
-        })),
-      };
+      // 草稿预览和线上版本一样：先拍快照，内容和完成度都从快照来。
+      const snapshot = await captureVersionSnapshot(this.prisma, courseId);
+      content = snapshot.course;
+      completeness = computeCompleteness(
+        snapshotToCompletenessInput(snapshot, completenessTrial(trial), {
+          brokenAssetIds: await loadBrokenAssetIds(this.prisma, courseId),
+        }),
+      );
     }
 
     const completenessByLesson = new Map(
@@ -183,31 +90,48 @@ export class PreviewService {
           lesson.localizations.find(
             (entry) => entry.language === defaultLanguage,
           ) ?? lesson.localizations[0];
+        const previewLanguage = loc?.language ?? defaultLanguage;
         const lessonComplete = completenessByLesson.get(lesson.id);
         const trialRow = trialByLesson.get(lesson.id);
         const exhibits = lesson.exhibits.map((exhibit) => {
-          const localized =
-            (exhibit.localized as Record<
-              string,
-              { title?: string; description?: string }
-            > | null) ?? {};
-          const localizedEntry =
-            localized[defaultLanguage] ?? Object.values(localized)[0] ?? {};
+          const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
           return {
             code: exhibit.code,
             type: exhibit.type,
             mediaAssetId: exhibit.mediaAssetId,
             thumbnailAssetId: exhibit.thumbnailAssetId,
-            title: localizedEntry.title ?? exhibit.code,
-            description: localizedEntry.description ?? null,
+            title: pickLocalized(
+              localized,
+              'title',
+              previewLanguage,
+              exhibit.code,
+            ),
+            description:
+              pickLocalized(localized, 'description', previewLanguage, '') ||
+              null,
             triggers: lesson.triggers
-              .filter((trigger) => trigger.exhibitCode === exhibit.code)
+              .filter(
+                (trigger) =>
+                  trigger.exhibitCode === exhibit.code &&
+                  trigger.timeSeconds !== null,
+              )
               .map((trigger) => ({
                 language: trigger.language,
-                timeSeconds: trigger.timeSeconds,
+                timeSeconds: trigger.timeSeconds as number,
               })),
           };
         });
+        const langReadings = lesson.readings.filter(
+          (reading) => reading.language === previewLanguage,
+        );
+        const englishReadings = lesson.readings.filter(
+          (reading) => reading.language === 'en-GB',
+        );
+        const previewReadings = langReadings.length
+          ? langReadings
+          : englishReadings.length
+            ? englishReadings
+            : lesson.readings;
         return {
           id: lesson.id,
           code: lesson.code,
@@ -218,7 +142,7 @@ export class PreviewService {
           videoDurationSeconds: loc?.videoDurationSeconds ?? null,
           textHtml: loc?.textHtml ?? null,
           learningPoints: lesson.learningPoints
-            .filter((lp) => lp.language === defaultLanguage)
+            .filter((lp) => lp.language === previewLanguage)
             .map((lp) => ({
               code: lp.code,
               title: lp.title,
@@ -226,14 +150,12 @@ export class PreviewService {
               timeSeconds: lp.timeSeconds,
             })),
           exhibits,
-          readings: lesson.readings
-            .filter((reading) => reading.language === defaultLanguage)
-            .map((reading) => ({
-              type: reading.type,
-              title: reading.title,
-              author: reading.author,
-              whyRecommended: reading.whyRecommended,
-            })),
+          readings: previewReadings.map((reading) => ({
+            type: reading.type,
+            title: reading.title,
+            author: reading.author,
+            whyRecommended: reading.whyRecommended,
+          })),
           knowledgeTest: lessonComplete?.understandingComplete
             ? {
                 enabled: lesson.questions.length > 0,
@@ -271,7 +193,7 @@ export class PreviewService {
       code: content.code,
       slug: content.slug,
       versionLabel,
-      category: course.category?.name ?? null,
+      category: categoryRef(course.category),
       learningMode: content.learningMode,
       learningLanguages: content.learningLanguages,
       defaultContentLanguage: defaultLanguage,

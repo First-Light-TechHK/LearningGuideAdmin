@@ -216,6 +216,7 @@
 - 运营数据（点击/浏览/学习人数）按 Course ID、Lesson ID 跨版本累计，版本号仅作为筛选条件。
 - 每次 Publish 后，系统重新计算前台课程信息（Lesson 数、时长、LP 数）和已报名学员进度；AI 模块按新版本更新知识库。
 - Publish 弹窗勾选 "Notify enrolled learners" 时向已报名学员发站内通知；依赖通知中心，上线前可隐藏/不发送。
+- 独立的课程上架事件：课程第一次真实从非 Online 状态转为 Online 时，立即发送 `COURSE_NEW_LAUNCH`；不受 Publish 弹窗的学员通知勾选影响。同一课程后续 Online 重试或再次上架不重复触发；首次状态及历史判定在课程行锁事务中完成，通知失败不回滚状态变更。
 
 ### 1.16 Operations（PRD §19）
 
@@ -362,6 +363,7 @@ Portal 课程详情页字段：category、title、shortDescription、overview、
 - `POST /backoffice/courses/:id/lessons`
 - `PUT /backoffice/courses/:id/lessons/reorder`
 - `PUT /backoffice/courses/:id/lessons/:lessonId`
+- `DELETE /api/backoffice/courses/:id`：软删除课程。需要课程 Delete 权限，无需请求体或并发请求头。返回 HTTP 200，响应 `data` 包含 `deleted`（`true`）、`id`（数据库 ID）、`code`（课程编号）和 `archivedAt`（ISO 8601）。课程不存在或已归档时返回 HTTP 404 `COURSE_NOT_FOUND`。
 - `DELETE /backoffice/courses/:id/lessons/:lessonId`（软删除）
 - `POST /backoffice/courses/:id/publish`（新增）
 - `POST /backoffice/courses/:id/live-status`
@@ -441,6 +443,7 @@ PRD 明确写入 History 的操作（§21）：
 |---|---|---|
 | `PUBLISH` | `Published Version 4 (Sandbox 3.4)` | Publish |
 | `DELETE_DRAFT` | `Draft deleted; live keeps Version N` | Delete draft |
+| `DELETE_COURSE` | `Course archived` | Delete course |
 | `RESTORE` | `Restored from Version N` | Restore |
 | `EXPORT_PACKAGE` | `Exported Version X.Y · C001_3.4.zip` | Export |
 | `IMPORT_PACKAGE` | `Import package · Draft replaced · 文件名` | Import |

@@ -1,4 +1,8 @@
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import {
+  RUNNING_SOLUTIONS,
+  type RunningSolutionInput,
+} from '../../common/tutor-running-solution';
 
 /** PUT /api/ai/config 请求体（§4.2.5 / §5.2；2026-10-29 新增 MAIN 模式用于主提示词） */
 export class SaveAiConfigDto {
@@ -24,8 +28,8 @@ export class SaveAiConfigDto {
   llmModel!: string;
 
   @IsOptional()
-  @IsIn(['grounded-jack', 'dialogue-yong'])
-  runningSolution?: 'grounded-jack' | 'dialogue-yong';
+  @IsIn(RUNNING_SOLUTIONS)
+  runningSolution?: RunningSolutionInput;
 
   /** 该模式自定义 System Prompt（优先级高于该模式模板）；省略/空串表示清除 */
   @IsOptional()
