@@ -1,5 +1,4 @@
 import { strict as assert } from 'node:assert';
-import { describe, it } from 'node:test';
 import { routeAccess } from '../nest/route-access';
 import { capabilityForPath } from '../../common/capabilities';
 import { reportingPeriod } from '../nest/reporting.controller';
