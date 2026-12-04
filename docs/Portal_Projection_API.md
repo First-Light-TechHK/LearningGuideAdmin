@@ -1,6 +1,6 @@
 # Portal 只读投影 API 文档
 
-> 版本：v1.2（2026-11-02）  
+> 版本：v1.3（2026-12-04）  
 > 适用范围：Portal 课程列表 / 详情 / 媒体 / 草稿预览  
 > 实现位置：`server/src/commerce-courses/portal-courses.controller.ts`、`portal-projection.service.ts`、`portal-preview.service.ts`、`media-stream.ts`
 >
