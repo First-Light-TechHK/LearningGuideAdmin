@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { t } from '../../lib/i18n/messages';
+import { useLocale } from '../../lib/navigation';
 import { fmtTimeInput, parseTimeInput } from './shared-utils';
 
 
@@ -42,29 +44,96 @@ export const Chip = ({
 );
 
 
-/** 时间输入框：编辑时保留原文，失焦/回车时才解析，避免边打字边重排格式。 */
+/** 服务器报告的"没填完 / 无效"，红字放在对应的字段或行下面。没有就不显示。 */
+export function IssueText({
+  children,
+  id,
+  tone = 'error',
+}: {
+  children: string | null | undefined;
+  id?: string;
+  tone?: 'error' | 'neutral';
+}) {
+  if (!children) return null;
+  return (
+    <div
+      id={id}
+      data-testid="field-issue"
+      data-tone={tone}
+      style={{ fontSize: 12, color: tone === 'neutral' ? '#9A6B00' : '#b42318', marginTop: 4 }}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * 时间输入框（受控文本）：保留用户输入的原文，不在输入框里解析、不静默改成 0。
+ * 能读成 mm:ss 的由请求层转成秒，读不懂的原样交给服务器，服务器回 INVALID_TIME 和行号，错误挂在这一行。
+ */
+export function TypedTimeInput({
+  text,
+  onText,
+  placeholder = 'mm:ss',
+  invalid,
+  style,
+  testId,
+  describedBy,
+  issueField,
+}: {
+  text: string;
+  onText: (text: string) => void;
+  placeholder?: string;
+  invalid?: boolean;
+  style?: React.CSSProperties;
+  testId?: string;
+  describedBy?: string;
+  issueField?: string;
+}) {
+  return (
+    <input
+      data-testid={testId}
+      data-issue-field={issueField}
+      value={text}
+      placeholder={placeholder}
+      aria-invalid={invalid ? true : undefined}
+      aria-describedby={describedBy}
+      onChange={(event) => onText(event.target.value)}
+      style={{ ...style, ...(invalid ? { border: '1px solid #b42318' } : {}) }}
+    />
+  );
+}
+
+/** 时间输入框：编辑时保留原文并实时解析回传，失焦/回车时再整理显示格式，避免边打字边重排又不必先失焦才解锁保存。 */
 export function TimeInput({
   seconds,
   onChange,
   disabled,
   placeholder = 'mm:ss',
   style,
+  issueField,
 }: {
   seconds: number | null | undefined;
   onChange: (seconds: number | null) => void;
   disabled?: boolean;
   placeholder?: string;
   style?: React.CSSProperties;
+  issueField?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const display = draft ?? fmtTimeInput(seconds);
   return (
     <input
+      data-issue-field={issueField}
       value={display}
       disabled={disabled}
       placeholder={placeholder}
       onFocus={() => setDraft(fmtTimeInput(seconds))}
-      onChange={(event) => setDraft(event.target.value)}
+      onChange={(event) => {
+        const next = event.target.value;
+        setDraft(next);
+        onChange(parseTimeInput(next));
+      }}
       onBlur={() => {
         if (draft === null) return;
         onChange(parseTimeInput(draft));
@@ -90,30 +159,77 @@ export function Modal({
   onClose: () => void;
   width?: number;
 }) {
+  const locale = useLocale();
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = () =>
+      Array.from(
+        dialog?.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      );
+    // Move focus into the dialog (the first control after the close button, else the close button itself).
+    if (dialog && !dialog.contains(document.activeElement)) {
+      const items = focusable();
+      (items.find((el) => !el.classList.contains('modalClose')) ?? items[0] ?? dialog).focus();
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab' || !dialog) return;
+      const items = focusable();
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (opener && opener.isConnected) opener.focus();
+    };
+  }, []);
   return (
     <div
-      className="modalBackdrop"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(15,23,42,0.35)',
-        display: 'grid',
-        placeItems: 'center',
-        zIndex: 1000,
-      }}
+      className="modalBackdrop course-ui-scrim"
+      style={{ zIndex: 1000 }}
       onClick={onClose}
     >
       <div
-        className="modal"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="modal course-ui-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
         style={{ width: `min(${width}px, 94vw)`, maxHeight: '90vh', overflow: 'auto' }}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="modalHead">
-          <div className="modalTitle">{title}</div>
-          <button type="button" className="modalClose" onClick={onClose}>
+          <div className="modalTitle" id={titleId}>{title}</div>
+          <button type="button" className="modalClose" onClick={onClose} aria-label={t(locale, 'common.close')}>
             ×
           </button>
         </div>
+        <div className="course-ui-dRule" aria-hidden="true" />
         <div className="modalBody">{children}</div>
       </div>
     </div>

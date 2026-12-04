@@ -16,7 +16,7 @@ const server = join(client, '..', 'server', 'src')
 const HAN = /\p{Script=Han}/u
 
 // 中文界面允许的英文：产品固定用词（AGENTS.md）、技术名词和文件格式。其它英文词要翻译。
-const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
+const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'LaTeX', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
 
 function latinWords(text: string): string[] {
   return (text.replace(/\{[^}]*\}/g, ' ').replace(/`[^`]*`/g, ' ').match(/[A-Za-z]{2,}/g) ?? [])
@@ -46,7 +46,7 @@ test('两份语言包的 key 完全一致', () => {
 })
 
 test('英文语言包没有中文（语言切换标签和中英文对照编辑器除外）', () => {
-  const allowed = new Set(['helpDesk.preview.zh', 'helpDesk.candidates.draftSources', 'helpDesk.review.editor.zh', 'shell.switchLanguage'])
+  const allowed = new Set(['helpDesk.preview.zh', 'helpDesk.candidates.draftSources', 'helpDesk.review.editor.zh', 'shell.switchLanguage', 'notification.chineseMissing', 'notification.chinese'])
   assert.deepEqual(en.filter(([key, value]) => HAN.test(value) && !allowed.has(key)).map(([key]) => key), [])
 })
 
@@ -168,6 +168,7 @@ test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
   assert.equal(serverText('不支持的 LLM 模型：gpt-x', 'en-GB'), 'Unsupported LLM model: gpt-x')
   assert.equal(serverText('The course does not exist.', 'zh-CN'), '课程不存在')
+  assert.equal(serverText('DOCX 公式导入不完整（2/3），请检查原文', 'en-GB'), 'The DOCX import read 2/3 equations. Check the source document.')
   assert.equal(serverText('Plain English problem', 'en-GB'), 'Plain English problem')
   assert.equal(serverText('Plain English problem', 'zh-CN'), '操作失败，请重试。')
   assert.equal(serverText('从没见过的中文报错啊', 'en-GB'), 'Something went wrong. Please try again.')

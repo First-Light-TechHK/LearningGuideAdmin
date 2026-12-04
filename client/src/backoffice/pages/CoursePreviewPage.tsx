@@ -4,7 +4,8 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import type { PortalPreviewLink, PreviewCourse } from '../contracts/course';
 import { providerItems, strings } from '../contracts/course';
 import { boRequest } from '../lib/api';
-import { categoryLabel } from '../lib/categoryLabel';
+import { formatCourseIssue } from '../lib/courseIssues';
+import { localizedName } from '../lib/i18n/localized';
 import { languageLabel, learningModeLabel, localizeMissing } from './course-editor/shared-utils';
 
 const L = (locale: string, zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
@@ -17,10 +18,11 @@ function fmtTotal(seconds: number, locale: string): string {
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
 }
 
-function fmtMMSS(seconds: number | null): string {
-  if (!seconds) return '';
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}:${String(Math.round(seconds % 60)).padStart(2, '0')}`;
+function fmtMMSS(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return '';
+  const whole = Math.max(0, Math.round(seconds));
+  const minutes = Math.floor(whole / 60);
+  return `${minutes}:${String(whole % 60).padStart(2, '0')}`;
 }
 
 function price(value: number, currency: string): string {
@@ -121,7 +123,7 @@ export function CoursePreviewPage() {
 
       {course.category && (
         <div style={{ marginTop: 20 }}>
-          <span style={{ background: '#EEF3FF', color: '#2B58C8', borderRadius: 999, padding: '2px 10px', fontSize: 12 }}>{categoryLabel(locale, course.category)}</span>
+          <span style={{ background: '#EEF3FF', color: '#2B58C8', borderRadius: 999, padding: '2px 10px', fontSize: 12 }}>{localizedName(locale, course.category)}</span>
         </div>
       )}
       <h1 style={{ margin: '12px 0 8px', fontSize: 30 }}>{course.title}</h1>
@@ -197,13 +199,16 @@ export function CoursePreviewPage() {
                   </strong>
                   <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.9 }}>
                     {pendingLessons.map((lesson) => {
-                      const shown = lesson.missing.slice(0, 6).map((item) => localizeMissing(locale, item));
-                      const rest = lesson.missing.length - shown.length;
+                      const formatted = lesson.issues && lesson.issues.length > 0
+                        ? [...new Set(lesson.issues.map((issue) => formatCourseIssue(locale, issue, { omitLesson: true })))]
+                        : [...new Set(lesson.missing.map((item) => localizeMissing(locale, item)))];
+                      const shown = formatted.slice(0, 6);
+                      const rest = formatted.length - shown.length;
                       return (
                         <li key={lesson.lessonId}>
                           <strong>{lesson.code}</strong>{' — '}
                           {shown.join(locale.startsWith('zh') ? '；' : '; ')}
-                          {rest > 0 ? L(locale, ` 等共 ${lesson.missing.length} 项`, ` (+${rest} more)`) : ''}
+                          {rest > 0 ? L(locale, ` 等共 ${formatted.length} 项`, ` (+${rest} more)`) : ''}
                         </li>
                       );
                     })}
@@ -258,7 +263,7 @@ export function CoursePreviewPage() {
           {activeLesson.learningPoints.length > 0 && (
             <div style={{ marginTop: 20 }}>
               <h3>{L(locale, '学习点', 'Learning points')}</h3>
-              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
+              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
             </div>
           )}
           {activeLesson.exhibits.length > 0 && (

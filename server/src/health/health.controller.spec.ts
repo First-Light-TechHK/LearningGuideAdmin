@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
+import { readBuildCommit } from './build-identity';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
@@ -26,6 +27,26 @@ describe('HealthController', () => {
       status: 'ok',
       service: 'learning-guide-admin',
       environment: 'DEV',
+      buildCommit: null,
     });
+  });
+});
+
+
+describe('build identity', () => {
+  it('reads only a valid immutable artifact, ignoring runtime APP_VERSION', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lg-build-identity-'));
+    const file = path.join(dir, 'build-info.json');
+    try {
+      process.env.APP_VERSION = 'b'.repeat(40);
+      expect(readBuildCommit(file)).toBeNull();
+      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'a'.repeat(40) }));
+      expect(readBuildCommit(file)).toBe('a'.repeat(40));
+      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'not-a-sha' }));
+      expect(readBuildCommit(file)).toBeNull();
+    } finally { delete process.env.APP_VERSION; fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

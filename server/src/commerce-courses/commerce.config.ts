@@ -5,10 +5,15 @@ import { ConfigService } from '@nestjs/config';
  */
 export type VersionNumberingMode = 'sandbox' | 'production';
 
+/** 预览入口（PREVIEW_ENTRY）：learner = 上游「学员视角预览」；portal = 生产投影渲染草稿（Portal 风格）。 */
+export type PreviewEntry = 'learner' | 'portal';
+
 export interface CommerceCourseConfig {
   environmentLabel: string;
   publicSiteUrl: string;
   versionNumberingMode: VersionNumberingMode;
+  /** commerceConfig 总是给出 learner/portal；手工构造的测试配置可省略（消费方按 learner 处理）。 */
+  previewEntry?: PreviewEntry;
   stripeSecretKey?: string;
   mediaRoot: string;
   packageStagingRoot: string;
@@ -33,6 +38,11 @@ export interface CommerceCourseConfig {
   jobHeartbeatMs: number;
   jobStaleMs: number;
   jobMaxAttempts: number;
+  /**
+   * Sandbox 课程内容重置开关（SANDBOX_RESET_ENABLED）：默认关。
+   * 只在 Sandbox 部署显式设置 true；服务层还会断言 APP_ENV=SANDBOX（见 sandbox-reset.service.ts）。
+   */
+  sandboxResetEnabled?: boolean;
 }
 
 const MB = 1024 * 1024;
@@ -47,6 +57,10 @@ export function commerceConfig(config: ConfigService): CommerceCourseConfig {
     .trim()
     .toLowerCase();
   const environmentRaw = (config.get<string>('ENVIRONMENT_LABEL') ?? '').trim();
+  // 未配置 / 非 portal = learner：缺省保持上游行为（与 VERSION_NUMBERING_MODE 同样宽容解析）。
+  const previewEntryRaw = (config.get<string>('PREVIEW_ENTRY') ?? '')
+    .trim()
+    .toLowerCase();
   return {
     environmentLabel:
       environmentRaw ||
@@ -54,6 +68,7 @@ export function commerceConfig(config: ConfigService): CommerceCourseConfig {
     publicSiteUrl: config.get<string>('PUBLIC_SITE_URL')?.trim() || '',
     versionNumberingMode:
       numberingRaw === 'production' ? 'production' : 'sandbox',
+    previewEntry: previewEntryRaw === 'portal' ? 'portal' : 'learner',
     stripeSecretKey:
       config.get<string>('STRIPE_SECRET_KEY')?.trim() || undefined,
     mediaRoot:
@@ -87,6 +102,11 @@ export function commerceConfig(config: ConfigService): CommerceCourseConfig {
     jobHeartbeatMs: num('PACKAGE_JOB_HEARTBEAT_MS', 10_000),
     jobStaleMs: num('PACKAGE_JOB_STALE_MS', 10 * 60 * 1000),
     jobMaxAttempts: num('PACKAGE_JOB_MAX_ATTEMPTS', 3),
+    // 破坏性运维动作默认关；只有 Sandbox 部署显式设为 true（APP_ENV 断言在服务层）。
+    sandboxResetEnabled:
+      (config.get<string>('SANDBOX_RESET_ENABLED') ?? '')
+        .trim()
+        .toLowerCase() === 'true',
   };
 }
 

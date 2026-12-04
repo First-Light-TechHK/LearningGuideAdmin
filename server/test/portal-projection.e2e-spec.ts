@@ -36,6 +36,7 @@ describe('Portal projection contract (e2e)', () => {
   const hiddenSlug = `${slug}-hidden`;
 
   let categoryId = '';
+  let draftCategoryId = '';
   let courseId = '';
   let hiddenCourseId = '';
   let coverAssetId = '';
@@ -128,6 +129,7 @@ describe('Portal projection contract (e2e)', () => {
         },
         exhibits: {
           create: {
+            courseId,
             code: 'E0101',
             type: 'IMAGE',
             mediaAssetId: exhibitAssetId,
@@ -271,7 +273,9 @@ describe('Portal projection contract (e2e)', () => {
       await prisma.commerceCourse.deleteMany({ where: { id: { in: ids } } });
     }
     await prisma.courseCatalogueEntry
-      .delete({ where: { id: categoryId } })
+      .deleteMany({
+        where: { id: { in: [categoryId, draftCategoryId].filter(Boolean) } },
+      })
       .catch(() => undefined);
     await app.close();
   });
@@ -568,5 +572,151 @@ describe('Portal projection contract (e2e)', () => {
         `/api/portal/v1/preview/course?token=${encodeURIComponent(tampered)}`,
       )
       .expect(401);
+  });
+
+  it('keeps learner cover/category on the live snapshot and previews draft or historical values over HTTP', async () => {
+    const agent = await signInAs(app, 'ADMIN');
+    const draftCategory = await prisma.courseCatalogueEntry.create({
+      data: { name: `Draft Portal ${suffix}` },
+    });
+    draftCategoryId = draftCategory.id;
+
+    await agent
+      .put(`/api/backoffice/courses/${courseId}`)
+      .send({ categoryId: draftCategory.id })
+      .expect(200);
+    await agent.delete(`/api/backoffice/courses/${courseId}/cover`).expect(200);
+
+    const publicList: SuccessResponse<
+      Awaited<ReturnType<PortalProjectionService['listCourses']>>
+    > = await request(app.getHttpServer())
+      .get('/api/portal/v1/courses?limit=100')
+      .expect(200);
+    const summary = publicList.body.data.find((item) => item.id === courseId);
+    expect(summary).toMatchObject({
+      category: `Portal ${suffix}`,
+      coverUrl: `/api/portal/v1/media/${courseId}/cover`,
+    });
+
+    const publicDetail = await request(app.getHttpServer())
+      .get(`/api/portal/v1/courses/${courseId}`)
+      .expect(200);
+    expect(publicDetail.body.data.category).toBe(`Portal ${suffix}`);
+    expect(publicDetail.body.data.coverUrl).toBe(
+      `/api/portal/v1/media/${courseId}/cover`,
+    );
+    const liveCover = await request(app.getHttpServer())
+      .get(`/api/portal/v1/media/${courseId}/cover`)
+      .expect(200);
+    expect(Buffer.from(liveCover.body).equals(PNG)).toBe(true);
+
+    const draftLink: SuccessResponse<PortalPreviewLink> = await agent
+      .get(`/api/backoffice/courses/${courseId}/portal-preview`)
+      .expect(200);
+    const draftToken = encodeURIComponent(draftLink.body.data.token);
+    const draftDetail = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/content?token=${draftToken}`,
+      )
+      .expect(200);
+    expect(draftDetail.body.data.category).toBe(`Draft Portal ${suffix}`);
+    expect(draftDetail.body.data.coverUrl).toBeNull();
+    await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/cover?token=${draftToken}`,
+      )
+      .expect(404);
+
+    const versionLink: SuccessResponse<PortalPreviewLink> = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview?versionId=${versionId}`,
+      )
+      .expect(200);
+    const versionToken = encodeURIComponent(versionLink.body.data.token);
+    const versionDetail = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/content?token=${versionToken}`,
+      )
+      .expect(200);
+    expect(versionDetail.body.data.category).toBe(`Portal ${suffix}`);
+    expect(versionDetail.body.data.coverUrl).toBe(
+      `/api/portal/v1/media/${courseId}/cover`,
+    );
+    const versionCover = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/cover?token=${versionToken}`,
+      )
+      .expect(200);
+    expect(Buffer.from(versionCover.body).equals(PNG)).toBe(true);
+
+    const originalVersion = await prisma.courseVersion.findUniqueOrThrow({
+      where: { id: versionId },
+      select: { snapshotData: true },
+    });
+    const legacySnapshot = JSON.parse(
+      JSON.stringify(originalVersion.snapshotData),
+    ) as { course: Record<string, unknown> };
+    delete legacySnapshot.course.categoryId;
+    delete legacySnapshot.course.coverAssetId;
+    const legacyVersion = await prisma.courseVersion.create({
+      data: {
+        courseId,
+        versionNo: 2,
+        versionLabel: 'legacy-no-presentation-fields',
+        snapshotData: legacySnapshot as Prisma.InputJsonValue,
+      },
+    });
+    const legacyLink: SuccessResponse<PortalPreviewLink> = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview?versionId=${legacyVersion.id}`,
+      )
+      .expect(200);
+    const legacyToken = encodeURIComponent(legacyLink.body.data.token);
+    const legacyDetail = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/content?token=${legacyToken}`,
+      )
+      .expect(200);
+    expect(legacyDetail.body.data.category).toBe(`Draft Portal ${suffix}`);
+    expect(legacyDetail.body.data.coverUrl).toBeNull();
+
+    const explicitNullSnapshot = JSON.parse(
+      JSON.stringify(originalVersion.snapshotData),
+    ) as { course: Record<string, unknown> };
+    explicitNullSnapshot.course.categoryId = null;
+    explicitNullSnapshot.course.coverAssetId = null;
+    const explicitNullVersion = await prisma.courseVersion.create({
+      data: {
+        courseId,
+        versionNo: 3,
+        versionLabel: 'explicit-null-presentation-fields',
+        snapshotData: explicitNullSnapshot as Prisma.InputJsonValue,
+      },
+    });
+    const nullLink: SuccessResponse<PortalPreviewLink> = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview?versionId=${explicitNullVersion.id}`,
+      )
+      .expect(200);
+    const nullToken = encodeURIComponent(nullLink.body.data.token);
+    const nullDetail = await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/content?token=${nullToken}`,
+      )
+      .expect(200);
+    expect(nullDetail.body.data.category).toBeNull();
+    expect(nullDetail.body.data.coverUrl).toBeNull();
+    await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/cover?token=${nullToken}`,
+      )
+      .expect(404);
+
+    await agent.delete(`/api/backoffice/courses/${courseId}`).expect(200);
+    await agent
+      .get(
+        `/api/backoffice/courses/${courseId}/portal-preview/cover?token=${versionToken}`,
+      )
+      .expect(404);
   });
 });

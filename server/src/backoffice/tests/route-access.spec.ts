@@ -49,20 +49,34 @@ describe('route access classification', () => {
     });
   });
 
-  it('keeps employee accounts Admin-only', () => {
+  it('keeps employee accounts behind the accounts capability with action-aware access', () => {
     assert.deepEqual(routeAccess('GET', '/api/admin/employees'), {
-      kind: 'employeeAdmin',
+      kind: 'accountsAdmin',
+      action: 'VIEW',
     });
     assert.deepEqual(routeAccess('PATCH', '/api/admin/employees/x'), {
+      kind: 'accountsAdmin',
+      action: 'CREATE',
+    });
+    // 功能开关本身只有 Full（Admin 基线）可读可写
+    assert.deepEqual(routeAccess('GET', '/api/admin/employees/x/features'), {
+      kind: 'accountsAdmin',
+      action: 'PUBLISH',
+    });
+    assert.deepEqual(routeAccess('PUT', '/api/admin/employees/x/features'), {
+      kind: 'accountsAdmin',
+      action: 'PUBLISH',
+    });
+    // 其余 /api/admin/** 仍是既有的 Admin-only 入口
+    assert.deepEqual(routeAccess('GET', '/api/admin/other'), {
       kind: 'employeeAdmin',
     });
   });
 
-  const menu = (menus: string[], action: string) => ({
-    kind: 'menu',
-    menus,
-    action,
-  });
+  const menu = (menus: string[], action: string, feature?: string) =>
+    feature
+      ? { kind: 'menu', menus, action, feature }
+      : { kind: 'menu', menus, action };
 
   it('puts AI configuration behind the AI Tutor menu', () => {
     assert.deepEqual(
@@ -85,6 +99,10 @@ describe('route access classification', () => {
       routeAccess('POST', '/api/ai/config/c1/reset'),
       menu(['aiTutor'], 'EDIT_EXISTING'),
     );
+    assert.deepEqual(
+      routeAccess('PATCH', '/api/ai/evaluation/tasks/t1/name'),
+      menu(['aiTutor'], 'EDIT_EXISTING'),
+    );
   });
 
   it('shares the course and release reads the AI Tutor page needs', () => {
@@ -104,13 +122,28 @@ describe('route access classification', () => {
     );
   });
 
+  it('requires Knowledge delete access to clear a course draft', () => {
+    assert.deepEqual(
+      routeAccess('DELETE', '/api/courses/c1/pages'),
+      menu(['knowledge'], 'DELETE'),
+    );
+  });
+
   it('lets Course=Edit change content inside an existing course, never create, publish or price one (REQ-0236)', () => {
     const c = ['course'];
+    // 新建/删除不在账号级功能词表里（只由角色矩阵控制），路由不带 feature。
+    const feature = (action: string) =>
+      action === 'CREATE' || action === 'DELETE'
+        ? undefined
+        : `course.${action.toLowerCase().replace('_existing', '')}`;
     const cases: [string, string, string][] = [
       ['GET', '/api/backoffice/courses', 'VIEW'],
       ['GET', '/api/backoffice/courses/c1/history', 'VIEW'],
+      ['GET', '/api/backoffice/courses/next-code', 'VIEW'],
       ['POST', '/api/backoffice/courses', 'CREATE'],
+      ['DELETE', '/api/backoffice/courses/c1', 'DELETE'],
       ['PUT', '/api/backoffice/courses/c1', 'EDIT_EXISTING'],
+      ['PUT', '/api/backoffice/courses/c1/information', 'EDIT_EXISTING'],
       [
         'PUT',
         '/api/backoffice/courses/c1/localizations/zh-cn',
@@ -124,6 +157,11 @@ describe('route access classification', () => {
       [
         'POST',
         '/api/backoffice/courses/c1/lessons/l1/exhibits',
+        'EDIT_EXISTING',
+      ],
+      [
+        'PUT',
+        '/api/backoffice/courses/c1/lessons/l1/exhibits/order',
         'EDIT_EXISTING',
       ],
       [
@@ -171,12 +209,19 @@ describe('route access classification', () => {
       ['POST', '/api/backoffice/courses/c1/delete-draft', 'PUBLISH'],
       ['POST', '/api/backoffice/courses/c1/live-status', 'PUBLISH'],
       ['POST', '/api/backoffice/courses/c1/restore', 'PUBLISH'],
-      ['POST', '/api/backoffice/courses/c1/import', 'PUBLISH'],
-      ['POST', '/api/backoffice/courses/c1/export', 'PUBLISH'],
-      ['POST', '/api/backoffice/courses/import', 'PUBLISH'],
-      ['POST', '/api/backoffice/courses/import/raw/session', 'PUBLISH'],
-      ['PUT', '/api/backoffice/courses/import/j1/chunk', 'PUBLISH'],
-      ['POST', '/api/backoffice/courses/import/j1/confirm', 'PUBLISH'],
+      ['POST', '/api/backoffice/courses/c1/import', 'IMPORT'],
+      ['POST', '/api/backoffice/courses/c1/export', 'EXPORT'],
+      ['POST', '/api/backoffice/courses/import', 'IMPORT'],
+      ['POST', '/api/backoffice/courses/import/raw/session', 'IMPORT'],
+      ['PUT', '/api/backoffice/courses/import/j1/chunk', 'IMPORT'],
+      ['POST', '/api/backoffice/courses/import/j1/confirm', 'IMPORT'],
+      // 作业状态与下载同样受 import/export 开关约束（不能只凭 VIEW 下载导出包）
+      ['GET', '/api/backoffice/courses/import/j1', 'IMPORT'],
+      ['GET', '/api/backoffice/courses/export/j1', 'EXPORT'],
+      ['GET', '/api/backoffice/courses/export/j1/download', 'EXPORT'],
+      ['POST', '/api/backoffice/courses/import/package/session', 'IMPORT'],
+      ['PUT', '/api/backoffice/courses/import/package/j1/chunk', 'IMPORT'],
+      ['POST', '/api/backoffice/courses/import/package/j1/complete', 'IMPORT'],
       ['PUT', '/api/backoffice/courses/c1/trial', 'CREATE'],
       ['PUT', '/api/backoffice/courses/c1/plans', 'CREATE'],
       ['POST', '/api/backoffice/courses/c1/plans/p1/sync-stripe', 'CREATE'],
@@ -185,10 +230,28 @@ describe('route access classification', () => {
     for (const [method, path, action] of cases) {
       assert.deepEqual(
         routeAccess(method, path),
-        { kind: 'menu', menus: c, action },
+        menu(c, action, feature(action)),
         `${method} ${path}`,
       );
     }
+  });
+
+  it('tags operations routes with the operations module switch', () => {
+    assert.deepEqual(routeAccess('GET', '/api/backoffice/operations'), {
+      kind: 'menu',
+      menus: ['course'],
+      action: 'VIEW',
+      feature: 'module.operations',
+    });
+    assert.deepEqual(
+      routeAccess('PUT', '/api/backoffice/operations/popular-courses'),
+      {
+        kind: 'menu',
+        menus: ['course'],
+        action: 'PUBLISH',
+        feature: 'module.operations',
+      },
+    );
   });
 
   it('keeps every other knowledge endpoint behind the Knowledge menu with its action', () => {
@@ -200,7 +263,74 @@ describe('route access classification', () => {
       ['DELETE', '/api/courses/c1', 'DELETE'],
       ['POST', '/api/courses/c1/release', 'PUBLISH'],
       ['POST', '/api/courses/c1/activate-release', 'PUBLISH'],
+      ['POST', '/api/releases/r1/rebuild-index', 'PUBLISH'],
       ['DELETE', '/api/releases/r1', 'DELETE'],
+      ['GET', '/api/releases/r1/package', 'VIEW'],
+      ['POST', '/api/courses/c1/release-package/preview', 'PUBLISH'],
+      ['POST', '/api/courses/c1/release-package/apply', 'PUBLISH'],
+      ['POST', '/api/courses/c1/teaching-cards', 'CREATE'],
+      ['PATCH', '/api/courses/c1/teaching-cards/t1', 'EDIT_EXISTING'],
+      ['GET', '/api/courses/c1/teaching-cards/import/deleted-codes', 'VIEW'],
+      ['POST', '/api/courses/c1/teaching-cards/import/references', 'CREATE'],
+      ['POST', '/api/courses/c1/teaching-cards/export/concept', 'VIEW'],
+      ['POST', '/api/courses/c1/teaching-cards/export/workbook', 'VIEW'],
+      [
+        'POST',
+        '/api/courses/c1/teaching-cards/sheets/workbook/preview',
+        'EDIT_EXISTING',
+      ],
+      [
+        'POST',
+        '/api/courses/c1/teaching-cards/sheets/workbook/apply',
+        'CREATE',
+      ],
+      [
+        'PATCH',
+        '/api/courses/c1/teaching-cards/sheets/workbook/apply',
+        'EDIT_EXISTING',
+      ],
+      ['POST', '/api/courses/c1/teaching-cards/transfer', 'EDIT_EXISTING'],
+      [
+        'PUT',
+        '/api/courses/c1/teaching-cards/transfer/token/chunks/0',
+        'EDIT_EXISTING',
+      ],
+      [
+        'POST',
+        '/api/courses/c1/teaching-cards/transfer/token/finish',
+        'EDIT_EXISTING',
+      ],
+      [
+        'POST',
+        '/api/courses/c1/teaching-cards/transfer/token/cancel',
+        'EDIT_EXISTING',
+      ],
+      ['GET', '/api/courses/c1/teaching-cards/transfer/token', 'VIEW'],
+      ['POST', '/api/courses/c1/teaching-cards/transfer/token/apply', 'CREATE'],
+      [
+        'PATCH',
+        '/api/courses/c1/teaching-cards/transfer/token/apply',
+        'EDIT_EXISTING',
+      ],
+      ['GET', '/api/courses/c1/teaching-cards/templates/concept', 'VIEW'],
+      [
+        'POST',
+        '/api/courses/c1/teaching-cards/sheets/concept/preview',
+        'EDIT_EXISTING',
+      ],
+      ['POST', '/api/courses/c1/teaching-cards/sheets/concept/apply', 'CREATE'],
+      [
+        'PATCH',
+        '/api/courses/c1/teaching-cards/sheets/concept/apply',
+        'EDIT_EXISTING',
+      ],
+      [
+        'PATCH',
+        '/api/courses/c1/teaching-cards/import/references',
+        'EDIT_EXISTING',
+      ],
+      ['POST', '/api/courses/c1/teaching-cards/deletion-preview', 'DELETE'],
+      ['DELETE', '/api/courses/c1/teaching-cards', 'DELETE'],
       ['POST', '/api/courses/c1/pages', 'CREATE'],
       ['PUT', '/api/courses/c1/pages/reorder', 'EDIT_EXISTING'],
       ['PUT', '/api/pages/p1', 'EDIT_EXISTING'],
@@ -236,7 +366,8 @@ describe('route access classification', () => {
       kind: 'service',
     });
     assert.deepEqual(routeAccess('GET', '/API/admin/employees'), {
-      kind: 'employeeAdmin',
+      kind: 'accountsAdmin',
+      action: 'VIEW',
     });
   });
 
@@ -311,6 +442,19 @@ describe('route access classification', () => {
   it('gives unregistered endpoints to Admin only', () => {
     assert.deepEqual(routeAccess('GET', '/api/something-new'), {
       kind: 'employeeAdmin',
+    });
+    // 未登记的 /api/backoffice/<x> 不能落到 course VIEW（fail-closed）
+    assert.deepEqual(routeAccess('GET', '/api/backoffice/helpdesk/x'), {
+      kind: 'employeeAdmin',
+    });
+  });
+
+  it('constrains the job list by IMPORT / EXPORT, not plain course.view', () => {
+    assert.deepEqual(routeAccess('GET', '/api/backoffice/courses/jobs/list'), {
+      kind: 'menu',
+      menus: ['course'],
+      action: 'VIEW',
+      featuresAny: ['course.import', 'course.export'],
     });
   });
 

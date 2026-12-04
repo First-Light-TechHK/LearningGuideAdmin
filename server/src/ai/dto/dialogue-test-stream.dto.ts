@@ -9,6 +9,10 @@ import {
   ValidateNested,
   IsArray,
 } from 'class-validator';
+import {
+  RUNNING_SOLUTIONS,
+  type RunningSolutionInput,
+} from '../../common/tutor-running-solution';
 import { Type } from 'class-transformer';
 import { ChatHistoryItemDto } from './chat-stream.dto';
 
@@ -31,8 +35,8 @@ export class DialogueTestStreamDto {
   @IsBoolean()
   useKnowledge!: boolean;
 
-  @IsIn(['grounded-jack', 'dialogue-yong'])
-  runningSolution!: 'grounded-jack' | 'dialogue-yong';
+  @IsIn(RUNNING_SOLUTIONS)
+  runningSolution!: RunningSolutionInput;
 
   @IsIn(['LECTURE', 'SOCRATIC'])
   mode!: 'LECTURE' | 'SOCRATIC';

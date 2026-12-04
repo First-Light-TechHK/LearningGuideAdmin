@@ -1,4 +1,10 @@
-import { nextVersionLabel } from './publishing.service';
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  assertPublishRevision,
+  nextVersionLabel,
+  parseChangeStatusBody,
+  PublishingService,
+} from './publishing.service';
 
 describe('nextVersionLabel', () => {
   it('starts Sandbox at 1.1', () => {
@@ -42,5 +48,117 @@ describe('nextVersionLabel', () => {
         exportedAt: null,
       }),
     ).toEqual({ label: 'Version 4', series: 0, minor: 4 });
+  });
+});
+
+describe('parseChangeStatusBody', () => {
+  function failure(run: () => unknown): {
+    status: number;
+    code: string;
+    details?: Record<string, unknown>;
+  } {
+    try {
+      run();
+    } catch (error) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ConflictException
+      ) {
+        const body = error.getResponse() as {
+          code: string;
+          details?: Record<string, unknown>;
+        };
+        return {
+          status: error.getStatus(),
+          code: body.code,
+          details: body.details,
+        };
+      }
+      throw error;
+    }
+    throw new Error('expected the parser to refuse the body');
+  }
+
+  it('returns the validated status and a trimmed reason', () => {
+    expect(
+      parseChangeStatusBody({ status: 'ONLINE', reason: '  Go online  ' }),
+    ).toEqual({ status: 'ONLINE', reason: 'Go online' });
+    expect(parseChangeStatusBody({ status: 'HIDDEN', reason: 'Hide' })).toEqual(
+      { status: 'HIDDEN', reason: 'Hide' },
+    );
+    expect(
+      parseChangeStatusBody({ status: 'OFFLINE', reason: 'Take down' }),
+    ).toEqual({ status: 'OFFLINE', reason: 'Take down' });
+  });
+
+  it('turns a missing or invalid status into 400 VALIDATION_ERROR', () => {
+    for (const body of [
+      {},
+      { reason: 'no status' },
+      { status: 'LIVE', reason: 'bad status' },
+      { status: 1, reason: 'bad type' },
+      undefined,
+      null,
+      [],
+      'ONLINE',
+    ]) {
+      const refused = failure(() => parseChangeStatusBody(body));
+      expect(refused.status).toBe(400);
+      expect(refused.code).toBe('VALIDATION_ERROR');
+      expect(refused.details?.field).toBe('status');
+      expect(refused.details?.allowed).toEqual(['ONLINE', 'HIDDEN', 'OFFLINE']);
+    }
+  });
+
+  it('keeps 409 REASON_REQUIRED for a missing, blank or non-text reason', () => {
+    for (const body of [
+      { status: 'ONLINE' },
+      { status: 'ONLINE', reason: '' },
+      { status: 'ONLINE', reason: '   ' },
+      { status: 'ONLINE', reason: null },
+      { status: 'ONLINE', reason: 42 },
+    ]) {
+      const refused = failure(() => parseChangeStatusBody(body));
+      expect(refused.status).toBe(409);
+      expect(refused.code).toBe('REASON_REQUIRED');
+    }
+  });
+});
+
+describe('export live-version integrity', () => {
+  it.each([null, { id: 'v1', courseId: 'other' }])('reports a missing or foreign live version as an integrity error', async (version) => {
+    const prisma = { commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'c1', code: 'C1', liveVersionId: 'v1' }) }, courseVersion: { findUnique: jest.fn().mockResolvedValue(version) } };
+    const service = new PublishingService(prisma as never, {} as never, {} as never);
+    await expect(service.assertExportable('c1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'LIVE_VERSION_INTEGRITY_ERROR' }) });
+  });
+});
+
+describe('publish revision gate', () => {
+  it('rejects a course changed after the pre-publish validation', () => {
+    expect(() => assertPublishRevision(4, 5)).toThrow(ConflictException);
+    expect(() => assertPublishRevision(4, 4)).not.toThrow();
+  });
+
+  it('returns the structured completeness issues when publication is blocked', async () => {
+    const issue = {
+      code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY',
+      lessonId: 'lesson-1', lessonCode: 'L001', lessonPosition: 1,
+      language: 'zh-CN', field: 'video', message: 'Video is required',
+    };
+    const service = new PublishingService(
+      { commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'c1', code: 'C1', liveVersionId: null, liveStatus: 'HIDDEN', hasDraft: true, draftSourceType: null, draftSourceEnvironment: null, draftSourceVersionLabel: null, archivedAt: null, revision: 1 }) } } as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, 'completenessForDraft').mockResolvedValue({
+      canPublish: false,
+      publishBlockers: ['Lesson content is incomplete'],
+      publishBlockerCodes: ['LESSON_STUDY'],
+      incompleteLessons: [{ lessonId: 'lesson-1', code: 'L001', position: 1, parts: ['STUDY'] }],
+      issues: [issue],
+    } as never);
+    await expect(service.publish('c1', null)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'PUBLISH_BLOCKED', issues: [issue] }),
+    });
   });
 });

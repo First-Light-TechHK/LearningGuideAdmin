@@ -1,3 +1,4 @@
+import { AI_CHAT } from '../common/tutor-running-solution';
 import {
   BadRequestException,
   ConflictException,
@@ -43,7 +44,7 @@ export interface AiModeView {
 
 /** 对外的 AI 配置视图：apiKey 永不明文返回（§2 红线），只暴露是否已配置 */
 export interface AiConfigView {
-  runningSolution: 'grounded-jack' | 'dialogue-yong';
+  runningSolution: typeof AI_CHAT;
   courseId: string;
   /** 「测试所选 Release」id（Course.aiTestReleaseId ?? currentReleaseId；§5.2，2026-10-20） */
   releaseId: string | null;
@@ -287,7 +288,7 @@ export class AiConfigService implements OnModuleInit {
     const data = {
       llmProvider: dto.llmProvider,
       model: dto.llmModel,
-      ...(dto.runningSolution ? { runningSolution: dto.runningSolution } : {}),
+      ...(dto.runningSolution ? { runningSolution: AI_CHAT } : {}),
       ...(dto.apiKey !== undefined
         ? { apiKey: dto.apiKey === '' ? null : this.crypto.encrypt(dto.apiKey) }
         : {}),
@@ -298,7 +299,12 @@ export class AiConfigService implements OnModuleInit {
     };
     const cfg = await this.prisma.courseAiConfig.upsert({
       where: { courseId_releaseId: { courseId: dto.courseId, releaseId } },
-      create: { courseId: dto.courseId, releaseId, ...data },
+      create: {
+        ...data,
+        courseId: dto.courseId,
+        releaseId,
+        runningSolution: AI_CHAT,
+      },
       update: data,
     });
     return await this.toView(course, cfg, releaseId);
@@ -337,6 +343,7 @@ export class AiConfigService implements OnModuleInit {
         courseId,
         releaseId,
         llmProvider: 'openrouter',
+        runningSolution: AI_CHAT,
         ...modeFields,
       },
       update: modeFields,
@@ -583,19 +590,6 @@ export class AiConfigService implements OnModuleInit {
     };
   }
 
-  async resolveRunningSolution(
-    courseId: string,
-    releaseId: string,
-  ): Promise<'grounded-jack' | 'dialogue-yong'> {
-    const cfg = await this.prisma.courseAiConfig.findUnique({
-      where: { courseId_releaseId: { courseId, releaseId } },
-      select: { runningSolution: true },
-    });
-    return cfg?.runningSolution === 'dialogue-yong'
-      ? 'dialogue-yong'
-      : 'grounded-jack';
-  }
-
   private runtimeFromConfig(cfg: CourseAiConfig | null) {
     const apiKey = cfg?.apiKey
       ? this.crypto.decrypt(cfg.apiKey)
@@ -667,10 +661,7 @@ export class AiConfigService implements OnModuleInit {
       // 2026-10-29：main 为共享主提示词（讲授/苏格拉底拼接最前）；Welcome / Model 为课程级共享；System Prompt 按模式分开
       welcomeMsg: cfg?.welcomeMsg ?? null,
       model: currentModel(cfg?.model ?? this.defaultModel()),
-      runningSolution:
-        cfg?.runningSolution === 'dialogue-yong'
-          ? 'dialogue-yong'
-          : 'grounded-jack',
+      runningSolution: AI_CHAT,
       main: {
         systemPrompt: cfg?.mainSystemPrompt ?? null,
       },

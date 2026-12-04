@@ -1,4 +1,9 @@
-import { PackageImporter } from './package-importer';
+import {
+  assertRecoverableLivePointer,
+  PackageImporter,
+  probeVideoDurationSeconds,
+  resolvePackageTrialCutoffs,
+} from './package-importer';
 import type { PackageManifest } from './contracts/manifest';
 
 /** 构造一个不含媒体的最小课程包清单（lessons 为空，便于聚焦冲突/slug 逻辑）。 */
@@ -118,5 +123,135 @@ describe('PackageImporter.importPackage — Course ID vs slug 冲突', () => {
         options,
       ),
     ).rejects.toMatchObject({ code: 'PACKAGE_CONFLICT' });
+  });
+});
+
+describe('probeVideoDurationSeconds（导入时按真实文件探测）', () => {
+  /** ftyp 签名 + 可选 mvhd（version 0，timescale 1000）。 */
+  function mp4(seconds: number | null): Buffer {
+    const ftyp = Buffer.alloc(24);
+    ftyp.writeUInt32BE(24, 0);
+    ftyp.write('ftyp', 4, 'ascii');
+    ftyp.write('isom', 8, 'ascii');
+    if (seconds === null) return Buffer.concat([ftyp, Buffer.alloc(24)]);
+    const mvhd = Buffer.alloc(28);
+    mvhd.write('mvhd', 0, 'ascii');
+    mvhd.writeUInt8(0, 4);
+    mvhd.writeUInt32BE(1000, 4 + 12);
+    mvhd.writeUInt32BE(Math.round(seconds * 1000), 4 + 16);
+    return Buffer.concat([ftyp, mvhd]);
+  }
+
+  it('reads the mvhd timescale/duration for mp4 and mov', () => {
+    expect(probeVideoDurationSeconds('mp4', mp4(3))).toBe(3);
+    expect(probeVideoDurationSeconds('mov', mp4(692.4))).toBe(692);
+  });
+
+  it('returns null when the container has no mvhd, is empty, or is not ISO BMFF', () => {
+    expect(probeVideoDurationSeconds('mp4', mp4(null))).toBeNull();
+    expect(probeVideoDurationSeconds('mp4', mp4(0))).toBeNull();
+    expect(probeVideoDurationSeconds('webm', mp4(3))).toBeNull();
+    expect(probeVideoDurationSeconds('mp4', Buffer.alloc(0))).toBeNull();
+  });
+});
+
+describe('PackageImporter — 竞态下的冲突策略错误码', () => {
+  it('确认后课程 ID 才出现时，CREATE_NEW_COURSE 返回 422 STRATEGY_UNSUPPORTED', async () => {
+    const prisma = {
+      commerceCourse: {
+        findFirst: ({ where }: { where: { code?: string } }) =>
+          Promise.resolve(
+            where.code ? { id: 'existing', code: where.code } : null,
+          ),
+      },
+    };
+    await expect(
+      importer(prisma).importPackage(
+        manifestWith('SCI001', 'modeling-life'),
+        new Map(),
+        {
+          ...options,
+          onConflict: 'CREATE_NEW_COURSE',
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: 'PACKAGE_CONFLICT_STRATEGY_UNSUPPORTED',
+      status: 422,
+    });
+  });
+});
+
+describe('sandbox live pointer recovery', () => {
+  it('allows only an existing corrupt pointer and rejects healthy or unpublished courses', async () => {
+    const tx = {
+      $queryRaw: jest.fn(),
+      courseVersion: { findFirst: jest.fn() },
+    };
+    tx.$queryRaw.mockResolvedValue([{ liveVersionId: 'v1' }]);
+    tx.courseVersion.findFirst.mockResolvedValue(null);
+    await expect(
+      assertRecoverableLivePointer(tx as never, 'c1'),
+    ).resolves.toBeUndefined();
+    tx.courseVersion.findFirst.mockResolvedValue({ id: 'v1' });
+    await expect(
+      assertRecoverableLivePointer(tx as never, 'c1'),
+    ).rejects.toMatchObject({ code: 'RECOVERY_NOT_APPLICABLE' });
+    tx.$queryRaw.mockResolvedValue([{ liveVersionId: null }]);
+    await expect(
+      assertRecoverableLivePointer(tx as never, 'c1'),
+    ).rejects.toMatchObject({ code: 'RECOVERY_NOT_APPLICABLE' });
+  });
+});
+
+describe('resolvePackageTrialCutoffs — package language compatibility', () => {
+  const ids = new Map([
+    ['L001|en-GB|TEXT|T1', 'en-id'],
+    ['L001|zh-CN|TEXT|T2', 'zh-id'],
+  ]);
+  const textPoints = [
+    { lessonCode: 'L001', code: 'T1', id: 'en-id' },
+    { lessonCode: 'L001', code: 'T2', id: 'zh-id' },
+  ];
+
+  it('preserves explicit nulls instead of reviving the legacy default scalar', () => {
+    const result = resolvePackageTrialCutoffs(
+      {
+        lessonRef: 'L001',
+        videoCutoffSeconds: 60,
+        videoCutoffByLanguage: { 'en-GB': null },
+        textCutoffLearningPoint: 'T1',
+        textCutoffByLanguage: { 'en-GB': null },
+      },
+      'L001',
+      'en-GB',
+      ids,
+      textPoints,
+    );
+    expect(result.defaultVideoCutoffSeconds).toBeNull();
+    expect(result.defaultTextCutoffLearningPointId).toBeNull();
+    expect(result.textCutoffByLanguage).toEqual({ 'en-GB': null });
+  });
+
+  it('fills a missing default language from the legacy scalar while retaining other languages', () => {
+    const result = resolvePackageTrialCutoffs(
+      {
+        lessonRef: 'L001',
+        videoCutoffSeconds: 60,
+        videoCutoffByLanguage: { 'zh-CN': 90 },
+        textCutoffLearningPoint: 'T1',
+        textCutoffByLanguage: { 'zh-CN': 'T2' },
+      },
+      'L001',
+      'en-GB',
+      ids,
+      textPoints,
+    );
+    expect(result.defaultVideoCutoffSeconds).toBe(60);
+    expect(result.videoCutoffByLanguage).toEqual({ 'zh-CN': 90, 'en-GB': 60 });
+    expect(result.defaultTextCutoffLearningPointId).toBe('en-id');
+    expect(result.textCutoffByLanguage).toEqual({
+      'zh-CN': 'zh-id',
+      'en-GB': 'en-id',
+    });
   });
 });

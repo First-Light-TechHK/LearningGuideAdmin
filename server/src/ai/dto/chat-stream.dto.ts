@@ -16,12 +16,21 @@ export class ChatHistoryItemDto {
   role!: 'user' | 'assistant';
 
   @IsString()
-  @MaxLength(8000)
+  @MaxLength(48000)
   content!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(24044)
+  lectureTrace?: string;
 }
 
 /** POST /api/ai/chat-stream 请求体（§4.4.1） */
 export class ChatStreamDto {
+  @IsOptional()
+  @IsIn(['zh-CN', 'en-GB'])
+  locale?: 'zh-CN' | 'en-GB';
+
   @IsUUID()
   courseId!: string;
 

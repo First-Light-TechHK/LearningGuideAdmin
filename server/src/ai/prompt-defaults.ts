@@ -1,6 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { load } from 'js-yaml';
+import { readPromptFile } from './prompt-files';
 
 /**
  * 默认 Prompt / Welcome / Main 文件源（2026-10-29 更新）。
@@ -16,10 +15,8 @@ export type PromptLocale = 'zh-CN' | 'en-GB';
 
 type WelcomeSection = Record<PromptLocale, string>;
 
-const promptsDir = join(__dirname, 'prompts');
-
 function readText(file: string): string {
-  return readFileSync(join(promptsDir, file), 'utf8').trim();
+  return readPromptFile(file).trim();
 }
 
 function readWelcomeSection(section: unknown, name: string): WelcomeSection {

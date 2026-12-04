@@ -12,12 +12,24 @@ import {
   Res,
   UploadedFile,
   UseInterceptors,
+  UseGuards,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { ConfigService } from '@nestjs/config';
 import JSZip from 'jszip';
 import type { Response } from 'express';
 
-import { CommerceCoursesService } from './commerce-courses.service';
+import { parseEnabledCapabilities } from '../common/capabilities';
+import { effectiveCourseAction } from '../backoffice/modules/rbac/features';
+import { grantsForRequest } from '../backoffice/modules/rbac/employeeFeatures';
+
+import {
+  CommerceCoursesService,
+  type CourseCreateBody,
+  type CourseUpdateBody,
+  type LessonCreateBody,
+  type LessonUpdateBody,
+} from './commerce-courses.service';
 import { PackageJobsService } from './package-jobs.service';
 import { PackageWorker } from './package-worker';
 import { PackageError } from './package-inspector';
@@ -32,6 +44,8 @@ import { PortalProjectionService } from './portal-projection.service';
 import { sendMedia } from './media-stream';
 import { CourseStorageService } from './storage.service';
 import { DraftRevisionInterceptor } from './draft-revision';
+import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
+import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
 
 function actor(request: BackofficeRequest): string | null {
@@ -49,8 +63,11 @@ function wrap<T>(fn: () => Promise<T>): Promise<T> {
 
 /**
  * 商品课程 v2 管理接口（P1a：列表/详情/工作流/导入导出）。
- * RBAC 见 backoffice route-access：courses/* 走 knowledge 菜单，导入导出要求 FULL。
+ * RBAC 见 backoffice route-access：courses/* 走 course 菜单，动作按 course.* 账号级开关拆分。
+ * SandboxMaintenanceGuard：Sandbox 重置 RUNNING 期间阻断写请求（409 SANDBOX_MAINTENANCE）。
  */
+@UseGuards(SandboxMaintenanceGuard)
+@UseInterceptors(SandboxLockReleaseInterceptor)
 @Controller('backoffice/courses')
 export class CommerceCoursesController {
   constructor(
@@ -66,6 +83,7 @@ export class CommerceCoursesController {
     private readonly portalPreview: PortalPreviewService,
     private readonly portalProjection: PortalProjectionService,
     private readonly storage: CourseStorageService,
+    private readonly config: ConfigService,
   ) {}
 
   @Get()
@@ -89,22 +107,14 @@ export class CommerceCoursesController {
 
   @Post()
   @HttpCode(201)
-  create(
-    @Body()
-    body: {
-      code: string;
-      slug?: string;
-      title: string;
-      language?: string;
-      learningMode?: string;
-      defaultContentLanguage?: string;
-      learningLanguages?: string[];
-      subtitle?: string | null;
-      categoryId?: string | null;
-    },
-    @Req() request: BackofficeRequest,
-  ) {
+  create(@Body() body: CourseCreateBody, @Req() request: BackofficeRequest) {
     return this.courses.createCourse(body, actor(request));
+  }
+
+  /** 创建对话框显示的下一个 Course ID（只看不占）。需声明在 :id 之前；GET 属 VIEW。 */
+  @Get('next-code')
+  nextCode() {
+    return this.courses.nextCode();
   }
 
   @Get('categories')
@@ -128,6 +138,12 @@ export class CommerceCoursesController {
   @UseInterceptors(DraftRevisionInterceptor)
   detail(@Param('id') id: string) {
     return this.courses.detail(id);
+  }
+
+  @Delete(':id')
+  @HttpCode(200)
+  deleteCourse(@Param('id') id: string, @Req() request: BackofficeRequest) {
+    return this.courses.archiveCourse(id, actor(request));
   }
 
   @Get(':id/versions')
@@ -218,7 +234,10 @@ export class CommerceCoursesController {
         'Preview token does not match this course.',
       );
     }
-    const media = await this.portalProjection.getPreviewCoverBytes(id);
+    const media = await this.portalProjection.getPreviewCoverBytes(
+      id,
+      payload.versionId ?? undefined,
+    );
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new PackageError('COURSE_MEDIA_NOT_FOUND', 404, 'Cover not found.');
     }
@@ -277,35 +296,32 @@ export class CommerceCoursesController {
   @HttpCode(200)
   updateCourse(
     @Param('id') id: string,
-    @Body()
-    body: {
-      code?: string;
-      slug?: string;
-      learningMode?: string;
-      defaultContentLanguage?: string;
-      learningLanguages?: string[];
-      subtitle?: string | null;
-      level?: string | null;
-      categoryId?: string | null;
-    },
+    @Body() body: CourseUpdateBody,
+    @Req() request: BackofficeRequest,
   ) {
-    return this.courses.updateCourse(id, body);
+    return this.courses.updateCourse(id, body, actor(request));
   }
 
+  /** 第一步（Course Information）整体保存：分类、两种语言的基本信息、追加学习语言，一个事务。 */
+  @Put(':id/information')
+  @UseInterceptors(DraftRevisionInterceptor)
+  @HttpCode(200)
+  updateInformation(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() request: BackofficeRequest,
+  ) {
+    return this.courses.updateInformation(id, body, actor(request));
+  }
+
+  /** 只改这次发来的键：没发的课程名、概述、条目列表保持原样。 */
   @Put(':id/localizations/:language')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   updateLocalization(
     @Param('id') id: string,
     @Param('language') language: string,
-    @Body()
-    body: {
-      title: string;
-      shortDescription?: string | null;
-      overview?: string | null;
-      whatYouLearn?: unknown;
-      provides?: unknown;
-    },
+    @Body() body: unknown,
   ) {
     return this.courses.updateLocalization(id, language, body);
   }
@@ -313,10 +329,7 @@ export class CommerceCoursesController {
   @Post(':id/lessons')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(201)
-  createLesson(
-    @Param('id') id: string,
-    @Body() body: { code?: string; language?: string; title: string },
-  ) {
+  createLesson(@Param('id') id: string, @Body() body: LessonCreateBody) {
     return this.courses.createLesson(id, body);
   }
 
@@ -336,15 +349,7 @@ export class CommerceCoursesController {
   updateLesson(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
-    @Body()
-    body: {
-      code?: string;
-      sortOrder?: number;
-      language?: string;
-      title?: string;
-      description?: string | null;
-      textHtml?: string | null;
-    },
+    @Body() body: LessonUpdateBody,
   ) {
     return this.courses.updateLesson(id, lessonId, body);
   }
@@ -465,7 +470,8 @@ export class CommerceCoursesController {
     @Body()
     body: {
       language: string;
-      points: Array<{ code?: string; title: string; timeSeconds: number }>;
+      /** 每行：id、code（认已有的行）、title、timeSeconds（可以空）。 */
+      points?: unknown;
     },
   ) {
     return this.authoring.saveVideoLearningPoints(
@@ -485,7 +491,8 @@ export class CommerceCoursesController {
     @Body()
     body: {
       language: string;
-      triggers: Array<{ exhibitId: string; timeSeconds: number }>;
+      /** 每行：exhibitId（可以还没选）、timeSeconds（可以空）。 */
+      triggers?: unknown;
     },
   ) {
     return this.authoring.saveTriggers(
@@ -504,6 +511,7 @@ export class CommerceCoursesController {
     @Param('lessonId') lessonId: string,
     @Body()
     body: {
+      /** 已忽略：展品编号由服务器分配（E001、E002……）。 */
       code?: string;
       type: string;
       mediaAssetId?: string | null;
@@ -513,6 +521,22 @@ export class CommerceCoursesController {
     },
   ) {
     return this.authoring.createExhibit(id, lessonId, body);
+  }
+
+  /** 必须写在 `:exhibitId` 之前，否则 `order` 会被当成展品 id。 */
+  @Put(':id/lessons/:lessonId/exhibits/order')
+  @UseInterceptors(DraftRevisionInterceptor)
+  @HttpCode(200)
+  reorderExhibits(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Body()
+    body: {
+      /** 本课时全部展品的新顺序。 */
+      exhibitIds?: unknown;
+    },
+  ) {
+    return this.authoring.reorderExhibits(id, lessonId, body.exhibitIds);
   }
 
   @Put(':id/lessons/:lessonId/exhibits/:exhibitId')
@@ -553,13 +577,10 @@ export class CommerceCoursesController {
     @Param('lessonId') lessonId: string,
     @Body()
     body: {
-      language: string;
-      readings: Array<{
-        type: string;
-        title: string;
-        author: string;
-        whyRecommended: string;
-      }>;
+      /** 已忽略：推荐阅读只有一份英文列表，存成 en-GB。 */
+      language?: string;
+      /** 每行：id（已有的行）、type（Book / Article / Paper / Other）、title、author、whyRecommended。 */
+      readings?: unknown;
     },
   ) {
     return this.authoring.saveReadings(
@@ -589,6 +610,17 @@ export class CommerceCoursesController {
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ) {
     return this.authoring.importReadings(id, file);
+  }
+
+  @Get(':id/readings/template')
+  async readingsTemplate(@Param('id') id: string, @Res() res: Response) {
+    const csv = await this.authoring.downloadReadingTemplate(id);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="readings-template.csv"',
+    );
+    res.send(csv);
   }
 
   @Put(':id/lessons/:lessonId/knowledge-test')
@@ -632,14 +664,14 @@ export class CommerceCoursesController {
   @UseInterceptors(FileInterceptor('file'))
   importUnderstanding(
     @Param('id') id: string,
-    @Body() body: { language?: string; lessonId?: string },
+    @Body() body: { language?: string; lessonId?: string } | undefined,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body.language || 'en-GB',
+      body?.language || 'en-GB',
       file,
-      body.lessonId,
+      body?.lessonId,
     );
   }
 
@@ -673,11 +705,13 @@ export class CommerceCoursesController {
     return this.publishing.deleteDraft(id, actor(request));
   }
 
+  // 契约：{ status: "ONLINE"|"HIDDEN"|"OFFLINE", reason } 两项都必填；
+  // 运行时校验在 PublishingService.parseChangeStatusBody（缺/非法 400，缺 reason 409）。
   @Post(':id/live-status')
   @HttpCode(200)
   changeStatus(
     @Param('id') id: string,
-    @Body() body: { status: 'ONLINE' | 'HIDDEN' | 'OFFLINE'; reason?: string },
+    @Body() body: unknown,
     @Req() request: BackofficeRequest,
   ) {
     return this.publishing.changeStatus(id, body, actor(request));
@@ -829,6 +863,52 @@ export class CommerceCoursesController {
     return wrap(() => this.jobs.completeRawUpload(jobId));
   }
 
+  // ===== 课程包分块上传（> 200 MB 的 .lgcourse.zip；不做 Excel 转换）=====
+  @Post('import/package/session')
+  @HttpCode(200)
+  createPackageUploadSession(
+    @Body() body: { fileName?: string; bytesTotal?: number; courseId?: string },
+    @Req() request: BackofficeRequest,
+  ) {
+    const idempotencyKey =
+      typeof request.headers['idempotency-key'] === 'string'
+        ? request.headers['idempotency-key']
+        : undefined;
+    return wrap(() =>
+      this.jobs.createPackageUploadSession(
+        {
+          name: body?.fileName || 'package.zip',
+          bytesTotal: Number(body?.bytesTotal) || 0,
+        },
+        actor(request),
+        idempotencyKey,
+        body?.courseId,
+      ),
+    );
+  }
+
+  @Put('import/package/:jobId/chunk')
+  @HttpCode(200)
+  @UseInterceptors(FileInterceptor('chunk'))
+  uploadPackageChunk(
+    @Param('jobId') jobId: string,
+    @Query('index') chunkIndex: string | undefined,
+    @UploadedFile() file: { buffer: Buffer } | undefined,
+  ) {
+    if (!file?.buffer) {
+      throw new PackageError('INVALID_INPUT', 400, 'No chunk uploaded.');
+    }
+    return wrap(() =>
+      this.jobs.appendPackageChunk(jobId, Number(chunkIndex), file.buffer),
+    );
+  }
+
+  @Post('import/package/:jobId/complete')
+  @HttpCode(200)
+  completePackageUpload(@Param('jobId') jobId: string) {
+    return wrap(() => this.jobs.completePackageUpload(jobId));
+  }
+
   // ===== 本地目录导入（服务端直接读取仓库内 docs 素材，规避浏览器上传大文件中断） =====
   @Post('import/local')
   @HttpCode(201)
@@ -972,10 +1052,11 @@ export class CommerceCoursesController {
   @HttpCode(202)
   export(
     @Param('id') id: string,
-    @Body() body: { version?: string },
+    @Body()
+    body: { version?: string; versionId?: string; sourceVersion?: string },
     @Req() request: BackofficeRequest,
   ) {
-    return wrap(() => this.jobs.startExport(id, actor(request), body?.version));
+    return wrap(() => this.jobs.startExport(id, actor(request), body ?? {}));
   }
 
   @Get('export/:jobId')
@@ -1000,8 +1081,20 @@ export class CommerceCoursesController {
   }
 
   // ===== 作业列表 =====
+  // 作业元数据与 IMPORT / EXPORT 开关一致：只返回该账号有权限的作业类别。
   @Get('jobs/list')
-  jobsList(@Req() request: BackofficeRequest) {
-    return this.jobs.listJobs(actor(request));
+  async jobsList(@Req() request: BackofficeRequest) {
+    const employee = request.employee;
+    if (!employee) return [];
+    const grants = await grantsForRequest(request, employee.employeeId);
+    const capabilities = parseEnabledCapabilities(
+      this.config.get<string>('ADMIN_CAPABILITIES'),
+    );
+    const kinds: string[] = [];
+    if (effectiveCourseAction(employee.role, 'IMPORT', grants, capabilities))
+      kinds.push('IMPORT');
+    if (effectiveCourseAction(employee.role, 'EXPORT', grants, capabilities))
+      kinds.push('EXPORT');
+    return this.jobs.listJobs(actor(request), kinds);
   }
 }

@@ -1,11 +1,13 @@
 import type { SuccessResponse, ErrorResponse } from './helpers/http-response';
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import JSZip from 'jszip';
 import { App } from 'supertest/types';
 
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
 import { PublishingService } from '../src/commerce-courses/publishing.service';
+import { CourseStorageService } from '../src/commerce-courses/storage.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import request from 'supertest';
 import {
@@ -15,6 +17,36 @@ import {
   signInAs,
 } from './helpers/employee-session';
 
+/** 最小可导入的 v1 课程包：无媒体、无课时（导入校验只产生 warning，不阻断）。 */
+async function minimalPackage(
+  courseCode: string,
+  slug: string,
+): Promise<Buffer> {
+  const manifest = {
+    format: 'lg-course-package',
+    formatVersion: 1,
+    packageId: `pkg_${courseCode}`,
+    exportedAt: new Date().toISOString(),
+    source: { environment: 'E2E', courseCode, sourceVersion: 'working' },
+    incomplete: false,
+    course: {
+      code: courseCode,
+      slug,
+      category: 'E2E Science',
+      learningMode: 'VIDEO_ONLY',
+      learningLanguages: ['en-GB'],
+      defaultContentLanguage: 'en-GB',
+      localized: { 'en-GB': { title: 'Import once' } },
+      lessons: [],
+      trial: { enabled: false, lessons: [] },
+      pricing: [],
+    },
+  };
+  const zip = new JSZip();
+  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
 /**
  * 商品课程发布与课时编辑的幂等与原子性：重复点"发布""删除草稿"（或两人同时点）
  * 只生成一个版本、只执行一次；课时并发新建、改成重复 code、重复删除、跨课程排序都不返回 500。
@@ -23,6 +55,9 @@ describe('Commerce course workflow (e2e)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
   const code = `E2E-WF-${Date.now()}`;
+  // Course codes are handed out by the server now, so each course made here is
+  // remembered by the id the create call returned (and removed again afterwards).
+  const ownIds: Partial<Record<'P' | 'H' | 'R' | 'L' | 'O' | 'S', string>> = {};
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -37,9 +72,7 @@ describe('Commerce course workflow (e2e)', () => {
   afterAll(async () => {
     const courses = await prisma.commerceCourse.findMany({
       where: {
-        code: {
-          in: [code, `${code}-L`, `${code}-O`, `${code}-P`, `${code}-H`],
-        },
+        id: { in: Object.values(ownIds).filter((id) => id !== undefined) },
       },
     });
     for (const course of courses) {
@@ -55,12 +88,25 @@ describe('Commerce course workflow (e2e)', () => {
     await app.close();
   });
 
+  it('lists each category with its name in every language from the database', async () => {
+    const agent = await signInAs(app, 'ADMIN');
+    const listed: SuccessResponse<
+      Array<{ name: string; localized: Record<string, { name?: string }> }>
+    > = await agent.get('/api/backoffice/courses/categories').expect(200);
+    const society = listed.body.data.find((c) => c.name === 'Society');
+    expect(society?.localized).toEqual({
+      'en-GB': { name: 'Society' },
+      'zh-CN': { name: '社会' },
+    });
+  });
+
   it('publishes once when Publish is pressed twice at the same time', async () => {
     const agent = await signInAs(app, 'ADMIN');
     const created: SuccessResponse<{ id: string }> = await agent
       .post('/api/backoffice/courses')
-      .send({ code: `${code}-P`, title: 'Publish e2e' });
+      .send({ title: 'Publish e2e' });
     const id: string = created.body.data.id;
+    ownIds.P = id;
     await agent
       .post(`/api/backoffice/courses/${id}/lessons`)
       .send({ title: 'One' })
@@ -87,7 +133,10 @@ describe('Commerce course workflow (e2e)', () => {
       ]);
       expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
       const conflict: ErrorResponse = both.find((r) => r.status === 409)!;
-      expect(conflict.body.error.code).toBe('NO_DRAFT');
+      // Concurrent requests may both read the same revision (second gets NO_DRAFT after
+      // the first commits) or the second DraftRevision claim may advance it first
+      // (the stale preflight gets COURSE_CHANGED). Both paths must still create one version.
+      expect(['NO_DRAFT', 'COURSE_CHANGED']).toContain(conflict.body.error.code);
       expect(
         await prisma.courseVersion.count({ where: { courseId: id } }),
       ).toBe(1);
@@ -126,8 +175,9 @@ describe('Commerce course workflow (e2e)', () => {
     const agent = await signInAs(app, 'ADMIN');
     const created: SuccessResponse<{ id: string }> = await agent
       .post('/api/backoffice/courses')
-      .send({ code: `${code}-H`, title: `${code} fingerprint` });
+      .send({ title: `${code} fingerprint` });
     const id: string = created.body.data.id;
+    ownIds.H = id;
     const lesson: SuccessResponse<{ lessons: { id: string }[] }> = await agent
       .post(`/api/backoffice/courses/${id}/lessons`)
       .send({ title: 'One' })
@@ -184,9 +234,130 @@ describe('Commerce course workflow (e2e)', () => {
     }
   });
 
+  it('requires a valid status and a reason before changing live status (QA regression)', async () => {
+    const agent = await signInAs(app, 'ADMIN');
+    const created: SuccessResponse<{ id: string }> = await agent
+      .post('/api/backoffice/courses')
+      .send({ title: `${code} live status` });
+    const id: string = created.body.data.id;
+    ownIds.S = id;
+    await agent
+      .post(`/api/backoffice/courses/${id}/lessons`)
+      .send({ title: 'One' })
+      .expect(201);
+
+    // 没有线上版本时不能改状态：409 NOT_PUBLISHED（保持不变）
+    const unpublished: ErrorResponse = await agent
+      .post(`/api/backoffice/courses/${id}/live-status`)
+      .send({ status: 'ONLINE', reason: 'QA' });
+    expect(unpublished.status).toBe(409);
+    expect(unpublished.body.error.code).toBe('NOT_PUBLISHED');
+
+    // 发布后 liveStatus 为 OFFLINE
+    const publishing = app.get(PublishingService);
+    const spy = jest
+      .spyOn(publishing, 'completenessForDraft')
+      .mockResolvedValue({ canPublish: true, publishBlockers: [] } as never);
+    // Notification P0: the first publish leaves the course OFFLINE and must not announce it.
+    const savedEnv = {
+      base: process.env.PORTAL_NOTIFICATIONS_BASE_URL,
+      token: process.env.PORTAL_NOTIFICATIONS_TOKEN,
+    };
+    process.env.PORTAL_NOTIFICATIONS_BASE_URL = 'http://portal.test';
+    process.env.PORTAL_NOTIFICATIONS_TOKEN = 'test-token';
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() =>
+        Promise.resolve(new Response('{"ok":true}', { status: 200 })),
+      );
+    try {
+      await agent
+        .post(`/api/backoffice/courses/${id}/publish`)
+        .send({ notifyLearners: true })
+        .expect(200);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      fetchSpy.mockRestore();
+      for (const [name, value] of [
+        ['PORTAL_NOTIFICATIONS_BASE_URL', savedEnv.base],
+        ['PORTAL_NOTIFICATIONS_TOKEN', savedEnv.token],
+      ] as const) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    expect(
+      (await prisma.commerceCourse.findUniqueOrThrow({ where: { id } }))
+        .liveStatus,
+    ).toBe('OFFLINE');
+
+    // QA 黑盒场景：body 里没有 status，旧实现返回 200 但什么都不改。现在必须 400。
+    const missingStatus: ErrorResponse = await agent
+      .post(`/api/backoffice/courses/${id}/live-status`)
+      .send({ reason: '缺少状态' });
+    expect(missingStatus.status).toBe(400);
+    expect(missingStatus.body.error.code).toBe('VALIDATION_ERROR');
+    expect(missingStatus.body.error.details?.field).toBe('status');
+    expect(
+      (await prisma.commerceCourse.findUniqueOrThrow({ where: { id } }))
+        .liveStatus,
+    ).toBe('OFFLINE');
+    expect(
+      await prisma.courseAuthoringActivity.count({
+        where: { courseId: id, action: 'CHANGE_STATUS' },
+      }),
+    ).toBe(0);
+
+    // status 不在三种状态里也是 400，不能静默成功
+    const invalidStatus: ErrorResponse = await agent
+      .post(`/api/backoffice/courses/${id}/live-status`)
+      .send({ status: 'LIVE', reason: '非法状态' });
+    expect(invalidStatus.status).toBe(400);
+    expect(invalidStatus.body.error.code).toBe('VALIDATION_ERROR');
+
+    // 缺 reason 仍是 409 REASON_REQUIRED
+    const noReason: ErrorResponse = await agent
+      .post(`/api/backoffice/courses/${id}/live-status`)
+      .send({ status: 'ONLINE' });
+    expect(noReason.status).toBe(409);
+    expect(noReason.body.error.code).toBe('REASON_REQUIRED');
+
+    // 正确 body：更新 liveStatus 并写一条 CHANGE_STATUS history（from/to/reason）
+    const changed: SuccessResponse<{
+      from: string;
+      to: string;
+      reason: string;
+    }> = await agent
+      .post(`/api/backoffice/courses/${id}/live-status`)
+      .send({ status: 'ONLINE', reason: '  Go online  ' });
+    expect(changed.status).toBe(200);
+    expect(changed.body.data).toEqual({
+      from: 'OFFLINE',
+      to: 'ONLINE',
+      reason: 'Go online',
+    });
+    expect(
+      (await prisma.commerceCourse.findUniqueOrThrow({ where: { id } }))
+        .liveStatus,
+    ).toBe('ONLINE');
+    const events = await prisma.courseAuthoringActivity.findMany({
+      where: { courseId: id, action: 'CHANGE_STATUS' },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].detail).toEqual({
+      from: 'OFFLINE',
+      to: 'ONLINE',
+      reason: 'Go online',
+    });
+    expect(events[0].reason).toBe('Go online');
+    expect(events[0].actorEmployeeId).toBeTruthy();
+  });
+
   it('keeps course events append-only, each with its transaction id', async () => {
-    const course = await prisma.commerceCourse.findFirstOrThrow({
-      where: { code: `${code}-H` },
+    const course = await prisma.commerceCourse.findUniqueOrThrow({
+      where: { id: ownIds.H },
     });
     const event = await prisma.courseAuthoringActivity.findFirstOrThrow({
       where: { courseId: course.id, action: 'PUBLISH' },
@@ -218,9 +389,10 @@ describe('Commerce course workflow (e2e)', () => {
 
     const created: SuccessResponse<{ id: string }> = await alice
       .post('/api/backoffice/courses')
-      .send({ code: `${code}-R`, title: `${code} revision` });
+      .send({ title: `${code} revision` });
     expect(created.body).toMatchObject({ error: null });
     const id: string = created.body.data.id;
+    ownIds.R = id;
     const lesson: SuccessResponse<{ lessons: { id: string }[] }> = await alice
       .post(`/api/backoffice/courses/${id}/lessons`)
       .send({ title: 'One' })
@@ -248,7 +420,11 @@ describe('Commerce course workflow (e2e)', () => {
       .send({ title: 'Eins' });
     expect(stale.status).toBe(409);
     expect(stale.body.error.code).toBe('COURSE_STALE');
-    expect(stale.body.error.message).toContain('Refresh');
+    expect(stale.body.error.message).toBe(
+      'This course was updated by e2e-admin. Reload to see the latest changes.',
+    );
+    expect(stale.body.error.details?.updatedByName).toBe('e2e-admin');
+    expect(typeof stale.body.error.details?.revision).toBe('number');
 
     // 刷新后用新 ETag 保存：成功
     const refreshed = await bob.get(`/api/backoffice/courses/${id}`);
@@ -277,10 +453,7 @@ describe('Commerce course workflow (e2e)', () => {
 
   it('deletes a draft once when Delete draft is pressed twice at the same time', async () => {
     const agent = await signInAs(app, 'ADMIN');
-    const course = await prisma.commerceCourse.findFirstOrThrow({
-      where: { code: `${code}-P` },
-    });
-    const id = course.id;
+    const id = ownIds.P!;
     await agent
       .post(`/api/backoffice/courses/${id}/lessons`)
       .send({ title: 'Draft only' })
@@ -314,8 +487,9 @@ describe('Commerce course workflow (e2e)', () => {
     const agent = await signInAs(app, 'ADMIN');
     const created: SuccessResponse<{ id: string }> = await agent
       .post('/api/backoffice/courses')
-      .send({ code: `${code}-L`, title: 'Lessons e2e' });
+      .send({ title: 'Lessons e2e' });
     const id: string = created.body.data.id;
+    ownIds.L = id;
 
     // 同时新建两节课：序号和默认 code 各不相同
     const made = await Promise.all([
@@ -334,7 +508,7 @@ describe('Commerce course workflow (e2e)', () => {
     expect(lessons.map((l) => l.sortOrder)).toEqual([1, 2]);
     expect(new Set(lessons.map((l) => l.code)).size).toBe(2);
 
-    // 改成另一节课已有的 code：409，标题也不会被写进去
+    // Lesson ID 由服务器分配、不能改：改成另一节课已有的 code 也是 400，标题也不会被写进去
     // （两次新建谁先拿到锁不固定，所以先记下第二节课原来的标题）
     const before = await prisma.lessonLocalization.findFirstOrThrow({
       where: { lessonId: lessons[1].id },
@@ -342,8 +516,8 @@ describe('Commerce course workflow (e2e)', () => {
     const dup: ErrorResponse = await agent
       .put(`/api/backoffice/courses/${id}/lessons/${lessons[1].id}`)
       .send({ code: lessons[0].code, title: 'Should not stick' });
-    expect(dup.status).toBe(409);
-    expect(dup.body.error.code).toBe('LESSON_CODE_DUPLICATE');
+    expect(dup.status).toBe(400);
+    expect(dup.body.error.code).toBe('LESSON_ID_IMMUTABLE');
     const title = await prisma.lessonLocalization.findFirst({
       where: { lessonId: lessons[1].id },
     });
@@ -361,11 +535,12 @@ describe('Commerce course workflow (e2e)', () => {
     const agent = await signInAs(app, 'ADMIN');
     const mine: SuccessResponse<{ id: string }> = await agent
       .post('/api/backoffice/courses')
-      .send({ code: `${code}-O`, title: 'Order e2e' });
-    const other = await prisma.commerceCourse.findFirst({
-      where: { code: `${code}-L` },
+      .send({ title: 'Order e2e' });
+    const other = await prisma.commerceCourse.findUniqueOrThrow({
+      where: { id: ownIds.L },
     });
     const myId: string = mine.body.data.id;
+    ownIds.O = myId;
     await agent
       .post(`/api/backoffice/courses/${myId}/lessons`)
       .send({ title: 'Mine' });
@@ -373,7 +548,7 @@ describe('Commerce course workflow (e2e)', () => {
       where: { courseId: myId },
     });
     const otherLesson = await prisma.lesson.findFirstOrThrow({
-      where: { courseId: other!.id },
+      where: { courseId: other.id },
     });
 
     const res = await agent
@@ -397,16 +572,108 @@ describe('Commerce course workflow (e2e)', () => {
 
   it('imports a confirmed package at most once and never cancels one that is importing', async () => {
     const agent = await signInAs(app, 'ADMIN');
+    const suffix = Date.now();
+    const courseCode = `E2E-ONCE-${suffix}`;
+    const zip = await minimalPackage(courseCode, `e2e-once-${suffix}`);
+    const uploaded: SuccessResponse<{ jobId: string; status: string }> =
+      await agent
+        .post('/api/backoffice/courses/import')
+        .attach('file', zip, 'once.lgcourse.zip')
+        .expect(201);
+    const jobId = uploaded.body.data.jobId;
+    expect(uploaded.body.data.status).toBe('AWAITING_CONFIRM');
+
+    // 让两次确认都先读到 AWAITING_CONFIRM 再往下走：并发窗口在本机只有一两毫秒，
+    // 不卡住就很难撞上。只拦确认接口里的读（看调用栈），别的地方读同一任务照常放行。
+    const delegate = prisma.coursePackageJob;
+    const original: typeof delegate.findUnique =
+      delegate.findUnique.bind(delegate);
+    let arrived = 0;
+    let done = 0;
+    let release: () => void = () => undefined;
+    const bothRead = new Promise<void>((resolve) => (release = resolve));
+    const spy = jest.spyOn(delegate, 'findUnique').mockImplementation(((
+      args: Parameters<typeof original>[0],
+    ) => {
+      const read = original(args);
+      const fromConfirm = new Error().stack?.includes('confirmImport');
+      if (args.where.id !== jobId || !fromConfirm || arrived >= 2) return read;
+      arrived += 1;
+      // 两次读都拿到结果之后才一起放行，保证两边看到的都是 AWAITING_CONFIRM
+      return read.then(async (row) => {
+        done += 1;
+        if (done === 2) release();
+        await bothRead;
+        return row;
+      });
+    }) as unknown as typeof delegate.findUnique);
+    let courseId: string | null = null;
+    try {
+      const confirms = (await Promise.all([
+        agent
+          .post(`/api/backoffice/courses/import/${jobId}/confirm`)
+          .send({ onConflict: 'ABORT' }),
+        agent
+          .post(`/api/backoffice/courses/import/${jobId}/confirm`)
+          .send({ onConflict: 'ABORT' }),
+      ])) as unknown as Array<{
+        status: number;
+        body: {
+          data?: { status?: string; courseId?: string };
+          error?: { code?: string };
+        };
+      }>;
+      // 契约：恰一个确认成功（200 READY），另一个明确失败（409 PACKAGE_CONFLICT）
+      expect(arrived).toBe(2);
+      const succeeded = confirms.filter((r) => r.status === 200);
+      const failed = confirms.filter((r) => r.status === 409);
+      expect(succeeded).toHaveLength(1);
+      expect(failed).toHaveLength(1);
+      expect(failed[0].body.error?.code).toBe('PACKAGE_CONFLICT');
+      expect(succeeded[0].body.data?.status).toBe('READY');
+      courseId = succeeded[0].body.data?.courseId ?? null;
+      // 只导入一次：该 Course ID 只有一门课
+      expect(
+        await prisma.commerceCourse.count({ where: { code: courseCode } }),
+      ).toBe(1);
+      spy.mockRestore();
+
+      await prisma.coursePackageJob.update({
+        where: { id: jobId },
+        data: { status: 'IMPORTING' },
+      });
+      await agent
+        .post(`/api/backoffice/courses/import/${jobId}/cancel`)
+        .expect(409);
+      const after = await prisma.coursePackageJob.findUniqueOrThrow({
+        where: { id: jobId },
+      });
+      expect(after.status).toBe('IMPORTING');
+    } finally {
+      spy.mockRestore();
+      if (courseId) {
+        await prisma.commerceCourse
+          .update({ where: { id: courseId }, data: { liveVersionId: null } })
+          .catch(() => undefined);
+        await prisma.commerceCourse
+          .delete({ where: { id: courseId } })
+          .catch(() => undefined);
+      }
+      await prisma.coursePackageJob
+        .delete({ where: { id: jobId } })
+        .catch(() => undefined);
+    }
+  });
+
+  it('claims an import job before reading its staging manifest', async () => {
+    const agent = await signInAs(app, 'ADMIN');
     const job = await prisma.coursePackageJob.create({
       data: {
         kind: 'IMPORT',
         status: 'AWAITING_CONFIRM',
-        sourceFileName: 'e2e.zip',
+        sourceFileName: 'claim-first.zip',
       },
     });
-    // 让两次确认都先读到 AWAITING_CONFIRM 再往下走：并发窗口在本机只有一两毫秒，
-    // 不卡住就很难撞上。旧代码（先查再改）在这里会两次都开始导入，没有 409。
-    // 只拦确认接口里的读（看调用栈），别的地方读同一任务照常放行。
     const delegate = prisma.coursePackageJob;
     const original: typeof delegate.findUnique =
       delegate.findUnique.bind(delegate);
@@ -421,7 +688,6 @@ describe('Commerce course workflow (e2e)', () => {
       const fromConfirm = new Error().stack?.includes('confirmImport');
       if (args.where.id !== job.id || !fromConfirm || arrived >= 2) return read;
       arrived += 1;
-      // 两次读都拿到结果之后才一起放行，保证两边看到的都是 AWAITING_CONFIRM
       return read.then(async (row) => {
         done += 1;
         if (done === 2) release();
@@ -429,6 +695,18 @@ describe('Commerce course workflow (e2e)', () => {
         return row;
       });
     }) as unknown as typeof delegate.findUnique);
+    // 认领成功的一方在读 staging manifest 时才失败；把这次读拖慢，让认领失败的一方
+    // 先拿到 409，明确区分"认领失败"与"包已丢失"两个错误。
+    const storage = app.get(CourseStorageService);
+    const originalGetStaging = storage.getStaging.bind(storage);
+    const manifestSpy = jest
+      .spyOn(storage, 'getStaging')
+      .mockImplementation(async (key: string) => {
+        if (key.includes(job.id) && key.endsWith('__manifest.json')) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        return originalGetStaging(key);
+      });
     try {
       const confirms = await Promise.all([
         agent
@@ -438,25 +716,26 @@ describe('Commerce course workflow (e2e)', () => {
           .post(`/api/backoffice/courses/import/${job.id}/confirm`)
           .send({ onConflict: 'ABORT' }),
       ]);
-      // 只有一次能认领任务；另一次 409。认领到的那次因为暂存文件不存在而失败，这里不关心
       expect(arrived).toBe(2);
-      expect(confirms.filter((r) => r.status === 409)).toHaveLength(1);
-      spy.mockRestore();
-
-      await prisma.coursePackageJob.update({
-        where: { id: job.id },
-        data: { status: 'IMPORTING' },
-      });
-      await agent
-        .post(`/api/backoffice/courses/import/${job.id}/cancel`)
-        .expect(409);
+      // 先条件认领：恰一方认领到（随后因包已丢失明确失败），另一方得到 PACKAGE_CONFLICT。
+      // 旧代码先读 manifest，两个请求都会得到 PACKAGE_MANIFEST_MISSING。
+      const codes = confirms
+        .map(
+          (r) => (r.body as { error?: { code?: string } }).error?.code ?? null,
+        )
+        .sort();
+      expect(codes).toEqual(['PACKAGE_CONFLICT', 'PACKAGE_MANIFEST_MISSING']);
       const after = await prisma.coursePackageJob.findUniqueOrThrow({
         where: { id: job.id },
       });
-      expect(after.status).toBe('IMPORTING');
+      // 认领失败后作业回到可重试/可取消的 AWAITING_CONFIRM
+      expect(after.status).toBe('AWAITING_CONFIRM');
     } finally {
       spy.mockRestore();
-      await prisma.coursePackageJob.delete({ where: { id: job.id } });
+      manifestSpy.mockRestore();
+      await prisma.coursePackageJob
+        .delete({ where: { id: job.id } })
+        .catch(() => undefined);
     }
   });
 });

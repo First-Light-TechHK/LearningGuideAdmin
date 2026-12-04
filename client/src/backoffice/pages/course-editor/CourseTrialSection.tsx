@@ -2,8 +2,9 @@ import { useState } from 'react';
 
 import type { CourseDetail, TrialSettings, TrialRow } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
+import { useReportFailure } from './feedback';
 import { Chip, TimeInput } from './shared';
-import { L, buttonStyle, card, languageLabel, primaryBtn, trialStatusLabel } from './shared-utils';
+import { L, buttonStyle, card, languageLabel, primaryBtn, trialStatusLabel, useNarrowLayout } from './shared-utils';
 
 const PLAN_TERM_OPTIONS = [1, 3, 6, 12];
 
@@ -31,18 +32,20 @@ export function CourseTrialSection({
   course: CourseDetail;
   busy: boolean;
   setBusy: (value: boolean) => void;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<CourseDetail | null | void>;
   onNotice: (message: string) => void;
   contentLanguage: string;
   /** REQ-0236：试看与价格属商业配置，只给 Course=Full；其他角色只读。 */
   canManage?: boolean;
 }) {
+  const reportFailure = useReportFailure();
   const [enabled, setEnabled] = useState(trial.enabled);
   const [rows, setRows] = useState<TrialRow[]>(trial.rows);
   const [localPlans, setLocalPlans] = useState(course.plans ?? []);
   const languages = trial.learningLanguages?.length ? trial.learningLanguages : [contentLanguage];
+  const defaultLanguage = trial.defaultContentLanguage || course.defaultContentLanguage || languages[0] || contentLanguage;
   const [cutoffLanguage, setCutoffLanguage] = useState(contentLanguage);
-  const activeCutoffLanguage = languages.includes(cutoffLanguage) ? cutoffLanguage : contentLanguage;
+  const activeCutoffLanguage = languages.includes(cutoffLanguage) ? cutoffLanguage : defaultLanguage;
 
   const [previousTrial, setPreviousTrial] = useState<typeof trial | null>(null);
   if (previousTrial !== trial) {
@@ -77,13 +80,39 @@ export function CourseTrialSection({
   }
 
   function videoCutoffFor(row: TrialRow, language: string): number | null {
-    if (language === contentLanguage) return row.videoCutoffSeconds;
-    return row.videoCutoffByLanguage?.[language] ?? null;
+    if (row.videoCutoffByLanguage && Object.prototype.hasOwnProperty.call(row.videoCutoffByLanguage, language)) {
+      return row.videoCutoffByLanguage[language] ?? null;
+    }
+    if (language === defaultLanguage) return row.videoCutoffSeconds;
+    return null;
   }
 
   function textCutoffFor(row: TrialRow, language: string): string | null {
-    if (language === contentLanguage) return row.textCutoffLearningPointId;
-    return row.textCutoffByLanguage?.[language] ?? null;
+    if (row.textCutoffByLanguage && Object.prototype.hasOwnProperty.call(row.textCutoffByLanguage, language)) {
+      return row.textCutoffByLanguage[language] ?? null;
+    }
+    if (language === defaultLanguage) return row.textCutoffLearningPointId;
+    return null;
+  }
+
+  function videoDurationFor(row: TrialRow, language: string): number | null {
+    const fromRow = row.localizations?.find((loc) => loc.language === language)?.videoDurationSeconds;
+    if (fromRow !== undefined) return fromRow;
+    const fromCourse = course.lessons
+      .find((lesson) => lesson.id === row.lessonId)
+      ?.localizations.find((loc) => loc.language === language)?.videoDurationSeconds;
+    if (fromCourse !== undefined) return fromCourse;
+    return language === defaultLanguage ? row.videoDurationSeconds : null;
+  }
+
+  function lessonTitleFor(row: TrialRow, language: string): string {
+    const fromRow = row.localizations?.find((loc) => loc.language === language)?.title?.trim();
+    if (fromRow) return fromRow;
+    const fromCourse = course.lessons
+      .find((lesson) => lesson.id === row.lessonId)
+      ?.localizations.find((loc) => loc.language === language)
+      ?.title?.trim();
+    return fromCourse || row.title;
   }
 
   function setVideoCutoff(lessonId: string, language: string, seconds: number | null) {
@@ -91,7 +120,7 @@ export function CourseTrialSection({
       ? {
           ...row,
           videoCutoffByLanguage: { ...(row.videoCutoffByLanguage ?? {}), [language]: seconds },
-          ...(language === contentLanguage ? { videoCutoffSeconds: seconds } : {}),
+          ...(language === defaultLanguage ? { videoCutoffSeconds: seconds } : {}),
         }
       : row));
   }
@@ -101,36 +130,43 @@ export function CourseTrialSection({
       ? {
           ...row,
           textCutoffByLanguage: { ...(row.textCutoffByLanguage ?? {}), [language]: learningPointId },
-          ...(language === contentLanguage ? { textCutoffLearningPointId: learningPointId } : {}),
+          ...(language === defaultLanguage ? { textCutoffLearningPointId: learningPointId } : {}),
         }
       : row));
   }
 
-  function cutoffMissing(row: TrialRow): boolean {
-    return languages.some((language) => {
-      const needsVideo = trial.learningMode !== 'TEXT_ONLY';
-      const needsText = trial.learningMode !== 'VIDEO_ONLY';
-      return (needsVideo && videoCutoffFor(row, language) === null) || (needsText && !textCutoffFor(row, language));
-    });
+  function cutoffMissingForLanguage(row: TrialRow, language: string): boolean {
+    const needsVideo = trial.learningMode !== 'TEXT_ONLY';
+    const needsText = trial.learningMode !== 'VIDEO_ONLY';
+    return (needsVideo && videoCutoffFor(row, language) === null) || (needsText && !textCutoffFor(row, language));
   }
+
+  function cutoffMissing(row: TrialRow): boolean {
+    return languages.some((language) => cutoffMissingForLanguage(row, language));
+  }
+
+  const trialRowsSelected = rows.filter((row) => row.inTrial);
+  const hasMissingCutoff = enabled && trialRowsSelected.some((row) => cutoffMissing(row));
 
   async function saveTrial() {
     setBusy(true);
     const payload = rows
       .filter((row) => row.inTrial)
-      .map((row) => ({
-        lessonId: row.lessonId,
-        videoCutoffSeconds: row.videoCutoffSeconds,
-        textCutoffLearningPointId: row.textCutoffLearningPointId,
-        videoCutoffByLanguage: {
-          ...(row.videoCutoffByLanguage ?? {}),
-          [contentLanguage]: row.videoCutoffSeconds,
-        },
-        textCutoffByLanguage: {
-          ...(row.textCutoffByLanguage ?? {}),
-          [contentLanguage]: row.textCutoffLearningPointId,
-        },
-      }));
+      .map((row) => {
+        const videoCutoffByLanguage: Record<string, number | null> = {};
+        const textCutoffByLanguage: Record<string, string | null> = {};
+        for (const language of languages) {
+          videoCutoffByLanguage[language] = videoCutoffFor(row, language);
+          textCutoffByLanguage[language] = textCutoffFor(row, language);
+        }
+        return {
+          lessonId: row.lessonId,
+          videoCutoffSeconds: videoCutoffFor(row, defaultLanguage),
+          textCutoffLearningPointId: textCutoffFor(row, defaultLanguage),
+          videoCutoffByLanguage,
+          textCutoffByLanguage,
+        };
+      });
     const saved = await boRequest(`/api/backoffice/courses/${courseId}/trial`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
@@ -141,7 +177,7 @@ export function CourseTrialSection({
       onNotice(L(locale, '试看设置已保存，立即在本环境网站生效（不生成版本）。', 'Trial settings saved and effective immediately (no version created).'));
       await onReload();
     } else {
-      onNotice(`${L(locale, '保存失败', 'Save failed')}: ${saved.message ?? saved.error}`);
+      reportFailure(L(locale, '保存失败', 'Save failed'), saved);
     }
   }
 
@@ -206,7 +242,7 @@ export function CourseTrialSection({
       );
       await onReload();
     } else {
-      onNotice(`${L(locale, '保存失败', 'Save failed')}: ${result.message ?? result.error}`);
+      reportFailure(L(locale, '保存失败', 'Save failed'), result);
     }
   }
 
@@ -214,16 +250,35 @@ export function CourseTrialSection({
     setBusy(true);
     const result = await boRequest<{ status: string; error?: string }>(`/api/backoffice/courses/${courseId}/plans/${planId}/sync-stripe`, { method: 'POST' });
     setBusy(false);
-    onNotice(result.success ? `${L(locale, 'Stripe 同步：', 'Stripe sync: ')}${result.data.status}${result.data.error ? ` — ${result.data.error}` : ''}` : `${L(locale, '同步失败', 'Sync failed')}: ${result.error}`);
-    await onReload();
+    if (result.success) {
+      onNotice(`${L(locale, 'Stripe 同步：', 'Stripe sync: ')}${result.data.status}${result.data.error ? ` — ${result.data.error}` : ''}`);
+      await onReload();
+    } else {
+      // 重新载入会清掉页面上的失败提示，所以先载入、再报告。
+      await onReload();
+      reportFailure(L(locale, '同步失败', 'Sync failed'), result);
+    }
   }
 
+  const narrow = useNarrowLayout();
   return (
-    <div>
-      <div style={card}>
+    <div
+      data-testid="trial-root"
+      tabIndex={-1}
+      style={{
+        height: '100%',
+        minHeight: 0,
+        display: 'grid',
+        gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : 'minmax(0, 3fr) minmax(0, 2fr)',
+        gridTemplateRows: narrow ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)',
+        gap: 16,
+      }}
+    >
+      <div data-testid="trial-list" data-panel="trial-list" style={{ overflow: 'auto', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <div style={{ ...card, marginTop: 0, display: 'flex', flexDirection: 'column', ...(narrow ? { flex: '0 0 auto' } : { flex: '1 1 auto', minHeight: 0 }) }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '试看', 'Trial')}</h2>
+            <h2 className="course-ui-blockTitle">{L(locale, '试看', 'Trial')}</h2>
             <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '试看直接引用正式学习内容；保存后立即生效，不生成版本。', 'Trial references the real learning content; saving is effective immediately and creates no version.')}</p>
           </div>
           <label style={{ fontSize: 14 }}>
@@ -232,29 +287,40 @@ export function CourseTrialSection({
         </div>
 
         {enabled && (
-          <div style={{ marginTop: 12 }}>
+          <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', minHeight: 0, flex: '1 1 auto' }}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
               <span style={{ fontSize: 12, opacity: 0.65 }}>{L(locale, '截止点语言', 'Cut-off language')}:</span>
-              {languages.map((language) => (
-                <button
-                  key={language}
-                  type="button"
-                  onClick={() => setCutoffLanguage(language)}
-                  style={{
-                    padding: '5px 10px',
-                    borderRadius: 999,
-                    border: '1px solid ' + (activeCutoffLanguage === language ? '#1D6BFF' : '#D5DCE8'),
-                    background: activeCutoffLanguage === language ? '#EAF2FF' : '#fff',
-                    color: activeCutoffLanguage === language ? '#1D6BFF' : '#475467',
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {languageLabel(locale, language)}{language === contentLanguage ? ` · ${L(locale, '内容语言', 'content')}` : ''}
-                </button>
-              ))}
+              {languages.map((language) => {
+                const langMissing = trialRowsSelected.some((row) => cutoffMissingForLanguage(row, language));
+                return (
+                  <button
+                    key={language}
+                    type="button"
+                    data-testid={`trial-lang-${language}`}
+                    aria-pressed={activeCutoffLanguage === language}
+                    onClick={() => setCutoffLanguage(language)}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: 999,
+                      border: '1px solid ' + (activeCutoffLanguage === language ? '#1D6BFF' : '#D5DCE8'),
+                      background: activeCutoffLanguage === language ? '#EAF2FF' : '#fff',
+                      color: activeCutoffLanguage === language ? '#1D6BFF' : '#475467',
+                      fontSize: 12,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {languageLabel(locale, language)}
+                    {language === defaultLanguage ? ` · ${L(locale, '默认', 'default')}` : ''}
+                    {trialRowsSelected.length > 0 ? (
+                      <span aria-hidden="true" style={{ marginLeft: 4, color: langMissing ? '#b42318' : '#1E7A3C' }}>
+                        {langMissing ? '!' : '✓'}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
-            <div style={{ overflowX: 'auto' }}>
+            <div data-testid="trial-table" data-panel="trial-table" style={narrow ? undefined : { overflow: 'auto', minHeight: 0, flex: '1 1 auto' }}>
             <table className="table" style={{ width: '100%' }}>
               <thead>
                 <tr>
@@ -267,16 +333,18 @@ export function CourseTrialSection({
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => (
-                  <tr key={row.lessonId}>
-                    <td><input type="checkbox" checked={row.inTrial} onChange={() => toggleRow(row.lessonId)} /></td>
-                    <td>{row.index}. {row.title}</td>
-                    <td>{row.videoDurationSeconds ? `${Math.floor(row.videoDurationSeconds / 60)}:${String(Math.round(row.videoDurationSeconds % 60)).padStart(2, '0')}` : '—'}</td>
+                {rows.map((row) => {
+                  const durationSeconds = videoDurationFor(row, activeCutoffLanguage);
+                  return (
+                  <tr key={row.lessonId} data-trial-lesson={row.lessonId}>
+                    <td><input type="checkbox" data-issue-field="trial.lessons" checked={row.inTrial} onChange={() => toggleRow(row.lessonId)} /></td>
+                    <td>{row.index}. {lessonTitleFor(row, activeCutoffLanguage)}</td>
+                    <td>{durationSeconds ? `${Math.floor(durationSeconds / 60)}:${String(Math.round(durationSeconds % 60)).padStart(2, '0')}` : '—'}</td>
                     <td>
-                      <TimeInput seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
+                      <TimeInput key={`${row.lessonId}-${activeCutoffLanguage}`} issueField="trial.cutoff.video" seconds={videoCutoffFor(row, activeCutoffLanguage)} disabled={!row.inTrial} placeholder="mm:ss" onChange={(seconds) => setVideoCutoff(row.lessonId, activeCutoffLanguage, seconds)} style={{ width: 90, padding: 6 }} />
                     </td>
                     <td>
-                      <select value={textCutoffFor(row, activeCutoffLanguage) ?? ''} disabled={!row.inTrial} onChange={(event) => setTextCutoff(row.lessonId, activeCutoffLanguage, event.target.value || null)} style={{ padding: 6, maxWidth: 220 }}>
+                      <select data-issue-field="trial.cutoff.text" value={textCutoffFor(row, activeCutoffLanguage) ?? ''} disabled={!row.inTrial} onChange={(event) => setTextCutoff(row.lessonId, activeCutoffLanguage, event.target.value || null)} style={{ padding: 6, maxWidth: 220 }}>
                         <option value="">—</option>
                         {row.learningPoints.filter((point) => point.language === activeCutoffLanguage).map((point) => <option key={point.id} value={point.id}>{point.code} · {point.title}</option>)}
                       </select>
@@ -295,7 +363,8 @@ export function CourseTrialSection({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
             </div>
@@ -305,26 +374,29 @@ export function CourseTrialSection({
         {canManage && <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap', alignItems: 'center' }}>
           <button
             type="button"
+            data-testid="trial-save"
             style={primaryBtn}
-            disabled={busy || rows.some((row) => row.inTrial && cutoffMissing(row))}
+            disabled={busy || hasMissingCutoff}
             onClick={() => void saveTrial()}
           >
             {rows.some((row) => row.inTrial && row.status === 'RE_CONFIRM')
               ? L(locale, '确认截止点并保存', 'Confirm cut-offs & save')
               : L(locale, '保存试看', 'Save trial')}
           </button>
-          {rows.some((row) => row.inTrial && cutoffMissing(row)) && (
+          {hasMissingCutoff && (
             <span style={{ fontSize: 12, color: '#b42318' }}>{L(locale, '请先为所有学习语言填写截止点。', 'Set cut-offs for every learning language first.')}</span>
           )}
         </div>}
       </div>
+      </div>
 
-      <div style={card}>
+      <div data-testid="trial-pricing" data-panel="trial-pricing" style={{ overflow: 'auto', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <div style={{ ...card, marginTop: 0, display: 'flex', flexDirection: 'column', ...(narrow ? { flex: '0 0 auto' } : { flex: '1 1 auto', minHeight: 0 }) }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '价格（订阅 · USD）', 'Pricing (subscription · USD)')}</h2>
+          <h2 className="course-ui-blockTitle">{L(locale, '价格（订阅 · USD）', 'Pricing (subscription · USD)')}</h2>
           {canManage && <button type="button" style={buttonStyle} disabled={busy} onClick={addPlan}>{L(locale, '+ 添加套餐', '+ Add plan')}</button>}
         </div>
-        <div style={{ overflowX: 'auto', marginTop: 12 }}>
+        <div data-testid="trial-plans" data-panel="trial-plans" style={narrow ? { marginTop: 12 } : { overflow: 'auto', minHeight: 0, flex: '1 1 auto', marginTop: 12 }}>
           <table className="table" style={{ width: '100%' }}>
             <thead>
               <tr>
@@ -377,6 +449,7 @@ export function CourseTrialSection({
             <span style={{ fontSize: 12, color: '#b42318' }}>{L(locale, '有套餐的计费周期相同，Lookup key 会重复，请先调整。', 'Some plans share a billing period, so their lookup keys clash — adjust them first.')}</span>
           )}
         </div>}
+      </div>
       </div>
     </div>
   );

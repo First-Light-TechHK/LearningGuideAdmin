@@ -102,6 +102,12 @@ function buildLineDecorations(
             out.push(headingDeco[heading[1].length - 1].range(line.from))
             const end = line.from + heading[0].length
             if (!selectionOverlaps(state, line.from, end)) out.push(hideMark.range(line.from, end))
+            // DOCX 导入会转义编号后的句点。光标移到该标记时再显示源码。
+            const number = /^\s*\d+(?=\\\.\s)/.exec(text.slice(heading[0].length))
+            if (number) {
+              const slash = end + number[0].length
+              if (!selectionTouches(state, slash, slash + 2)) out.push(hideMark.range(slash, slash + 1))
+            }
           } else if (bullet) {
             out.push(bulletLine.range(line.from))
             const from = line.from + bullet[1].length
@@ -281,12 +287,12 @@ function buildInlineDecorations(
           if (!singleLine || line.text.trim() === slice.trim()) return false
           if (lineOccupied(occupied, line.number)) return false
           if (selectionTouches(state, node.from, node.to)) return false
-          const parsed = /^!\[([^\]]*)\]\(([\s\S]*)\)$/.exec(slice.trim())
+          const parsed = /^!\[((?:\\.|[^\\\]])*)\]\(([\s\S]*)\)$/.exec(slice.trim())
           if (!parsed) return false
           const src = parseDestination(parsed[2])
           if (!src) return false
           out.push(
-            Decoration.replace({ widget: new ImageWidget(src, parsed[1], false, text, locale) }).range(
+            Decoration.replace({ widget: new ImageWidget(src, parsed[1].replace(/\\([\\[\]])/g, '$1'), false, text, locale) }).range(
               node.from,
               node.to,
             ),
@@ -358,7 +364,8 @@ export function createMarkdownLivePreview(
 
       update(update: ViewUpdate) {
         const treeChanged = syntaxTree(update.startState) !== syntaxTree(update.state)
-        if (update.docChanged || update.selectionSet || update.viewportChanged || treeChanged) {
+        const occupiedChanged = getOccupiedLineRanges(update.startState) !== getOccupiedLineRanges(update.state)
+        if (update.docChanged || update.selectionSet || update.viewportChanged || treeChanged || occupiedChanged) {
           this.decorations = buildDecorations(update.view)
         }
       }

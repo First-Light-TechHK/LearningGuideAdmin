@@ -1,11 +1,38 @@
+import type { Localized } from '../lib/i18n/localized';
+
 export type StepCompleteness = { complete: boolean; missing: string[] };
+
+/** 服务器按字段报告的"没填完"（completeness.issues）：页面只放置和翻译，不自己判断。 */
+export type CourseIssue = {
+  code: string;
+  step: 'COURSE_INFORMATION' | 'COURSE_CONTENT' | 'TRIAL';
+  part?: 'LESSON_INFO' | 'STUDY' | 'UNDERSTANDING';
+  lessonId?: string;
+  lessonCode?: string;
+  lessonPosition?: number;
+  language?: string;
+  /** 稳定的字段路径，如 `title`、`learn[3]`、`videoLearningPoints[V3].timeSeconds`、`readings[0].title`。 */
+  field: string;
+  rowKey?: string;
+  message: string;
+};
 
 export type LessonCompleteness = {
   lessonId: string;
   code: string;
+  position?: number;
+  infoComplete?: boolean;
   studyComplete: boolean;
   understandingComplete: boolean;
   missing: string[];
+  issues?: CourseIssue[];
+};
+
+export type IncompleteLesson = {
+  lessonId: string;
+  code: string;
+  position: number;
+  parts: Array<'LESSON_INFO' | 'STUDY' | 'UNDERSTANDING'>;
 };
 
 export type CourseCompleteness = {
@@ -17,6 +44,9 @@ export type CourseCompleteness = {
   completedSteps: number;
   canPublish: boolean;
   publishBlockers: string[];
+  publishBlockerCodes?: Array<'COURSE_INFORMATION' | 'LESSON_STUDY'>;
+  issues?: CourseIssue[];
+  incompleteLessons?: IncompleteLesson[];
 };
 
 export type CourseLocalization = {
@@ -57,16 +87,17 @@ export type ExhibitMedia = {
 export type Exhibit = {
   id: string;
   code: string;
+  sortOrder?: number;
   type: string;
   mediaAssetId?: string | null;
   thumbnailAssetId?: string | null;
   sourceText?: string | null;
   media: ExhibitMedia | null;
   thumbnail: ExhibitMedia | null;
-  localized: Record<string, { title?: string; description?: string }>;
+  localized: Localized<'title' | 'description'>;
 };
 
-export type Reading = { type: string; title: string; author: string | null; whyRecommended: string | null; language?: string };
+export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
 export type ApplicationTest = { scenario: string; referenceAnswer: string | null; enabled?: boolean };
 
@@ -117,6 +148,12 @@ export type TrialRow = {
   textCutoffCode: string | null;
   status: 'READY' | 'RE_CONFIRM' | 'LOCKED';
   learningPoints: Array<{ id: string; language: string; code: string; title: string }>;
+  localizations?: Array<{
+    language: string;
+    title?: string;
+    videoAssetId?: string | null;
+    videoDurationSeconds: number | null;
+  }>;
   videoCutoffByLanguage?: Record<string, number | null> | null;
   textCutoffByLanguage?: Record<string, string | null> | null;
 };
@@ -125,7 +162,15 @@ export type TrialSettings = {
   enabled: boolean;
   learningMode: string;
   learningLanguages: string[];
+  defaultContentLanguage?: string;
   rows: TrialRow[];
+};
+
+/** 课程分类：name 是稳定键，localized 是各语言显示名（通用多语言模板，见 lib/i18n/localized.ts）。 */
+export type CourseCategory = {
+  id: string;
+  name: string;
+  localized: Localized<'name' | 'description'>;
 };
 
 export type CourseDetail = {
@@ -136,13 +181,17 @@ export type CourseDetail = {
   learningLanguages: string[];
   defaultContentLanguage: string;
   categoryId: string | null;
-  category?: { id: string; name: string } | null;
+  category?: CourseCategory | null;
   cover?: { id: string } | null;
   subtitle: string | null;
   lifecycleStatus: string;
   liveStatus: string;
   liveVersionId: string | null;
   hasDraft: boolean;
+  /** 草稿来源（服务端 course detail 已有的标量字段）：IMPORT/RESTORE。 */
+  draftSourceType?: string | null;
+  draftSourceEnvironment?: string | null;
+  draftSourceVersionLabel?: string | null;
   trialEnabled: boolean;
   localizations: CourseLocalization[];
   lessons: Lesson[];
@@ -160,6 +209,8 @@ export type CourseVersion = {
   sourceEnvironment: string | null;
   sourceVersionLabel: string | null;
   wentLiveAt: string | null;
+  /** 发布操作人（无操作人 = System）；PRD §15.5 版本表 Published 列。 */
+  publishedBy?: string | null;
   exportedAt: string | null;
   createdAt: string;
   isLive: boolean;
@@ -182,7 +233,7 @@ export type CourseSummary = {
   slug: string;
   title: string;
   subtitle: string | null;
-  category: { id: string; name: string } | null;
+  category: CourseCategory | null;
   learningMode: string;
   learningLanguages: string[];
   lessonCount: number;
@@ -235,7 +286,7 @@ export type PreviewCourse = {
   code: string;
   slug: string;
   versionLabel: string | null;
-  category: string | null;
+  category: CourseCategory | null;
   learningMode: string;
   learningLanguages: string[];
   defaultContentLanguage: string;
@@ -273,6 +324,8 @@ export type PortalPreviewDetail = {
   shortDescription: string | null;
   description: string | null;
   category: string | null;
+  /** 分类各语言显示名（通用多语言模板），缺的语言按模板规则回退到 category。 */
+  categoryLocalized: Localized<'name' | 'description'>;
   level: string | null;
   tags: unknown;
   coverUrl: string | null;
@@ -313,6 +366,7 @@ export type PortalPreviewDetail = {
         type: string;
         mode?: string;
         url?: string;
+        startSeconds?: number | null;
         html?: string;
         nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
       }>;
@@ -333,7 +387,7 @@ export type PopularCourseItem = {
   sortOrder: number;
   code: string;
   title: string;
-  category: string | null;
+  category: CourseCategory | null;
   liveStatus: string;
   trialEnabled: boolean;
   coverUrl: string | null;

@@ -1,14 +1,15 @@
 import './support/dom'
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { aiApi, chatStream, type AiConfigView } from '../src/api/ai'
+import { AI_CHAT, aiApi, chatStream, type AiConfigView } from '../src/api/ai'
 import { knowledgeApi } from '../src/api/knowledge'
 import { useAiStore } from '../src/stores/aiStore'
+import { clearWorkspaceSessions } from '../src/stores/workspaceSession'
 
 const initial = useAiStore.getState()
 const originalFetch = globalThis.fetch
 const originalAi = { ...aiApi }, originalKnowledge = { ...knowledgeApi }
-const config = (releaseId: string) => ({ releaseId, welcomeMsg: 'Welcome', main: {}, lecture: {}, socratic: {}, assessment: {} }) as AiConfigView
+const config = (releaseId: string) => ({ releaseId, runningSolution: AI_CHAT, welcomeMsg: 'Welcome', main: {}, lecture: {}, socratic: {}, assessment: {} }) as AiConfigView
 const encoder = new TextEncoder()
 const response = (parts: string[]) => new Response(new ReadableStream({ start(c) {
   for (const part of parts) c.enqueue(encoder.encode(part))
@@ -18,6 +19,7 @@ const success = () => response(['data: {"delta":"ok"}\n\n', 'data: {"done":true}
 
 afterEach(() => {
   useAiStore.getState().cancel()
+  clearWorkspaceSessions()
   useAiStore.setState(initial, true)
   globalThis.fetch = originalFetch
   Object.assign(aiApi, originalAi)
@@ -55,6 +57,23 @@ test('失败片段保留显示，下一轮只携带完整成功历史和屏幕 R
   assert.deepEqual(sent?.history, [])
   assert.equal(sent?.expectedReleaseId, 'r1')
   assert.equal(useAiStore.getState().messages.at(-1)?.status, 'complete')
+})
+
+test('SSE 的 Lecture 来源信息随对应答复回传，且两端使用相同语言输入', async () => {
+  useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: config('r1'), mode: 'LECTURE' })
+  let sent: { history: unknown[]; locale: string } | undefined
+  globalThis.fetch = async (_url, init) => {
+    sent = JSON.parse(String(init?.body))
+    return response(['data: {"delta":"approved"}\n\n', 'data: {"done":true,"runtime":{"lectureTrace":"signed-source"}}\n\n'])
+  }
+  await useAiStore.getState().send('q', 'zh-CN')
+  assert.equal(useAiStore.getState().messages.at(-1)?.lectureTrace, 'signed-source')
+  await useAiStore.getState().send('出处？', 'zh-CN')
+  assert.deepEqual(sent?.history, [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: 'approved', lectureTrace: 'signed-source' },
+  ])
+  assert.equal(sent?.locale, 'zh-CN')
 })
 
 test('取消正在生成的回答保留片段，关闭读取且状态为 aborted', async () => {
@@ -96,6 +115,28 @@ test('Release 与账号切换隔离历史，旧无归属历史不迁入', async 
   assert.deepEqual(useAiStore.getState().messages.map((m) => m.content), ['Welcome'])
 })
 
+test('Tutor restores an accessible course per employee and reloads its current release', async () => {
+  let available = ['first', 'second']
+  let release = 'r1'
+  knowledgeApi.listCourses = async () => available.map(id => ({ id })) as Awaited<ReturnType<typeof knowledgeApi.listCourses>>
+  knowledgeApi.listReleases = async () => []
+  aiApi.listModels = async () => []
+  aiApi.listPrompts = async () => []
+  aiApi.getConfig = async () => config(release)
+  await useAiStore.getState().init('author')
+  await useAiStore.getState().selectCourse('second')
+  useAiStore.setState(initial, true)
+  release = 'r2'
+  await useAiStore.getState().init('author')
+  assert.equal(useAiStore.getState().selectedCourseId, 'second')
+  assert.equal(useAiStore.getState().config?.releaseId, 'r2')
+  await useAiStore.getState().init('other')
+  assert.equal(useAiStore.getState().selectedCourseId, 'first')
+  available = ['first']
+  await useAiStore.getState().init('author')
+  assert.equal(useAiStore.getState().selectedCourseId, 'first')
+})
+
 test('旧账号的延迟请求不能覆盖新账号的消息或 streaming 状态', async () => {
   useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: config('r1') })
   let resolveFetch!: (response: Response) => void
@@ -113,30 +154,65 @@ test('旧账号的延迟请求不能覆盖新账号的消息或 streaming 状态
   assert.equal(localStorage.length, 0)
 })
 
-test('快速选择 Release 时，旧响应不能覆盖后一次选择', async () => {
+test('同课程 Release 写入未结束时拦截后续点击，完成后可切到下一版', async () => {
   useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: config('r1') })
   let resolveOld!: (config: AiConfigView) => void
   aiApi.setActiveRelease = (_courseId, releaseId) => releaseId === 'r2'
     ? new Promise((resolve) => { resolveOld = resolve }) : Promise.resolve(config(releaseId))
   const old = useAiStore.getState().selectRelease('r2')
   await useAiStore.getState().selectRelease('r3')
+  assert.equal(useAiStore.getState().config?.releaseId, 'r1')
   resolveOld(config('r2'))
   await old
+  assert.equal(useAiStore.getState().config?.releaseId, 'r2')
+  await useAiStore.getState().selectRelease('r3')
   assert.equal(useAiStore.getState().config?.releaseId, 'r3')
 })
 
- test('saving either running solution preserves messages and reload history', async () => {
-  const messages = [{ role: 'user' as const, content: 'keep', createdAt: 'now' }]
-  useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: { ...config('r1'), runningSolution: 'grounded-jack' }, messages })
-  aiApi.saveConfig = async (payload) => ({ ...config('r1'), runningSolution: payload.runningSolution })
-  for (const runningSolution of ['dialogue-yong', 'grounded-jack'] as const) {
-    useAiStore.getState().patchForm({ runningSolution })
-    assert.equal(await useAiStore.getState().save(), true)
-    assert.equal(useAiStore.getState().messages, messages)
+test('Set Live 与两个 Online 入口共用课程锁，其他课程仍可操作', async () => {
+  useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1', config: config('r1') })
+  const calls: string[] = []
+  let finish!: () => void
+  knowledgeApi.setLive = async (id) => {
+    calls.push('live:' + id)
+    await new Promise<void>((resolve) => { finish = resolve })
+    return { id: 'r1', versionTag: 'v1' }
   }
-  assert.deepEqual(JSON.parse(localStorage.getItem('aitutor.chat.v4.["e1","c1","r1"]')!), messages)
-  aiApi.getConfig = async () => ({ ...config('r1'), runningSolution: 'dialogue-yong' })
   knowledgeApi.listReleases = async () => []
-  await useAiStore.getState().refreshActiveCourse()
-  assert.equal(useAiStore.getState().messages, messages)
+  aiApi.setOnline = async (id, online) => {
+    calls.push('online:' + id)
+    return { ...config('r1'), online }
+  }
+  const store = useAiStore.getState()
+  const first = store.setLive()
+  assert.equal(await store.setLive(), false)
+  assert.equal(await store.setOnline(true), false)
+  assert.equal(await store.setTutorOnline('c1', true), false)
+  assert.equal(await store.setTutorOnline('c2', true), true)
+  finish()
+  assert.equal(await first, true)
+  assert.equal(useAiStore.getState().config?.isLive, true)
+  assert.deepEqual(calls, ['live:c1', 'online:c2'])
 })
+
+for (const previousSolution of ['dialogue-yong', 'grounded-jack']) {
+  test(`AI-Chat restores scoped v3 history for ${previousSolution}`, async () => {
+    const messages = [{ role: 'user' as const, content: 'keep', createdAt: 'now' }]
+    localStorage.setItem(`aitutor.chat.v3.${JSON.stringify(['e1', 'c1', 'r1', previousSolution])}`, JSON.stringify(messages))
+    localStorage.setItem(`aitutor.chat.v3.${JSON.stringify(['other', 'c1', 'r1', previousSolution])}`, '[]')
+    useAiStore.setState({ ownerId: 'e1', selectedCourseId: 'c1' })
+    aiApi.getConfig = async () => config('r1')
+    knowledgeApi.listReleases = async () => []
+
+    await useAiStore.getState().refreshActiveCourse()
+
+    assert.deepEqual(useAiStore.getState().messages, messages)
+    assert.deepEqual(JSON.parse(localStorage.getItem('aitutor.chat.v4.["e1","c1","r1"]')!), messages)
+    aiApi.saveConfig = async (payload) => {
+      assert.equal(payload.runningSolution, AI_CHAT)
+      return config('r1')
+    }
+    assert.equal(await useAiStore.getState().save(), true)
+    assert.deepEqual(useAiStore.getState().messages, messages)
+  })
+}

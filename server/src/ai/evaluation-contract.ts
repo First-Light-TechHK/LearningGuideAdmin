@@ -8,6 +8,7 @@ export interface EvaluationQuestion {
   notes: string;
 }
 export interface EvaluationResult extends EvaluationQuestion {
+  lectureTrace?: string;
   mode: EvaluationMode;
   status: 'pending' | 'running' | 'success' | 'failed';
   answer: string;

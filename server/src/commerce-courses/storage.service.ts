@@ -1,4 +1,4 @@
-﻿import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  HeadBucketCommand,
   DeleteObjectCommand,
   ListObjectsV2Command,
   DeleteObjectsCommand,
@@ -25,9 +26,42 @@ export interface StorageDriver {
   getRange(key: string, start: number, length: number): Promise<Buffer>;
   /** 对象字节数；不存在返回 null。 */
   size(key: string): Promise<number | null>;
+  /** 对象是否存在；只有“确实不存在”才返回 false，基础设施故障必须抛出。 */
   has(key: string): Promise<boolean>;
   remove(key: string): Promise<void>;
   removePrefix(prefix: string): Promise<void>;
+}
+
+/**
+ * HeadObject 错误的判定：只有“对象确实不存在”才算 false。
+ * NoSuchBucket / AccessDenied / 凭证 / 网络错误同样是 HeadObject 的失败，
+ * 但它们是存储不可用，不能伪装成“对象不存在”——否则导入 complete 会把
+ * 存储故障误报成 400「Missing chunk」。
+ * 注意：NoSuchBucket 也常带 HTTP 404，所以不能按状态码判定。
+ */
+export function isObjectNotFoundError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const e = error as { name?: unknown; Code?: unknown; code?: unknown };
+  return (
+    e.name === 'NoSuchKey' ||
+    e.Code === 'NoSuchKey' ||
+    e.code === 'NoSuchKey'
+  );
+}
+
+async function resolvedExistingPath(target: string): Promise<string> {
+  let current = path.resolve(target);
+  const missing: string[] = [];
+  for (;;) {
+    try { return path.join(await fs.realpath(current), ...missing.reverse()); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 class LocalDriver implements StorageDriver {
@@ -84,8 +118,11 @@ class LocalDriver implements StorageDriver {
     try {
       await fs.access(this.resolve(key));
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // 只有“确实不存在”才返回 false；EACCES/ENOSPC/非法 key 等是存储故障，必须上抛。
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') return false;
+      throw error;
     }
   }
 
@@ -94,6 +131,11 @@ class LocalDriver implements StorageDriver {
   }
 
   async removePrefix(prefix: string): Promise<void> {
+    // 空前缀 = 清空整个 staging 根（Sandbox 重置专用）；其余前缀仍走安全解析。
+    if (prefix === '') {
+      await fs.rm(path.resolve(this.root), { recursive: true, force: true });
+      return;
+    }
     await fs.rm(this.resolve(prefix), { recursive: true, force: true });
   }
 }
@@ -184,8 +226,16 @@ class S3Driver implements StorageDriver {
         new HeadObjectCommand({ Bucket: this.bucket, Key: this.k(key) }),
       );
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // NoSuchBucket/AccessDenied/凭证/网络错误不能被当成“对象不存在”
+      if (isObjectNotFoundError(error)) return false;
+      // HeadObject's generic 404 may mean either a missing key or a missing bucket.
+      // Only treat it as a missing key after the bucket itself is confirmed reachable.
+      if (typeof error === 'object' && error !== null && (error as { name?: string }).name === 'NotFound') {
+        await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+        return false;
+      }
+      throw error;
     }
   }
 
@@ -210,12 +260,13 @@ class S3Driver implements StorageDriver {
         .filter((k): k is string => Boolean(k))
         .map((k) => ({ Key: k }));
       if (objects.length > 0) {
-        await this.client.send(
+        const deleted = await this.client.send(
           new DeleteObjectsCommand({
             Bucket: this.bucket,
             Delete: { Objects: objects },
           }),
         );
+        if (deleted.Errors?.length) throw new Error(`S3 delete failed for ${deleted.Errors.length} object(s)`);
       }
       token = listed.IsTruncated ? listed.NextContinuationToken : undefined;
     } while (token);
@@ -288,6 +339,11 @@ export class CourseStorageService {
     return this.media.remove(key);
   }
 
+  /** Remove the course-media namespace including objects without database rows. */
+  clearCourseMediaRoot(): Promise<void> {
+    return this.media.removePrefix(this.config.mediaBucket ? 'course-media/' : 'course-media');
+  }
+
   // ===== 课程包 staging =====
   stagingKey(jobId: string, name: string): string {
     return `${jobId}/${name}`;
@@ -311,6 +367,35 @@ export class CourseStorageService {
 
   clearStagingPrefix(jobId: string): Promise<void> {
     return this.staging.removePrefix(jobId);
+  }
+
+  /**
+   * 清空整个课程包 staging 根（Sandbox 课程内容重置用）。
+   * 只在 Sandbox 的专用桶/专用根目录上调用；前缀为空时明确拒绝，避免误删整桶或整个工作目录。
+   */
+  async assertStagingRootSafe(): Promise<void> {
+    if (this.config.mediaBucket) {
+      const stagingPrefix = (this.config.stagingPrefix ?? '').trim();
+      const mediaPrefix = `${this.config.mediaPrefix ?? ''}course-media/`;
+      const sameBucket = (this.config.stagingBucket ?? this.config.mediaBucket) === this.config.mediaBucket;
+      if (!stagingPrefix || !stagingPrefix.endsWith('/') ||
+          (sameBucket && (stagingPrefix.startsWith(mediaPrefix) || mediaPrefix.startsWith(stagingPrefix)))) {
+        throw new Error('Refusing to clear an unsafe or overlapping staging bucket prefix');
+      }
+    } else {
+      const staging = await resolvedExistingPath(this.config.packageStagingRoot);
+      const media = await resolvedExistingPath(this.config.mediaRoot);
+      const cwd = await resolvedExistingPath(process.cwd());
+      if (staging === path.parse(staging).root || staging === cwd || cwd.startsWith(staging + path.sep) ||
+          staging === media || staging.startsWith(media + path.sep) || media.startsWith(staging + path.sep)) {
+        throw new Error('Refusing to clear an unsafe or overlapping staging directory');
+      }
+    }
+  }
+
+  async clearStagingRoot(): Promise<void> {
+    await this.assertStagingRootSafe();
+    await this.staging.removePrefix('');
   }
 
   /** 只读诊断：返回当前生效的存储驱动信息（不含密钥），用于确认是否用上 S3。 */

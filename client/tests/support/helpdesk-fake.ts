@@ -17,7 +17,7 @@ export type Call = {
   body: unknown
 }
 
-export type Reply = { status?: number; data?: unknown; error?: string }
+export type Reply = { status?: number; data?: unknown; error?: string; details?: Record<string, unknown> }
 type Handler = (call: Call) => Reply | Promise<Reply>
 
 export type FakeServer = {
@@ -51,7 +51,7 @@ export function installFakeServer(): FakeServer {
     const reply: Reply = route ? await route.handler(call) : { status: 500, error: 'NO_FAKE_ROUTE' }
     const status = reply.status ?? (reply.error ? 400 : 200)
     const envelope = reply.error
-      ? { success: false, data: null, error: { code: reply.error, message: reply.error } }
+      ? { success: false, data: null, error: { code: reply.error, message: reply.error, ...(reply.details ? { details: reply.details } : {}) } }
       : { success: true, data: reply.data ?? null, error: null }
     return new Response(JSON.stringify(envelope), { status, headers: { 'content-type': 'application/json' } })
   }) as typeof fetch

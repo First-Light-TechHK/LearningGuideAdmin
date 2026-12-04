@@ -300,3 +300,43 @@ describe('OpenRouterProvider', () => {
     await expect(stream.next()).rejects.toBeInstanceOf(LlmTimeoutError);
   });
 });
+
+describe('OpenRouter structured completion', () => {
+  it('requires schema support and exposes the completion reason', async () => {
+    const schema = {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+    };
+    const response = Response.json({
+      choices: [{ finish_reason: 'length', message: { content: '{"value":' } }],
+    });
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response);
+    try {
+      const provider = new OpenRouterProvider();
+      await expect(
+        provider.completeStructured({
+          model: 'fixture',
+          apiKey: 'fixture',
+          baseUrl: 'https://fixture.test',
+          messages: [],
+          schema,
+        }),
+      ).resolves.toEqual({ content: '{"value":', finishReason: 'length' });
+      const body = fetchMock.mock.calls[0][1]?.body;
+      if (typeof body !== 'string') throw new Error('Expected a JSON request');
+      const requestBody: unknown = JSON.parse(body);
+      expect(requestBody).toMatchObject({
+        stream: false,
+        provider: { require_parameters: true },
+        response_format: {
+          type: 'json_schema',
+          json_schema: { strict: true, schema },
+        },
+      });
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+});

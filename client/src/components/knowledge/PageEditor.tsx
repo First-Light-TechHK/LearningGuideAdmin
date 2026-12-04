@@ -1,15 +1,12 @@
+import { useWorkspace, useWorkspaceValue, useWorkspaceScroll } from '../../stores/workspaceSession'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Alert, App, Button, Dropdown, Empty, Input, Modal, Panel, Tag } from '../ui'
+import { Alert, App, Button, Dropdown, Empty, Input, Modal, Panel, Spin, Tag } from '../ui'
 import type { MenuProps } from '../ui'
 import { EditOutlined, EyeOutlined } from '@ant-design/icons'
-import MDEditor from '@uiw/react-md-editor'
-import remarkMath from 'remark-math'
-import remarkGfm from 'remark-gfm'
-import rehypeKatex from 'rehype-katex'
-import rehypeRaw from 'rehype-raw'
-import 'katex/dist/katex.min.css'
+import { KnowledgeMarkdown } from './KnowledgeMarkdown'
+import { CourseReferencePicker } from './CourseReferencePicker'
 import type { EditorView } from '@codemirror/view'
-import { EditorSelection } from '@codemirror/state'
+import { EditorSelection, type SelectionRange, type Text } from '@codemirror/state'
 import { clearLocalDraft, localDraftKey, registerDraftFlusher, useKnowledgeStore } from '../../stores/knowledgeStore'
 import { MarkdownSourceEditor } from './MarkdownSourceEditor'
 import { MarkdownToolbar } from './MarkdownToolbar'
@@ -17,9 +14,10 @@ import { insertSnippet, toggleLinePrefix } from './markdownCommands'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState';
 import { tokens } from '../../theme/tokens'
 import { useKText } from './i18n'
-import { knowledgeApi } from '../../api/knowledge'
+import { IMAGE_UPLOAD_ACCEPT, IMAGE_UPLOAD_FORMATS, IMAGE_UPLOAD_MAX_BYTES, IMAGE_UPLOAD_MAX_MIB, IMAGE_UPLOAD_UNIT, knowledgeApi } from '../../api/knowledge'
 import { formatDateTime } from '../../backoffice/lib/i18n/format'
 import { extractWikiSources } from './wikiSources'
+import { teachingCardsApi, type TeachingRef } from '../../api/teachingCards'
 
 /**
  * Page 编辑器（2026-10-29 改版：Markdown 源码编辑 + 预览）。
@@ -33,40 +31,21 @@ import { extractWikiSources } from './wikiSources'
  * 标题栏右侧提供「预览」按钮，用与 Portal 相同的渲染器（remark-math + rehype-katex）展示效果。
  */
 
-/** 与 AI Tutor / Portal 一致的 Markdown+KaTeX 渲染插件 */
-function sanitizeHtml() {
-  const tags = new Set(['div', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'p', 'br', 'ul', 'ol', 'li', 'strong', 'em', 'b', 'i', 'img'])
-  const attrs = new Set(['className', 'colSpan', 'rowSpan', 'alt', 'src'])
-  return (tree: { children?: unknown[] }) => {
-    const clean = (node: unknown): unknown[] => {
-      if (!node || typeof node !== 'object') return []
-      const item = node as { type?: string; tagName?: string; properties?: Record<string, unknown>; children?: unknown[] }
-      if (item.type === 'element') {
-        if (!tags.has(item.tagName ?? '')) return []
-        item.properties = Object.fromEntries(Object.entries(item.properties ?? {}).filter(([key]) => attrs.has(key)))
-        if (item.tagName === 'img') {
-          const src = String(item.properties?.src ?? '')
-          if (!/^(https?:\/\/|\/api\/files\/images\/)/i.test(src)) return []
-        }
-      }
-      if (item.children) item.children = item.children.flatMap(clean)
-      return [item]
-    }
-    if (tree.children) tree.children = tree.children.flatMap(clean)
-  }
-}
-
-const katexPlugins = {
-  remarkPlugins: [remarkGfm, remarkMath],
-  rehypePlugins: [rehypeRaw, sanitizeHtml, rehypeKatex],
-}
-
 /** 浏览器刷新/关闭页面时的本地草稿兜底 key（与 store 共用，保持单一 key 规则） */
 interface LocalDraft {
+  workspaceStamp?: string
   contentMd?: string
   title?: string
   sectionTags?: Record<string, string[]>
   savedAt?: number
+}
+
+interface ReferencePicker {
+  target: EditorView
+  document: Text
+  range: SelectionRange
+  pageId: string
+  courseId: string
 }
 
 /** 本地草稿时间展示（恢复确认弹窗用） */
@@ -97,18 +76,30 @@ function scrollToHeading(view: EditorView, headingText: string) {
 
 export function PageEditor() {
   const draft = useKnowledgeStore((s) => s.draft)
+  const courseId = useKnowledgeStore((s) => s.selectedCourseId)
   const editDraft = useKnowledgeStore((s) => s.editDraft)
   const tocScrollTarget = useKnowledgeStore((s) => s.tocScrollTarget)
   const clearTocScrollTarget = useKnowledgeStore((s) => s.clearTocScrollTarget)
-  const { modal } = App.useApp()
+  const { modal, message } = App.useApp()
   const { locale, text } = useKText()
   /** PRD §3.2/§3.3：View 角色只读，Edit/Full 才可改既有内容 */
   const access = useWorkspaceAccess()
 
   /** 预览态：只读渲染 contentMd（与 Portal 渲染一致） */
-  const [preview, setPreview] = useState(false)
+  const workspace = useWorkspace()
+  const pageKey = 'page.' + courseId + '.' + draft?.pageId
+  const preview = !!useWorkspaceValue<boolean>(workspace, pageKey + '.preview') && !tocScrollTarget
+  const previewScroll = useWorkspaceScroll(workspace, pageKey + '.previewScroll', preview)
+  const [picker, setPicker] = useState<ReferencePicker | null>(null)
+  const [referenceLoad, setReferenceLoad] = useState<{ courseId: string; items?: TeachingRef[]; error?: string } | null>(null)
+  const [referenceRetry, setReferenceRetry] = useState(0)
   /** 编辑器实例（供常驻工具条使用；CM6 非受控，需要 React 侧拿到 view） */
   const [view, setView] = useState<EditorView | null>(null)
+  useWorkspaceScroll(workspace, pageKey + '.editorScroll', !preview, view?.scrollDOM ?? null)
+  const activePicker = !preview && picker?.pageId === draft?.pageId && picker?.target === view && picker?.courseId === courseId
+    ? picker : null
+  const referenceCourseId = draft?.contentMd.includes('refobj:') ? courseId : null
+  const currentLoad = referenceLoad?.courseId === referenceCourseId ? referenceLoad : null
   /** 标题编辑态（§3.3.1）：默认展示态（大标题 + 常显铅笔），点击铅笔进入编辑态 */
   const [editingTitle, setEditingTitle] = useState(false)
   /** P2: 插入表格弹窗的行列数 */
@@ -116,6 +107,10 @@ export function PageEditor() {
   const [insertTableRows, setInsertTableRows] = useState(3)
   const [insertTableCols, setInsertTableCols] = useState(3)
   const titleBeforeEdit = useRef('')
+  const [imageDialog, setImageDialog] = useState<{ source: 'url' | 'upload'; target: EditorView } | null>(null)
+  const [imageUrl, setImageUrl] = useState('')
+  const imageUploadRef = useRef(false)
+  const [imageUploading, setImageUploading] = useState(false)
   const imageInputRef = useRef<HTMLInputElement>(null)
 
   const viewRef = useRef<EditorView | null>(null)
@@ -135,7 +130,7 @@ export function PageEditor() {
     if (!view) return
     const md = view.state.doc.toString()
     const cur = useKnowledgeStore.getState().draft
-    if (md !== cur?.contentMd) editDraft({ contentMd: md })
+    if (cur && cur.pageId === draft?.pageId && md !== cur.contentMd) editDraft({ contentMd: md })
   }
   useLayoutEffect(() => {
     commitRef.current = commitNow
@@ -174,17 +169,21 @@ export function PageEditor() {
     }
   }, [])
 
-  // 切换页面：退出预览态，回到源码编辑
-  const [previewPage, setPreviewPage] = useState(draft?.pageId)
-  if (previewPage !== draft?.pageId) {
-    setPreviewPage(draft?.pageId)
-    setPreview(false)
-  }
-  if (tocScrollTarget && preview) setPreview(false)
+  useEffect(() => {
+    if (!referenceCourseId) return
+    const controller = new AbortController()
+    teachingCardsApi.references(referenceCourseId, controller.signal).then((items) => {
+      if (!controller.signal.aborted) setReferenceLoad({ courseId: referenceCourseId, items })
+    }).catch((error: Error) => {
+      if (!controller.signal.aborted) setReferenceLoad({ courseId: referenceCourseId, error: error.message })
+    })
+    return () => controller.abort()
+  }, [referenceCourseId, referenceRetry])
 
   // TOC 跳转：源码态直接定位；预览态先切回编辑再定位
   useEffect(() => {
     if (!tocScrollTarget) return
+    workspace.write(pageKey + '.preview', false)
     const target = tocScrollTarget.trim()
     const view = viewRef.current
     if (view && target) {
@@ -193,7 +192,7 @@ export function PageEditor() {
       pendingHeadingRef.current = target
     }
     clearTocScrollTarget()
-  }, [tocScrollTarget, clearTocScrollTarget])
+  }, [tocScrollTarget, clearTocScrollTarget, workspace, pageKey])
 
   /** 刷新/关闭标签页/切到后台时：仅在「确实未保存」时写本地草稿，避免为已保存内容留陈旧快照 */
   useEffect(() => {
@@ -209,6 +208,7 @@ export function PageEditor() {
             contentMd: cur.contentMd,
             title: cur.title,
             sectionTags: cur.sectionTags,
+            workspaceStamp: cur.workspaceStamp,
             savedAt: Date.now(),
           } satisfies LocalDraft),
         )
@@ -245,7 +245,7 @@ export function PageEditor() {
     } catch {
       local = null
     }
-    if (!local || typeof local.contentMd !== 'string') return
+    if (!local || local.workspaceStamp !== d.workspaceStamp || typeof local.contentMd !== 'string') return
     // 只在「当前内存草稿已落库(idle/saved)」时提示恢复：否则内存里的编辑比本地快照更新，
     // 「恢复」会用更旧的快照覆盖更新内容。
     if (d.saveState !== 'idle' && d.saveState !== 'saved') return
@@ -328,6 +328,33 @@ export function PageEditor() {
     insertSnippet(target, template, { select: { from: idx, to: idx + marker.length }, block: true })
   }
 
+  const openCourseReference = () => {
+    const target = viewRef.current
+    if (!target || !courseId || !access.canEdit) return
+    setPicker({ target, courseId, pageId: draft.pageId, document: target.state.doc, range: target.state.selection.main })
+  }
+
+  const insertCourseReference = (selectedReference: TeachingRef) => {
+    if (!activePicker || !access.canEdit) return
+    const { target, document, range } = activePicker
+    setPicker(null)
+    if (target.state.doc !== document) {
+      message.warning(text('teaching.refEditorChanged'))
+      return
+    }
+    if (!target.state.selection.main.eq(range)) target.dispatch({ selection: range })
+    insertSnippet(target, `[${selectedReference.label}](refobj:${selectedReference.id})`)
+    commitRef.current()
+  }
+
+  const referenceLoadError = currentLoad?.error && <Alert
+    type="error" showIcon message={currentLoad.error}
+    action={<Button size="small" onClick={() => {
+      setReferenceLoad(null)
+      setReferenceRetry((value) => value + 1)
+    }}>{text('common.retry')}</Button>}
+  />
+
   /** 右键插入菜单（M1）：表格 / 公式 / 图片 / 代码块 / 引用 / 分割线。
    * 图标用 Plan A 「符号前置」风格：Unicode 符号 + 文案，和 MarkdownToolbar（H1/B/¶/$x$）
    * 保持一致的轻量字符化视觉，不引入额外图标依赖。 */
@@ -340,9 +367,13 @@ export function PageEditor() {
     { key: 'table',     icon: sym('⊞'), label: text('editor.insert.table') },
     { key: 'mathBlock', icon: sym('∑'), label: text('editor.insert.mathBlock') },
     { key: 'inlineMath',icon: sym('ƒ'), label: text('editor.insert.inlineMath') },
-    { key: 'image',     icon: sym('🖼'), label: text('editor.insert.image') },
+    { key: 'image', icon: sym('🖼'), label: text('editor.insert.image'), children: [
+      { key: 'imageUrl', label: text('editor.insert.imageUrl') },
+      { key: 'imageUpload', label: text('editor.insert.imageUpload') },
+    ] },
     { key: 'code',      icon: sym('⌨'), label: text('editor.insert.code') },
     { key: 'quote',     icon: sym('❝'), label: text('editor.insert.quote') },
+    { key: 'courseReference', icon: sym('↗'), label: text('teaching.courseRef'), disabled: !courseId },
     { key: 'divider',   icon: sym('―'), label: text('editor.insert.divider') },
   ]
 
@@ -355,6 +386,15 @@ export function PageEditor() {
     const body = Array.from({ length: r }, () => '|' + Array.from({ length: c }, () => '  ').join('|') + '|')
     return [header, sep, ...body].join('\n')
   }
+
+  const insertImage = (target: EditorView, url: string, alt: string) => {
+    insertSnippet(target, `![${alt}](${url})`, { block: true, continueOnNextLine: true })
+  }
+
+  const parsedImageUrl = URL.canParse(imageUrl.trim()) ? new URL(imageUrl.trim()) : null
+  const validImageUrl = parsedImageUrl &&
+    ['https:', 'http:'].includes(parsedImageUrl.protocol) &&
+    !parsedImageUrl.username && !parsedImageUrl.password
 
   const onInsertMenuClick: MenuProps['onClick'] = ({ key }) => {
     const target = viewRef.current
@@ -369,12 +409,15 @@ export function PageEditor() {
     } else if (key === 'inlineMath') {
       // 行内片段：不补空行，插入 `$x$` 并选中 x
       insertSnippet(target, '$x$', { select: { from: 1, to: 2 } })
-    } else if (key === 'image') {
-      imageInputRef.current?.click()
+    } else if (key === 'imageUrl' || key === 'imageUpload') {
+      setImageUrl('')
+      setImageDialog({ source: key === 'imageUrl' ? 'url' : 'upload', target })
     } else if (key === 'code') {
       insertWithSelection(`\`\`\`\n${text('editor.snippet.code')}\n\`\`\``, text('editor.snippet.code'))
     } else if (key === 'quote') {
       toggleLinePrefix(target, () => '> ', /^(\s*)(>)(\s)/)
+    } else if (key === 'courseReference') {
+      openCourseReference()
     } else if (key === 'divider') {
       insertSnippet(target, '---', { block: true })
     }
@@ -472,13 +515,15 @@ export function PageEditor() {
             onClick={() => {
               // 切到预览前先把最新文本写回 draft，保证预览内容与编辑器一致
               if (!preview) commitRef.current()
-              setPreview((v) => !v)
+              workspace.write(pageKey + '.preview', !preview)
             }}
           >
             {preview ? text('editor.edit') : text('editor.preview')}
           </Button>
         </div>
       </div>
+      {activePicker && <CourseReferencePicker key={activePicker.courseId} courseId={activePicker.courseId}
+        onCancel={() => { setPicker(null); activePicker.target.focus() }} onInsert={insertCourseReference} />}
       {draft.saveState === 'error' && (
         <div
           style={{
@@ -499,8 +544,9 @@ export function PageEditor() {
           </Button>
         </div>
       )}
+      {referenceLoadError}
       {preview ? (
-        <div
+        <div ref={previewScroll}
           data-color-mode="light"
           style={{
             ...borderStyle,
@@ -510,18 +556,15 @@ export function PageEditor() {
             padding: `${tokens.spacing.md}px ${tokens.spacing.lg}px`,
           }}
         >
-          <MDEditor.Markdown
-            source={draft.contentMd}
-            {...katexPlugins}
-            style={{ background: 'transparent', fontSize: tokens.fontSize.xl }}
-          />
+          {referenceCourseId && !currentLoad && <Spin />}
+          <KnowledgeMarkdown source={draft.contentMd} courseId={courseId ?? undefined} references={currentLoad?.items} />
         </div>
       ) : (
         <div style={{ ...borderStyle, flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
           {/* 常驻格式工具条（M1）：选中时高亮当前格式，点击即包裹选区 / 切换行前缀 */}
           {access.canEdit && (
             <div style={{ padding: `0 ${tokens.spacing.sm}px` }}>
-              <MarkdownToolbar view={view} />
+              <MarkdownToolbar view={view} onCourseReference={courseId ? openCourseReference : undefined} />
             </div>
           )}
           <div style={{ flex: 1, minHeight: 0 }}>
@@ -529,7 +572,7 @@ export function PageEditor() {
             <input
               ref={imageInputRef}
               type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
+              accept={IMAGE_UPLOAD_ACCEPT}
               hidden
               onChange={async (event) => {
                 const file = event.currentTarget.files?.[0]
@@ -537,19 +580,32 @@ export function PageEditor() {
                 const courseId = useKnowledgeStore.getState().selectedCourseId
                 const target = viewRef.current
                 const pageId = useKnowledgeStore.getState().draft?.pageId
-                if (!file || !courseId || !target || !pageId) return
+                if (!file || !courseId || !target || !pageId || imageUploadRef.current || imageDialog?.target !== target) return
+                if (file.size > IMAGE_UPLOAD_MAX_BYTES) {
+                  modal.error({
+                    title: text('editor.insert.imageUpload'),
+                    content: text('editor.insert.imageTooLarge', { size: (file.size / 1024 ** 2).toFixed(6), max: IMAGE_UPLOAD_MAX_MIB, unit: IMAGE_UPLOAD_UNIT }),
+                  })
+                  return
+                }
+                imageUploadRef.current = true
+                setImageUploading(true)
                 try {
                   const { url } = await knowledgeApi.uploadImage(file, courseId)
                   if (viewRef.current !== target || useKnowledgeStore.getState().draft?.pageId !== pageId) return
-                  const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\\[\]]/g, '\\$&')
-                  insertSnippet(target, `![${alt}](${url})`, { block: true })
-                } catch {
-                  modal.error({ title: text('editor.insert.image'), content: text('editor.saveFailed') })
+                  const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\r\n]+/g, ' ').replace(/[\\[\]]/g, '\\$&')
+                  setImageDialog(null)
+                  insertImage(target, url, alt)
+                } catch (error) {
+                  modal.error({ title: text('editor.insert.imageUploadFailed'), content: (error as Error).message })
+                } finally {
+                  imageUploadRef.current = false
+                  setImageUploading(false)
                 }
               }}
             />
             <Dropdown
-              menu={{ items: insertMenuItems, onClick: onInsertMenuClick }}
+              menu={{ items: insertMenuItems, onClick: onInsertMenuClick, triggerSubMenuAction: 'click' }}
               trigger={['contextMenu']}
               disabled={!access.canEdit}
             >
@@ -572,6 +628,8 @@ export function PageEditor() {
                 <MarkdownSourceEditor
                   key={draft.pageId}
                   value={draft.contentMd}
+                  courseId={courseId ?? undefined}
+                  references={currentLoad?.items}
                   readOnly={!access.canEdit}
                   onChange={onEditorChange}
                   onViewReady={onViewReady}
@@ -581,6 +639,34 @@ export function PageEditor() {
           </div>
         </div>
       )}
+      <Modal
+        open={!!imageDialog && imageDialog.target === view && !preview}
+        title={text(imageDialog?.source === 'url' ? 'editor.insert.imageUrl' : 'editor.insert.imageUpload')}
+        okText={text(imageDialog?.source === 'url' ? 'common.create' : 'editor.insert.imageChoose')}
+        cancelText={text('common.cancel')}
+        confirmLoading={imageUploading}
+        focusTriggerAfterClose={false}
+        cancelButtonProps={{ disabled: imageUploading }}
+        okButtonProps={{ disabled: imageDialog?.source === 'url' && !validImageUrl }}
+        onCancel={() => { if (!imageUploadRef.current) setImageDialog(null) }}
+        onOk={() => {
+          if (!imageDialog || imageDialog.target !== viewRef.current || imageUploadRef.current) return
+          if (imageDialog.source === 'upload') {
+            imageInputRef.current?.click()
+          } else if (validImageUrl) {
+            setImageDialog(null)
+            const url = parsedImageUrl.href.replace(/[()]/g, (char) => char === '(' ? '%28' : '%29')
+            insertImage(imageDialog.target, url, text('editor.snippet.toolbarImageAlt'))
+          }
+        }}
+      >
+        {imageDialog?.source === 'url' ? (
+          <Input aria-label={text('editor.insert.imageUrl')} value={imageUrl}
+            placeholder="https://" onChange={(event) => setImageUrl(event.target.value)} />
+        ) : (
+          <p>{text('editor.insert.imageUploadHint', { max: IMAGE_UPLOAD_MAX_MIB, unit: IMAGE_UPLOAD_UNIT, formats: IMAGE_UPLOAD_FORMATS })}</p>
+        )}
+      </Modal>
       <details style={{ flexShrink: 0, marginTop: tokens.spacing.sm }}>
         <summary>{text('editor.sourceReferences', { count: sourceRefs.length })}</summary>
         <div style={{ padding: tokens.spacing.sm }}>

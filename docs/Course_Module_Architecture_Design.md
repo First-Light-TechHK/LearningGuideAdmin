@@ -550,7 +550,7 @@ model Course {
 4. `CourseSection.sortOrder` 与 `CourseLesson.sortOrder` 在课程内连续（保存时归一化）。
 5. `contents` 校验复用 `LESSON_CONTENT_LIMITS`：内容条数、节点数、HTML 字符数、课时总字节、触发器秒数、选项数。
 6. 媒体引用完整性：`contents[].url` / `contents[].nodes[].url` 中的媒体资产必须存在且 `courseId` 匹配；封面必须是 `IMAGE`。
-7. 归档是软删除：`status = ARCHIVED` + `archivedAt`，不物理删除课程/章节/课时/媒体；Portal 历史学习记录仍可解析。
+7. 归档是软删除：`liveStatus = OFFLINE` + `archivedAt`，不物理删除课程/章节/课时/媒体；Portal 历史学习记录仍可解析。
 8. 删除章节/课时也走软删除（`archivedAt`），保存草稿时通过 `removedSectionIds` / `removedLessonIds` 标记。
 
 ### 4.5 与 KS 课程的关联规则
@@ -613,7 +613,7 @@ server/src/commerce-courses/
 | `GET` | `/api/backoffice/courses/:id` | VIEW | 课程详情（含章节、课时、内容、媒体引用） |
 | `PUT` | `/api/backoffice/courses/:id/draft` | EDIT_EXISTING | 保存整份草稿（含 `expectedUpdatedAt`），冲突返回 409 |
 | `PATCH` | `/api/backoffice/courses/:id` | PUBLISH/EDIT | 状态流转：`draft/published/archived`，`expectedUpdatedAt` 必填 |
-| `DELETE` | `/api/backoffice/courses/:id` | DELETE | 归档（软删除），`expectedUpdatedAt` 必填 |
+| `DELETE` | `/api/backoffice/courses/:id` | DELETE | 归档（软删除），无需请求体。成功 200，`data` 含 `deleted=true`、`id`、`code`、`archivedAt`。课程不存在或已归档时 404 `COURSE_NOT_FOUND`。 |
 | `PUT` | `/api/backoffice/courses/:id/ownership` | EDIT_EXISTING | 分配作者（`email`），仅 Full |
 | `POST` | `/api/backoffice/courses/:id/media` | EDIT_EXISTING | 上传媒体（multipart，`file` + `usage`） |
 | `GET` | `/api/backoffice/media/:courseId/:assetId` | VIEW | 员工预览媒体（可带 `Range`） |
@@ -679,7 +679,7 @@ PUBLISHED --archive--> ARCHIVED --restore--> DRAFT
 
 ### 5.5 审计
 
-- `CourseAuthoringActivity` 记录：`CREATE / UPDATE_DRAFT / PUBLISH / UNPUBLISH / ARCHIVE / RESTORE / ASSIGN_OWNER / MEDIA_UPLOAD / MEDIA_DELETE / CATALOGUE_CHANGE`。
+- `CourseAuthoringActivity` 记录：`CREATE / UPDATE_DRAFT / PUBLISH / UNPUBLISH / DELETE_COURSE / RESTORE / ASSIGN_OWNER / MEDIA_UPLOAD / MEDIA_DELETE / CATALOGUE_CHANGE`。
 - `detail` 存变更摘要（字段名、旧值/新值、影响 ID 数量），**禁止写入富内容正文或媒体二进制**。
 - 复用现有审计约束：不得写入形如 `password=` / `token=` 的明文。
 
@@ -693,10 +693,12 @@ PUBLISHED --archive--> ARCHIVED --restore--> DRAFT
 | 404 | `COURSE_NOT_FOUND` | 课程/章节/课时/媒体不存在 |
 | 409 | `COURSE_STALE_VERSION` | `expectedUpdatedAt` 不匹配 |
 | 409 | `COURSE_SLUG_TAKEN` | slug 冲突 |
-| 413 | `MEDIA_TOO_LARGE` | 超过 25 MiB |
-| 415 | `MEDIA_UNSUPPORTED` | 扩展名/MIME/文件签名不合法 |
+| 400 | `MEDIA_TOO_LARGE` | 超过该媒体种类的单文件上限（见 `GET /api/backoffice/courses/media-limits`；默认 image 20 MiB / video 500 MiB / audio 100 MiB / PDF 100 MiB / 3D 模型 25 MiB） |
+| 400 | `MEDIA_INVALID` | 扩展名/MIME/文件签名不合法 |
 | 422 | `COURSE_PUBLISH_BLOCKED` | 发布前置条件不满足（逐项原因） |
 | 503 | `MEDIA_STORAGE_UNAVAILABLE` | 生产未配置媒体存储 |
+
+> 媒体上传的状态码以上表为准（媒体规格保持接手前原样）：超限与非法文件都以 400 返回业务错误码 `MEDIA_TOO_LARGE` / `MEDIA_INVALID`，不使用本表早期草案里的 413 / 415。来源：`/Users/nihao/AI infra/verify-takeover-20261116/upstream-preview-media-as-is.md` §2.3（接手前实现把 `validateMediaFile` 的 `MEDIA_TOO_LARGE` / `MEDIA_INVALID` 映射为 400）；黑盒实测证据 `verify-takeover-20261116/qa/backend-blackbox-20261119/phase-e-probes.log`、`media-multipart-probes.log`、`media-session-probes*.log`。
 
 ---
 

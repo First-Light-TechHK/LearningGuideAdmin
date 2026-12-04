@@ -1,4 +1,4 @@
-import { boRequest } from './api'
+import { boRequest, rememberCourseRevision } from './api'
 import { notifySessionChanged } from './navigation'
 import { serverText } from './i18n/serverText'
 
@@ -51,8 +51,10 @@ export function uploadFileWithProgress<T>(
           data?: T
           error?: { code?: string; message?: string } | null
         } | null
-        if (body?.success === true) resolve({ success: true, data: body.data as T })
-        else
+        if (body?.success === true) {
+          rememberCourseRevision(url, xhr.getResponseHeader?.('etag') ?? null)
+          resolve({ success: true, data: body.data as T })
+        } else
           resolve({
             success: false,
             error: body?.error?.code ?? `HTTP_${xhr.status}`,

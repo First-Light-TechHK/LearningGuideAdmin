@@ -1,0 +1,334 @@
+import './support/dom'
+
+import assert from 'node:assert/strict'
+import { afterEach, describe, test } from 'node:test'
+import { act, cleanup, render, screen } from '@testing-library/react'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+
+import type { CourseDetail, CourseIssue, Lesson, PreviewCourse } from '../src/backoffice/contracts/course'
+import { CoursePreviewPage } from '../src/backoffice/pages/CoursePreviewPage'
+import { CourseInfoSection } from '../src/backoffice/pages/course-editor/CourseInfoSection'
+import { UnderstandingPanel } from '../src/backoffice/pages/course-editor/UnderstandingPanel'
+import { installFakeServer } from './support/helpdesk-fake'
+
+afterEach(cleanup)
+
+function previewCourse(lessons: PreviewCourse['completeness']['steps']['content']['lessons']): PreviewCourse {
+  return {
+    id: 'c1',
+    code: 'C001',
+    slug: 'c001',
+    versionLabel: null,
+    category: null,
+    learningMode: 'VIDEO_AND_TEXT',
+    learningLanguages: ['en-GB', 'zh-CN'],
+    defaultContentLanguage: 'en-GB',
+    coverUrl: null,
+    title: 'Preview Course',
+    shortDescription: 'Short',
+    overview: 'Overview',
+    whatYouLearn: [],
+    provides: [],
+    localizations: [],
+    lessonCount: 0,
+    totalDurationSeconds: 0,
+    lessons: [],
+    trial: { enabled: false, available: false, rows: [] },
+    plans: [],
+    completeness: {
+      steps: {
+        courseInformation: { complete: true, missing: [] },
+        content: { complete: false, missing: [], lessons },
+        trial: { complete: true, missing: [] },
+      },
+      completedSteps: 2,
+      canPublish: false,
+      publishBlockers: [],
+      issues: [],
+      incompleteLessons: [],
+    },
+  }
+}
+
+describe('CoursePreviewPage pending lesson issues', () => {
+  test('prefers structured lesson.issues with language and field instead of bare Required or Text is required', async () => {
+    const server = installFakeServer()
+    server.on('GET', '/api/backoffice/courses/c1/preview', {
+      data: previewCourse([
+        {
+          lessonId: 'l1',
+          code: 'L001',
+          position: 1,
+          studyComplete: false,
+          understandingComplete: true,
+          missing: ['Lesson L001 · en-GB · title: Required', 'Lesson L001 · zh-CN · title: Required'],
+          issues: [
+            { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'en-GB', field: 'title', message: 'Required' },
+            { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'title', message: 'Required' },
+            { code: 'TEXT_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'text', message: 'Text is required' },
+          ],
+        },
+        {
+          lessonId: 'l2',
+          code: 'L002',
+          position: 2,
+          studyComplete: false,
+          understandingComplete: true,
+          missing: ['Lesson L002 · zh-CN · video: Video is required'],
+        },
+      ]),
+    })
+    try {
+      render(
+        <MemoryRouter initialEntries={['/en-GB/course/c1/preview']}>
+          <Routes>
+            <Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} />
+          </Routes>
+        </MemoryRouter>,
+      )
+      const items = await screen.findAllByRole('listitem')
+      assert.equal(items.length, 2)
+      assert.match(items[0].textContent ?? '', /L001 — English · Lesson title: Required; Chinese · Lesson title: Required; Chinese · Text content: Text is required/)
+      assert.doesNotMatch(items[0].textContent ?? '', /L001 — Required/)
+      assert.match(items[1].textContent ?? '', /L002 — Chinese · Video: Video is required/)
+    } finally {
+      server.restore()
+    }
+  })
+
+  test('dedupes and truncates pending lesson issues at 6 items with +N more in zh-CN', async () => {
+    const server = installFakeServer()
+    const issueList: CourseIssue[] = [
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'en-GB', field: 'title', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'en-GB', field: 'title', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'title', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'en-GB', field: 'description', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'LESSON_INFO', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'description', message: 'Required' },
+      { code: 'VIDEO_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'en-GB', field: 'video', message: 'Video is required' },
+      { code: 'TEXT_REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, language: 'zh-CN', field: 'text', message: 'Text is required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'STUDY', lessonId: 'l1', lessonCode: 'L001', lessonPosition: 1, field: 'readings', message: 'Required' },
+    ]
+    server.on('GET', '/api/backoffice/courses/c1/preview', {
+      data: previewCourse([
+        {
+          lessonId: 'l1',
+          code: 'L001',
+          position: 1,
+          studyComplete: false,
+          understandingComplete: true,
+          missing: [],
+          issues: issueList,
+        },
+      ]),
+    })
+    try {
+      render(
+        <MemoryRouter initialEntries={['/zh-CN/course/c1/preview']}>
+          <Routes>
+            <Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} />
+          </Routes>
+        </MemoryRouter>,
+      )
+      const item = await screen.findByRole('listitem')
+      assert.match(item.textContent ?? '', /英文 · 课时标题：必填/)
+      assert.match(item.textContent ?? '', /等共 7 项/)
+      assert.doesNotMatch(item.textContent ?? '', /推荐阅读/)
+    } finally {
+      server.restore()
+    }
+  })
+})
+
+describe('CourseInfoSection issue highlighting and focus', () => {
+  const baseCourse: CourseDetail = {
+    id: 'c1',
+    code: 'C001',
+    slug: 'c001',
+    learningMode: 'VIDEO_AND_TEXT',
+    learningLanguages: ['en-GB', 'zh-CN'],
+    defaultContentLanguage: 'en-GB',
+    categoryId: null,
+    cover: null,
+    subtitle: null,
+    lifecycleStatus: 'DRAFT',
+    liveStatus: 'OFFLINE',
+    liveVersionId: null,
+    hasDraft: true,
+    trialEnabled: false,
+    localizations: [
+      { language: 'en-GB', title: '', shortDescription: '', overview: '', whatYouLearn: [''], provides: [''] },
+      { language: 'zh-CN', title: '', shortDescription: '', overview: '', whatYouLearn: [''], provides: [''] },
+    ],
+    lessons: [],
+    plans: [],
+    trialRows: [],
+    completeness: {
+      steps: {
+        courseInformation: { complete: false, missing: [] },
+        content: { complete: true, missing: [], lessons: [] },
+        trial: { complete: true, missing: [] },
+      },
+      completedSteps: 2,
+      canPublish: false,
+      publishBlockers: [],
+      issues: [
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'category', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'cover', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'title', language: 'en-GB', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'shortDescription', language: 'zh-CN', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'overview', language: 'en-GB', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'learn[0]', language: 'en-GB', message: 'Required' },
+        { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'provides[0]', language: 'zh-CN', message: 'Required' },
+      ],
+    },
+  }
+
+  test('applies red border and aria-invalid on fields with server issues', () => {
+    render(
+      <CourseInfoSection
+        locale="en-GB"
+        course={baseCourse}
+        categories={[{ id: 'cat-1', name: 'Science' }]}
+        busy={false}
+        setBusy={() => {}}
+        onReload={async () => {}}
+        onNotice={() => {}}
+        onNext={() => {}}
+        canEdit={true}
+      />,
+    )
+    for (const testId of ['info-category', 'info-cover-trigger', 'info-title-en', 'info-desc-zh', 'info-overview-en', 'learn-en-0', 'provides-zh-0']) {
+      const el = screen.getByTestId(testId)
+      assert.equal(el.getAttribute('aria-invalid'), 'true', `${testId} should have aria-invalid`)
+      assert.match(el.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i, `${testId} should have red border`)
+    }
+    assert.equal(screen.getByTestId('info-title-zh').getAttribute('aria-invalid'), null)
+  })
+
+  test('issueFocus focuses category, cover trigger, learn, and provides add buttons', async () => {
+    const focused = { count: 0 }
+    const props = {
+      locale: 'en-GB',
+      course: baseCourse,
+      categories: [{ id: 'cat-1', name: 'Science' }],
+      busy: false,
+      setBusy: () => {},
+      onReload: async () => {},
+      onNotice: () => {},
+      onNext: () => {},
+      canEdit: true,
+      onIssueFocused: () => { focused.count += 1 },
+    }
+    const view = render(<CourseInfoSection {...props} issueFocus={{ code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'category', message: 'Required' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('info-category'))
+
+    view.rerender(<CourseInfoSection {...props} issueFocus={{ code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'cover', message: 'Required' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('info-cover-trigger'))
+
+    view.rerender(<CourseInfoSection {...props} issueFocus={{ code: 'MIN_ITEMS', step: 'COURSE_INFORMATION', field: 'learn', language: 'en-GB', message: 'At least 4 items' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('info-add-learn'))
+
+    view.rerender(<CourseInfoSection {...props} issueFocus={{ code: 'MIN_ITEMS', step: 'COURSE_INFORMATION', field: 'provides', language: 'en-GB', message: 'At least 4 items' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('info-add-provides'))
+    assert.equal(focused.count, 4)
+  })
+})
+
+describe('UnderstandingPanel server issues and focus', () => {
+  const lesson: Lesson = {
+    id: 'l1',
+    code: 'L001',
+    sortOrder: 1,
+    localizations: [],
+    exhibits: [],
+    readings: [],
+    learningPoints: [],
+    questions: [{ id: 'q1', code: 'K-0001', question: '', referenceAnswer: '' }],
+    applicationTest: { scenario: '', referenceAnswer: '', enabled: true },
+  }
+
+  test('renders server IssueText, red borders, aria-invalid, and data-issue attributes', () => {
+    const issues: CourseIssue[] = [
+      { code: 'KNOWLEDGE_EMPTY', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'knowledge', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'knowledge[K-0001].question', rowKey: 'K-0001', message: 'Required' },
+      { code: 'REFERENCE_ANSWER_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'knowledge[K-0001].referenceAnswer', rowKey: 'K-0001', message: 'Reference answer missing' },
+      { code: 'APPLICATION_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application', message: 'Required' },
+      { code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application.scenario', message: 'Required' },
+      { code: 'REFERENCE_ANSWER_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application.referenceAnswer', message: 'Reference answer missing' },
+    ]
+    render(
+      <UnderstandingPanel
+        locale="en-GB"
+        courseId="c1"
+        lesson={lesson}
+        language="en-GB"
+        busy={false}
+        setBusy={() => {}}
+        onSaved={async () => {}}
+        onNotice={() => {}}
+        canEdit={true}
+        issues={issues}
+      />,
+    )
+    const texts = screen.getAllByTestId('field-issue').map((el) => el.textContent)
+    assert.ok(texts.includes('Add at least one question'))
+    assert.ok(texts.includes('Reference answer missing'))
+    assert.ok(texts.includes('Complete the application test'))
+
+    const row = document.querySelector<HTMLElement>('[data-issue-row="K-0001"]')
+    assert.ok(row)
+    const qInput = row.querySelector<HTMLElement>('[data-issue-field="question"]')!
+    const aInput = row.querySelector<HTMLElement>('[data-issue-field="referenceAnswer"]')!
+    assert.equal(qInput.getAttribute('aria-invalid'), 'true')
+    assert.equal(aInput.getAttribute('aria-invalid'), 'true')
+    assert.match(qInput.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i)
+    assert.match(aInput.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i)
+
+    const appScenario = screen.getByTestId('application-scenario')
+    const appAnswer = screen.getByTestId('application-answer')
+    assert.equal(appScenario.getAttribute('aria-invalid'), 'true')
+    assert.equal(appAnswer.getAttribute('aria-invalid'), 'true')
+    assert.match(appScenario.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i)
+    assert.match(appAnswer.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i)
+  })
+
+  test('issueFocus focuses add-question, question row fields, application checkbox, scenario, and referenceAnswer', async () => {
+    const focused = { count: 0 }
+    const props = {
+      locale: 'en-GB',
+      courseId: 'c1',
+      lesson,
+      language: 'en-GB',
+      busy: false,
+      setBusy: () => {},
+      onSaved: async () => {},
+      onNotice: () => {},
+      canEdit: true,
+      onIssueFocused: () => { focused.count += 1 },
+    }
+    const view = render(<UnderstandingPanel {...props} issueFocus={{ code: 'KNOWLEDGE_EMPTY', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'knowledge', message: 'Required' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('add-question'))
+
+    view.rerender(<UnderstandingPanel {...props} issueFocus={{ code: 'REFERENCE_ANSWER_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'knowledge[K-0001].referenceAnswer', rowKey: 'K-0001', message: 'Reference answer missing' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, document.querySelector('[data-issue-row="K-0001"] [data-issue-field="referenceAnswer"]'))
+
+    view.rerender(<UnderstandingPanel {...props} issueFocus={{ code: 'APPLICATION_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application', message: 'Required' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('application-enabled'))
+
+    view.rerender(<UnderstandingPanel {...props} issueFocus={{ code: 'REQUIRED', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application.scenario', message: 'Required' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('application-scenario'))
+
+    view.rerender(<UnderstandingPanel {...props} issueFocus={{ code: 'REFERENCE_ANSWER_MISSING', step: 'COURSE_CONTENT', part: 'UNDERSTANDING', lessonId: 'l1', field: 'application.referenceAnswer', message: 'Reference answer missing' }} />)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)) })
+    assert.equal(document.activeElement, screen.getByTestId('application-answer'))
+    assert.equal(focused.count, 5)
+  })
+})

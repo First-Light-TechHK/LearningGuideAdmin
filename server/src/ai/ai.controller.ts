@@ -93,7 +93,15 @@ export class AiController {
    */
   @Post('chat-stream')
   async chatStream(@Body() dto: ChatStreamDto, @Res() res: Response) {
-    await pipeSseWithAbort((signal) => this.chat.streamChat(dto, signal), res);
+    let runtime: unknown;
+    await pipeSseWithAbort(
+      (signal) =>
+        this.chat.streamChat(dto, signal, (result) => {
+          runtime = result;
+        }),
+      res,
+      () => runtime,
+    );
   }
 
   @Post('dialogue-test-stream')
@@ -101,9 +109,14 @@ export class AiController {
     @Body() dto: DialogueTestStreamDto,
     @Res() res: Response,
   ) {
+    let runtime: unknown;
     await pipeSseWithAbort(
-      (signal) => this.chat.streamDialogueTest(dto, signal),
+      (signal) =>
+        this.chat.streamDialogueTest(dto, signal, undefined, (result) => {
+          runtime = result;
+        }),
       res,
+      () => runtime,
     );
   }
 }
@@ -143,9 +156,14 @@ export class UserAiController {
     @Body() dto: LearnerChatStreamDto,
     @Res() res: Response,
   ) {
+    let runtime: unknown;
     await pipeSseWithAbort(
-      (signal) => this.chat.streamLearnerChat(dto, signal),
+      (signal) =>
+        this.chat.streamLearnerChat(dto, signal, (value) => {
+          runtime = value;
+        }),
       res,
+      () => runtime,
     );
   }
 }

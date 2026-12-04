@@ -1,12 +1,13 @@
 # Portal 只读投影 API 文档
 
-> 版本：v1.2（2026-11-02）  
+> 版本：v1.3（2026-12-04）  
 > 适用范围：Portal 课程列表 / 详情 / 媒体 / 草稿预览  
 > 实现位置：`server/src/commerce-courses/portal-courses.controller.ts`、`portal-projection.service.ts`、`portal-preview.service.ts`、`media-stream.ts`
 >
 > **v1.1 变更**：详情补齐 `whatYouLearn` / `provides` / `plans` / `learningMode` / `learningLanguages` / `totalDurationSeconds` / `durationSeconds`；`contents[].url` 从相对 `media/...` 改为 `/api/portal/v1/media/...`；新增封面、媒体和签名预览端点。
 >
-> **v1.2 变更**：`sections[].lessons[].trial` 增加试看截止点（视频秒数 / 文本截止 LP）供正式 Portal 实现试播；全部媒体端点支持 HTTP `Range`；新增预览媒体端点 `portal-preview/cover`、`portal-preview/media/:assetId`，让「在 Portal 中预览」可播放草稿视频与正文。
+> **v1.3 变更**：课程摘要/详情与课时增加可选的 `titlesByLanguage`，来源为 live 快照中的已填写标题；原 `title` 继续保持默认内容语言，供旧版 Portal 回退。
+> **v1.3 变更**：课时增加可选 `mediaByLanguage`，为每种已启用内容语言提供对应内容、时长和试看截止。原 `contents`、`durationSeconds` 与 `trial` 仍代表默认内容语言，供旧 Portal 客户端兼容。
 
 Admin 是课程数据的唯一写入方；Portal 通过只读投影 API 拉取**线上版本**内容。  
 Portal 页面不应直接读 Admin 的工作区草稿；草稿预览走短时效签名链接。
@@ -67,19 +68,20 @@ JSON 端点统一返回：
 |---|---|---|---|
 | Hero 封面 | `coverUrl` | 课程封面资产 | ✅ 已补齐媒体端点 |
 | 分类 | `category` | `CourseCatalogueEntry.name` | ✅ |
-| 标题 | `title` | live 快照本地化 | ✅ |
+| 标题 | `title` / `titlesByLanguage` | live 快照本地化；缺少所选语言标题时使用 `title` | ✅ |
 | 短描述 | `shortDescription` | live 快照本地化 | ✅ |
 | 课时数 | `lessonCount` | live 快照 lessons | ✅ |
 | 总时长 | `totalDurationSeconds` | live 快照 lesson 视频时长求和 | ✅ 新增 |
 | 课程概览 | `description` | live 快照 `overview` | ✅ |
 | 你将学到什么 | `whatYouLearn` | live 快照本地化 | ✅ 新增 |
 | 课程大纲 | `sections[].lessons[]` | live 快照 lessons | ✅ |
-| 课时标题 | `sections[].lessons[].title` | live 快照 lesson 本地化 | ✅ |
+| 课时标题 | `sections[].lessons[].title` / `titlesByLanguage` | live 快照各语言 lesson 本地化；缺少所选语言标题时使用 `title` | ✅ |
 | 课时摘要 | `sections[].lessons[].summary` | live 快照 lesson 描述 | ✅ |
 | 课时时长 | `sections[].lessons[].durationSeconds` | live 快照视频时长 | ✅ 新增 |
 | 试看标记 | `sections[].lessons[].isPublic` + `trial` | 当前环境 `TrialSetting.status='READY'` | ✅ |
 | 试看截止点 | `sections[].lessons[].trial` | `TrialSetting.videoCutoffByLanguage` / `textCutoffLearningPointId` | ✅ 新增 |
 | 视频 / 文本内容 | `contents[]` | live 快照 | ✅ |
+| 多语言媒体与试看 | `mediaByLanguage[language]` | live 快照本地化 + 按语言读取的试看设置 | ✅ 新增；默认语言旧字段保留 |
 | 视频 / 展品媒体 | `contents[].url`、`contents[].nodes[].url` | 媒体资产 ID | ✅ 改为 Portal 媒体端点 |
 | 本课程提供 | `provides` | live 快照本地化 | ✅ 新增 |
 | 订阅计划 | `plans[]` | 当前环境 `CoursePlan.active=true` | ✅ 新增 |
@@ -157,6 +159,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `code` | 对外课程主键（如 `C001`） |
 | `slug` | 路由别名 |
 | `title` / `shortDescription` / `description` | live 快照默认内容语言 |
+| `titlesByLanguage` | live 快照中有非空标题的课程语言映射；可缺省 |
 | `category` | 课程分类名称 |
 | `referencePrice` / `discount` | 价格信息 |
 | `coverUrl` | 封面相对路径，Portal 需拼接 Admin origin |
@@ -245,6 +248,26 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
               "textCutoffLearningPointId": null,
               "textCutoffCode": "LP01"
             },
+            "mediaByLanguage": {
+              "en-GB": {
+                "durationSeconds": 1469,
+                "videoCutoffSeconds": 300,
+                "textCutoffLearningPointId": null,
+                "textCutoffCode": "LP01",
+                "contents": [
+                  { "id": "L001-video", "type": "video", "mode": "lecture", "url": "/api/portal/v1/media/COURSE/assets/ASSET_EN", "nodes": [] }
+                ]
+              },
+              "zh-CN": {
+                "durationSeconds": 1320,
+                "videoCutoffSeconds": 180,
+                "textCutoffLearningPointId": null,
+                "textCutoffCode": "LP01",
+                "contents": [
+                  { "id": "L001-video", "type": "video", "mode": "lecture", "url": "/api/portal/v1/media/COURSE/assets/ASSET_ZH", "nodes": [] }
+                ]
+              }
+            },
             "contents": [
               {
                 "id": "L001-video",
@@ -290,6 +313,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `plans` | 当前环境有效订阅计划；价格不属于版本快照 |
 | `sections[].lessons[].isPublic` | 该课时是否在试看中开放 |
 | `sections[].lessons[].trial` | 试看截止点：`videoCutoffSeconds`（按内容语言）、`textCutoffLearningPointId`、`textCutoffCode`；非试看课时为 `null` |
+| `sections[].lessons[].mediaByLanguage[language]` | 可选语言变体；`contents`、`durationSeconds` 与对应语言的试看截止字段。只包含课程已启用且快照中有本地化内容的语言 |
 | `contents[].url` | Portal 媒体端点相对路径 |
 | `contents[].nodes` | 展品 / 触发器节点 |
 
@@ -486,7 +510,7 @@ if (payload.aud !== 'portal-preview' || payload.exp <= Date.now() / 1000) {
 | 试看截止点 | 已实现 | `sections[].lessons[].trial` 给出视频秒数、文本截止 LP 与 code；Portal 侧需按此裁剪播放/正文 |
 | 试看执行 | Portal 侧待实现 | 投影只提供规则数据，真正“截止后不可继续播放/阅读”由 Portal 或媒体签名实现 |
 | 按 `code` 查询 | 未实现 | 当前详情只接受内部 UUID；Portal 可用列表返回的 `id`，或后续新增 `by-code` 端点 |
-| 多语言协商 | 未实现 | 当前固定默认内容语言；如需按 `Accept-Language` 返回，需要新增参数 |
+| 多语言媒体 | 已实现 | 详情同时保留默认语言旧字段，并在 `mediaByLanguage` 按启用语言给出媒体、时长与试看字段；Portal 根据当前内容语言选择变体 |
 | SEO / OG 元数据 | 非投影目标 | Portal 可用 `title` / `description` / `coverUrl` 自行生成 |
 | 预览 token 撤销 | 未实现 | 当前仅靠短 TTL；如需强制撤销，可加版本号或黑名单 |
 | 作者 / 关联课程等页面模块 | 非投影目标 | 如实际 Portal 页面新增模块，需要另开字段 |
@@ -678,6 +702,10 @@ components:
         slug: { type: string }
         code: { type: string }
         title: { type: string }
+        titlesByLanguage:
+          type: object
+          description: Published course titles keyed by content language.
+          additionalProperties: { type: string }
         subtitle: { type: [string, 'null'] }
         shortDescription: { type: [string, 'null'] }
         description: { type: [string, 'null'] }
@@ -747,6 +775,10 @@ components:
       properties:
         id: { type: string, format: uuid }
         title: { type: string }
+        titlesByLanguage:
+          type: object
+          description: Published lesson titles keyed by content language.
+          additionalProperties: { type: string }
         summary: { type: [string, 'null'] }
         durationSeconds: { type: [integer, 'null'] }
         isPublic: { type: boolean }
@@ -756,6 +788,19 @@ components:
             videoCutoffSeconds: { type: [integer, 'null'] }
             textCutoffLearningPointId: { type: [string, 'null'] }
             textCutoffCode: { type: [string, 'null'] }
+        mediaByLanguage:
+          type: object
+          description: Optional variants for enabled content languages. Legacy default fields remain available.
+          additionalProperties:
+            type: object
+            properties:
+              durationSeconds: { type: [integer, 'null'] }
+              videoCutoffSeconds: { type: [integer, 'null'] }
+              textCutoffLearningPointId: { type: [string, 'null'] }
+              textCutoffCode: { type: [string, 'null'] }
+              contents:
+                type: array
+                items: { $ref: '#/components/schemas/CourseContent' }
         contents:
           type: array
           items:
