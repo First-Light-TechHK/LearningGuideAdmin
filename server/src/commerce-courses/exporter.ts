@@ -326,6 +326,7 @@ export async function buildCoursePackageFromSnapshot(
       if (!pkgExhibit) continue;
       pkgExhibit.file = await addMedia(
         packageMediaPath.exhibit(
+          lesson.code,
           exhibit.code,
           assetById.get(exhibit.mediaAssetId ?? '')?.extension ?? 'bin',
         ),
@@ -333,6 +334,7 @@ export async function buildCoursePackageFromSnapshot(
       );
       pkgExhibit.thumbnail = await addMedia(
         packageMediaPath.exhibitThumb(
+          lesson.code,
           exhibit.code,
           assetById.get(exhibit.thumbnailAssetId ?? '')?.extension ?? 'bin',
         ),

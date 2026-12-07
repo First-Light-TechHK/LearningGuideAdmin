@@ -1,3 +1,4 @@
+import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import type {
   PackageCourse,
@@ -60,7 +61,29 @@ export function validateCourseContent(
   }
 
   // 课时级
+  const lessonOwners = new Map<number, string>();
+  const exhibitOwners = new Map<string, string>();
   for (const lesson of course.lessons ?? []) {
+    const number = lessonNumber(lesson.code, lesson.order);
+    const owner = lessonOwners.get(number);
+    if (owner !== undefined) {
+      err('LESSON_NUMBER_DUPLICATE',
+        `Lessons ${owner} and ${lesson.code} use the same lesson number ${number}.`,
+        `lessons.${lesson.code}.code`);
+    } else {
+      lessonOwners.set(number, lesson.code);
+    }
+    for (const exhibit of lesson.exhibits ?? []) {
+      const key = exhibitCodeKey(exhibit.code);
+      const previous = exhibitOwners.get(key);
+      if (previous !== undefined) {
+        err('EXHIBIT_DUPLICATE',
+          `Duplicate exhibit ${exhibit.code} in lessons ${previous} and ${lesson.code}.`,
+          `lessons.${lesson.code}.exhibits.${exhibit.code}`);
+      } else {
+        exhibitOwners.set(key, lesson.code);
+      }
+    }
     validateLesson(lesson, languages, course.learningMode, {
       err,
       warn,
@@ -130,13 +153,6 @@ function validateLesson(
   const seenLp = new Map<string, Set<string>>();
   const exhibits = lesson.exhibits ?? [];
   const exhibitCodes = new Set(exhibits.map((e) => e.code));
-  if (exhibitCodes.size !== exhibits.length) {
-    out.err(
-      'EXHIBIT_DUPLICATE',
-      `duplicate exhibit code in ${lesson.code}`,
-      `lessons.${lesson.code}.exhibits`,
-    );
-  }
   for (const ex of exhibits) {
     if (!ex.localized || Object.keys(ex.localized).length === 0) {
       out.err(

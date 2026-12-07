@@ -1000,6 +1000,7 @@ export class PackageImporter {
                 lessonId,
                 exhibitId: exId,
                 language,
+                videoSegmentId: trigger.segmentId,
                 timeSeconds: trigger.timeSeconds,
               },
             });

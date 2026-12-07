@@ -63,6 +63,26 @@ describe('validateCourseContent — 学习点时间与视频时长（Design §17
   });
 });
 
+describe('course-wide import identity', () => {
+  it('reports both owners of the same exhibit number before writing media', () => {
+    const payload = course(100, 1);
+    const first = payload.lessons[0];
+    first.exhibits = [{ code: 'E01', type: 'IMAGE', localized: { 'en-GB': { title: 'Original' } } }];
+    payload.lessons.push({ ...first, code: 'L10', order: 2 });
+    expect(validateCourseContent(payload).errors).toContainEqual(expect.objectContaining({
+      code: 'EXHIBIT_DUPLICATE', message: expect.stringMatching(/E01.*L1.*L10/),
+    }));
+  });
+
+  it('rejects L1 and L001 because both would generate A-0101', () => {
+    const payload = course(100, 1);
+    payload.lessons.push({ ...payload.lessons[0], code: 'L001', order: 2 });
+    expect(validateCourseContent(payload).errors).toContainEqual(expect.objectContaining({
+      code: 'LESSON_NUMBER_DUPLICATE', message: expect.stringMatching(/L1.*L001/),
+    }));
+  });
+});
+
 describe('v2 multi-video package content', () => {
   it('uses the referenced segment length and rejects foreign segment ids', () => {
     const payload = course(100, 1);

@@ -108,9 +108,10 @@ export const packageMediaPath = {
     `media/video/${lessonCode}/${lang}.${ext}`,
   segment: (lessonCode: string, lang: string, index: number, ext: string) =>
     `media/video/${lessonCode}/${lang}/${index + 1}.${ext}`,
-  exhibit: (code: string, ext: string) => `media/exhibits/${code}.${ext}`,
-  exhibitThumb: (code: string, ext: string) =>
-    `media/exhibits/${code}.thumb.${ext}`,
+  exhibit: (lessonCode: string, code: string, ext: string) =>
+    `media/exhibits/${lessonCode}/${code}.${ext}`,
+  exhibitThumb: (lessonCode: string, code: string, ext: string) =>
+    `media/exhibits/${lessonCode}/${code}.thumb.${ext}`,
 };
 
 export interface SnapshotMediaRef {
@@ -221,13 +222,14 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         type: ex.type as PackageExhibit['type'],
         file: ex.media?.storageKey
           ? addMedia(
-              packageMediaPath.exhibit(ex.code, extOf(ex.media.storageKey)),
+              packageMediaPath.exhibit(lesson.code, ex.code, extOf(ex.media.storageKey)),
               { storageKey: ex.media.storageKey },
             )
           : undefined,
         thumbnail: ex.thumbnail?.storageKey
           ? addMedia(
               packageMediaPath.exhibitThumb(
+                lesson.code,
                 ex.code,
                 extOf(ex.thumbnail.storageKey),
               ),

@@ -102,6 +102,15 @@ export function validateManifestShape(raw: unknown): {
   }
 
   for (const [index, lesson] of (Array.isArray(lessons) ? lessons : []).entries()) {
+    const lessonPath = `course.lessons[${index}]`;
+    str(lesson?.code, `${lessonPath}.code`);
+    if (lesson?.exhibits != null && !Array.isArray(lesson.exhibits)) {
+      push('error', 'PACKAGE_MANIFEST_INVALID', 'Expected an exhibit list.', `${lessonPath}.exhibits`);
+    } else {
+      for (const [position, exhibit] of (lesson?.exhibits ?? []).entries()) {
+        str(exhibit?.code, `${lessonPath}.exhibits[${position}].code`);
+      }
+    }
     const locales = lesson?.localized;
     if (!locales || typeof locales !== 'object') continue;
     for (const [language, rawLoc] of Object.entries(locales)) {

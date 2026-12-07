@@ -73,7 +73,7 @@ it('preserves legacy learner bookmark IDs and keeps later segment exhibits off t
   ];
   const projection = service(source);
   const result: unknown = await projection.getCourseById('course');
-  const contents = (result as { sections: Array<{ lessons: Array<{ mediaByLanguage: Record<string, { contents: Array<{ id: string; nodes: Array<{ title: string; triggerTime: number }> }> }> }> }> }).sections[0].lessons[0].mediaByLanguage['en-GB'].contents;
+  const contents = (result as { sections: Array<{ lessons: Array<{ mediaByLanguage: Record<string, { contents: Array<{ id: string; title: string; nodes: Array<{ title: string; triggerTime: number }> }> }> }> }> }).sections[0].lessons[0].mediaByLanguage['en-GB'].contents;
   expect(contents.find((item) => item.title === 'Existing chapter')?.id).toBe('L001-video-V02');
   expect(contents.find((item) => item.title === 'Existing chapter')?.nodes.map((node) => node.title)).toEqual(['E01']);
   expect(contents.find((item) => item.title === 'Second clip chapter')?.nodes.map((node) => node.title)).toEqual(['E02']);
