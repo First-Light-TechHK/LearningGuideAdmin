@@ -109,7 +109,7 @@ export function failureNeedsReload(failure: CourseFailure): boolean {
 }
 
 export function isStale(failure: CourseFailure): boolean {
-  return failureCode(failure) === 'COURSE_STALE';
+  return ['COURSE_STALE', 'LESSON_LIST_STALE'].includes(failureCode(failure));
 }
 
 /** 行级错误：只有带行号的那几种错误会挂到某一行上。 */

@@ -400,6 +400,8 @@
     "noDraft": "No draft",
     "notPublished": "Not published",
     "errors": {
+      "LESSON_LIST_STALE": "This list changed after you opened it. Reload to review the latest rows alongside your edits, then save again.",
+      "LESSON_EDITOR_OUTDATED": "Refresh this browser tab to load the updated course editor before saving.",
       "COURSE_STALE": "{name} saved this course after you opened it. What you typed is still on screen so you can copy it, but it cannot be saved until you reload, and reloading discards it.",
       "COURSE_STALE_UNKNOWN": "Someone else saved this course after you opened it. What you typed is still on screen so you can copy it, but it cannot be saved until you reload, and reloading discards it.",
       "COURSE_NOT_FOUND": "This course no longer exists.",

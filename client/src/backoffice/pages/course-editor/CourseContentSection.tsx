@@ -786,7 +786,7 @@ export function CourseContentSection({
       savedSnapshotPatch.triggerRows = sentTriggerRows;
       savedLabels.push(L(locale, '展品触发点', 'Exhibit triggers'));
     }
-    const readings = await boRequest<{ readings: Array<{ id: string }> }>(`${base}/readings`, json('PUT', readingsBody(sentReadingRows)));
+    const readings = await boRequest<{ readings: Array<{ id: string }> }>(`${base}/readings`, json('PUT', { ...readingsBody(sentReadingRows), expectedVersion: activeLesson.readingListVersion }));
     if (!readings.success) {
       placeRowError('readings', readings);
       return fail(L(locale, '阅读保存失败', 'Readings could not be saved'), readings);

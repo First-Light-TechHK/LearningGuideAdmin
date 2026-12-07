@@ -169,7 +169,7 @@ export function UnderstandingPanel({
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/knowledge-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled: sentEnabled, questions: sentQuestions }),
+      body: JSON.stringify({ enabled: sentEnabled, questions: sentQuestions, expectedVersion: lesson.knowledgeListVersion }),
     });
     setBusy(false);
     if (result.success) {

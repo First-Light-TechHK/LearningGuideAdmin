@@ -25,6 +25,7 @@ import {
   saveTriggersInTx,
   saveVideoPointsInTx,
 } from './study-points';
+import { checkLessonListVersion, lessonListVersion } from './lesson-list-version';
 import { defaultLanguageTest } from './lesson-tests';
 import {
   lessonVideoRevision,
@@ -615,6 +616,7 @@ export class CourseAuthoringService {
     lessonId: string,
     language: unknown,
     input: unknown,
+    expectedVersion?: string | null,
   ) {
     void language;
     const rows = parseReadingList(input);
@@ -622,8 +624,10 @@ export class CourseAuthoringService {
       await this.requireLesson(courseId, lessonId, tx);
       const existing = await tx.recommendedReading.findMany({
         where: { lessonId },
-        select: { id: true },
       });
+      if (expectedVersion !== undefined) {
+        checkLessonListVersion(expectedVersion, lessonListVersion(lessonId, existing));
+      }
       const existingIds = new Set(existing.map((row) => row.id));
       const taken = new Set<string>();
       const found = rows.map((row) => {
@@ -681,10 +685,15 @@ export class CourseAuthoringService {
     lessonId: string,
     enabled: boolean,
     rows: Array<{ code?: string; question: string; referenceAnswer: string }>,
+    expectedVersion?: string | null,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
       const language = await this.defaultLanguageOf(courseId, tx);
+      if (expectedVersion !== undefined) {
+        const current = await tx.knowledgeQuestion.findMany({ where: { lessonId, language } });
+        checkLessonListVersion(expectedVersion, lessonListVersion(language, current));
+      }
       await tx.knowledgeQuestion.deleteMany({ where: { lessonId, language } });
       if (enabled) {
         // 过渡写法（B14 起改为 id/code 就地更新与计数器分配）：K-{课时号}{序号}，遇到本课程里已有的编号就顺延。

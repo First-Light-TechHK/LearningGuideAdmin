@@ -39,6 +39,7 @@ import {
   peekCourseCode,
 } from './code-allocator';
 import { optionalString } from './input';
+import { lessonListVersion } from './lesson-list-version';
 import { withDefaultLanguageTests } from './lesson-tests';
 
 /** 新建请求体：新写法带 `titles`；旧写法 `title` + `language` 照常接受。 */
@@ -316,6 +317,8 @@ export class CommerceCoursesService {
           ...loc,
           lessonVideoDurationSeconds: lessonVideoDuration(lesson.id, loc.language, { ...loc, videoSegments }),
         })),
+        readingListVersion: lessonListVersion(lesson.id, lesson.readings),
+        knowledgeListVersion: lessonListVersion(course.defaultContentLanguage, lesson.questions),
       })),
       category: categoryRef(course.category),
       completeness,

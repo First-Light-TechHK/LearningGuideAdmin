@@ -110,7 +110,9 @@ export type Lesson = {
   localizations: LessonLocalization[];
   exhibits: Exhibit[];
   readings: Reading[];
+  readingListVersion?: string;
   questions: Question[];
+  knowledgeListVersion?: string;
   applicationTest: ApplicationTest | null;
   learningPoints: Array<{
     id?: string;

@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Headers,
   Param,
   Post,
   Put,
@@ -595,8 +596,10 @@ export class CommerceCoursesController {
   saveReadings(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       /** 已忽略：推荐阅读只有一份英文列表，存成 en-GB。 */
       language?: string;
       /** 每行：id（已有的行）、type（Book / Article / Paper / Other）、title、author、whyRecommended。 */
@@ -608,6 +611,7 @@ export class CommerceCoursesController {
       lessonId,
       body.language,
       body.readings ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
     );
   }
 
@@ -649,8 +653,10 @@ export class CommerceCoursesController {
   saveKnowledgeTest(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       enabled: boolean;
       questions: Array<{
         code?: string;
@@ -664,6 +670,7 @@ export class CommerceCoursesController {
       lessonId,
       Boolean(body.enabled),
       body.questions ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
     );
   }
 
