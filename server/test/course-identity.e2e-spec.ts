@@ -2,6 +2,10 @@ import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { App } from 'supertest/types';
 
+import { allocate, exhibitCounterKey } from '../src/commerce-courses/code-allocator';
+import { CommerceCoursesService } from '../src/commerce-courses/commerce-courses.service';
+import { PackageImporter } from '../src/commerce-courses/package-importer';
+import type { PackageManifest } from '../src/commerce-courses/contracts/manifest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -35,6 +39,64 @@ describe('Course identity (e2e)', () => {
   function numberOf(code: string): number {
     return Number(code.slice(1));
   }
+
+  it('does not recycle the numeric identity of a legacy imported lesson', async () => {
+    const key = 'qa-legacy-' + Date.now().toString(36);
+    const course = await prisma.commerceCourse.create({
+      data: { code: key, slug: key, learningMode: 'TEXT_ONLY', learningLanguages: ['en-GB'] },
+    });
+    fixtures.track(course.id);
+    const lesson = await prisma.lesson.create({
+      data: { courseId: course.id, code: 'L1', sortOrder: 1 },
+    });
+    await app.get(CommerceCoursesService).createLesson(course.id, {});
+    const lessons = await prisma.lesson.findMany({
+      where: { courseId: course.id },
+      orderBy: { sortOrder: 'asc' },
+    });
+    expect(lessons.map((row) => row.code)).toEqual(['L1', 'L002']);
+    const imported = await prisma.exhibit.create({
+      data: { courseId: course.id, lessonId: lesson.id, type: 'IMAGE', code: 'E08', localized: {} },
+    });
+    await prisma.exhibit.delete({ where: { id: imported.id } });
+    await expect(allocate(prisma, exhibitCounterKey(course.id))).resolves.toBe(9);
+  });
+
+  it('reserves sparse package numbers through retries, rollback and concurrent authoring', async () => {
+    const importer = app.get(PackageImporter);
+    const courses = app.get(CommerceCoursesService);
+    const high = numberOf((await courses.nextCode()).code) + 1000;
+    const slug = 'qa-sparse-' + Date.now().toString(36);
+    const localized = { 'en-GB': { title: 'Sparse import' } };
+    const manifest: PackageManifest = {
+      format: 'lg-course-package', formatVersion: 1, packageId: slug,
+      source: {}, exportedAt: new Date().toISOString(), incomplete: true,
+      course: {
+        code: 'C' + high, slug, category: '', learningMode: 'TEXT_ONLY',
+        learningLanguages: ['en-GB'], defaultContentLanguage: 'en-GB', localized,
+        lessons: [{ code: 'L77', order: 1, localized,
+          exhibits: [{ code: 'E119', type: 'IMAGE', localized }] }],
+      },
+    };
+    const run = () => importer.importPackage(manifest, new Map(), {
+      onConflict: 'ABORT', reassignCodes: false, actorEmployeeId: null,
+    });
+    const { courseId } = await run();
+    fixtures.track(courseId);
+    await expect(run()).rejects.toMatchObject({ code: 'PACKAGE_CONFLICT' });
+    const created = await courses.createCourse({ title: 'Sparse import' }, null);
+    fixtures.track(created.id);
+    expect(numberOf(created.code)).toBeGreaterThan(high);
+    await expect(prisma.$transaction(async (tx) => {
+      await tx.lesson.create({ data: { courseId, code: 'L888', sortOrder: 2 } });
+      throw new Error('abort this import');
+    })).rejects.toThrow('abort this import');
+    await Promise.all([courses.createLesson(courseId, {}), courses.createLesson(courseId, {})]);
+    const lessons = await prisma.lesson.findMany({ where: { courseId }, orderBy: { sortOrder: 'asc' } });
+    expect(lessons.map(({ code }) => code)).toEqual(['L77', 'L078', 'L079']);
+    await prisma.exhibit.deleteMany({ where: { courseId } });
+    await expect(allocate(prisma, exhibitCounterKey(courseId))).resolves.toBe(120);
+  });
 
   it('gives two courses created at the same moment two different C-style codes', async () => {
     const agent = await fixtures.admin();
