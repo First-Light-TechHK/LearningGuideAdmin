@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 
+import { signInAs } from './helpers/employee-session';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
 import { CommerceCoursesService } from '../src/commerce-courses/commerce-courses.service';
@@ -42,18 +43,21 @@ describe('publication serialization against course writes (e2e)', () => {
     await app.close();
   });
 
-  async function completeCourse(tag: string, published = true) {
+  async function completeCourse(tag: string, published = true, categoryId?: string) {
     const suffix = `${Date.now().toString(36)}-${tag}`;
-    const category = await prisma.courseCatalogueEntry.create({
-      data: { name: `QA lifecycle ${suffix}` },
-    });
-    categoryIds.push(category.id);
+    if (!categoryId) {
+      const category = await prisma.courseCatalogueEntry.create({
+        data: { name: `QA lifecycle ${suffix}` },
+      });
+      categoryIds.push(category.id);
+      categoryId = category.id;
+    }
     const languages = ['en-GB', 'zh-CN'];
     const course = await prisma.commerceCourse.create({
       data: {
         code: `QA-LIFECYCLE-${suffix}`,
         slug: `qa-lifecycle-${suffix}`,
-        categoryId: category.id,
+        categoryId,
         hasDraft: true,
         liveStatus: published ? 'ONLINE' : 'OFFLINE',
         learningMode: 'TEXT_ONLY',
@@ -160,6 +164,92 @@ describe('publication serialization against course writes (e2e)', () => {
       });
     return { ready, release, spy };
   }
+
+  it('serializes same-category listing, allows explicit consent and ignores unrelated edits', async () => {
+    const publishing = app.get(PublishingService);
+    const first = await completeCourse('first', false);
+    const second = await completeCourse('second', false, first.categoryId!);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: second.id },
+      data: { title: '  PUBLISHED   Title  ' },
+    });
+    const courses = [first, second];
+    const versions = await Promise.all(courses.map(({ id }) => publishing.publish(id, null)));
+    const online = { status: 'ONLINE', reason: 'QA listing' };
+    const listed = await Promise.allSettled(courses.map(({ id }) => publishing.changeStatus(id, online, null)));
+    expect(listed.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const loser = listed.findIndex((result) => result.status === 'rejected');
+    const rejected = listed[loser] as PromiseRejectedResult;
+    const { code, details } = rejected.reason.getResponse();
+    expect(code).toBe('COURSE_TITLE_CONFLICT');
+    expect(details.conflicts).toContainEqual(expect.objectContaining({
+      code: courses[1 - loser].code, versionLabel: versions[1 - loser].versionLabel, language: 'en-GB',
+    }));
+    const id = courses[loser].id;
+    await expect(publishing.changeStatus(id, { ...online, confirmDuplicateTitle: 'yes' }, null))
+      .rejects.toMatchObject({ response: { code: 'COURSE_TITLE_CONFLICT' } });
+    const admin = await signInAs(app);
+    const url = '/api/backoffice/courses/' + id + '/live-status';
+    const response = await admin.post(url).send(online).expect(409);
+    expect(response.body.error).toMatchObject({ code, details });
+    await admin.post(url).send({ ...online, confirmDuplicateTitle: response.body.error.details.confirmation }).expect(200);
+    await prisma.courseLocalization.updateMany({ where: { courseId: id }, data: { overview: 'Edited overview' } });
+    await prisma.commerceCourse.update({ where: { id }, data: { hasDraft: true } });
+    await expect(publishing.publish(id, null)).resolves.toMatchObject({ versionNo: 2 });
+  });
+
+  it('checks live snapshots when publishing a rename and rejects stale confirmations', async () => {
+    const publishing = app.get(PublishingService);
+    const first = await completeCourse('rename-first');
+    const second = await completeCourse('rename-second', true, first.categoryId!);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: first.id, language: 'en-GB' }, data: { title: 'Target name' },
+    });
+    await publishing.publish(first.id, null);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: first.id, language: 'en-GB' }, data: { title: 'Unpublished draft' },
+    });
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: second.id, language: 'en-GB' }, data: { title: 'Target name' },
+    });
+    const conflict = await publishing.publish(second.id, null).catch((err) => err.getResponse());
+    expect(conflict.code).toBe('COURSE_TITLE_CONFLICT');
+    expect(conflict.details.conflicts).toEqual([expect.objectContaining({
+      language: 'en-GB', code: first.code, title: 'Target name',
+    })]);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: first.id, language: 'en-GB' }, data: { title: 'Target name', overview: 'New overview' },
+    });
+    await prisma.commerceCourse.update({ where: { id: first.id }, data: { hasDraft: true } });
+    await publishing.publish(first.id, null);
+    const retry = await publishing.publish(second.id, null, { confirmDuplicateTitle: conflict.details.confirmation })
+      .catch((err) => err.getResponse());
+    expect(retry.code).toBe('COURSE_TITLE_CONFLICT');
+    await expect(publishing.publish(second.id, null, { confirmDuplicateTitle: retry.details.confirmation }))
+      .resolves.toMatchObject({ versionNo: 2 });
+  });
+
+  it('allows a different category and does not compare a title across languages', async () => {
+    const publishing = app.get(PublishingService);
+    const first = await completeCourse('category-one');
+    const second = await completeCourse('category-two', false);
+    const third = await completeCourse('other-language', false, first.categoryId!);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: first.id, language: 'zh-CN' }, data: { title: 'Chinese only' },
+    });
+    await publishing.publish(first.id, null);
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: second.id, language: 'zh-CN' }, data: { title: 'Chinese only' },
+    });
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: third.id, language: 'en-GB' }, data: { title: 'Chinese only' },
+    });
+    for (const course of [second, third]) {
+      await publishing.publish(course.id, null);
+      await expect(publishing.changeStatus(course.id, { status: 'ONLINE', reason: 'QA' }, null))
+        .resolves.toMatchObject({ to: 'ONLINE' });
+    }
+  });
 
   it('keeps archive, offline and hidden changes made during preflight', async () => {
     const publishing = app.get(PublishingService);

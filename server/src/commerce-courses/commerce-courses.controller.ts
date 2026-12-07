@@ -719,7 +719,7 @@ export class CommerceCoursesController {
   @HttpCode(200)
   publish(
     @Param('id') id: string,
-    @Body() body: { notifyLearners?: boolean },
+    @Body() body: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
     @Req() request: BackofficeRequest,
   ) {
     return this.publishing.publish(id, actor(request), body ?? {});

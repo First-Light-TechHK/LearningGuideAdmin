@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { CourseDetail, CourseIssue, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
+import { requestPublication } from '../../lib/coursePublication';
 import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities';
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
 import { fadeIn, runPublishMotion } from './versionMotion';
@@ -156,12 +157,9 @@ export function CourseVersionsSection({
     // 能不能发布由服务器说了算：点了就发请求，被拒时（PUBLISH_BLOCKED）按服务器给的原因列出来。
     setBusy(true);
     setBlocked(null);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/publish`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ notifyLearners }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/publish`, { notifyLearners }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setPublishOpen(false);
       // 动效只在重载后“线上版本变了”时播放（重载失败 / 被服务端拒绝都不播）
@@ -221,12 +219,9 @@ export function CourseVersionsSection({
       return;
     }
     setBusy(true);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/live-status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: statusTarget, reason: statusReason }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/live-status`, { status: statusTarget, reason: statusReason }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setStatusOpen(false);
       setStatusReason('');

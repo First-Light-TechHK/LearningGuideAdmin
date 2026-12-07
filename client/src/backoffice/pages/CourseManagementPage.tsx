@@ -6,6 +6,7 @@ import { useResizableColumns } from '../components/resizableColumns'
 import { Pagination } from '../components/Pagination';
 import { usePageSize } from '../components/paginationState';
 import { boRequest } from '../lib/api'
+import { requestPublication } from '../lib/coursePublication'
 import { cachedAccountFeatures, cachedCapabilities } from '../lib/capabilities'
 import { useCoursePermissions } from '../lib/coursePermissions'
 import { categoryLabel } from '../lib/categoryLabel'
@@ -372,12 +373,9 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   async function changeCourseStatus() {
     if (!statusCourse || !statusReason.trim()) return
     setBusy(true)
-    const result = await boRequest(`/api/backoffice/courses/${statusCourse.id}/live-status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: statusTarget, reason: statusReason }),
-    })
+    const result = await requestPublication(`/api/backoffice/courses/${statusCourse.id}/live-status`, { status: statusTarget, reason: statusReason }, locale)
     setBusy(false)
+    if (!result) return
     if (result.success) {
       setStatusCourse(null)
       setStatusReason('')

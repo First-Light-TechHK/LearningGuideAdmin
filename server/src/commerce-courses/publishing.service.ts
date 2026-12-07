@@ -30,6 +30,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
+import { checkPublishedTitle } from './published-title';
 import { lockCourse } from './course-write';
 
 export interface VersionLabelResult {
@@ -189,7 +190,7 @@ export class PublishingService {
   async publish(
     courseId: string,
     actorEmployeeId: string | null,
-    options?: { notifyLearners?: boolean },
+    options?: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
   ) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
@@ -303,6 +304,9 @@ export class PublishingService {
             },
           });
           return null;
+        }
+        if (locked.liveStatus === 'ONLINE' && locked.liveVersionId) {
+          await checkPublishedTitle(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
         }
         const last = await tx.courseVersion.findFirst({
           where: { courseId },
@@ -584,6 +588,9 @@ export class PublishingService {
         });
       }
       const from = course.liveStatus;
+      if (status === 'ONLINE' && from !== 'ONLINE') {
+        await checkPublishedTitle(tx, courseId, (body as Record<string, unknown>).confirmDuplicateTitle);
+      }
       const priorOnlineCount =
         status === 'ONLINE' && from !== 'ONLINE'
           ? await tx.courseAuthoringActivity.count({
