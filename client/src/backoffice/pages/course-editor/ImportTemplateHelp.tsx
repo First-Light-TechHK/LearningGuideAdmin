@@ -19,9 +19,15 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
         <ul style={{ paddingInlineStart: 18, marginBlock: 4 }}>
           {types.map(([value, label]) => <li key={value}><code>{value}</code> · {label}</li>)}
         </ul>
-        <p>{questions
-          ? L(locale, '每行都保留 Course ID 和 Lesson ID，从第 3 列 Type 开始填写。同一课时有多道题时，复制该课时的行，每行填一题。每个课时最多一道应用题。', 'Keep Course ID and Lesson ID on every row. Start with Type in column C. Copy the lesson row for each additional question. Each lesson can have at most one Application question.')
-          : L(locale, '每行都保留 Course ID 和 Lesson ID，从第 3 列 Type 开始填写。Title 填阅读材料名称。同一课时有多条阅读时，复制该课时的行，每行填一条。', 'Keep Course ID and Lesson ID on every row. Start with Type in column C and enter the reading’s name in Title. For more readings, copy the lesson row and fill in one reading per row.')}</p>
+        <p>
+          {L(locale, '每行都保留课程和课时编号（', 'Keep ')}<strong>Course ID</strong>
+          {L(locale, ' 和 ', ' and ')}<strong>Lesson ID</strong>
+          {L(locale, '），从第 3 列 ', ' on every row. Start with ')}<strong>Type</strong>
+          {L(locale, '（类型）开始填写。', ' in column C. ')}
+          {questions
+            ? L(locale, '同一课时有多道题时，复制该课时的行，每行填一题。每个课时最多一道应用题。', 'Copy the lesson row for each additional question. Each lesson can have at most one Application question.')
+            : L(locale, '第 4 列填写阅读材料名称。同一课时有多条阅读时，复制该课时的行，每行填一条。', 'Enter the reading’s name in Title. For more readings, copy the lesson row and fill in one reading per row.')}
+        </p>
         <strong>{L(locale, '一行填写示例', 'Example row')}</strong>
         <dl style={{ marginBlock: 4 }}>
           {example.map(([column, value]) => <div key={column}><dt style={{ display: 'inline', fontWeight: 600 }}>{column}</dt>{' · '}<dd style={{ display: 'inline', margin: 0 }}>{value}</dd></div>)}
