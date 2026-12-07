@@ -1,11 +1,12 @@
 import { NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { SyncService } from './sync.service';
 import { CatalogueSourceService } from './catalogue-source.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
  * SyncService 单元测试（2026-10-26 改数据源后）。
- * 覆盖：映射表课程 + 本地独有课程的合并列表、按 courseID 建课、映射表外课程不报错。
+ * 覆盖：目录候选列表和旧课时同步接口的兼容行为。
  */
 describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
   const mockPrisma = {
@@ -13,6 +14,7 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
       findMany: jest.fn(),
       findFirst: jest.fn(),
       create: jest.fn(),
+      createMany: jest.fn(),
       update: jest.fn(),
     },
     page: {
@@ -24,6 +26,17 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
   };
 
   let service: SyncService;
+  const fixtures = [
+    { externalId: 'epicureanism', title: 'Epicureanism', lessons: [] },
+    { externalId: 'stoicism', title: 'Stoicism', lessons: [] },
+    {
+      externalId: 'quintus-horatius-flaccus',
+      title: 'Quintus Horatius Flaccus',
+      lessons: [],
+    },
+    { externalId: 'modeling-life', title: 'Modeling life', lessons: [] },
+  ];
+  const listCourses = jest.fn();
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -35,13 +48,20 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
     mockPrisma.$transaction.mockImplementation(
       (cb: (tx: typeof mockPrisma) => unknown) => cb(mockPrisma),
     );
+    listCourses.mockResolvedValue(fixtures);
     service = new SyncService(
       mockPrisma as unknown as PrismaService,
-      new CatalogueSourceService(),
+      {
+        listCourses,
+        getCourse: (id: string) =>
+          Promise.resolve(
+            fixtures.find((course) => course.externalId === id) ?? null,
+          ),
+      } as unknown as CatalogueSourceService,
     );
   });
 
-  it('listExternalCourses：映射表 4 门课 + 本地独有课程一起返回', async () => {
+  it('listExternalCourses：独立知识库课程不进入同步目录', async () => {
     mockPrisma.course.findMany.mockResolvedValue([
       { id: 'c1', title: 'Epicureanism', externalId: 'epicureanism' },
       {
@@ -61,11 +81,112 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
     expect(byId.get('modeling-life')).toEqual(
       expect.objectContaining({ localCourseId: null, status: 'not_synced' }),
     );
-    // 本地独有课程不被隐藏
-    expect(byId.get('ext-population-001')).toEqual(
-      expect.objectContaining({ localCourseId: 'c9', status: 'synced' }),
+    expect(list).toHaveLength(4);
+    expect(list.some((row) => row.localCourseId === 'c9')).toBe(false);
+  });
+
+  it('lists UUID-linked courses independently of legacy slug and never writes on list', async () => {
+    listCourses.mockResolvedValue([
+      {
+        externalId: 'uuid-1',
+        courseCode: 'C001',
+        title: 'Same',
+        localCourseId: 'ks-1',
+        lessons: [],
+      },
+      {
+        externalId: 'uuid-2',
+        courseCode: 'C027',
+        title: 'Same',
+        localCourseId: null,
+        lessons: [],
+      },
+    ]);
+    mockPrisma.course.findMany.mockResolvedValue([
+      { id: 'ks-old', title: 'Same', externalId: 'older' },
+    ]);
+    expect(await service.listExternalCourses()).toMatchObject([
+      { externalId: 'uuid-1', localCourseId: 'ks-1', status: 'synced' },
+      { externalId: 'uuid-2', localCourseId: null, status: 'not_synced' },
+    ]);
+    expect(mockPrisma.course.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.page.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('creates missing online libraries by UUID and updates title metadata only', async () => {
+    const updatedAt = new Date('2026-12-02T00:00:00Z');
+    listCourses.mockResolvedValue([
+      { externalId: 'uuid-1', title: 'Same title', localCourseId: null },
+      { externalId: 'uuid-2', title: 'Same title', localCourseId: null },
+      { externalId: 'uuid-3', title: 'Renamed', localCourseId: 'ks-3' },
+      { externalId: 'uuid-4', title: 'Unchanged', localCourseId: 'ks-4' },
+    ]);
+    mockPrisma.course.createMany.mockResolvedValue({ count: 2 });
+    mockPrisma.course.findMany.mockResolvedValue([
+      { id: 'ks-3', title: 'Old title', updatedAt },
+      { id: 'ks-4', title: 'Unchanged', updatedAt },
+    ]);
+
+    await expect(service.syncCourseTitles()).resolves.toEqual({
+      created: 0,
+      courseCreated: 2,
+      updated: 1,
+      staleMarked: 0,
+      unchanged: false,
+    });
+    expect(listCourses).toHaveBeenCalledWith(mockPrisma);
+    expect(mockPrisma.course.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          commerceCourseId: 'uuid-1',
+          externalId: 'uuid-1',
+          title: 'Same title',
+        },
+        {
+          commerceCourseId: 'uuid-2',
+          externalId: 'uuid-2',
+          title: 'Same title',
+        },
+      ],
+      skipDuplicates: true,
+    });
+    expect(mockPrisma.course.update).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.course.update).toHaveBeenCalledWith({
+      where: { id: 'ks-3' },
+      data: { title: 'Renamed', updatedAt },
+    });
+    expect(mockPrisma.page.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.page.create).not.toHaveBeenCalled();
+    expect(mockPrisma.page.update).not.toHaveBeenCalled();
+  });
+
+  it('reads the winning association after a serializable write conflict', async () => {
+    mockPrisma.$transaction.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('Write conflict', {
+        code: 'P2034',
+        clientVersion: 'test',
+      }),
     );
-    expect(list).toHaveLength(5);
+    listCourses.mockResolvedValue([
+      { externalId: 'uuid-1', title: 'Same title', localCourseId: 'ks-1' },
+    ]);
+    mockPrisma.course.findMany.mockResolvedValue([
+      { id: 'ks-1', title: 'Same title' },
+    ]);
+
+    await expect(service.syncCourseTitles()).resolves.toMatchObject({
+      courseCreated: 0,
+      updated: 0,
+      unchanged: true,
+    });
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.$transaction).toHaveBeenLastCalledWith(
+      expect.any(Function),
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    expect(mockPrisma.course.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.course.update).not.toHaveBeenCalled();
   });
 
   it('sync：映射表课程本地不存在时按 courseID + 标题建课，且报告课程新建', async () => {

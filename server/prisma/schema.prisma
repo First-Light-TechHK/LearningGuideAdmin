@@ -38,6 +38,7 @@ model Course {
   // 课程级 Online 开关（2026-10-20 由 CourseAiConfig.online 搬移而来）：该课程 AI Tutor 是否对用户侧开放
   aiTutorOnline    Boolean  @default(false)
   // 商品课程关联（2026-10-26 新增）：KS 课程 ↔ CommerceCourse，一个商品课程最多对应一个 KS 课程
+  retiredSource    Json? // 源课程物理删除前保留的身份和失效信息
   commerceCourseId String?  @unique
   commerceCourse   CommerceCourse? @relation(fields: [commerceCourseId], references: [id], onDelete: SetNull)
   createdAt        DateTime @default(now())

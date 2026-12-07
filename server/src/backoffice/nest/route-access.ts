@@ -114,7 +114,11 @@ function actionFor(method: string, segments: string[]): ActionKind {
   if (first === 'files' && ['convert', 'images'].includes(second ?? ''))
     return 'EDIT_EXISTING';
   if (first === 'sync') return 'CREATE';
-  if (method === 'POST' && first === 'courses' && third === 'release-package')
+  if (
+    method === 'POST' &&
+    first === 'courses' &&
+    ['release-package', 'knowledge-migration'].includes(third ?? '')
+  )
     return 'PUBLISH';
   if (
     first === 'releases' &&

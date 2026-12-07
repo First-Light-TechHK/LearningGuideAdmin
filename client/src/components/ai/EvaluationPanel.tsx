@@ -2,7 +2,7 @@ import './evaluation.css'
 import { TutorComparison } from './TutorComparison'
 import { evaluationText } from './evaluationText'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, App, Button, Input, Modal, Select, Space, Tabs } from '../ui'
+import { Alert, App, Button, Input, Modal, OverflowSelect as Select, OverflowText, Space, Tabs } from '../ui'
 import { http } from '../../api/client'
 import { AI_CHAT } from '../../api/ai'
 import { useAiStore } from '../../stores/aiStore'
@@ -266,7 +266,7 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
             message={L('暂时无法刷新任务记录。', 'Task history could not be refreshed.')}
             action={<Button size="small" onClick={refreshTaskHistory}>{L('重试', 'Retry')}</Button>}
           />}
-          <div className="ai-task-list ai-test-scroll">{tasks.map((task) => <Button key={task.id} onClick={() => void loadTask(task.id)}>{task.name && <span className="ai-task-name" title={task.name}>{task.name} · </span>}{task.createdAt.slice(0, 19)} · {task.config.model} · {L(({ queued: '排队中', running: '运行中', stopping: '停止中', stopped: '已停止', completed: '已结束' } as Record<string, string>)[task.status] ?? task.status, task.status)}</Button>)}
+          <div className="ai-task-list ai-test-scroll">{tasks.map((task) => <Button key={task.id} onClick={() => void loadTask(task.id)}>{task.name && <OverflowText className="ai-task-name" tooltipTitle={task.name}>{task.name + ' · '}</OverflowText>}{task.createdAt.slice(0, 19)} · {task.config.model} · {L(({ queued: '排队中', running: '运行中', stopping: '停止中', stopped: '已停止', completed: '已结束' } as Record<string, string>)[task.status] ?? task.status, task.status)}</Button>)}
           </div>
           {selected && <>
             <Space wrap>

@@ -140,6 +140,12 @@ export class AiChatService {
       resolve: async () => {
         const course = await this.knowledge.getCourse(dto.courseId);
         if (!course) throw new NotFoundException('课程不存在');
+        if (course.inactive)
+          throw new ForbiddenException({
+            code: 'KNOWLEDGE_COURSE_INACTIVE',
+            message:
+              'This knowledge course is inactive. Its content is available for download.',
+          });
         const releaseId = course.aiTestReleaseId ?? course.currentReleaseId;
         if (dto.expectedReleaseId && dto.expectedReleaseId !== releaseId) {
           throw new ConflictException('测试版本已变化，请刷新后重试');

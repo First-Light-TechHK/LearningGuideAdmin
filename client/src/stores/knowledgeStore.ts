@@ -1,6 +1,5 @@
-import { t } from '../backoffice/lib/i18n/messages'
-import { currentLocale } from '../backoffice/lib/i18n/serverText'
 import { create } from 'zustand'
+import { findKnowledgeCourseOption, knowledgeCourseOptions } from '../components/knowledge/courseIdentity'
 import {
   knowledgeApi,
   type Course,
@@ -58,7 +57,7 @@ interface KnowledgeState {
   loadExternalCourses: () => Promise<void>
   /** 切换同步目标；传 null 回到「全部课件」视图（BUG-0227） */
   selectExternal: (externalId: string | null) => Promise<void>
-  runSync: (mode: 'structure' | 'all') => Promise<SyncSummary>
+  refreshCourseCatalogue: () => Promise<SyncSummary>
 
   /** 弹窗 Import（§3.2.3 两步流程）：以转换预览内容建页 → 刷新树并选中新页 */
   importDocument: (
@@ -84,7 +83,9 @@ let autosaveTimer: ReturnType<typeof setInterval> | null = null
 /** 当前在飞的保存请求（串行化，防止乱序 PUT 覆盖新内容） */
 let savingPromise: Promise<boolean> | null = null
 const detailRequests = new Map<string, Promise<void>>()
-const syncRequests = new Map<string, Promise<SyncSummary>>()
+let catalogueRequest: Promise<SyncSummary> | undefined
+let catalogueRequestVersion = 0
+let catalogueRefreshVersion = 0
 const reorders = new Map<string, { next: string[] | null; done: Promise<void> }>()
 let selectionVersion = 0
 
@@ -145,9 +146,11 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   syncing: false,
 
   async loadCourses() {
+    const version = catalogueRefreshVersion
     set({ loading: true })
     try {
       const courses = await knowledgeApi.listCourses()
+      if (version !== catalogueRefreshVersion) return
       set({ courses })
       const sel = get().selectedCourseId
       if (sel && get().details[sel]) {
@@ -298,11 +301,13 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   },
 
   async loadExternalCourses() {
+    if (catalogueRequest) return
+    const version = ++catalogueRequestVersion
     try {
       const externalCourses = await knowledgeApi.listExternalCourses()
-      set({ externalCourses, externalCoursesError: null })
+      if (version === catalogueRequestVersion) set({ externalCourses, externalCoursesError: null })
     } catch (e) {
-      set({ externalCourses: [], externalCoursesError: (e as Error).message })
+      if (version === catalogueRequestVersion) set({ externalCoursesError: (e as Error).message })
     }
   },
 
@@ -326,29 +331,31 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     set({ selectedExternalId: externalId, selectedPageId: null, draft: null })
   },
 
-  async runSync(mode) {
-    const { selectedExternalId } = get()
-    if (!selectedExternalId) throw new Error(t(currentLocale(), 'knowledge.sync.selectTarget'))
-    const pending = syncRequests.get(selectedExternalId)
-    if (pending) return pending
-    const request = Promise.resolve().then(async () => {
-      const summary = mode === 'structure'
-        ? await knowledgeApi.syncStructure(selectedExternalId)
-        : await knowledgeApi.syncAll(selectedExternalId)
-      await get().loadCourses().catch(() => {})
-      await get().loadExternalCourses()
-      const local = get().externalCourses.find((course) => course.externalId === selectedExternalId)
-      if (local?.localCourseId) await get().refreshDetail(local.localCourseId, true).catch(() => {})
+  refreshCourseCatalogue() {
+    if (catalogueRequest) return catalogueRequest
+    catalogueRequestVersion += 1
+    catalogueRequest = Promise.resolve().then(async () => {
+      const summary = await knowledgeApi.syncCourseTitles()
+      const [courses, externalCourses] = await Promise.all([
+        knowledgeApi.listCourses(),
+        knowledgeApi.listExternalCourses(),
+      ])
+      catalogueRefreshVersion += 1
+      set(state => ({
+        courses,
+        externalCourses,
+        externalCoursesError: null,
+        selectedExternalId: findKnowledgeCourseOption(
+          knowledgeCourseOptions(courses, externalCourses), state.selectedExternalId,
+        )?.value ?? null,
+      }))
       return summary
+    }).finally(() => {
+      catalogueRequest = undefined
+      set({ syncing: false })
     })
-    syncRequests.set(selectedExternalId, request)
     set({ syncing: true })
-    try {
-      return await request
-    } finally {
-      syncRequests.delete(selectedExternalId)
-      set({ syncing: syncRequests.size > 0 })
-    }
+    return catalogueRequest
   },
 
   async importDocument(courseId, doc) {

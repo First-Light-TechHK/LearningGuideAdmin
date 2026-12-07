@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useActionLock } from '../../lib/useActionLock'
-import { App, Dropdown, Tree, Modal, Input, Tooltip, Empty } from '../ui'
+import { App, Dropdown, Tree, Modal, Input, OverflowText, Tooltip, Empty } from '../ui'
 import type { TreeDataNode } from '../ui'
 import {
   HolderOutlined,
@@ -8,11 +8,16 @@ import {
   RightOutlined,
 } from '@ant-design/icons'
 import { useKnowledgeStore } from '../../stores/knowledgeStore'
+import type { CourseIdentity } from '../../api/knowledge'
 import { UploadDocumentModal } from './UploadDocumentModal'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState';
 import { tokens } from '../../theme/tokens'
 import { PageFileIcon } from '../icons'
+import { CourseIdentityLabel } from './CourseIdentityLabel'
+import { courseLabelText, findKnowledgeCourseOption, inactiveCourse, knowledgeCourseOptions } from './courseIdentity'
 import { useKText } from './i18n'
+
+type KnowledgeTreeNode = TreeDataNode & { label: string; children?: KnowledgeTreeNode[] }
 
 /** heading 信息：层级(1-6) + 文本 */
 interface HeadingInfo {
@@ -86,20 +91,20 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
     pos: 'before' | 'after'
   } | null>(null)
 
-  const visibleCourseId = useMemo(() => {
-    if (!selectedExternalId) return null
-    return (
-      externalCourses.find((e) => e.externalId === selectedExternalId)
-        ?.localCourseId ?? null
-    )
-  }, [externalCourses, selectedExternalId])
+  const courseOptions = useMemo(() => knowledgeCourseOptions(courses, externalCourses), [courses, externalCourses])
+  const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
+  const visibleCourseId = selectedOption?.localCourseId ?? null
 
-  /** 未选同步目标时默认展示全部课件（BUG-0227）；选了目标则只显示该目标对应的本地课程 */
-  const showAll = !selectedExternalId
+  /** 未选同步目标时展示全部知识库，以及已上线但尚无知识库的课程。 */
+  const showAll = !selectedOption
+  const unlinkedOnline = useMemo(() =>
+    showAll ? courseOptions.online.filter(option => !option.localCourseId) : [],
+    [courseOptions, showAll],
+  )
   const visibleCourseIds = useMemo(
     () =>
       showAll
-        ? courses.map((c) => c.id)
+        ? courses.filter(course => !inactiveCourse(course)).map(course => course.id)
         : visibleCourseId
           ? [visibleCourseId]
           : [],
@@ -173,13 +178,24 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
     [details, visibleCourseId],
   )
 
-  const treeData = useMemo<TreeDataNode[]>(() => {
-    return courses
+  const treeData = useMemo<KnowledgeTreeNode[]>(() => {
+    // rc-tree copies string titles to the native title attribute.
+    const onlineNodes = unlinkedOnline.map(({ value, course }) => ({
+      key: `catalogue:${value}`,
+      title: '',
+      label: courseLabelText(course),
+      selectable: false,
+      isLeaf: true,
+      _course: { ...course, courseStatus: 'unlinked' } satisfies CourseIdentity,
+    })).filter(node => node.label.toLowerCase().includes(kw))
+    const knowledgeNodes = courses
       .filter((course) => visibleCourseIds.includes(course.id))
       .map((course) => {
         const detail = details[course.id]
+        const identity = courseLabelText(course)
+        const courseMatch = Boolean(kw && identity.toLowerCase().includes(kw))
         const pages = (detail?.pages ?? []).flatMap((p) => {
-          const titleMatch = p.title.toLowerCase().includes(kw)
+          const titleMatch = courseMatch || p.title.toLowerCase().includes(kw)
           const headings = parseHeadings(p.contentMd)
           // 搜索口径（§3.2.1，2026-10-19）：匹配 Page 标题 + 全部 Heading（不含正文）。
           // 标题命中→显示该页全部 Heading；仅 Heading 命中→只显示匹配的 Heading；无关键字→全部 H1-H6。
@@ -191,9 +207,10 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
           if (kw && !titleMatch && visibleHeadings.length === 0) return []
 
           // index 用于区分同层级同文本的重复 Heading，避免 Tree key 冲突
-          const headingNodes: TreeDataNode[] = visibleHeadings.map((h, index) => ({
+          const headingNodes: KnowledgeTreeNode[] = visibleHeadings.map((h, index) => ({
             key: `heading:${course.id}:${p.id}:${h.level}:${index}:${h.text}`,
-            title: h.text,
+            title: '',
+            label: h.text,
             isLeaf: true,
             _level: h.level,
             _ops: { courseId: course.id, pageId: p.id, heading: h.text } as const,
@@ -201,24 +218,28 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
           return [
             {
               key: `page:${course.id}:${p.id}`,
-              title: p.title,
+              title: '',
+              label: p.title,
               children: headingNodes,
               _stale: p.syncState === 'STALE',
               _ops: { courseId: course.id, pageId: p.id } as const,
             },
           ]
         })
-        if (kw && pages.length === 0) return null
+        if (kw && !courseMatch && pages.length === 0) return null
         return {
           key: `course:${course.id}`,
-          title: course.title,
+          title: '',
+          label: identity,
           selectable: false,
           children: pages,
+          _course: course,
           _ops: { courseId: course.id } as const,
         }
       })
-      .filter(Boolean) as TreeDataNode[]
-  }, [courses, details, kw, visibleCourseIds])
+      .filter(node => node !== null)
+    return [...onlineNodes, ...knowledgeNodes]
+  }, [courses, details, kw, unlinkedOnline, visibleCourseIds])
 
   // 搜索时自动展开命中分支
   const [searchSource, setSearchSource] = useState({ kw, treeData })
@@ -402,7 +423,7 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
     })
   }
 
-  const menuFor = (node: TreeDataNode) => {
+  const menuFor = (node: KnowledgeTreeNode) => {
     const ops = (
       node as unknown as {
         _ops?: { courseId: string; pageId?: string; heading?: string }
@@ -439,15 +460,15 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
       items: courseItems,
       onClick: ({ key }: { key: string }) => {
         if (key === 'new-page') openCreate(ops.courseId)
-        if (key === 'upload') openUpload(ops.courseId, node.title as string)
-        if (key === 'clear-files') void confirmClearCoursePages(ops.courseId, node.title as string)
+        if (key === 'upload') openUpload(ops.courseId, node.label)
+        if (key === 'clear-files') void confirmClearCoursePages(ops.courseId, node.label)
         if (key === 'del-course')
           confirmDelete(ops.courseId, text('tree.labelCourse'), () => deleteCourse(ops.courseId))
       },
     }
   }
 
-  if (showAll && courses.length === 0) {
+  if (showAll && visibleCourseIds.length === 0 && unlinkedOnline.length === 0) {
     return (
       <span style={{ fontSize: tokens.fontSize.md, color: tokens.color.text.tertiary }}>
         {text('tree.emptyAll')}
@@ -489,11 +510,13 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
             }
             onExpand={handleExpand}
             onSelect={handleSelect}
-            titleRender={(node) => {
+            titleRender={(data) => {
+            const node = data as KnowledgeTreeNode
             const stale = (node as unknown as { _stale?: boolean })._stale
             const level = (node as unknown as { _level?: number })._level
+            const course = (node as TreeDataNode & { _course?: CourseIdentity })._course
             const key = String(node.key)
-            const isCourse = key.startsWith('course:')
+            const isCourse = !!course
             const isPage = key.startsWith('page:')
             const isHeading = key.startsWith('heading:')
             const expanded = expandedKeys.map(String).includes(key)
@@ -627,25 +650,26 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
                   }}
                 >
                   {isPage && dragEnabled && (
-                    <span
-                      className="page-drag-handle"
-                      draggable
-                      title={text('tree.dragReorder')}
-                      onClick={(e) => e.stopPropagation()}
-                      onDragStart={(e) => {
-                        e.stopPropagation()
-                        e.dataTransfer.effectAllowed = 'move'
-                        // 部分浏览器必须 setData 才会触发后续拖拽事件
-                        e.dataTransfer.setData('text/plain', pid)
-                        setDraggingId(pid)
-                      }}
-                      onDragEnd={() => {
-                        setDraggingId(null)
-                        setDropTarget(null)
-                      }}
-                    >
-                      <HolderOutlined />
-                    </span>
+                    <Tooltip title={text('tree.dragReorder')} placement="right">
+                      <span
+                        className="page-drag-handle"
+                        draggable
+                        onClick={(e) => e.stopPropagation()}
+                        onDragStart={(e) => {
+                          e.stopPropagation()
+                          e.dataTransfer.effectAllowed = 'move'
+                          // 部分浏览器必须 setData 才会触发后续拖拽事件
+                          e.dataTransfer.setData('text/plain', pid)
+                          setDraggingId(pid)
+                        }}
+                        onDragEnd={() => {
+                          setDraggingId(null)
+                          setDropTarget(null)
+                        }}
+                      >
+                        <HolderOutlined />
+                      </span>
+                    </Tooltip>
                   )}
                   {isPage ? (
                     <PageFileIcon
@@ -664,8 +688,10 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
                       }}
                     />
                   ) : null}
-                  {stale ? (
-                    <Tooltip title={text('tree.staleTooltip')}>
+                  {course ? (
+                    <CourseIdentityLabel course={course} tooltipPlacement="right" />
+                  ) : stale ? (
+                    <Tooltip title={text('tree.staleTooltip')} placement="right">
                       <span
                         style={{
                           display: 'block',
@@ -677,21 +703,11 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
                           fontStyle: 'italic',
                         }}
                       >
-                        {node.title as string}
+                        {node.label}
                       </span>
                     </Tooltip>
                   ) : (
-                    <span
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {node.title as string}
-                    </span>
+                    <OverflowText tooltipPlacement="right" style={{ flex: 1 }}>{node.label}</OverflowText>
                   )}
                 </span>
                 <span style={{ display: 'flex', alignItems: 'center', flexShrink: 0, gap: tokens.spacing.xs }}>

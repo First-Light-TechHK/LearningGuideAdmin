@@ -35,6 +35,32 @@ describe('CoursesService', () => {
     await expect(service.findOne('missing')).rejects.toThrow(NotFoundException);
   });
 
+  it('按旧 externalId 暴露固定标题，保留原记录和页面 ID', async () => {
+    const old = {
+      id: 'ks-old',
+      externalId: 'modeling-life',
+      title: 'Existing library title',
+      commerceCourse: null,
+    };
+    const separate = { ...old, id: 'ks-new', externalId: 'modeling-life-2' };
+    const pages = [{ id: 'old-page', title: 'Original page' }];
+    mockPrisma.course.findMany.mockResolvedValue([old, separate]);
+    mockPrisma.course.findUnique.mockResolvedValue({ ...old, pages });
+    const [legacy, unrelated] = await service.findAll();
+    expect(legacy).toMatchObject({
+      id: old.id,
+      title: old.title,
+      legacyTitle: 'Modeling life',
+    });
+    expect(unrelated).toMatchObject({ id: separate.id });
+    expect(unrelated.legacyTitle).toBeUndefined();
+    await expect(service.findOne(old.id)).resolves.toMatchObject({
+      id: old.id,
+      legacyTitle: 'Modeling life',
+      pages,
+    });
+  });
+
   it('remove：存在 Release 历史时应抛 ConflictException 且不执行删除（§5.1.1 删除保护）', async () => {
     mockPrisma.course.findUnique.mockResolvedValue({ id: 'c1' });
     mockPrisma.release.count.mockResolvedValue(2);

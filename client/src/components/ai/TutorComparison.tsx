@@ -1,6 +1,6 @@
 import './evaluation.css'
 import { useEffect, useRef, useState } from 'react'
-import { App, Button, Input, Select, Space, Alert } from '../ui'
+import { App, Button, Input, OverflowSelect as Select, Space, Alert } from '../ui'
 import { http } from '../../api/client'
 import { AI_CHAT, chatStream } from '../../api/ai'
 import { TutorMarkdown } from './TutorMarkdown'

@@ -7,11 +7,9 @@ import {
 } from '@nestjs/common';
 import { SyncService } from './sync.service';
 import { SyncRequestDto } from './dto/sync-request.dto';
-
 /**
  * 同步接口（§5.1.5 / §3.2.2 外部源接管模型）。
- * 2026-10-26 改拍：同步数据源为 KS 内置课程 ID 映射表（`course-registry.ts`），
- * 不再运行时向 Portal 拉取课程目录；仅同步课程与课时标题。
+ * 课程目录只读展示 Backoffice 已上线的课程。
  */
 @Controller('sync')
 export class SyncController {
@@ -21,6 +19,11 @@ export class SyncController {
   @Get('external-courses')
   listExternalCourses() {
     return this.syncService.listExternalCourses();
+  }
+
+  @Post('course-titles')
+  syncCourseTitles() {
+    return this.syncService.syncCourseTitles();
   }
 
   /** 仅同步目录树结构 */

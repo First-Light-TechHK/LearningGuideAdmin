@@ -141,6 +141,62 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
   const data = object(cleanProfessorQa(expandReferenceCard(value, id)));
   const type = string(data.type, 30);
   const inputPayload = object(data.approvedPayload);
+  if (type === 'misunderstanding') {
+    const name = string(inputPayload.misunderstandingName, 200);
+    const description = string(inputPayload.misunderstandingDescription, 4000);
+    const answerMd = string(inputPayload.answerMd, 12000);
+    const definitionIds = strings(inputPayload.definitionIds, 30, 100);
+    const parentId = optionalText(inputPayload.parentId, 100);
+    const sourcePageId = optionalText(inputPayload.sourcePageId, 100);
+    const evidence = strings(data.evidence ?? [], 1, 3200);
+    const input = inputPayload.followUps;
+    if (
+      !definitionIds.length ||
+      !Array.isArray(input) ||
+      !input.length ||
+      input.length > 30
+    )
+      throw new BadRequestException('INVALID_TEACHING_CARD');
+    const followUps = (input as unknown[]).map((item) => {
+      const entry = object(item);
+      const depth = string(entry.depth, 10);
+      if (!['low', 'medium', 'high'].includes(depth))
+        throw new BadRequestException('INVALID_TEACHING_CARD');
+      return { cardId: string(entry.cardId, 100), depth };
+    });
+    const links = [
+      ...definitionIds,
+      ...followUps.map((entry) => entry.cardId),
+      ...(parentId ? [parentId] : []),
+    ];
+    if (links.includes(id) || new Set(links).size !== links.length)
+      throw new BadRequestException('INVALID_TEACHING_CARD');
+    return {
+      type,
+      topic: '*',
+      conceptId: id,
+      canonicalPoint: answerMd.slice(0, 2000),
+      bilingual: {
+        conceptLabel: { en: name, zh: name },
+        summary: { en: description, zh: description },
+        triggers: { en: [], zh: [] },
+      },
+      approvedPayload: {
+        misunderstandingName: name,
+        misunderstandingDescription: description,
+        answerMd,
+        definitionIds,
+        followUps,
+        ...(parentId && { parentId }),
+        ...(sourcePageId && evidence.length && { sourcePageId }),
+      },
+      evidence,
+      links,
+      useWhen: ['*'],
+      doNotUseWhen: [],
+      priority: 10,
+    };
+  }
   const similarQuestions =
     type === 'professor_qa'
       ? similarQuestionsOf(inputPayload.similarQuestions)
@@ -295,6 +351,7 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
       },
       approvedPayload: {
         question,
+        ...(inputPayload.socraticOnly === true && { socraticOnly: true }),
         ...(similarQuestions !== undefined && { similarQuestions }),
         answerMd,
         refObjects: references.map((ref) => ({ ...ref })),
@@ -1610,9 +1667,75 @@ export class TeachingCardsService {
     value: unknown,
     employeeId: string,
     stamp?: string,
+    related?: unknown,
   ) {
     return this.prisma.$transaction(async (tx) => {
       await this.lockExistingCourse(tx, courseId, stamp);
+      const created = new Map<string, string>();
+      if (related !== undefined) {
+        const entry = object(value);
+        if (
+          entry.type !== 'misunderstanding' ||
+          !Array.isArray(related) ||
+          related.length > 60
+        )
+          throw new BadRequestException('INVALID_TEACHING_CARD');
+        const payload = object(entry.approvedPayload);
+        const definitions = strings(payload.definitionIds, 30, 100);
+        if (!Array.isArray(payload.followUps) || payload.followUps.length > 30)
+          throw new BadRequestException('INVALID_TEACHING_CARD');
+        const followUps = (payload.followUps as unknown[]).map(object);
+        for (const raw of related as unknown[]) {
+          const item = object(raw);
+          const key = string(item.key, 100);
+          const draft = object(item.draft);
+          const content = object(draft.approvedPayload);
+          if (
+            created.has(key) ||
+            !key.startsWith('new:') ||
+            (!(
+              draft.type === 'concept' &&
+              definitions.includes(key) &&
+              typeof content.definitionName === 'string'
+            ) &&
+              !(
+                draft.type === 'professor_qa' &&
+                followUps.some((link) => link.cardId === key) &&
+                typeof content.question === 'string'
+              ))
+          )
+            throw new BadRequestException('INVALID_TEACHING_CARD');
+          const row = await this.saveEntry(
+            tx,
+            courseId,
+            undefined,
+            undefined,
+            {
+              ...draft,
+              approvedPayload: {
+                ...content,
+                ...(draft.type === 'professor_qa' && { socraticOnly: true }),
+              },
+            },
+            employeeId,
+          );
+          created.set(key, row.id);
+        }
+        value = {
+          ...entry,
+          approvedPayload: {
+            ...payload,
+            definitionIds: definitions.map((key) => created.get(key) ?? key),
+            followUps: followUps.map((link) => ({
+              ...link,
+              cardId:
+                typeof link.cardId === 'string'
+                  ? (created.get(link.cardId) ?? link.cardId)
+                  : link.cardId,
+            })),
+          },
+        };
+      }
       const row = await this.saveEntry(
         tx,
         courseId,
@@ -1892,6 +2015,35 @@ export class TeachingCardsService {
   ) {
     const stableId = id ?? newId ?? randomUUID();
     const draft = draftOf(value, stableId);
+    if (draft.type === 'misunderstanding') {
+      const payload = object(draft.approvedPayload);
+      const rows = await tx.tutorTeachingCard.findMany({
+        where: { courseId, deletedAt: null },
+        select: { id: true, draft: true },
+      });
+      const byId = new Map(rows.map((row) => [row.id, object(row.draft)]));
+      const definitions = payload.definitionIds as string[];
+      const followUps = payload.followUps as { cardId: string }[];
+      if (
+        definitions.some((key) => byId.get(key)?.type !== 'concept') ||
+        followUps.some(
+          ({ cardId }) => byId.get(cardId)?.type !== 'professor_qa',
+        ) ||
+        wikiTeachingReferenceIds(payload.answerMd as string).some(
+          (key) => byId.get(key)?.type !== 'ref_obj',
+        )
+      )
+        throw new BadRequestException('MISUNDERSTANDING_LINK_INVALID');
+      const visited = new Set([stableId]);
+      let parent = payload.parentId;
+      while (typeof parent === 'string' && parent) {
+        const target = byId.get(parent);
+        if (visited.has(parent) || target?.type !== 'misunderstanding')
+          throw new BadRequestException('MISUNDERSTANDING_LINK_INVALID');
+        visited.add(parent);
+        parent = object(target.approvedPayload).parentId;
+      }
+    }
     const legacyType =
       typeof draft.type === 'string' && LEGACY_CARD_TYPES.includes(draft.type);
     if (draft.type === 'ref_obj') {
@@ -1918,8 +2070,8 @@ export class TeachingCardsService {
     }
     if (
       draft.type === 'concept' &&
-      (draft.evidence as string[]).length &&
-      object(draft.approvedPayload).definitionName !== undefined
+      object(draft.approvedPayload).definitionName !== undefined &&
+      (draft.evidence as string[]).length
     ) {
       const payload = draft.approvedPayload as Prisma.InputJsonObject;
       const [excerpt] = draft.evidence as string[];
@@ -1949,8 +2101,27 @@ export class TeachingCardsService {
         ? storeReferenceContent(draft, wordMath)
         : draft;
     const saved = { draft: stored, approved: stored, reviewerId: employeeId };
+    const checkSocraticReferences = async () => {
+      if (draft.type !== 'professor_qa') return;
+      const payload = object(draft.approvedPayload);
+      if (payload.socraticOnly !== true) return;
+      const ids = wikiTeachingReferenceIds(payload.answerMd as string);
+      if (!ids.length) return;
+      const refs = await tx.tutorTeachingCard.findMany({
+        where: { courseId, deletedAt: null, id: { in: ids } },
+        select: { id: true, draft: true },
+      });
+      const valid = new Set(
+        refs
+          .filter((row) => object(row.draft).type === 'ref_obj')
+          .map((row) => row.id),
+      );
+      if (ids.some((key) => !valid.has(key)))
+        throw new BadRequestException('MISUNDERSTANDING_LINK_INVALID');
+    };
     if (!id) {
       if (legacyType) throw new BadRequestException('INVALID_TEACHING_CARD');
+      await checkSocraticReferences();
       return tx.tutorTeachingCard.create({
         data: {
           id: stableId,
@@ -1975,6 +2146,23 @@ export class TeachingCardsService {
     if (existing.revision !== revision)
       throw new ConflictException('TEACHING_CARD_REVISION_CHANGED');
     const previous = existing.draft as Prisma.JsonObject;
+    if (existingType !== draft.type) {
+      const rows = await tx.tutorTeachingCard.findMany({
+        where: { courseId, deletedAt: null },
+        select: { draft: true },
+      });
+      if (
+        rows.some((row) => {
+          const item = object(row.draft);
+          return (
+            item.type === 'misunderstanding' &&
+            Array.isArray(item.links) &&
+            item.links.includes(stableId)
+          );
+        })
+      )
+        throw new ConflictException('MISUNDERSTANDING_LINK_INVALID');
+    }
     if (
       draft.type === 'ref_obj' &&
       (hasReferenceContent(previous) || wordMath)
@@ -1989,12 +2177,15 @@ export class TeachingCardsService {
     }
     if (draft.type === 'professor_qa' && existingType === 'professor_qa') {
       const payload = draft.approvedPayload as Prisma.InputJsonObject;
+      if (object(previous.approvedPayload).socraticOnly === true)
+        Object.assign(payload, { socraticOnly: true });
       if (payload.similarQuestions === undefined) {
         const { similarQuestions } = object(previous.approvedPayload);
         if (Array.isArray(similarQuestions))
           Object.assign(payload, { similarQuestions });
       }
     }
+    await checkSocraticReferences();
     const converting =
       existingType === 'concept' &&
       draft.type === 'concept' &&

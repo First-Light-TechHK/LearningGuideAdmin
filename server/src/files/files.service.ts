@@ -17,6 +17,10 @@ import { latexToMarkdown } from './latex-to-markdown';
 import { prepareDocxMath } from './docx-math';
 import { CourseStorageService } from '../commerce-courses/storage.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  courseInactive,
+  knowledgeCourseStateSelect,
+} from '../prisma/course-access';
 import { lockCourseRow } from '../prisma/course-lock';
 import { TeachingImportError } from '../releases/teaching-import-issues';
 import {
@@ -175,6 +179,11 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
         byCourse.set(asset.courseId, group);
       }
       for (const [courseId, courseAssets] of byCourse) {
+        const identity = await this.prisma.course.findUnique({
+          where: { id: courseId },
+          select: knowledgeCourseStateSelect,
+        });
+        if (courseInactive(identity)) continue;
         const [pages, releases, teachingCards] = await Promise.all([
           this.prisma.page.findMany({
             where: { courseId },

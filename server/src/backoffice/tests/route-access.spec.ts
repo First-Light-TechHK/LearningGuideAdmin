@@ -336,6 +336,7 @@ describe('route access classification', () => {
       ['PUT', '/api/pages/p1', 'EDIT_EXISTING'],
       ['DELETE', '/api/pages/p1', 'DELETE'],
       ['GET', '/api/sync/external-courses', 'VIEW'],
+      ['POST', '/api/sync/course-titles', 'CREATE'],
       ['POST', '/api/sync/structure', 'CREATE'],
       ['POST', '/api/sync/all', 'CREATE'],
       ['POST', '/api/files/convert', 'EDIT_EXISTING'],

@@ -162,6 +162,16 @@ test('keeps preview controls outside the focusable page content', async (t) => {
   assert.ok(history.getByRole('button', { name: 'Download files for V2' }))
 })
 
+test('cancel closes file selection and leaves version history open', async () => {
+  const history = await openDownloadHistory('ADMIN')
+  fireEvent.click(history.getByRole('button', { name: 'Download files for V2' }))
+  const dialog = within(await screen.findByRole('dialog', { name: 'Download version files' }))
+  assert.equal(dialog.queryAllByRole('button', { name: 'Back to version history' }).length, 0)
+  fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+  assert.equal(screen.queryAllByRole('dialog', { name: 'Download version files' }).length, 0)
+  assert.ok(history.getByRole('button', { name: 'Download files for V2' }))
+})
+
 test('offers only reading documents and a migration ZIP, then retries only the failed file', async (t) => {
   const requests: string[] = []
   const saved: string[] = []

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentRef } from 'react'
 import { knowledgeApi, type PageNode } from '../../api/knowledge'
 import { definitionBody, definitionFields, type TeachingDraft } from '../../api/teachingCards'
-import { Alert, Button, Input, Select } from '../ui'
+import { Alert, Button, Input, OverflowSelect as Select } from '../ui'
 import { CourseReferencePicker } from './CourseReferencePicker'
 import { useKText } from './i18n'
 
@@ -36,12 +36,13 @@ export function DefinitionEditor({ courseId, draft, disabled, missing, update }:
   const [picker, setPicker] = useState(false)
   const caret = useRef<[number, number] | null>(null)
   const attrs = (key: string) => ({ required: true, 'aria-label': label(key), 'aria-invalid': missing.includes(key) || undefined })
+  const requiredMark = <span className="teaching-required" aria-hidden="true"> *</span>
   return <>
-    <label>{label('definitionName')} *
+    <label>{label('definitionName')}{requiredMark}
       <Input {...attrs('definitionName')} maxLength={100} value={name} disabled={disabled}
         onChange={event => update({ approvedPayload: patch({ definitionName: event.target.value }) })} />
     </label>
-    <label>{label('definitionBody')} *
+    <label>{label('definitionBody')}{requiredMark}
       <Input.TextArea ref={bodyInput} {...attrs('definitionBody')} rows={6} value={body} disabled={disabled} maxLength={12000}
         onChange={event => update({ approvedPayload: patch({ answerMd: event.target.value }) })} />
     </label>

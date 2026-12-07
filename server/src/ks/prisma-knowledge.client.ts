@@ -30,6 +30,29 @@ const COURSE_FIELDS = {
   aiTutorOnline: true,
 } as const;
 
+const COURSE_STATE_FIELDS = {
+  ...COURSE_FIELDS,
+  retiredSource: true,
+  commerceCourse: { select: { id: true, slug: true, archivedAt: true } },
+} as const;
+
+function tutorCourse({
+  retiredSource,
+  commerceCourse,
+  ...course
+}: Prisma.CourseGetPayload<{
+  select: typeof COURSE_STATE_FIELDS;
+}>): KnowledgeCourse {
+  const inactive = Boolean(retiredSource || commerceCourse?.archivedAt);
+  return {
+    ...course,
+    ...(commerceCourse && commerceCourse.id === course.externalId
+      ? { learnerSlug: commerceCourse.slug }
+      : {}),
+    ...(inactive ? { inactive: true, aiTutorOnline: false } : {}),
+  };
+}
+
 /**
  * KnowledgeClient 的 KS 侧实现：直接读 KS 的表。
  * 同进程时注入给 Agent；独立部署时由 KsInternalController 对外提供同样的数据。
@@ -61,28 +84,57 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     );
   }
 
-  getCourse(courseId: string): Promise<KnowledgeCourse | null> {
-    return this.prisma.course.findUnique({
+  async getCourse(courseId: string): Promise<KnowledgeCourse | null> {
+    const course = await this.prisma.course.findUnique({
       where: { id: courseId },
-      select: COURSE_FIELDS,
+      select: COURSE_STATE_FIELDS,
     });
+    return course ? tutorCourse(course) : null;
   }
 
-  getCourseByExternalId(externalId: string): Promise<KnowledgeCourse | null> {
-    return this.prisma.course.findFirst({
-      where: { externalId },
-      select: COURSE_FIELDS,
+  async getCourseByExternalId(
+    externalId: string,
+  ): Promise<KnowledgeCourse | null> {
+    const source = await this.prisma.commerceCourse.findUnique({
+      where: { slug: externalId },
+      select: { archivedAt: true, ksCourse: { select: COURSE_STATE_FIELDS } },
     });
+    if (source?.archivedAt) return null;
+    if (source?.ksCourse) return tutorCourse(source.ksCourse);
+    const candidates = await this.prisma.course.findMany({
+      where: {
+        externalId,
+        retiredSource: { equals: Prisma.DbNull },
+        OR: [
+          { commerceCourseId: null },
+          { commerceCourse: { archivedAt: null } },
+        ],
+      },
+      select: COURSE_STATE_FIELDS,
+      take: 2,
+    });
+    const course = candidates.length === 1 ? candidates[0] : null;
+    return course ? tutorCourse(course) : null;
   }
 
-  listCourses(
+  async listCourses(
     options: { mappedOnly?: boolean } = {},
   ): Promise<KnowledgeCourse[]> {
-    return this.prisma.course.findMany({
-      where: options.mappedOnly ? { externalId: { not: null } } : undefined,
-      select: COURSE_FIELDS,
+    const rows = await this.prisma.course.findMany({
+      where: options.mappedOnly
+        ? {
+            externalId: { not: null },
+            retiredSource: { equals: Prisma.DbNull },
+            OR: [
+              { commerceCourseId: null },
+              { commerceCourse: { archivedAt: null } },
+            ],
+          }
+        : undefined,
+      select: COURSE_STATE_FIELDS,
       orderBy: { title: 'asc' },
     });
+    return rows.map(tutorCourse);
   }
 
   getReleaseMeta(releaseId: string): Promise<KnowledgeReleaseMeta | null> {
@@ -100,10 +152,12 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         courseId: true,
         versionTag: true,
         snapshotData: true,
+        course: { select: COURSE_STATE_FIELDS },
         _count: { select: { knowledgeChunks: true } },
       },
     });
-    if (!release) return null;
+    if (!release || (release.course && tutorCourse(release.course).inactive))
+      return null;
     const snapshot = release.snapshotData as {
       pages?: KnowledgeReleasePage[];
       teachingPackage?: unknown;
