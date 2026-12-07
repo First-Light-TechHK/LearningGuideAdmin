@@ -426,6 +426,7 @@
       "READING_TYPE_INVALID": "第 {row} 行：类型必须是图书、文章、论文或其他。",
       "READING_TYPE_INVALID_NO_ROW": "有一条阅读的类型不是图书、文章、论文或其他。",
       "READING_COLUMNS_INVALID": "文件与模板不符（缺少：{missing}）。请下载模板，按模板的列填写。",
+      "COURSE_SLUG_CONFLICT": "课程 {courseCode} 的网址“{slug}”已被在线课程 {conflictingCode}（版本 {versionLabel}）使用。请联系管理员为两门课分配不同的网址后再试。",
       "PUBLISH_BLOCKED": "这门课程还不能发布。",
       "NO_DRAFT": "没有可发布的草稿。",
       "EXPORT_REQUIRES_LIVE_VERSION": "请先发布课程，再导出。",

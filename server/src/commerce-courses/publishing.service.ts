@@ -32,7 +32,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
-import { checkPublishedTitle } from './published-title';
+import { checkPublishedIdentity } from './published-title';
 import { lockCourse } from './course-write';
 
 export interface VersionLabelResult {
@@ -308,7 +308,7 @@ export class PublishingService {
           return null;
         }
         if (locked.liveStatus === 'ONLINE' && locked.liveVersionId) {
-          await checkPublishedTitle(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
+          await checkPublishedIdentity(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
         }
         const last = await tx.courseVersion.findFirst({
           where: { courseId },
@@ -604,7 +604,7 @@ export class PublishingService {
       }
       const from = course.liveStatus;
       if (status === 'ONLINE' && from !== 'ONLINE') {
-        await checkPublishedTitle(tx, courseId, (body as Record<string, unknown>).confirmDuplicateTitle);
+        await checkPublishedIdentity(tx, courseId, (body as Record<string, unknown>).confirmDuplicateTitle);
       }
       const priorOnlineCount =
         status === 'ONLINE' && from !== 'ONLINE'

@@ -380,6 +380,9 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setStatusCourse(null)
       setStatusReason('')
       await load()
+    } else if (result.code === 'COURSE_SLUG_CONFLICT') {
+      setStatusCourse(null)
+      setMessage(courseFailureNotice(locale, L('状态更新失败', 'Status update failed'), result))
     } else setMessage(L(`状态更新失败：${result.message ?? result.error}`, `Status update failed: ${result.message ?? result.error}`))
   }
 

@@ -1,5 +1,6 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { courseErrorText } from '../src/backoffice/lib/courseErrors'
 import { requestPublication } from '../src/backoffice/lib/coursePublication'
 
 const original = globalThis.fetch
@@ -42,5 +43,21 @@ test('listing and renaming show the conflicting course, language and version, th
     })
     assert.equal(result?.success, true)
     assert.deepEqual(requests, [body, { ...body, confirmDuplicateTitle: 'snapshot-token' }])
+  }
+})
+
+test('a reserved online URL is actionable in both languages and cannot be confirmed away', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    success: false, error: {
+      code: 'COURSE_SLUG_CONFLICT',
+      details: { courseCode: 'C003', conflictingCode: 'SCI001', versionLabel: '1.2', slug: 'modeling-life' },
+    },
+  }), { status: 409 })
+  for (const locale of ['zh-CN', 'en-GB']) {
+    const result = await requestPublication('/publish', { notifyLearners: true }, locale, () => assert.fail('URL conflicts cannot be confirmed'))
+    assert.ok(result && !result.success)
+    const text = courseErrorText(locale, result)
+    for (const field of ['C003', 'SCI001', '1.2', 'modeling-life']) assert.ok(text.includes(field), text)
+    assert.match(text, locale === 'zh-CN' ? /网址/ : /URL/)
   }
 })

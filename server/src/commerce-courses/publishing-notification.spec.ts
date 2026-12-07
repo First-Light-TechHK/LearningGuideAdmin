@@ -19,8 +19,19 @@ type Fake = {
 };
 
 function buildService(fake: Fake): PublishingService {
+  const published = {
+    code: 'C001',
+    slug: 'published-course',
+    defaultContentLanguage: 'zh-CN',
+    localizations: [{ language: 'zh-CN', title: '已上线的课程' }],
+    lessons: [],
+    categoryId: fake.publishedCategoryId === undefined ? 'live-category' : fake.publishedCategoryId,
+  };
   const tx = {
-    $queryRaw: jest.fn().mockResolvedValue([{ id: COURSE_ID }]),
+    $queryRaw: jest.fn()
+      .mockResolvedValueOnce([{ id: COURSE_ID }]) // Target row lock.
+      .mockResolvedValueOnce([published])
+      .mockResolvedValue([]), // No competing online course.
     commerceCourse: {
       update: jest.fn(),
       findUnique: jest.fn((args: { select: Record<string, unknown> }) =>
@@ -50,14 +61,7 @@ function buildService(fake: Fake): PublishingService {
         return {
           course: { categoryId: 'draft-category' },
           snapshotData: {
-            course: {
-              code: 'C001',
-              slug: 'published-course',
-              defaultContentLanguage: 'zh-CN',
-              localizations: [{ language: 'zh-CN', title: '已上线的课程' }],
-              lessons: [],
-              categoryId: fake.publishedCategoryId === undefined ? 'live-category' : fake.publishedCategoryId,
-            },
+            course: published,
           },
         };
       }),

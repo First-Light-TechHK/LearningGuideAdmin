@@ -426,6 +426,7 @@
       "READING_TYPE_INVALID": "Row {row}: the type must be Book, Article, Paper or Other.",
       "READING_TYPE_INVALID_NO_ROW": "A reading has a type that is not Book, Article, Paper or Other.",
       "READING_COLUMNS_INVALID": "This file does not match the template (missing: {missing}). Download the template and use its columns.",
+      "COURSE_SLUG_CONFLICT": "The URL “{slug}” for {courseCode} is already in use by online course {conflictingCode} (version {versionLabel}). Ask an administrator to assign separate URLs before retrying.",
       "PUBLISH_BLOCKED": "This course cannot be published yet.",
       "NO_DRAFT": "There is no draft to publish.",
       "EXPORT_REQUIRES_LIVE_VERSION": "Publish the course before exporting it.",

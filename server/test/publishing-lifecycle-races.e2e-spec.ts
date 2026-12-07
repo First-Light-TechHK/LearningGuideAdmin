@@ -229,6 +229,65 @@ describe('publication serialization against course writes (e2e)', () => {
       .resolves.toMatchObject({ versionNo: 2 });
   });
 
+  it('reserves an online URL across categories even if the original draft releases it', async () => {
+    const publishing = app.get(PublishingService);
+    const first = await completeCourse('url-first', false);
+    const second = await completeCourse('url-second', false);
+    await publishing.publish(first.id, null);
+    await prisma.commerceCourse.update({
+      where: { id: first.id }, data: { slug: first.slug + '-draft', hasDraft: true },
+    });
+    await prisma.commerceCourse.update({
+      where: { id: second.id }, data: { slug: first.slug },
+    });
+    await publishing.publish(second.id, null);
+    const courses = [first, second];
+    const online = { status: 'ONLINE', reason: 'QA listing' };
+    const results = await Promise.allSettled(courses.map(({ id }) => publishing.changeStatus(id, online, null)));
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const loser = results.findIndex((result) => result.status === 'rejected');
+    const owner = courses[1 - loser];
+    const conflict = {
+      code: 'COURSE_SLUG_CONFLICT',
+      details: { courseCode: courses[loser].code, slug: first.slug, conflictingCode: owner.code },
+    };
+    expect(results[loser]).toMatchObject({ reason: { response: conflict } });
+    const admin = await signInAs(app);
+    const url = '/api/backoffice/courses/' + courses[loser].id + '/live-status';
+    const response = await admin.post(url).send({ ...online, confirmDuplicateTitle: 'allow' }).expect(409);
+    expect(response.body.error).toMatchObject(conflict);
+    expect(response.body.error.details.confirmation).toBeUndefined();
+    await publishing.changeStatus(owner.id, { status: 'OFFLINE', reason: 'QA unlisting' }, null);
+    await admin.post(url).send(online).expect(200);
+  });
+
+  it('blocks online URL changes without a title change and never creates a rejected version', async () => {
+    const publishing = app.get(PublishingService);
+    const owner = await completeCourse('url-owner');
+    const other = await completeCourse('url-rename');
+    await prisma.commerceCourse.update({
+      where: { id: owner.id }, data: { slug: owner.slug + '-draft' },
+    });
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: other.id }, data: { title: 'Published title' },
+    });
+    await prisma.commerceCourse.update({ where: { id: other.id }, data: { slug: owner.slug } });
+    await expect(publishing.publish(other.id, null, { confirmDuplicateTitle: 'allow' }))
+      .rejects.toMatchObject({ response: {
+        code: 'COURSE_SLUG_CONFLICT',
+        details: { courseCode: other.code, slug: owner.slug, conflictingCode: owner.code, versionLabel: '1.1' },
+      } });
+    expect(await prisma.courseVersion.count({ where: { courseId: other.id } })).toBe(1);
+    await prisma.commerceCourse.update({ where: { id: other.id }, data: { slug: other.slug } });
+    await prisma.courseLocalization.updateMany({
+      where: { courseId: other.id }, data: { overview: 'Independent update' },
+    });
+    await expect(publishing.publish(other.id, null)).resolves.toMatchObject({ versionNo: 2 });
+    await publishing.changeStatus(owner.id, { status: 'HIDDEN', reason: 'QA hide' }, null);
+    await prisma.commerceCourse.update({ where: { id: other.id }, data: { slug: owner.slug, hasDraft: true } });
+    await expect(publishing.publish(other.id, null)).resolves.toMatchObject({ versionNo: 3 });
+  });
+
   it('allows a different category and does not compare a title across languages', async () => {
     const publishing = app.get(PublishingService);
     const first = await completeCourse('category-one');

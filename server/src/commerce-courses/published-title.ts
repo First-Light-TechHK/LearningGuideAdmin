@@ -6,15 +6,17 @@ import type { VersionSnapshot } from './version-snapshot';
 type Title = { language: string; title: string };
 type Published = {
   code: string;
+  slug: string;
   categoryId: string | null;
   localizations: Title[];
   versionId: string;
   versionLabel: string;
 };
 
-// Match the Portal's category fallback for older snapshots. Never consult unpublished titles.
-const publishedTitles = Prisma.sql`
+// Match Portal's slug and category fallbacks for legacy snapshots. Titles always come from the listed version.
+const publishedIdentities = Prisma.sql`
   SELECT c.code, v.id AS "versionId",
+         COALESCE(v."snapshotData"->'course'->>'slug', c.slug) AS slug,
          COALESCE(NULLIF(v."versionLabel", ''), v."versionNo"::text) AS "versionLabel",
          CASE WHEN v."snapshotData"->'course' ? 'categoryId'
            THEN v."snapshotData"->'course'->>'categoryId'
@@ -41,8 +43,8 @@ function titles(rows: Title[]) {
   );
 }
 
-/** Called with the target course locked. Only new learner-visible collisions need consent. */
-export async function checkPublishedTitle(
+/** Called with the target course locked. URLs must be unique. A duplicate title requires explicit consent. */
+export async function checkPublishedIdentity(
   tx: Prisma.TransactionClient,
   courseId: string,
   confirmation: unknown,
@@ -50,7 +52,7 @@ export async function checkPublishedTitle(
 ) {
   const [previous] = await tx.$queryRaw<
     Published[]
-  >`${publishedTitles} WHERE c.id = ${courseId}`;
+  >`${publishedIdentities} WHERE c.id = ${courseId}`;
   const target = draft ?? previous;
   if (!target) return;
   const changed = titles(target.localizations);
@@ -59,19 +61,40 @@ export async function checkPublishedTitle(
       if (changed.get(language) === name) changed.delete(language);
     }
   }
-  if (!changed.size) return;
+  const checkSlug = !draft || previous?.slug !== draft.slug;
+  if (!changed.size && !checkSlug) return;
 
-  // Two courses can be listed concurrently. Take one transaction lock per category,
-  // then use a separate read-committed statement to see the winner's live snapshot.
-  await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(
-    hashtext('course-publication'), hashtext(${target.categoryId ?? ''}))`;
+  // An edited draft can free a URL in CommerceCourse while the listed version still owns it.
+  // Always lock URL before category, then read again in a separate READ COMMITTED statement.
+  if (checkSlug) {
+    await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(
+      hashtext('course-publication-slug'), hashtext(${target.slug}))`;
+  }
+  if (changed.size) {
+    await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(
+      hashtext('course-publication'), hashtext(${target.categoryId ?? ''}))`;
+  }
   const online = await tx.$queryRaw<Published[]>`
     SELECT * FROM (
-      ${publishedTitles}
+      ${publishedIdentities}
       WHERE c.id <> ${courseId} AND c."archivedAt" IS NULL AND c."liveStatus" = 'ONLINE'
     ) AS live
-    WHERE live."categoryId" IS NOT DISTINCT FROM ${target.categoryId}::text
+    WHERE (${checkSlug} AND live.slug = ${target.slug})
+       OR (${changed.size > 0} AND live."categoryId" IS NOT DISTINCT FROM ${target.categoryId}::text)
     ORDER BY live.code`;
+  const owner = checkSlug && online.find((row) => row.slug === target.slug);
+  if (owner) {
+    throw new ConflictException({
+      code: 'COURSE_SLUG_CONFLICT',
+      message: 'Another online course already uses this course URL.',
+      details: {
+        courseCode: target.code,
+        slug: target.slug,
+        conflictingCode: owner.code,
+        versionLabel: owner.versionLabel,
+      },
+    });
+  }
   const conflicts = online.flatMap(
     ({ code, versionId, versionLabel, localizations }) =>
       (Array.isArray(localizations) ? localizations : [])
