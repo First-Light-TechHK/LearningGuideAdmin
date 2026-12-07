@@ -1,0 +1,31 @@
+.knowledge-course-identity {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: bottom;
+}
+
+.knowledge-course-code {
+  flex: none;
+  white-space: pre;
+  font-weight: 600;
+}
+
+.knowledge-course-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knowledge-course-status {
+  flex: none;
+  margin-inline-start: 0.4em;
+  font-size: 0.85em;
+}
+
+.ant-select-selection-item:has(.knowledge-course-identity) {
+  display: flex;
+  min-width: 0;
+}

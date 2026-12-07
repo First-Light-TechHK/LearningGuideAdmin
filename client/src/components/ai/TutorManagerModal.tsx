@@ -58,7 +58,7 @@ export function TutorManagerModal() {
       render: (_: boolean, row) => {
         const status = STATUS_TEXT[row.available ? 'available' : row.blockedReason ?? 'not-online']
         return (
-          <span style={{ color: status.colour, fontSize: 12 }} title={status.text}>
+          <span style={{ color: status.colour, fontSize: 12 }}>
             {status.text}
           </span>
         )

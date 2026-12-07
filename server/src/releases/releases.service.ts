@@ -9,6 +9,7 @@ import JSZip from 'jszip';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { Prisma, type Page, type TutorTeachingCard } from '@prisma/client';
+import { commerceIdentitySelect, presentCourse } from '../sync/course-identity';
 import { lockCourseRow } from '../prisma/course-lock';
 import { AI_CHAT } from '../common/tutor-running-solution';
 import { PrismaService } from '../prisma/prisma.service';
@@ -126,6 +127,7 @@ export class ReleasesService {
       const course = await tx.course.findUnique({
         where: { id: courseId },
         include: {
+          commerceCourse: { select: commerceIdentitySelect },
           pages: {
             orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
             select: {
@@ -294,7 +296,7 @@ export class ReleasesService {
         data: {
           ...(id ? { id } : {}),
           courseId,
-          versionTag: `${course.title}_${this.timestamp()}`,
+          versionTag: `${presentCourse(course).displayTitle ?? course.title}_${this.timestamp()}`,
           revisionNotes: dto.revisionNotes,
           snapshotData,
         },

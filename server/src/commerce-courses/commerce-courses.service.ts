@@ -332,6 +332,8 @@ export class CommerceCoursesService {
    */
   async archiveCourse(id: string, actorEmployeeId: string | null) {
     return this.prisma.$transaction(async (tx) => {
+      // Knowledge writers lock their course before acquiring the source course lock.
+      await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
       await lockCourse(tx, id);
       const course = await tx.commerceCourse.findUnique({
         where: { id },

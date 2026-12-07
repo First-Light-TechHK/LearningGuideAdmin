@@ -1,3 +1,36 @@
+.ai-test-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.ai-test-toolbar > :not(.ai-test-release-trigger) {
+  flex: none;
+}
+
+.ai-test-toolbar > .ai-segmented,
+.ai-test-toolbar > .ai-test-new-chat {
+  margin-inline-start: auto;
+}
+
+.ai-test-release-trigger {
+  min-inline-size: 6ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: inherit;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+}
+
+.ai-test-release-trigger:focus-visible {
+  outline-offset: -2px;
+}
+
 /* Match the Portal lesson Tutor within the Backoffice AI Test conversation. */
 .ai-test-messages .tutor-message-row { display:flex; flex-direction:column; }
 .ai-test-messages .tutor-message-line { display:flex; min-width:0; }

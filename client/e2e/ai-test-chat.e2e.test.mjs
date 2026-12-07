@@ -31,6 +31,64 @@ const richAnswer = [
 
 const composerSelector = '.ai-test-composer'
 
+async function assertTooltipOnRight(tooltip, trigger) {
+  await tooltip.waitFor()
+  const [popup, anchor] = await Promise.all([tooltip.boundingBox(), trigger.boundingBox()])
+  assert.ok(popup && anchor && popup.x >= anchor.x + anchor.width, 'The hint should open beside its trigger')
+}
+
+async function assertCourseHeader(page, { changeCourse, online }) {
+  const combobox = page.getByRole('combobox', { name: changeCourse })
+  const select = page.locator('.ant-select').filter({ has: combobox })
+  const header = select.locator('..')
+  const onlineSwitch = header.getByRole('switch', { name: online })
+  assert.equal(await header.locator('.knowledge-course-identity').count(), 1)
+  assert.equal(await select.locator('.knowledge-course-code').textContent(), 'ERH001 · ')
+  assert.ok(await select.locator('.knowledge-course-name').evaluate(element => element.scrollWidth > element.clientWidth))
+  const courseBox = await select.boundingBox()
+  const switchBox = await onlineSwitch.boundingBox()
+  assert.ok(courseBox.x + courseBox.width <= switchBox.x)
+  assert.ok(Math.abs(courseBox.y + courseBox.height / 2 - switchBox.y - switchBox.height / 2) <= 1)
+  assert.ok(await header.evaluate(element => element.scrollWidth <= element.clientWidth + 1))
+  assert.equal(await onlineSwitch.getAttribute('aria-checked'), 'true')
+  return combobox
+}
+
+async function assertToolbar(page, releaseName, { live, setLive, newChat, truncated, allowScroll = false }) {
+  const toolbar = page.locator('.ai-test-toolbar')
+  const release = toolbar.getByRole('button', { name: releaseName, exact: true })
+  await release.waitFor()
+  assert.ok(!await release.getAttribute('title'))
+  assert.equal(await toolbar.locator('.knowledge-course-identity').count(), 0)
+  if (truncated !== undefined) {
+    const { available, required } = await release.evaluate((element) => ({
+      available: element.clientWidth, required: element.scrollWidth,
+    }))
+    assert.equal(required > available + 1, truncated, `Release label uses ${required}px with ${available}px available`)
+  }
+  const scrolls = await toolbar.evaluate((element) => element.scrollWidth > element.clientWidth + 1)
+  assert.ok(allowScroll || !scrolls, 'The controls should fit inside the toolbar at desktop width')
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1))
+
+  const liveButton = toolbar.getByRole('button', { name: setLive, exact: true })
+  const newChatButton = toolbar.getByRole('button', { name: newChat })
+  assert.equal(await liveButton.isDisabled(), true)
+  const controls = [release, toolbar.getByText(live, { exact: true }), liveButton,
+    toolbar.locator('.ai-segmented'), newChatButton]
+  const bounds = await Promise.all(controls.map(control => control.boundingBox()))
+  const center = bounds[0].y + bounds[0].height / 2
+  for (const [index, box] of bounds.entries()) {
+    assert.ok(Math.abs(box.y + box.height / 2 - center) <= 1)
+    if (index > 0) assert.ok(box.x >= bounds[index - 1].x + bounds[index - 1].width - 1)
+  }
+  if (scrolls) {
+    await newChatButton.focus()
+    assert.ok(await newChatButton.evaluate((button) => {
+      return button.getBoundingClientRect().right <= button.parentElement.getBoundingClientRect().right + 1
+    }), 'Keyboard focus reveals the New Chat button inside the narrow toolbar')
+  }
+}
+
 function waitForComposerHeight(page, height) {
   return page.waitForFunction(({ selector, height }) => {
     const input = document.querySelector(selector + ' textarea')
@@ -87,7 +145,7 @@ async function checkComposerGrowth(page, line) {
   return oneRow
 }
 
-test('AI Test preserves Portal answer rendering and keeps the composer aligned as it grows', async () => {
+test('AI Tutor keeps both headers on one row and preserves chat and composer behaviour', async () => {
   const server = await createServer({ logLevel: 'error', server: { host: '127.0.0.1', port: 0 } })
   let browser
   try {
@@ -113,7 +171,13 @@ test('AI Test preserves Portal answer rendering and keeps the composer aligned a
       }
     })
     const mode = { systemPrompt: null, templateId: null }
-    const config = { courseId: 'c1', releaseId: 'r1', releaseTag: 'Modeling Life', isLive: true, online: true,
+    const shortReleaseName = 'Modeling life_202611302349'
+    const longReleaseName = `${'ModelingLifeAndTheDynamicsOfLivingSystems'.repeat(5)}_202611302349`
+    const courses = [
+      { id: 'c1', courseCode: 'ERH001', title: 'European Civilisation 1648–1945: '.repeat(6), externalId: 'european-civilisation', pages: [] },
+      { id: 'c2', courseCode: 'OTH015', title: 'Another course', externalId: 'another-course', pages: [] },
+    ]
+    const config = { courseId: 'c1', releaseId: 'r1', releaseTag: longReleaseName, isLive: true, online: true,
       hasApiKey: true, hasLiveRelease: true, model: 'fixture-model', llmProvider: 'openrouter',
       runningSolution: 'ai-chat', welcomeMsg: welcome, main: mode, lecture: mode, socratic: mode, assessment: mode }
     await page.route(url => url.pathname.startsWith('/api/'), (route) => {
@@ -123,8 +187,9 @@ test('AI Test preserves Portal answer rendering and keeps the composer aligned a
       ) })
       const data = path === '/api/session' ? { employee: { employeeId: 'e1', loginEmail: 'test@example.com', role: 'ADMIN',
         displayName: 'Test', accountStatus: 'ACTIVE', emailVerification: 'VERIFIED' } }
-        : path === '/api/courses' ? [{ id: 'c1', title: 'Modeling Life', externalId: 'modeling-life', pages: [] }]
-          : path === '/api/ai/config/c1' ? config : []
+        : path === '/api/courses' ? courses
+          : path === '/api/ai/config/c1' ? config
+            : path === '/api/courses/c1/releases' ? [{ id: config.releaseId, versionTag: config.releaseTag, isActive: true }] : []
       return route.fulfill({ json: { success: true, data, error: null } })
     })
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
@@ -144,6 +209,40 @@ test('AI Test preserves Portal answer rendering and keeps the composer aligned a
     }
 
     await assistant.first().locator('.katex').waitFor()
+    const courseSelector = await assertCourseHeader(page, { changeCourse: 'Change Course', online: 'Online' })
+    const courseLabel = page.locator('.ant-select').filter({ has: courseSelector }).locator('.knowledge-course-identity')
+    const courseTooltip = page.getByRole('tooltip').filter({ hasText: 'ERH001' })
+    await courseLabel.hover()
+    await assertTooltipOnRight(courseTooltip, courseLabel)
+    const lecture = page.locator('.ant-segmented-item-label').getByText('Lecture', { exact: true }).first()
+    await lecture.hover()
+    assert.ok(!await lecture.locator('..').getAttribute('title'))
+    await assert.rejects(page.getByRole('tooltip', { name: 'Lecture', exact: true }).waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+
+    await courseSelector.press('ArrowDown')
+    const courseOptions = page.locator('.ant-select-dropdown:visible .ant-select-item-option')
+    const shortCourse = courseOptions.filter({ hasText: 'Another course' })
+    await shortCourse.hover()
+    assert.ok(!await shortCourse.getAttribute('title'))
+    await assert.rejects(page.getByRole('tooltip').filter({ hasText: 'Another course' }).waitFor({ timeout: 500 }), { name: 'TimeoutError' })
+    const longCourse = courseOptions.filter({ hasText: 'ERH001' })
+    const longCourseLabel = longCourse.locator('.knowledge-course-identity')
+    await longCourseLabel.hover()
+    await assertTooltipOnRight(courseTooltip, longCourseLabel)
+    await courseSelector.fill('ERH001')
+    await longCourse.waitFor()
+    assert.equal(await courseOptions.count(), 1)
+    await page.getByRole('button', { name: 'Manage all online tutors' }).waitFor()
+    await courseSelector.press('Escape')
+    await assertToolbar(page, longReleaseName, { live: 'Live', setLive: 'Set Live', newChat: 'New Chat', truncated: true })
+    const longRelease = page.getByRole('button', { name: longReleaseName, exact: true })
+    await longRelease.hover()
+    await assertTooltipOnRight(page.getByRole('tooltip', { name: longReleaseName, exact: true }), longRelease)
+    await longRelease.press('Enter')
+    const releaseMenu = page.getByRole('menu').filter({ hasText: longReleaseName })
+    await releaseMenu.waitFor()
+    await page.keyboard.press('Escape')
+    await releaseMenu.waitFor({ state: 'hidden' })
     await checkComposerGrowth(page, 'A state is a snapshot.')
     await submit(question, 1)
     await assertComposerButton(page)
@@ -207,8 +306,20 @@ test('AI Test preserves Portal answer rendering and keeps the composer aligned a
     await assistant.first().locator('.katex').waitFor()
     assert.equal(await assistant.count(), 1)
 
+    config.releaseTag = shortReleaseName
     await page.goto(origin + '/zh-CN/ai-tutor')
     await assistant.first().locator('.katex').waitFor()
+    await assertCourseHeader(page, { changeCourse: '切换课程', online: '上线' })
+    const chineseToolbar = { live: '已上线', setLive: '设为上线', newChat: '新对话' }
+    await assertToolbar(page, shortReleaseName, { ...chineseToolbar, allowScroll: true })
+    const shortRelease = page.getByRole('button', { name: shortReleaseName, exact: true })
+    const shortReleaseTooltip = page.getByRole('tooltip', { name: shortReleaseName, exact: true })
+    await shortRelease.hover()
+    await shortReleaseTooltip.waitFor()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await shortReleaseTooltip.waitFor({ state: 'hidden' })
+    await assertToolbar(page, shortReleaseName, { ...chineseToolbar, truncated: false })
+    await page.setViewportSize({ width: 1050, height: 900 })
     const oneRow = await checkComposerGrowth(page, '状态是系统在某一时刻的条件。')
     const chineseInput = page.getByPlaceholder('向导师提问…')
     const chineseQuestion = '什么是状态？\n请举一个例子。'

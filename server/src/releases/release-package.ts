@@ -134,10 +134,13 @@ export function makeMapping(
   content: Content,
   origin: Origin,
   target: string,
+  namespace?: string,
 ): IdMaps {
   function mapped(kind: string, value: string) {
     if (origin.courseId === target) return value;
-    const hash = sha256(JSON.stringify([origin.courseId, target, kind, value]));
+    const parts = [origin.courseId, target, kind, value];
+    if (namespace) parts.push(namespace);
+    const hash = sha256(JSON.stringify(parts));
     return [
       hash.slice(0, 8),
       hash.slice(8, 12),
@@ -234,7 +237,16 @@ export function translate(
   function walk(v: unknown, field = ''): unknown {
     if (typeof v === 'string') {
       if (field === 'sourcePageId') return lookup(m.pages, v);
-      if (['cardId', 'conceptId', 'links', 'requires'].includes(field))
+      if (
+        [
+          'cardId',
+          'conceptId',
+          'links',
+          'requires',
+          'definitionIds',
+          'parentId',
+        ].includes(field)
+      )
         return lookup(m.cards, v);
       return prose(v);
     }
@@ -401,7 +413,7 @@ export const fileSummary = (assets: Map<string, Buffer>) =>
     [...assets].map(([name, b]) => [name, sha256(b)]),
   ) as Record<string, string>;
 export interface Manifest {
-  format: 'knowledge-release-v1';
+  format: 'knowledge-release-v1' | 'knowledge-draft-v1';
   origin: Origin;
   versionTag: string;
   revisionNotes: string;
@@ -453,7 +465,11 @@ export async function unpack(buffer: Buffer) {
     if (sha256(bytes) !== (await bounded(checksum, 64)).toString())
       invalid('版本包清单摘要不一致');
     const raw = object(JSON.parse(bytes.toString('utf8')) as unknown);
-    if (raw.format !== 'knowledge-release-v1') invalid('不支持的版本包格式');
+    if (
+      raw.format !== 'knowledge-release-v1' &&
+      raw.format !== 'knowledge-draft-v1'
+    )
+      invalid('不支持的版本包格式');
     const origin = object(raw.origin);
     const content = contentOf(raw.content);
     const images = new Map<string, Buffer>();
@@ -471,7 +487,7 @@ export async function unpack(buffer: Buffer) {
     }
     if (entries.length !== images.size + 2) invalid('版本包包含未登记文件');
     const manifest: Manifest = {
-      format: 'knowledge-release-v1',
+      format: raw.format,
       origin: {
         courseId: id(origin.courseId),
         releaseId: id(origin.releaseId),

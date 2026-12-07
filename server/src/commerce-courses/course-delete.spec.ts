@@ -7,7 +7,11 @@ import { runCourseWrite } from './course-write';
 describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
   function makeDeps(course: Record<string, unknown> | null) {
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue(course && !course.archivedAt ? [{ id: course.id }] : []),
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValue(
+          course && !course.archivedAt ? [{ id: course.id }] : [],
+        ),
       commerceCourse: {
         findUnique: jest.fn().mockResolvedValue(course),
         update: jest.fn().mockResolvedValue({}),
@@ -57,13 +61,18 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     expect(result.id).toBe('course-1');
     expect(result.code).toBe('C013');
     expect(typeof result.archivedAt).toBe('string');
-    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(tx.$queryRaw).toHaveBeenNthCalledWith(
+      1,
+      ['SELECT id FROM "Course" WHERE "commerceCourseId" = ', ' FOR UPDATE'],
+      'course-1',
+    );
+    expect(tx.$queryRaw.mock.invocationCallOrder[1]).toBeLessThan(
       tx.commerceCourse.findUnique.mock.invocationCallOrder[0],
     );
     expect(tx.commerceCourse.update).toHaveBeenCalledWith({
       where: { id: 'course-1' },
       data: {
-        archivedAt: expect.any(Date),
+        archivedAt: new Date(result.archivedAt),
         liveStatus: 'OFFLINE',
       },
     });
@@ -140,15 +149,24 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     const write = jest.fn();
     const tx = {
       $queryRaw: jest.fn((parts: TemplateStringsArray) =>
-        Promise.resolve(parts.join('').includes('"archivedAt" IS NULL') ? [] : [{ id: 'course-1' }]),
+        Promise.resolve(
+          parts.join('').includes('"archivedAt" IS NULL')
+            ? []
+            : [{ id: 'course-1' }],
+        ),
       ),
       commerceCourse: {
         findUnique: jest.fn().mockResolvedValue({ liveVersionId: null }),
         update: jest.fn(),
       },
     };
-    const prisma = { $transaction: (operation: (client: typeof tx) => unknown) => operation(tx) };
-    await expect(runCourseWrite(prisma as never, 'course-1', write)).rejects.toMatchObject({
+    const prisma = {
+      $transaction: (operation: (client: typeof tx) => unknown) =>
+        operation(tx),
+    };
+    await expect(
+      runCourseWrite(prisma as never, 'course-1', write),
+    ).rejects.toMatchObject({
       response: { code: 'COURSE_NOT_FOUND' },
     });
     expect(write).not.toHaveBeenCalled();
@@ -159,16 +177,31 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     const tx = { $queryRaw: jest.fn().mockResolvedValue([]) };
     const prisma = {
       commerceCourse: {
-        findUnique: jest.fn().mockResolvedValue({ id: 'course-1', liveVersionId: 'version-1', liveStatus: 'ONLINE', archivedAt: null }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'course-1',
+          liveVersionId: 'version-1',
+          liveStatus: 'ONLINE',
+          archivedAt: null,
+        }),
         update: jest.fn(),
       },
       courseAuthoringActivity: { create: jest.fn() },
-      $transaction: jest.fn((operation: unknown) =>
-        typeof operation === 'function' ? operation(tx) : Promise.resolve(operation),
+      $transaction: jest.fn(
+        (operation: (client: typeof tx) => Promise<unknown>) => operation(tx),
       ),
     };
-    const publishing = new PublishingService(prisma as never, {} as never, {} as never);
-    await expect(publishing.changeStatus('course-1', { status: 'HIDDEN', reason: 'test' }, null)).rejects.toMatchObject({
+    const publishing = new PublishingService(
+      prisma as never,
+      {} as never,
+      {} as never,
+    );
+    await expect(
+      publishing.changeStatus(
+        'course-1',
+        { status: 'HIDDEN', reason: 'test' },
+        null,
+      ),
+    ).rejects.toMatchObject({
       response: { code: 'COURSE_NOT_FOUND' },
     });
     expect(prisma.commerceCourse.update).not.toHaveBeenCalled();

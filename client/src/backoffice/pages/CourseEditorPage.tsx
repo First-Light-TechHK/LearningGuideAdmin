@@ -1,5 +1,5 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import type {
   CourseDetail,
@@ -32,6 +32,7 @@ type Tab = 'info' | 'content' | 'trial' | 'versions';
 
 export function CourseEditorPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
+  const [query] = useSearchParams();
   const navigate = useNavigate();
   // 账号级课程动作（旧服务端回退角色矩阵）：
   // 编辑内容 = course.edit；试看与价格（商业配置）= course.create；
@@ -44,8 +45,8 @@ export function CourseEditorPage() {
   const [versions, setVersions] = useState<CourseVersion[]>([]);
   const [history, setHistory] = useState<HistoryPage | null>(null);
   const [historyPage, setHistoryPage] = useState(1);
-  const [tab, setTab] = useState<Tab>('info');
-  const [activeLessonId, setActiveLessonId] = useState('');
+  const [tab, setTab] = useState<Tab>(() => query.get('tab') === 'content' ? 'content' : 'info');
+  const [activeLessonId, setActiveLessonId] = useState(() => query.get('lessonId') ?? '');
   const [contentLanguage, setContentLanguage] = useState('en-GB');
   const [issueFocus, setIssueFocus] = useState<CourseIssue | null>(null);
   const clearIssueFocus = useCallback(() => setIssueFocus(null), []);
