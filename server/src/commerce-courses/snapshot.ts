@@ -29,6 +29,7 @@ type LessonLocRow = {
   description: string | null;
   video?: { storageKey: string | null; originalName?: string } | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; durationSeconds: number | null; asset: { storageKey: string; originalName?: string } }>;
   textHtml: string | null;
   textLearningPoints: unknown;
 };
@@ -61,12 +62,14 @@ type LessonRow = Lesson & {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     sortOrder: number;
   }[];
   triggers: {
     exhibitId: string | null;
     language: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
   }[];
 };
 export type CourseAggregate = CommerceCourse & {
@@ -103,6 +106,8 @@ export const packageMediaPath = {
   cover: (ext: string) => `media/cover.${ext}`,
   video: (lessonCode: string, lang: string, ext: string) =>
     `media/video/${lessonCode}/${lang}.${ext}`,
+  segment: (lessonCode: string, lang: string, index: number, ext: string) =>
+    `media/video/${lessonCode}/${lang}/${index + 1}.${ext}`,
   exhibit: (code: string, ext: string) => `media/exhibits/${code}.${ext}`,
   exhibitThumb: (code: string, ext: string) =>
     `media/exhibits/${code}.thumb.${ext}`,
@@ -142,7 +147,8 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         const lps = (lesson.learningPoints ?? [])
           .filter((lp) => lp.language === loc.language)
           .sort((a, b) => a.sortOrder - b.sortOrder);
-        const videoRef = loc.video?.storageKey
+        const firstSegment = loc.videoSegments?.[0];
+        const videoRef = !firstSegment && loc.video?.storageKey
           ? addMedia(
               packageMediaPath.video(
                 lesson.code,
@@ -155,7 +161,26 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         localized[loc.language] = {
           title: loc.title,
           description: loc.description ?? undefined,
-          video: loc.video
+          ...(firstSegment ? {
+            videoSegments: loc.videoSegments!.map(({ id, durationSeconds, asset }, index) => ({
+              id,
+              file: addMedia(packageMediaPath.segment(lesson.code, loc.language, index, extOf(asset.storageKey, asset.originalName)), asset)!,
+              durationSeconds: durationSeconds ?? undefined,
+            })),
+            videoLearningPoints: lps.filter((point) => point.source === 'VIDEO').map((point) => ({
+              code: point.code, title: point.title, timeSeconds: point.timeSeconds ?? 0,
+              segmentId: point.videoSegmentId ?? firstSegment.id,
+            })),
+            videoExhibitTriggers: lesson.triggers.flatMap((trigger) => {
+              if (trigger.language !== loc.language || trigger.timeSeconds === null || !trigger.exhibitId) return [];
+              const exhibitRef = exhibitCodeById(lesson.exhibits, trigger.exhibitId);
+              return exhibitRef ? [{
+                exhibitRef, timeSeconds: trigger.timeSeconds,
+                segmentId: trigger.videoSegmentId ?? firstSegment.id,
+              }] : [];
+            }),
+          } : {}),
+          video: !firstSegment && loc.video
             ? {
                 file: videoRef as string,
                 durationSeconds: loc.videoDurationSeconds ?? undefined,

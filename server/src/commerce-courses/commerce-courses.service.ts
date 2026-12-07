@@ -29,6 +29,7 @@ import {
   type LearningMode,
   type LocalizationPatch,
 } from './course-info';
+import { lessonVideoDuration } from './lesson-video-segments';
 import { categoryRef } from './localized-fields';
 import {
   allocate,
@@ -281,7 +282,7 @@ export class CommerceCoursesService {
           where: { archivedAt: null },
           orderBy: { sortOrder: 'asc' },
           include: {
-            localizations: { include: { video: true } },
+            localizations: { include: { video: true, videoSegments: { select: { id: true, assetId: true, durationSeconds: true } } } },
             exhibits: {
               include: { media: true, thumbnail: true },
               orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
@@ -309,6 +310,13 @@ export class CommerceCoursesService {
     const completeness = await this.publishing.completenessForDraft(course.id);
     return {
       ...shaped,
+      lessons: shaped.lessons.map((lesson) => ({
+        ...lesson,
+        localizations: lesson.localizations.map(({ videoSegments, ...loc }) => ({
+          ...loc,
+          lessonVideoDurationSeconds: lessonVideoDuration(lesson.id, loc.language, { ...loc, videoSegments }),
+        })),
+      })),
       category: categoryRef(course.category),
       completeness,
     };

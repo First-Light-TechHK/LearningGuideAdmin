@@ -1,3 +1,4 @@
+import { snapshotAssetIds } from './content-hash';
 import JSZip from 'jszip';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
@@ -8,7 +9,7 @@ import {
 } from './snapshot';
 import {
   PACKAGE_FORMAT,
-  PACKAGE_FORMAT_VERSION,
+  packageFormatVersion,
   type PackageCourse,
   type PackageExhibit,
   type PackageLesson,
@@ -82,7 +83,7 @@ export async function buildCoursePackage(
         where: { archivedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: {
-          localizations: { include: { video: true } },
+          localizations: { include: { video: true, videoSegments: { include: { asset: true }, orderBy: { sortOrder: 'asc' } } } },
           exhibits: {
             include: { media: true, thumbnail: true },
             orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
@@ -131,7 +132,7 @@ export async function buildCoursePackage(
 
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
-    formatVersion: PACKAGE_FORMAT_VERSION,
+    formatVersion: packageFormatVersion(course),
     packageId: `pkg_${courseId}_${Date.now().toString(36)}`,
     exportedAt: new Date().toISOString(),
     source: { courseCode: course.code, sourceVersion },
@@ -170,20 +171,9 @@ export async function buildCoursePackageFromSnapshot(
     throw new Error('Live version not found');
 
   const snapshot = version.snapshotData as unknown as VersionSnapshot;
-  const assetIds = new Set<string>();
-  if (snapshot.course.coverAssetId) assetIds.add(snapshot.course.coverAssetId);
-  for (const lesson of snapshot.course.lessons) {
-    for (const loc of lesson.localizations)
-      if (loc.videoAssetId) assetIds.add(loc.videoAssetId);
-    for (const exhibit of lesson.exhibits) {
-      if (exhibit.mediaAssetId) assetIds.add(exhibit.mediaAssetId);
-      if (exhibit.thumbnailAssetId) assetIds.add(exhibit.thumbnailAssetId);
-    }
-  }
-  const assets = assetIds.size
-    ? await prisma.courseMediaAsset.findMany({
-        where: { id: { in: [...assetIds] }, courseId },
-      })
+  const assetIds = snapshotAssetIds(snapshot);
+  const assets = assetIds.length
+    ? await prisma.courseMediaAsset.findMany({ where: { id: { in: assetIds }, courseId } })
     : [];
   const assetById = new Map(assets.map((asset) => [asset.id, asset]));
 
@@ -220,7 +210,8 @@ export async function buildCoursePackageFromSnapshot(
           const lps = lesson.learningPoints
             .filter((lp) => lp.language === loc.language)
             .sort((a, b) => a.sortOrder - b.sortOrder);
-          const video = loc.videoAssetId
+          const firstSegment = loc.videoSegments?.[0];
+          const video = !firstSegment && loc.videoAssetId
             ? {
                 file: (await addMedia(
                   packageMediaPath.video(
@@ -255,6 +246,26 @@ export async function buildCoursePackageFromSnapshot(
             title: loc.title,
             description: loc.description ?? undefined,
             video,
+            ...(firstSegment ? {
+              videoSegments: await Promise.all(loc.videoSegments!.map(async ({ id, assetId, durationSeconds }, index) => ({
+                id,
+                file: (await addMedia(
+                  packageMediaPath.segment(lesson.code, loc.language, index, assetById.get(assetId)?.extension ?? 'bin'),
+                  assetId,
+                ))!,
+                durationSeconds: durationSeconds ?? undefined,
+              }))),
+              videoLearningPoints: lps.filter((point) => point.source === 'VIDEO').map((point) => ({
+                code: point.code, title: point.title, timeSeconds: point.timeSeconds ?? 0,
+                segmentId: point.videoSegmentId ?? firstSegment.id,
+              })),
+              videoExhibitTriggers: lesson.triggers.flatMap((trigger) =>
+                trigger.language === loc.language && trigger.timeSeconds !== null && trigger.exhibitCode ? [{
+                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds,
+                  segmentId: trigger.videoSegmentId ?? firstSegment.id,
+                }] : [],
+              ),
+            } : {}),
             text: loc.textHtml
               ? {
                   html: loc.textHtml,
@@ -426,7 +437,7 @@ export async function buildCoursePackageFromSnapshot(
 
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
-    formatVersion: PACKAGE_FORMAT_VERSION,
+    formatVersion: packageFormatVersion(pkgCourse),
     packageId: `pkg_${courseId}_${Date.now().toString(36)}`,
     exportedAt: new Date().toISOString(),
     source: {

@@ -256,3 +256,21 @@ describe('snapshotAssetIds', () => {
     ]);
   });
 });
+
+describe('multi-video fingerprint and asset references', () => {
+  it('includes all historical snapshot media and maps their ids through checksums', () => {
+    const a = snapshot();
+    a.course.lessons[0].localizations[0].videoSegments = [
+      { id: 's1', assetId: 'video-a', durationSeconds: 1469 },
+      { id: 's2', assetId: 'video-second', durationSeconds: 50 },
+    ];
+    a.course.lessons[0].learningPoints[0].videoSegmentId = 's2';
+    const b = JSON.parse(JSON.stringify(a)) as VersionSnapshot;
+    b.course.lessons[0].localizations[0].videoSegments![1].assetId = 'video-reimported';
+    expect(snapshotAssetIds(a)).toContain('video-second');
+    const checksum = (id: string | null) => id === 'video-second' || id === 'video-reimported' ? 'same-file' : byId(id);
+    expect(contentHash(a, checksum)).toBe(contentHash(b, checksum));
+    b.course.lessons[0].localizations[0].videoSegments!.reverse();
+    expect(contentHash(a, checksum)).not.toBe(contentHash(b, checksum));
+  });
+});

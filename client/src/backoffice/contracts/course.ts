@@ -73,6 +73,8 @@ export type LessonLocalization = {
     createdAt?: string | null;
   } | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; assetId: string; durationSeconds: number | null; originalName?: string | null }>;
+  lessonVideoDurationSeconds?: number | null;
 };
 
 export type ExhibitMedia = {
@@ -117,10 +119,11 @@ export type Lesson = {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     sortOrder?: number;
     anchorHeading?: string | null;
   }>;
-  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number }>;
+  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number; videoSegmentId?: string | null }>;
 };
 
 export type CoursePlan = {
@@ -272,8 +275,9 @@ export type PreviewLesson = {
   description: string | null;
   videoAssetId: string | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; assetId: string; durationSeconds: number | null }>;
   textHtml: string | null;
-  learningPoints: Array<{ code: string; title: string; source: string; timeSeconds: number | null }>;
+  learningPoints: Array<{ code: string; title: string; source: string; timeSeconds: number | null; videoSegmentId?: string | null }>;
   exhibits: Array<{ code: string; type: string; mediaAssetId: string | null; title: string; description: string | null }>;
   readings: Array<{ type: string; title: string; author: string | null; whyRecommended: string | null }>;
   knowledgeTest: { enabled: boolean; questions: Array<{ code: string; question: string }> };

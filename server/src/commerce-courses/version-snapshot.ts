@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import type { LessonVideoSegment } from './lesson-video-segments';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   formatApplicationCode,
@@ -54,6 +55,7 @@ export interface SnapshotLesson {
     description: string | null;
     videoAssetId: string | null;
     videoDurationSeconds: number | null;
+    videoSegments?: LessonVideoSegment[];
     textHtml: string | null;
     textLearningPoints: unknown;
   }>;
@@ -73,6 +75,7 @@ export interface SnapshotLesson {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     anchorHeading: string | null;
     sortOrder: number;
   }>;
@@ -81,6 +84,7 @@ export interface SnapshotLesson {
     exhibitCode: string | null;
     language: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
   }>;
   readings: Array<{
     language: string;
@@ -116,7 +120,7 @@ export async function captureVersionSnapshot(
         where: { archivedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: {
-          localizations: true,
+          localizations: { include: { videoSegments: { orderBy: { sortOrder: 'asc' } } } },
           exhibits: { orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }] },
           learningPoints: { orderBy: { sortOrder: 'asc' } },
           triggers: {
@@ -170,6 +174,11 @@ export async function captureVersionSnapshot(
             description: loc.description,
             videoAssetId: loc.videoAssetId,
             videoDurationSeconds: loc.videoDurationSeconds,
+            ...(loc.videoSegments?.length ? {
+              videoSegments: loc.videoSegments.map(({ id, assetId, durationSeconds }) => ({
+                id, assetId, durationSeconds,
+              })),
+            } : {}),
             textHtml: loc.textHtml,
             textLearningPoints: loc.textLearningPoints,
           })),
@@ -188,6 +197,7 @@ export async function captureVersionSnapshot(
             title: lp.title,
             source: lp.source,
             timeSeconds: lp.timeSeconds,
+            ...(lp.videoSegmentId ? { videoSegmentId: lp.videoSegmentId } : {}),
             anchorHeading: lp.anchorHeading,
             sortOrder: lp.sortOrder,
           })),
@@ -197,6 +207,7 @@ export async function captureVersionSnapshot(
               : null,
             language: trigger.language,
             timeSeconds: trigger.timeSeconds,
+            ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}),
           })),
           readings: lesson.readings.map((reading) => ({
             language: reading.language,
@@ -374,6 +385,9 @@ export async function applyVersionSnapshotInTx(
           description: loc.description,
           videoAssetId: loc.videoAssetId,
           videoDurationSeconds: loc.videoDurationSeconds,
+          ...(loc.videoSegments?.length ? {
+            videoSegments: { create: loc.videoSegments.map((segment, sortOrder) => ({ ...segment, sortOrder })) },
+          } : {}),
           textHtml: loc.textHtml,
           textLearningPoints: (loc.textLearningPoints ??
             null) as Prisma.InputJsonValue,
@@ -416,6 +430,7 @@ export async function applyVersionSnapshotInTx(
           title: lp.title,
           source: lp.source as never,
           timeSeconds: lp.timeSeconds,
+          videoSegmentId: lp.videoSegmentId,
           anchorHeading: lp.anchorHeading,
           sortOrder: lp.sortOrder,
         },
@@ -430,6 +445,7 @@ export async function applyVersionSnapshotInTx(
             : null,
           language: trigger.language,
           timeSeconds: trigger.timeSeconds,
+          videoSegmentId: trigger.videoSegmentId,
         },
       });
     }
@@ -556,6 +572,7 @@ export function snapshotToCompletenessInput(
       description: loc.description,
       videoAssetId: loc.videoAssetId,
       videoDurationSeconds: loc.videoDurationSeconds,
+      videoSegments: loc.videoSegments,
       textHtml: loc.textHtml,
     })),
     learningPoints: lesson.learningPoints.map((lp) => ({
@@ -564,11 +581,13 @@ export function snapshotToCompletenessInput(
       code: lp.code,
       title: lp.title,
       timeSeconds: lp.timeSeconds,
+      videoSegmentId: lp.videoSegmentId,
     })),
     triggers: (lesson.triggers ?? []).map((trigger) => ({
       language: trigger.language,
       exhibitCode: trigger.exhibitCode,
       timeSeconds: trigger.timeSeconds,
+      videoSegmentId: trigger.videoSegmentId,
     })),
     exhibits: (lesson.exhibits ?? []).map((exhibit) => ({
       code: exhibit.code,

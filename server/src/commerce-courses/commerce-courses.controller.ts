@@ -445,6 +445,26 @@ export class CommerceCoursesController {
     return this.authoring.deleteCover(id);
   }
 
+  @Get(':id/lessons/:lessonId/video-segments')
+  getLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Query('language') language: string,
+  ) {
+    return this.authoring.getLessonVideoSegments(id, lessonId, language);
+  }
+
+  @Put(':id/lessons/:lessonId/video-segments')
+  @UseInterceptors(DraftRevisionInterceptor)
+  @HttpCode(200)
+  setLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Body() body: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+  ) {
+    return this.authoring.setLessonVideoSegments(id, lessonId, body ?? {});
+  }
+
   @Put(':id/lessons/:lessonId/video')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)

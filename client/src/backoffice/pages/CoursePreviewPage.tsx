@@ -40,6 +40,7 @@ export function CoursePreviewPage() {
   const [course, setCourse] = useState<PreviewCourse | null>(null);
   const [error, setError] = useState('');
   const [activeLessonId, setActiveLessonId] = useState('');
+  const [previewSegmentId, setPreviewSegmentId] = useState('');
   const [portalOpening, setPortalOpening] = useState(false);
   const [portalError, setPortalError] = useState('');
 
@@ -86,6 +87,11 @@ export function CoursePreviewPage() {
     () => (course?.completeness.steps.content.lessons ?? []).filter((lesson) => !lesson.studyComplete),
     [course],
   );
+
+  const previewSegments = activeLesson?.videoSegments ?? [];
+  const previewSegment = previewSegments.find((segment) => segment.id === previewSegmentId) ?? previewSegments[0];
+  const previewAssetId = previewSegment?.assetId ?? activeLesson?.videoAssetId;
+  const nextPreviewSegment = previewSegments[previewSegments.findIndex((segment) => segment.id === previewSegment?.id) + 1];
 
   if (error) return <section className="card cardGrow"><p>{error}</p></section>;
   if (!course) return <section className="card cardGrow"><p>{L(locale, '加载中…', 'Loading…')}</p></section>;
@@ -254,8 +260,18 @@ export function CoursePreviewPage() {
               {activeLesson.trial.textCutoffLearningPointId ? ` · text LP ${activeLesson.trial.textCutoffLearningPointId}` : ''}
             </p>
           )}
-          {activeLesson.videoAssetId && (
-            <video controls style={{ width: '100%', maxHeight: 460, background: '#000', borderRadius: 10, marginTop: 12 }} src={mediaUrl(activeLesson.videoAssetId)} />
+          {previewSegments.length > 1 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
+            {previewSegments.map((segment, index) => (
+              <button key={segment.id} type="button" aria-pressed={segment.id === previewSegment?.id}
+                onClick={() => setPreviewSegmentId(segment.id)}>
+                {L(locale, '视频', 'Video')} {index + 1} · {fmtMMSS(segment.durationSeconds)}
+              </button>
+            ))}
+          </div>}
+          {previewAssetId && (
+            <video key={previewAssetId} controls autoPlay={Boolean(previewSegmentId && previewSegmentId === previewSegment?.id)}
+              style={{ width: '100%', maxHeight: 460, background: '#000', borderRadius: 10, marginTop: 12 }}
+              src={mediaUrl(previewAssetId)} onEnded={() => { if (nextPreviewSegment) setPreviewSegmentId(nextPreviewSegment.id); }} />
           )}
           {activeLesson.textHtml && (
             <div style={{ marginTop: 16, lineHeight: 1.8 }} dangerouslySetInnerHTML={{ __html: activeLesson.textHtml }} />
@@ -263,7 +279,7 @@ export function CoursePreviewPage() {
           {activeLesson.learningPoints.length > 0 && (
             <div style={{ marginTop: 20 }}>
               <h3>{L(locale, '学习点', 'Learning points')}</h3>
-              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
+              <ul>{activeLesson.learningPoints.filter((lp) => !lp.videoSegmentId || lp.videoSegmentId === previewSegment?.id).map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
             </div>
           )}
           {activeLesson.exhibits.length > 0 && (

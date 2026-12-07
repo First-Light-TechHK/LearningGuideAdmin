@@ -47,10 +47,10 @@ export function lessonDraftOf(lesson: Lesson | undefined, language: string): Les
     videoLps: lesson.learningPoints
       .filter((point) => point.language === language && point.source === 'VIDEO')
       .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-      .map((point) => ({ id: point.id, code: point.code, title: point.title, timeText: fmtTimeInput(point.timeSeconds) })),
+      .map((point) => ({ id: point.id, code: point.code, title: point.title, ...(point.videoSegmentId ? { videoSegmentId: point.videoSegmentId } : {}), timeText: fmtTimeInput(point.timeSeconds) })),
     triggerRows: (lesson.triggers ?? [])
       .filter((trigger) => trigger.language === language)
-      .map((trigger) => ({ exhibitId: trigger.exhibitId ?? '', timeText: fmtTimeInput(trigger.timeSeconds) })),
+      .map((trigger) => ({ exhibitId: trigger.exhibitId ?? '', ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}), timeText: fmtTimeInput(trigger.timeSeconds) })),
     readingRows: lesson.readings.map((reading) => ({
       id: reading.id,
       type: reading.type,
@@ -99,11 +99,12 @@ export function parseLessonDraft(raw: unknown): LessonDraft | null {
   if (!Array.isArray(raw.videoLps) || !Array.isArray(raw.triggerRows) || !Array.isArray(raw.readingRows)) return null;
   const videoLps: PointDraft[] = [];
   for (const [index, row] of raw.videoLps.entries()) {
-    if (!isRecord(row) || !isString(row.title) || !isString(row.timeText) || !optionalStrings(row, ['id', 'code', 'clientId'])) return null;
+    if (!isRecord(row) || !isString(row.title) || !isString(row.timeText) || !optionalStrings(row, ['id', 'code', 'clientId', 'videoSegmentId'])) return null;
     videoLps.push({
       id: row.id as string | undefined,
       code: row.code as string | undefined,
       clientId: (row.clientId as string | undefined) ?? (row.id ? undefined : `legacy-point-${index}`),
+      ...(typeof row.videoSegmentId === 'string' ? { videoSegmentId: row.videoSegmentId } : {}),
       title: row.title,
       timeText: row.timeText,
     });
@@ -111,7 +112,7 @@ export function parseLessonDraft(raw: unknown): LessonDraft | null {
   const triggerRows: TriggerDraft[] = [];
   for (const row of raw.triggerRows) {
     if (!isRecord(row) || !isString(row.exhibitId) || !isString(row.timeText)) return null;
-    triggerRows.push({ exhibitId: row.exhibitId, timeText: row.timeText });
+    triggerRows.push({ exhibitId: row.exhibitId, timeText: row.timeText, ...(typeof row.videoSegmentId === 'string' ? { videoSegmentId: row.videoSegmentId } : {}) });
   }
   const readingRows: ReadingDraft[] = [];
   for (const [index, row] of raw.readingRows.entries()) {

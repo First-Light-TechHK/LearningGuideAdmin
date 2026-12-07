@@ -8,6 +8,7 @@ import {
   snapshotToCompletenessInput,
   type VersionSnapshot,
 } from './version-snapshot';
+import { lessonVideoDuration, readLessonVideoSegments } from './lesson-video-segments';
 import { TrialService } from './trial.service';
 import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
@@ -139,7 +140,8 @@ export class PreviewService {
           title: loc?.title ?? lesson.code,
           description: loc?.description ?? null,
           videoAssetId: loc?.videoAssetId ?? null,
-          videoDurationSeconds: loc?.videoDurationSeconds ?? null,
+          videoDurationSeconds: lessonVideoDuration(lesson.id, loc?.language ?? defaultLanguage, loc),
+          videoSegments: readLessonVideoSegments(lesson.id, loc?.language ?? defaultLanguage, loc),
           textHtml: loc?.textHtml ?? null,
           learningPoints: lesson.learningPoints
             .filter((lp) => lp.language === previewLanguage)
@@ -148,6 +150,7 @@ export class PreviewService {
               title: lp.title,
               source: lp.source,
               timeSeconds: lp.timeSeconds,
+              videoSegmentId: lp.videoSegmentId ?? null,
             })),
           exhibits,
           readings: previewReadings.map((reading) => ({

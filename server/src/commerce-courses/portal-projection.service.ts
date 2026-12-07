@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -6,6 +7,12 @@ import {
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
+import { snapshotAssetIds } from './content-hash';
+import { lessonVideoDuration } from './lesson-video-segments';
+
+function videoContentId(...parts: string[]) {
+  return 'video-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 type SnapshotLocalization = VersionSnapshot['course']['localizations'][number];
@@ -263,7 +270,12 @@ export class PortalProjectionService {
     });
     if (!course || course.liveStatus !== 'ONLINE' || course.archivedAt || !course.liveVersionId)
       return null;
-    if (!await this.prisma.courseVersion.findFirst({ where: { id: course.liveVersionId, courseId }, select: { id: true } })) return null;
+    const live = await this.prisma.courseVersion.findFirst({
+      where: { id: course.liveVersionId, courseId },
+      select: { snapshotData: true },
+    });
+    const snapshot = live?.snapshotData;
+    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(snapshot).includes(assetId)) return null;
     const asset = await this.prisma.courseMediaAsset.findFirst({
       where: { id: assetId, courseId },
       select: { storageKey: true, extension: true, size: true },
@@ -530,7 +542,7 @@ export class PortalProjectionService {
                 return [
                   language,
                   {
-                    durationSeconds: localized.videoDurationSeconds ?? null,
+                    durationSeconds: lessonVideoDuration(lesson.id, language, localized),
                     contents: this.rebuildContents(
                       lesson,
                       snapshot,
@@ -572,7 +584,7 @@ export class PortalProjectionService {
               title: lessonLoc?.title ?? lesson.code,
               titlesByLanguage: titleMap(lesson.localizations),
               summary: lessonLoc?.description ?? null,
-              durationSeconds: lessonLoc?.videoDurationSeconds ?? null,
+              durationSeconds: lessonVideoDuration(lesson.id, lessonLoc?.language ?? '', lessonLoc),
               isPublic,
               // 试看截止点：正式 Portal 与 Admin 预览、学员视角预览共用同一份规则
               // （视频按秒、文本按截止 LP），避免三处各写一套。
@@ -609,7 +621,66 @@ export class PortalProjectionService {
       language,
     );
     const contents: unknown[] = [];
-    if (loc?.videoAssetId) {
+    if (loc?.videoSegments?.length) {
+      let offsetSeconds = 0;
+      const firstSegmentId = loc.videoSegments[0].id;
+      const isLegacyDefault = language === snapshot.course.defaultContentLanguage;
+      const exhibitByCode = new Map(lesson.exhibits.map((exhibit) => [exhibit.code, exhibit]));
+      for (const [index, segment] of loc.videoSegments.entries()) {
+        const legacySegment = isLegacyDefault && segment.id.startsWith('legacy:');
+        const rootId = legacySegment
+          ? `${lesson.code}-video`
+          : videoContentId(lesson.id, language, segment.id);
+        const nodes = legacySegment ? this.buildVideoNodes(lesson, loc.language, courseId, segment.id, firstSegmentId) : (lesson.triggers ?? []).flatMap((trigger, triggerIndex) => {
+          if (trigger.language !== loc.language || (trigger.videoSegmentId ?? firstSegmentId) !== segment.id ||
+            trigger.timeSeconds === null || !trigger.exhibitCode) return [];
+          const exhibit = exhibitByCode.get(trigger.exhibitCode);
+          return exhibit ? [{
+            id: videoContentId(rootId, exhibit.code, String(triggerIndex)),
+            title: pickLocalized(parseLocalized(exhibit.localized, EXHIBIT_FIELDS), 'title', loc.language, exhibit.code),
+            type: this.mapExhibitType(exhibit.type),
+            url: exhibit.mediaAssetId ? this.mediaUrl(courseId, exhibit.mediaAssetId) : undefined,
+            triggerTime: trigger.timeSeconds,
+          }] : [];
+        });
+        const base = {
+          id: rootId, type: 'video', title: '', mode: 'lecture',
+          url: this.mediaUrl(courseId, segment.assetId), nodes,
+          videoSegment: { id: segment.id, index, offsetSeconds, durationSeconds: segment.durationSeconds },
+        };
+        contents.push(base);
+        const segmentPoints = lesson.learningPoints.filter((point) => point.language === loc.language && point.source === 'VIDEO' &&
+          (point.videoSegmentId ?? firstSegmentId) === segment.id && point.timeSeconds !== null);
+        if (segmentPoints.length > 0) {
+          // Keep the established learner bookmark IDs and exhibit grouping for
+          // old single-video lessons as they move to the segment projection.
+          const videoPoints = [...segmentPoints].sort((a, b) =>
+            (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || (a.timeSeconds ?? 0) - (b.timeSeconds ?? 0));
+          const starts = videoPoints.map((point) => Math.max(0, Math.round(point.timeSeconds ?? 0)));
+          const buckets: Array<typeof nodes> = videoPoints.map(() => []);
+          const orderedIndices = videoPoints.map((_, pointIndex) => pointIndex)
+            .sort((a, b) => starts[a] - starts[b] || a - b);
+          for (const node of nodes) {
+            let targetIndex = orderedIndices[0];
+            for (const pointIndex of orderedIndices) {
+              if (starts[pointIndex] <= node.triggerTime) targetIndex = pointIndex;
+            }
+            buckets[targetIndex].push(node);
+          }
+          const usedIds = new Set<string>();
+          for (const [pointIndex, point] of videoPoints.entries()) {
+            const codePart = point.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${pointIndex + 1}`;
+            const pointId = legacySegment ? `${lesson.code}-video-${codePart}` : videoContentId(rootId, point.code);
+            let id = pointId;
+            let suffix = 2;
+            while (usedIds.has(id)) id = `${pointId}-${suffix++}`;
+            usedIds.add(id);
+            contents.push({ ...base, id, title: point.title?.trim() || loc.title || lesson.code, startSeconds: starts[pointIndex], nodes: buckets[pointIndex] });
+          }
+        }
+        offsetSeconds += segment.durationSeconds ?? 0;
+      }
+    } else if (loc?.videoAssetId) {
       const videoUrl = this.mediaUrl(courseId, loc.videoAssetId);
       const nodes = this.buildVideoNodes(lesson, loc.language, courseId);
       const videoPoints = [...(lesson.learningPoints ?? [])]
@@ -682,6 +753,8 @@ export class PortalProjectionService {
     lesson: SnapshotLesson,
     language: string,
     courseId: string,
+    videoSegmentId?: string,
+    defaultVideoSegmentId?: string,
   ) {
     const usedIds = new Set<string>();
     const uniqueId = (base: string) => {
@@ -702,10 +775,13 @@ export class PortalProjectionService {
     for (const exhibit of lesson.exhibits) {
       const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
       const title = pickLocalized(localized, 'title', language, exhibit.code);
-      const triggers = lesson.triggers.filter(
+      const allTriggers = lesson.triggers.filter(
         (entry) =>
           entry.exhibitCode === exhibit.code && entry.language === language,
       );
+      const triggers = videoSegmentId
+        ? allTriggers.filter((entry) => (entry.videoSegmentId ?? defaultVideoSegmentId) === videoSegmentId)
+        : allTriggers;
       const url = exhibit.mediaAssetId
         ? this.mediaUrl(courseId, exhibit.mediaAssetId)
         : undefined;
@@ -720,7 +796,7 @@ export class PortalProjectionService {
             triggerTime: Math.max(0, trigger.timeSeconds ?? 0),
           });
         }
-      } else {
+      } else if (allTriggers.length === 0) {
         nodes.push({
           id: uniqueId(exhibit.code),
           title,
@@ -809,7 +885,7 @@ export class PortalProjectionService {
   ): number {
     return lessons.reduce((sum, lesson) => {
       const loc = this.pickLocalization(lesson.localizations, language);
-      return sum + (loc?.videoDurationSeconds ?? 0);
+      return sum + (loc ? lessonVideoDuration(lesson.id, loc.language, loc) ?? 0 : 0);
     }, 0);
   }
 
