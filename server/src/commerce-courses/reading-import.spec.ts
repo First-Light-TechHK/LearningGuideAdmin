@@ -173,10 +173,7 @@ describe('checkReadingRows', () => {
 });
 
 describe('readingTemplateCsv', () => {
-  const csv = readingTemplateCsv('C012', [
-    { code: 'L001', title: 'Models, and more' },
-    { code: 'L002', title: '=SUM(A1)' },
-  ]);
+  const csv = readingTemplateCsv('C012', [{ code: 'L001' }, { code: 'L002' }]);
 
   it('starts with a BOM', () => {
     expect(csv.charCodeAt(0)).toBe(0xfeff);
@@ -191,11 +188,10 @@ describe('readingTemplateCsv', () => {
       { header: 1, defval: '', raw: false },
     );
     expect(grid).toHaveLength(3);
-    expect(new Set(grid.map((line) => line.length))).toEqual(new Set([7]));
+    expect(new Set(grid.map((line) => line.length))).toEqual(new Set([6]));
     expect(grid[0]).toEqual([
       'Course ID',
       'Lesson ID',
-      'Lesson title',
       'Type',
       'Title',
       'Author',
@@ -203,7 +199,7 @@ describe('readingTemplateCsv', () => {
     ]);
   });
 
-  it('is prefilled with the Course ID, the Lesson IDs and the English titles', () => {
+  it('is prefilled with only the Course ID and Lesson IDs', () => {
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(
       table.rows.map((line) => [line['Course ID'], line['Lesson ID']]),
@@ -211,16 +207,61 @@ describe('readingTemplateCsv', () => {
       ['C012', 'L001'],
       ['C012', 'L002'],
     ]);
-    expect(table.rows[0]['Lesson title']).toBe('Models, and more');
+    expect(table.rows[0]).not.toHaveProperty('Lesson title');
   });
 
-  it('keeps a title from being run as a formula', () => {
-    expect(csv).toContain("'=SUM(A1)");
+  it('keeps prefilled identifiers from being run as formulas', () => {
+    expect(readingTemplateCsv('=SUM(A1)', [{ code: '+2' }])).toContain(
+      "'=SUM(A1),'+2,",
+    );
   });
 
   it('imports back with nothing to read when nobody filled it in', () => {
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(missingReadingColumns(table.headers)).toEqual([]);
     expect(checkReadingRows(table.rows, ['L001', 'L002']).rowsRead).toBe(0);
+  });
+});
+
+describe('legacy reading file compatibility', () => {
+  const header = 'Course ID,Lesson ID,Type,Title,Author,Why we recommend it';
+  const lessons = ['L001', 'L002'];
+  const check = (file: Buffer) => {
+    const table = readSheetTable(file);
+    expect(missingReadingColumns(table.headers)).toEqual([]);
+    return checkReadingRows(table.rows, lessons);
+  };
+  const csv = (...lines: string[]) => Buffer.from(lines.join('\r\n'));
+
+  it('keeps CSV and XLSX lesson titles in old files separate from reading titles', () => {
+    const old = header.replace('Lesson ID,', 'Lesson ID,Lesson title,');
+    const rows = [
+      ['C014', 'L001', '', 'Book', 'First', 'A, B', 'Why'],
+      ['C014', 'L002', 'Old lesson title', 'Paper', 'Second', 'C', 'Why'],
+    ];
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      book,
+      XLSX.utils.aoa_to_sheet([old.split(','), ...rows]),
+      'Readings',
+    );
+    const files = [
+      csv(
+        old,
+        'C014,L001,,Book,First,"A, B",Why',
+        'C014,L002,Old lesson title,Paper,Second,C,Why',
+      ),
+      XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    ];
+    for (const file of files) {
+      const result = check(file);
+      expect(result.errors).toEqual([]);
+      expect(
+        result.valid.map((item) => [item.lessonCode, item.title, item.author]),
+      ).toEqual([
+        ['L001', 'First', 'A, B'],
+        ['L002', 'Second', 'C'],
+      ]);
+    }
   });
 });

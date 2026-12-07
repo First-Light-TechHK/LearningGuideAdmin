@@ -893,8 +893,8 @@ export class CourseAuthoringService {
     });
   }
 
-  /** 推荐阅读导入模板（CSV，BOM 开头）：每个启用课时一行，预填 Course ID、Lesson ID 和英文课时名。 */
-  async downloadReadingTemplate(courseId: string): Promise<string> {
+  /** Both templates use the same ordered, active lesson IDs, independent of display language. */
+  private async templateIdentifiers(courseId: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { code: true },
@@ -908,18 +908,14 @@ export class CourseAuthoringService {
     const lessons = await this.prisma.lesson.findMany({
       where: { courseId, archivedAt: null },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-      include: { localizations: true },
+      select: { code: true },
     });
-    return readingTemplateCsv(
-      course.code,
-      lessons.map((lesson) => ({
-        code: lesson.code,
-        title:
-          lesson.localizations
-            .find((loc) => loc.language === READING_LANGUAGE)
-            ?.title.trim() ?? '',
-      })),
-    );
+    return { courseCode: course.code, lessons };
+  }
+
+  async downloadReadingTemplate(courseId: string): Promise<string> {
+    const { courseCode, lessons } = await this.templateIdentifiers(courseId);
+    return readingTemplateCsv(courseCode, lessons);
   }
 
   async importUnderstanding(
@@ -1065,40 +1061,10 @@ export class CourseAuthoringService {
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { code: true, defaultContentLanguage: true },
-    });
-    if (!course) {
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
-      });
-    }
-    const lessons = await this.prisma.lesson.findMany({
-      where: { courseId, archivedAt: null },
-      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-      include: { localizations: true },
-    });
-    const header = [
-      'Course ID',
-      'Lesson ID',
-      'Lesson title',
-      'Type',
-      'Question',
-      'Reference answer',
-    ];
-    const lines = [header.join(',')];
+    const { courseCode, lessons } = await this.templateIdentifiers(courseId);
+    const lines = ['Course ID,Lesson ID,Type,Question,Reference answer'];
     for (const lesson of lessons) {
-      const title =
-        lesson.localizations
-          .find((loc) => loc.language === course.defaultContentLanguage)
-          ?.title.trim() ||
-        lesson.localizations.find((loc) => loc.title.trim())?.title.trim() ||
-        lesson.code;
-      lines.push(
-        [course.code, lesson.code, title, '', '', ''].map(csvField).join(','),
-      );
+      lines.push([courseCode, lesson.code, '', '', ''].map(csvField).join(','));
     }
     return `\uFEFF${lines.join('\r\n')}\r\n`;
   }

@@ -20,6 +20,9 @@ for (const kind of ['questions', 'readings'] as const) {
       assert.deepEqual(Array.from(details.querySelectorAll('code'), el => el.textContent),
         kind === 'questions' ? ['Knowledge', 'Application'] : ['Book', 'Article', 'Paper', 'Other'])
       assert.ok(details.querySelector('dd')?.textContent)
+      assert.match(details.textContent!, /Course ID.*Lesson ID/)
+      assert.match(details.textContent!, locale === 'zh-CN' ? /第 3 列 Type/ : /Type in column C/)
+      assert.doesNotMatch(details.textContent!, /Lesson title/i)
       fireEvent.click(toggle)
       assert.equal(details.open, false)
     })

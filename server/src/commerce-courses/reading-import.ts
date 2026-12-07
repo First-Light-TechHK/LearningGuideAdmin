@@ -165,7 +165,6 @@ const BOM = String.fromCharCode(0xfeff);
 const TEMPLATE_HEADER = [
   'Course ID',
   'Lesson ID',
-  'Lesson title',
   'Type',
   'Title',
   'Author',
@@ -179,16 +178,16 @@ function csvField(value: string): string {
 }
 
 /**
- * 导入模板：BOM 开头，一个启用课时一行，预填 Course ID、Lesson ID 和英文课时名，
+ * 导入模板：BOM 开头，一个启用课时一行，只预填 Course ID 和 Lesson ID，
  * 每行的列数与表头相同。同一个课时要几条阅读，就把那一行复制几行。
  */
 export function readingTemplateCsv(
   courseCode: string,
-  lessons: ReadonlyArray<{ code: string; title: string }>,
+  lessons: ReadonlyArray<{ code: string }>,
 ): string {
   const lines = [TEMPLATE_HEADER.join(',')];
   for (const lesson of lessons) {
-    const cells = [courseCode, lesson.code, lesson.title];
+    const cells = [courseCode, lesson.code];
     while (cells.length < TEMPLATE_HEADER.length) cells.push('');
     lines.push(cells.map(csvField).join(','));
   }

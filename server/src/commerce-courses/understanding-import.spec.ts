@@ -145,7 +145,7 @@ function makeTxMock(options?: {
 }
 
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
-  it('downloads a UTF-8 BOM CSV with 6 columns matching the header', async () => {
+  it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
     const service = new CourseAuthoringService(
       prisma as never,
@@ -156,22 +156,64 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     const csv = await service.downloadUnderstandingTemplate('course-1');
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
-    expect(lines[0]).toBe(
-      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
-    );
-    expect(lines[1]).toBe('C001,L001,Workplace Communication,,,');
-    expect(lines[2]).toBe('C001,L002,"Conflict, Notes",,,');
+    expect(lines[0]).toBe('Course ID,Lesson ID,Type,Question,Reference answer');
+    expect(lines[1]).toBe('C001,L001,,,');
+    expect(lines[2]).toBe('C001,L002,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
       'Course ID',
       'Lesson ID',
-      'Lesson title',
       'Type',
       'Question',
       'Reference answer',
     ]);
     expect(table.rows).toHaveLength(2);
+  });
+
+  it('round-trips the downloaded identifiers, 15 knowledge questions and one application without shifting fields', async () => {
+    const { prisma, createdKnowledge, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const template = await service.downloadUnderstandingTemplate('course-1');
+    const [header, row, untouched] = template.trimEnd().split('\r\n');
+    const ids = row.replace(/,,,$/, '');
+    const questions = Array.from(
+      { length: 15 },
+      (_, i) =>
+        `${ids},Knowledge,"Question ${i + 1}, part A","Answer ${i + 1}, part B"`,
+    );
+    const buffer = Buffer.from(
+      [
+        header,
+        ...questions,
+        `${ids},Application,Scenario,Model answer`,
+        untouched,
+      ].join('\r\n'),
+    );
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'understanding-template.csv',
+      buffer,
+    });
+    expect(result).toEqual({ added: 16, byLesson: { L001: 16 }, errors: [] });
+    expect(createdKnowledge).toHaveLength(15);
+    createdKnowledge.forEach((entry, i) => {
+      expect(entry).toMatchObject({
+        lessonId: 'l1',
+        sortOrder: i,
+        question: `Question ${i + 1}, part A`,
+        referenceAnswer: `Answer ${i + 1}, part B`,
+      });
+    });
+    expect(createdApps).toHaveLength(1);
+    expect(createdApps[0]).toMatchObject({
+      lessonId: 'l1',
+      scenario: 'Scenario',
+      referenceAnswer: 'Model answer',
+    });
   });
 
   it('imports filled rows from the template, skips untouched blank rows, and accepts case/Chinese Type aliases', async () => {
