@@ -3,6 +3,8 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   captureVersionSnapshot,
+  isVersionSnapshot,
+  snapshotCategoryId,
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
@@ -23,28 +25,6 @@ function titleMap(localizations: Array<{ language: string; title: string }>) {
       .map(({ language, title }) => [language, title.trim()] as const)
       .filter(([, title]) => title.length > 0),
   );
-}
-
-function isVersionSnapshot(value: unknown): value is VersionSnapshot {
-  if (!value || typeof value !== 'object') return false;
-  const course = (value as { course?: unknown }).course;
-  if (!course || typeof course !== 'object') return false;
-  const candidate = course as { localizations?: unknown; lessons?: unknown };
-  return (
-    Array.isArray(candidate.localizations) && Array.isArray(candidate.lessons)
-  );
-}
-
-function snapshotCategoryId(
-  snapshot: VersionSnapshot,
-  fallback: string | null | undefined,
-): string | null {
-  const course = snapshot?.course as unknown as
-    Record<string, unknown> | undefined;
-  if (course && Object.prototype.hasOwnProperty.call(course, 'categoryId')) {
-    return typeof course.categoryId === 'string' ? course.categoryId : null;
-  }
-  return fallback ?? null;
 }
 
 function snapshotCoverAssetId(

@@ -45,6 +45,28 @@ export interface VersionSnapshot {
   };
 }
 
+export function isVersionSnapshot(value: unknown): value is VersionSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const course = (value as { course?: unknown }).course;
+  if (!course || typeof course !== 'object') return false;
+  const candidate = course as { localizations?: unknown; lessons?: unknown };
+  return (
+    Array.isArray(candidate.localizations) && Array.isArray(candidate.lessons)
+  );
+}
+
+export function snapshotCategoryId(
+  snapshot: VersionSnapshot,
+  fallback: string | null | undefined,
+): string | null {
+  const course = snapshot?.course as unknown as
+    Record<string, unknown> | undefined;
+  if (course && Object.prototype.hasOwnProperty.call(course, 'categoryId')) {
+    return typeof course.categoryId === 'string' ? course.categoryId : null;
+  }
+  return fallback ?? null;
+}
+
 export interface SnapshotLesson {
   id: string;
   code: string;

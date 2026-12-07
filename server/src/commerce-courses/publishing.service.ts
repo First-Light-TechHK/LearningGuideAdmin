@@ -21,6 +21,8 @@ import {
 import {
   applyVersionSnapshotInTx,
   captureVersionSnapshot,
+  isVersionSnapshot,
+  snapshotCategoryId,
   completenessTrial,
   loadBrokenAssetIds,
   snapshotToCompletenessInput,
@@ -390,24 +392,37 @@ export class PublishingService {
     courseId: string,
     versionId: string,
   ): Promise<void> {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
+    // The editable course may already contain the next draft. Read the exact
+    // version that reached ONLINE, even if another publish has happened since.
+    const version = await this.prisma.courseVersion.findFirst({
+      where: { id: versionId, courseId },
       select: {
-        code: true,
-        slug: true,
-        defaultContentLanguage: true,
-        localizations: { select: { language: true, title: true } },
-        category: { select: { name: true, localized: true } },
+        snapshotData: true,
+        course: { select: { categoryId: true, slug: true } },
       },
     });
-    if (!course) return;
-    const params = courseLaunchEventParams(course);
+    if (!version || !isVersionSnapshot(version.snapshotData)) {
+      throw new Error('The listed course version is missing or invalid.');
+    }
+    const snapshot = version.snapshotData;
+    const categoryId = snapshotCategoryId(snapshot, version.course.categoryId);
+    const category = categoryId
+      ? await this.prisma.courseCatalogueEntry.findUnique({
+          where: { id: categoryId },
+          select: { name: true, localized: true },
+        })
+      : null;
+    const params = courseLaunchEventParams({
+      ...snapshot.course,
+      slug: snapshot.course.slug ?? version.course.slug,
+      category,
+    });
     await notifyCourseNewLaunch({
       courseId,
       versionId,
       courseTitle: params.courseTitle,
       categoryName: params.categoryName,
-      courseLink: params.courseLink,
+      courseLink: params.courseLink + '?adminCourseId=' + encodeURIComponent(courseId),
     });
   }
 
