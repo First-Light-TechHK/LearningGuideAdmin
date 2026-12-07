@@ -85,7 +85,7 @@
     "subtitle": {
       "system": "系统通知会在事件发生时自动发送。你可以修改文案并关闭其中一部分；触发条件和时间由系统决定。",
       "broadcasts": "广播是由你撰写并发送的消息，例如维护公告或新闻，会立即以站内消息发送。",
-      "sendLog": "查看发给了谁、是否送达。Stripe 发送的邮件不在此列。"
+      "sendLog": "仅显示订阅相关的站内信。"
     },
     "preview": {
       "title": "预览",
@@ -241,8 +241,7 @@
     },
     "sendLog": {
       "searchPlaceholder": "按接收人邮箱搜索",
-      "allNotifications": "全部通知",
-      "allChannels": "全部渠道",
+      "allNotifications": "全部订阅通知",
       "allStatuses": "全部状态",
       "from": "开始日期",
       "to": "结束日期",
@@ -254,7 +253,7 @@
       "status": "状态",
       "view": "查看",
       "test": "测试",
-      "footer": "站内：已送达 → 已读 · 邮件：已发送 → 已送达 或 失败 · 日志保留 180 天",
+      "footer": "站内信发送记录保留 180 天。",
       "detailTitle": "消息详情",
       "detailLabel": "发送日志详情",
       "details": "详情",
@@ -271,10 +270,8 @@
       "statusDelivered": "已送达",
       "statusRead": "已读",
       "statusWithdrawn": "已撤回",
-      "statusSent": "已发送",
       "statusFailed": "失败",
-      "reasonMissingData": "缺少数据",
-      "broadcastName": "广播"
+      "reasonMissingData": "缺少数据"
     },
     "errors": {
       "REQUEST_FAILED": "请求失败",

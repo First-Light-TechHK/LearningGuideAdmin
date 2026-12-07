@@ -409,5 +409,5 @@ export function sendLogName(
 ): string {
   return entry.templateId || entry.broadcastId
     ? entry.notificationName
-    : t(locale, 'notification.sendLog.broadcastName')
+    : t(locale, 'notification.categories.subscription')
 }

@@ -85,7 +85,7 @@
     "subtitle": {
       "system": "System notifications are sent automatically when something happens. You can change the wording and turn some of them off; triggers and timing are set by the system.",
       "broadcasts": "Broadcasts are messages you write and send yourself, such as maintenance notices or news. They are sent immediately as in-app messages.",
-      "sendLog": "See what was sent to whom and whether it arrived. Emails sent by Stripe are not included."
+      "sendLog": "Only in-app subscription notifications are shown."
     },
     "preview": {
       "title": "Preview",
@@ -241,8 +241,7 @@
     },
     "sendLog": {
       "searchPlaceholder": "Search by recipient email",
-      "allNotifications": "All notifications",
-      "allChannels": "All channels",
+      "allNotifications": "All subscription notifications",
       "allStatuses": "All statuses",
       "from": "From",
       "to": "To",
@@ -254,7 +253,7 @@
       "status": "Status",
       "view": "View",
       "test": "Test",
-      "footer": "In-app: Delivered → Read · Email: Sent → Delivered or Failed · Logs kept for 180 days",
+      "footer": "In-app notification history is kept for 180 days.",
       "detailTitle": "Message detail",
       "detailLabel": "Send log detail",
       "details": "Details",
@@ -271,10 +270,8 @@
       "statusDelivered": "Delivered",
       "statusRead": "Read",
       "statusWithdrawn": "Withdrawn",
-      "statusSent": "Sent",
       "statusFailed": "Failed",
-      "reasonMissingData": "Missing data",
-      "broadcastName": "Broadcast"
+      "reasonMissingData": "Missing data"
     },
     "errors": {
       "REQUEST_FAILED": "Request failed",

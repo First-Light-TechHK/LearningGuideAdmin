@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { CloseIcon, SearchIcon } from '../../components/icons'
 import { Pagination } from '../../components/Pagination'
+import { IN_APP_LOG_STATUSES } from '../../contracts/notifications'
 import type {
   NotificationBroadcast,
   NotificationLogStatus,
@@ -28,13 +29,19 @@ function errorText(
   return notificationErrorText((key) => t(locale, key), result)
 }
 
-const STATUSES: NotificationLogStatus[] = ['delivered', 'read', 'withdrawn', 'sent', 'failed']
+function isInApp(item: { channel: string; status: string }) {
+  return item.channel === 'in_app' && IN_APP_LOG_STATUSES.some((status) => status === item.status)
+}
+
+function isSubscriptionEntry(item: SendLogItem) {
+  return isInApp(item) && !item.broadcastId &&
+    (item.category === 'subscription' || (item.category == null && item.templateId?.startsWith('SUB_')))
+}
 
 function statusClass(status: NotificationLogStatus): string {
   if (status === 'failed') return 'notificationStatusBadge notificationStatusFailed'
   if (status === 'read') return 'notificationStatusBadge notificationStatusOk'
   if (status === 'delivered') return 'notificationStatusBadge notificationStatusDelivered'
-  if (status === 'sent') return 'notificationStatusBadge notificationStatusSent'
   return 'notificationStatusBadge notificationStatusWithdrawn'
 }
 
@@ -46,9 +53,7 @@ function statusText(locale: ReturnType<typeof useLocale>, status: NotificationLo
         ? 'notification.sendLog.statusRead'
         : status === 'withdrawn'
           ? 'notification.sendLog.statusWithdrawn'
-          : status === 'sent'
-            ? 'notification.sendLog.statusSent'
-            : 'notification.sendLog.statusFailed'
+          : 'notification.sendLog.statusFailed'
   return t(locale, key)
 }
 
@@ -63,7 +68,6 @@ export function SendLogTab({
   const initialRange = defaultSendLogRange()
   const [recipient, setRecipient] = useState('')
   const [notification, setNotification] = useState('')
-  const [channel, setChannel] = useState('')
   const [status, setStatus] = useState('')
   const [from, setFrom] = useState(initialRange.from)
   const [to, setTo] = useState(initialRange.to)
@@ -79,10 +83,8 @@ export function SendLogTab({
       setLoading(true)
       const [kind, id] = notification.split(':')
       const result = await notificationsApi.sendLog({
-        category: 'subscription',
         recipient: recipient.trim() || undefined,
         template: kind === 'template' ? id : undefined,
-        channel: channel || undefined,
         status: status || undefined,
         from: from || undefined,
         to: to || undefined,
@@ -90,15 +92,16 @@ export function SendLogTab({
       })
       setLoading(false)
       if (result.success) {
-        setItems(result.data.items)
-        setTotal(result.data.total)
+        const items = result.data.items.filter(isSubscriptionEntry)
+        setItems(items)
+        setTotal(items.length === result.data.items.length ? result.data.total : items.length)
         setPage(result.data.page)
         setError(null)
       } else {
         setError(errorText(locale, result))
       }
     },
-    [channel, from, locale, notification, page, recipient, status, to],
+    [from, locale, notification, page, recipient, status, to],
   )
 
   useEffect(() => {
@@ -109,8 +112,11 @@ export function SendLogTab({
 
   async function openDetail(id: string) {
     const result = await notificationsApi.sendLogDetail(id)
-    if (result.success) setDetail(result.data)
-    else setError(errorText(locale, result))
+    if (!result.success) setError(errorText(locale, result))
+    else if (result.data.entry.id !== id || !isSubscriptionEntry(result.data.entry) ||
+      (result.data.message?.category != null && result.data.message.category !== 'subscription'))
+      setError(t(locale, 'notification.errors.NOT_FOUND'))
+    else setDetail({ ...result.data, timeline: result.data.timeline.filter(isInApp) })
   }
 
   return (
@@ -134,21 +140,11 @@ export function SendLogTab({
           aria-label={t(locale, 'notification.sendLog.notification')}
         >
           <option value="">{t(locale, 'notification.sendLog.allNotifications')}</option>
-          {templates.filter((template) => template.category === 'subscription').map((template) => (
+          {templates.filter((template) => template.category === 'subscription' && template.channels.includes('in_app')).map((template) => (
             <option key={template.id} value={`template:${template.id}`}>
               {template.name ?? template.en.title ?? template.id}
             </option>
           ))}
-        </select>
-        <select
-          className="filterSelect notificationChannelFilter"
-          value={channel}
-          onChange={(event) => setChannel(event.target.value)}
-          aria-label={t(locale, 'notification.sendLog.channel')}
-        >
-          <option value="">{t(locale, 'notification.sendLog.allChannels')}</option>
-          <option value="in_app">{channelLabel('in_app', locale)}</option>
-          <option value="email">{channelLabel('email', locale)}</option>
         </select>
         <select
           className="filterSelect notificationChannelFilter"
@@ -157,7 +153,7 @@ export function SendLogTab({
           aria-label={t(locale, 'notification.sendLog.status')}
         >
           <option value="">{t(locale, 'notification.sendLog.allStatuses')}</option>
-          {STATUSES.map((value) => (
+          {IN_APP_LOG_STATUSES.map((value) => (
             <option key={value} value={value}>
               {statusText(locale, value)}
             </option>
