@@ -3432,7 +3432,7 @@
     "summary": "订单摘要",
     "paymentInformation": "支付信息",
     "invoiceId": "Stripe 账单编号",
-    "paymentIntentId": "支付意向 ID",
+    "paymentIntentId": "支付意向编号",
     "viewReceipt": "查看收据",
     "confirmTitle": "确认退款并撤销访问权限",
     "confirmIntro": "请确认已在 Stripe 完成全额退款。",
