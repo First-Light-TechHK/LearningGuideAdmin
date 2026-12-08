@@ -190,6 +190,8 @@ function backofficeCourseAction(
   // 对一门课的导入 / 导出（/courses/:id/import、/courses/:id/export）
   if (rest.length === 2 && rest[1] === 'import') return 'IMPORT';
   if (rest.length === 2 && rest[1] === 'export') return 'EXPORT';
+  if (rest.length === 2 && ['archive', 'unarchive'].includes(rest[1]))
+    return 'DELETE';
   // 对一门课的发布级动作（/courses/:id/publish ...）
   if (rest.length === 2 && COURSE_PUBLISH_SEGMENTS.has(rest[1]))
     return 'PUBLISH';
