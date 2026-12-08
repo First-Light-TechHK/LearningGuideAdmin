@@ -42,6 +42,7 @@ export interface KnowledgeReleasePage {
 export interface KnowledgeRelease extends KnowledgeReleaseMeta {
   pages: KnowledgeReleasePage[];
   teachingPackage?: unknown;
+  socraticPackage?: import('./socratic-package').SocraticPackage;
   indexedChunkCount?: number;
 }
 

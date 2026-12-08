@@ -119,6 +119,9 @@ export class EvaluationController {
               mode: session.config.modes[0],
               message: dto.message,
               history: dto.history,
+              ...(session.config.modes[0] === 'SOCRATIC' && {
+                conversationId: id,
+              }),
             },
             signal,
             {
@@ -129,6 +132,7 @@ export class EvaluationController {
             (result) => {
               runtime = result;
             },
+            session.owner,
           ),
         res,
         () => runtime,

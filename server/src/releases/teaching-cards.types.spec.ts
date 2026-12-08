@@ -214,6 +214,81 @@ describe('teaching entry types', () => {
     expect(mergeApprovedCards(undefined, [question, issue])).toBeUndefined();
   });
 
+  it('saves a misunderstanding with a new definition and one low follow-up without source excerpts', async () => {
+    const { service, cards } = setup();
+    cards.create.mockImplementation(({ data }) => data as never);
+    cards.findMany.mockImplementation(() =>
+      Promise.resolve(
+        cards.create.mock.calls.map(([{ data }]) => ({
+          id: data.id,
+          draft: data.approved,
+        })),
+      ),
+    );
+
+    await service.save(
+      'c',
+      undefined,
+      undefined,
+      {
+        type: 'misunderstanding',
+        evidence: [],
+        approvedPayload: {
+          misunderstandingName: '一个英文单词一定等于一个 Token',
+          misunderstandingDescription: '学生按英文单词数直接计算 Token 数。',
+          answerMd: '一个英文单词可能被分成一个或多个 Token。',
+          definitionIds: ['new:definition'],
+          followUps: [{ cardId: 'new:question', depth: 'low' }],
+        },
+      },
+      'editor',
+      undefined,
+      [
+        {
+          key: 'new:definition',
+          draft: {
+            type: 'concept',
+            evidence: [''],
+            approvedPayload: {
+              definitionName: 'Token',
+              answerMd: 'Token 是分词器切分文本得到的单位。',
+            },
+          },
+        },
+        {
+          key: 'new:question',
+          draft: {
+            type: 'professor_qa',
+            evidence: [''],
+            approvedPayload: {
+              question:
+                '假设分词器把 unhappy 切成 [un] [happy]，这里有几个 Token？',
+              answerMd: '有两个 Token，分别是 [un] 和 [happy]。',
+            },
+          },
+        },
+      ],
+    );
+
+    const [linkedDefinition, linkedQuestion, issue] =
+      cards.create.mock.calls.map(([call]) => call.data);
+    expect(linkedDefinition.approved).toMatchObject({
+      type: 'concept',
+      evidence: [],
+    });
+    expect(linkedQuestion.approved).toMatchObject({
+      type: 'professor_qa',
+      evidence: [],
+      approvedPayload: { socraticOnly: true },
+    });
+    expect(issue.approved).toMatchObject({
+      approvedPayload: {
+        definitionIds: [linkedDefinition.id],
+        followUps: [{ cardId: linkedQuestion.id, depth: 'low' }],
+      },
+    });
+  });
+
   it('stores a single name and explanation while publishing a v1-compatible reference', async () => {
     const { service, cards } = setup();
     const content = {

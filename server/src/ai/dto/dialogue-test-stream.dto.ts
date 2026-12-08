@@ -18,6 +18,11 @@ import { ChatHistoryItemDto } from './chat-stream.dto';
 
 export class DialogueTestStreamDto {
   @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  conversationId?: string;
+
+  @IsOptional()
   @IsIn(['zh-CN', 'en-GB'])
   locale?: 'zh-CN' | 'en-GB';
 

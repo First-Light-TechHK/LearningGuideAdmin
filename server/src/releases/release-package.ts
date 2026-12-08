@@ -4,6 +4,7 @@ import type { Prisma } from '@prisma/client';
 import JSZip from 'jszip';
 import { Readable } from 'node:stream';
 import { MAX_IMAGE_UPLOAD_BYTES } from '../files/knowledge-image';
+import { compileSocraticPackage } from '../ks/contract/socratic-package';
 import {
   wikiTeachingReferenceIds,
   teachingReferenceCatalogue,
@@ -368,6 +369,10 @@ export function rebuild(
       ? compile({ courseId, releaseId, snapshot: { pages }, authored })
           .teachingPackage
       : null;
+    const socraticPackage = compileSocraticPackage(
+      content.editor.cards,
+      authored ?? undefined,
+    );
     const revisions = content.editor.cards
       .filter((c) => !c.deletedAt && c.approved && c.approvedRevision !== null)
       .map((c) => ({
@@ -378,6 +383,7 @@ export function rebuild(
     return {
       pages,
       editor: content.editor,
+      ...(socraticPackage ? { socraticPackage } : {}),
       ...(content.teachingPackageBase
         ? { teachingPackageBase: content.teachingPackageBase }
         : {}),
