@@ -441,7 +441,7 @@ export class PortalProjectionService {
       ) ?? row.localizations[0];
     const publicLessonIds = new Set(
       row.trialRows
-        .filter((trial) => trial.status === 'READY')
+        .filter((trial) => row.trialEnabled && trial.status === 'READY')
         .map((trial) => trial.lessonId),
     );
     const trialRowByLesson = new Map(

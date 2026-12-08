@@ -117,6 +117,7 @@
 
 **Pricing**：
 - Pricing Tab 配置订阅套餐；本期只支持 USD。
+- **分类套餐覆盖（BUG-0422）** 即使未设置有效单课价格，在线课程也纳入所属分类套餐。通过该套餐学习需持有该分类的有效订阅。
 - 页面：套餐列表（名称、Billing 周期、价格 amountMinor、currency、stripeLookupKey）+ Add plan + Save。
 - Stripe 关系：Save 时 Admin 调用 Stripe API 在本环境账号创建/更新：课程 → Stripe Product（每门课一个，metadata 带 Course ID）；套餐 → Stripe Price（订阅，周期按 Billing，USD），lookup key 格式 `CourseID_周期`。
 - Sandbox 连沙盒，Production 连正式，由配置决定，代码相同；两边 Stripe ID 不同，系统内部按 lookup key 对应，不在课程包带 Stripe ID。
@@ -533,7 +534,7 @@ v1 §2.3 结论继续有效：两实体拆分、Admin 单一写入、Portal 只�
 
 ---
 
-## 15. 待开发确认事项（PRD §24，最终确认）
+## 15. 开发确认事项（PRD §24，含已确认结论）
 
 **环境与课程包**
 1. 两套版本编号方式的实现（建议一个配置项）；Sandbox "导出后进入下一系列" 的计数方式。
@@ -546,7 +547,7 @@ v1 §2.3 结论继续有效：两实体拆分、Admin 单一写入、Portal 只�
 **价格与支付**
 7. Stripe Product/Price 的创建与更新方式；lookup key 命名规则；Price 的停用时机。
 8. 改价后已订阅学员的处理（继续按原价，或下一周期按新价）——需业务确认。
-9. 按课程订阅与现有分类套餐（category plan）的关系，以及前台展示方式——需与订阅管理 PRD 对齐。
+9. **已确认（Charis，2026-12-08，BUG-0422）**：课程在线时，即使没有有效单课价格，也纳入所属分类套餐。通过分类套餐访问时，须核验学员持有对应分类的有效订阅。管理端在价格区说明这一规则，保留全站订阅、已购权益和试看各自的判断逻辑。
 10. 微信支付、支付宝对自动续费订阅的支持情况；中国用户的订阅支付方式。
 
 **学员数据**

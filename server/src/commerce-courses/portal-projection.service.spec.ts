@@ -328,3 +328,51 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     expect(videos[0].nodes.map((n) => n.id)).toEqual(['E001', 'E002']);
   });
 });
+
+describe('course preview policy in the live projection', () => {
+  it.each([
+    [false, 'READY', false],
+    [true, 'NEEDS_CONFIRMATION', false],
+    [true, 'READY', true],
+  ] as const)(
+    'requires both the switch (%s) and a ready lesson (%s)',
+    async (trialEnabled, status, allowed) => {
+      const snapshot = buildSnapshot();
+      const prisma = {
+        commerceCourse: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'course-uuid-1',
+            liveStatus: 'ONLINE',
+            liveVersionId: 'ver-1',
+            localizations: snapshot.course.localizations,
+            trialEnabled,
+            trialRows: [
+              { lessonId: 'lesson-1', status, videoCutoffSeconds: 9 },
+            ],
+            plans: [],
+          }),
+        },
+        courseVersion: {
+          findUnique: jest.fn().mockResolvedValue({
+            courseId: 'course-uuid-1',
+            snapshotData: snapshot,
+          }),
+        },
+        courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+        courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+      };
+      const service = new PortalProjectionService(prisma as never);
+      const detail = await service.getCourseById('course-uuid-1');
+      expect(detail?.trial).toEqual({
+        enabled: trialEnabled,
+        lessonIds: allowed ? ['lesson-1'] : [],
+      });
+      const lesson = detail!.sections[0].lessons[0];
+      expect(lesson.isPublic).toBe(allowed);
+      expect(lesson.trial?.videoCutoffSeconds ?? null).toBe(allowed ? 9 : null);
+      expect(lesson.mediaByLanguage['en-GB'].videoCutoffSeconds).toBe(
+        allowed ? 9 : null,
+      );
+    },
+  );
+});
