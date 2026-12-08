@@ -14,6 +14,10 @@ import {
   type MenuProps,
 } from '../ui'
 import { CopyOutlined, PlusOutlined, ReloadOutlined, SendOutlined, UndoOutlined } from '@ant-design/icons'
+import MDEditor from '@uiw/react-md-editor'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
 import { ChatAnswer } from './ChatAnswer'
 import { tutorAnswerPlainText } from './chatAnswerParts'
 import { useAiStore, type ChatMessage } from '../../stores/aiStore'
@@ -25,6 +29,8 @@ import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState'
 import { tokens } from '../../theme/tokens'
 import { inactiveCourse } from '../knowledge/courseIdentity'
 import { AiReleaseOption } from './AiReleaseOption'
+import { normalizeTutorMarkdown } from './normalizeTutorMarkdown'
+import { safeMarkdownPlugins } from './safeMarkdownPlugins'
 import './chatWindow.css'
 
 /** Release 下拉最多展示几项后启用滚动窗口（§4.3.1，2026-10-28 新增） */
@@ -173,6 +179,12 @@ function ReleaseSelector() {
 }
 
 /** 单条消息气泡 + 工具栏（§4.3.5，2026-10-30：加复制/撤回/刷新） */
+const userMarkdownPlugins = {
+  remarkPlugins: [remarkGfm, remarkMath],
+  rehypePlugins: [rehypeKatex],
+  pluginsFilter: safeMarkdownPlugins,
+}
+
 function Bubble({
   msg,
   isLastUser,
@@ -207,8 +219,17 @@ function Bubble({
         <div className="tutor-message-bubble-wrap">
           <span className="tutor-avatar" aria-hidden="true">{isUser ? text('userAvatar') : 'AI'}</span>
           <div className="tutor-message">
-            {hasContent ? <ChatAnswer content={msg.content} courseId={courseId} sourcesLabel={text('sources')} />
-              : msg.status !== 'error' && msg.status !== 'aborted' ? <Spin size="small" /> : null}
+            {hasContent ? (
+              isUser ? (
+                <div data-color-mode="light" className="chat-bubble-user">
+                  <MDEditor.Markdown
+                    source={normalizeTutorMarkdown(msg.content)}
+                    {...userMarkdownPlugins}
+                    style={{ background: 'transparent', fontSize: tokens.fontSize.xl }}
+                  />
+                </div>
+              ) : <ChatAnswer content={msg.content} courseId={courseId} sourcesLabel={text('sources')} />
+            ) : msg.status !== 'error' && msg.status !== 'aborted' ? <Spin size="small" /> : null}
             {(msg.status === 'error' || msg.status === 'aborted') &&
               <div role="status">{text(msg.status === 'aborted' ? 'aborted' : 'incomplete')}</div>}
           </div>
