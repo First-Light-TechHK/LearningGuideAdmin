@@ -95,10 +95,10 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
   const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
   const visibleCourseId = selectedOption?.localCourseId ?? null
 
-  /** 未选同步目标时展示全部知识库，以及已上线但尚无知识库的课程。 */
+  /** 未选同步目标时展示全部知识库，以及尚无知识库的课程目录记录。 */
   const showAll = !selectedOption
-  const unlinkedOnline = useMemo(() =>
-    showAll ? courseOptions.online.filter(option => !option.localCourseId) : [],
+  const unlinkedCatalogue = useMemo(() =>
+    showAll ? [...courseOptions.online, ...courseOptions.offline].filter(option => !option.localCourseId) : [],
     [courseOptions, showAll],
   )
   const visibleCourseIds = useMemo(
@@ -180,13 +180,13 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
 
   const treeData = useMemo<KnowledgeTreeNode[]>(() => {
     // rc-tree copies string titles to the native title attribute.
-    const onlineNodes = unlinkedOnline.map(({ value, course }) => ({
+    const catalogueNodes = unlinkedCatalogue.map(({ value, course }) => ({
       key: `catalogue:${value}`,
       title: '',
       label: courseLabelText(course),
       selectable: false,
       isLeaf: true,
-      _course: { ...course, courseStatus: 'unlinked' } satisfies CourseIdentity,
+      _course: { ...course, courseStatus: course.courseStatus === 'offline' ? 'offline' : 'unlinked' } satisfies CourseIdentity,
     })).filter(node => node.label.toLowerCase().includes(kw))
     const knowledgeNodes = courses
       .filter((course) => visibleCourseIds.includes(course.id))
@@ -238,8 +238,8 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
         }
       })
       .filter(node => node !== null)
-    return [...onlineNodes, ...knowledgeNodes]
-  }, [courses, details, kw, unlinkedOnline, visibleCourseIds])
+    return [...catalogueNodes, ...knowledgeNodes]
+  }, [courses, details, kw, unlinkedCatalogue, visibleCourseIds])
 
   // 搜索时自动展开命中分支
   const [searchSource, setSearchSource] = useState({ kw, treeData })
@@ -468,7 +468,7 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
     }
   }
 
-  if (showAll && visibleCourseIds.length === 0 && unlinkedOnline.length === 0) {
+  if (showAll && visibleCourseIds.length === 0 && unlinkedCatalogue.length === 0) {
     return (
       <span style={{ fontSize: tokens.fontSize.md, color: tokens.color.text.tertiary }}>
         {text('tree.emptyAll')}

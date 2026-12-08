@@ -1280,6 +1280,7 @@
       "syncTarget": "Course catalogue",
       "allCoursesPlaceholder": "All courses",
       "onlineCourses": "Online courses",
+      "offlineCourses": "Offline courses",
       "legacyCourses": "Legacy knowledge courses"
     },
     "search": {

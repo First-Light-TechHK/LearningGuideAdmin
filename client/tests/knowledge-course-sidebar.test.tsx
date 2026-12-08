@@ -76,6 +76,45 @@ test('a saved filter for another course does not hide a legacy page opened by di
   assert.equal(useKnowledgeStore.getState().selectedExternalId, null)
 })
 
+test('same-name offline courses and legacy knowledge have separate directory selections', async (t) => {
+  const original = useKnowledgeStore.getState()
+  t.after(() => { cleanup(); clearWorkspaceSessions(); useKnowledgeStore.setState(original, true) })
+  const offline: ExternalCourseStatus = {
+    externalId: 'sci001-uuid', courseCode: 'SCI001', title: legacy.title,
+    courseStatus: 'offline', localCourseId: null, status: 'not_synced',
+  }
+  t.mock.method(knowledgeApi, 'listExternalCourses', async () => [offline])
+  t.mock.method(knowledgeApi, 'listCourses', async () => [legacy])
+  t.mock.method(knowledgeApi, 'syncCourseTitles', async () => unchanged)
+  useKnowledgeStore.setState({ courses: [legacy], details: { [legacy.id]: { ...legacy, pages: [page] } } })
+  renderSidebar('modeling-life')
+  await screen.findByText(page.title)
+
+  const catalogue = screen.getByRole('combobox', { name: 'Course catalogue' })
+  fireEvent.mouseDown(catalogue)
+  await screen.findByText('Offline courses')
+  await screen.findByText('Legacy knowledge courses')
+  const options = within(screen.getByRole('listbox'))
+  fireEvent.change(catalogue, { target: { value: 'Modeling life' } })
+  assert.equal(options.getAllByRole('option').length, 2)
+  fireEvent.change(catalogue, { target: { value: 'SCI001' } })
+  assert.equal(options.getAllByRole('option').length, 1)
+  fireEvent.click(options.getByRole('option', { name: /SCI001/ }))
+  await screen.findByText('This course has no knowledge library content yet.')
+  assert.equal(useKnowledgeStore.getState().selectedExternalId, offline.externalId)
+  assert.equal(screen.queryByText(page.title), null)
+
+  fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Course catalogue' }))
+  fireEvent.click(within(await screen.findByRole('listbox')).getByRole('option', { name: /^Modeling life/ }))
+  await screen.findByText(page.title)
+  assert.equal(useKnowledgeStore.getState().selectedExternalId, 'knowledge:old-library')
+
+  fireEvent.click(screen.getByRole('button', { name: /Sync course titles/ }))
+  await screen.findByText('There are no online courses yet.')
+  assert.ok(screen.getByText(page.title))
+  assert.equal(useKnowledgeStore.getState().selectedExternalId, 'knowledge:old-library')
+})
+
 test('sync replaces an online placeholder with the existing knowledge editing workflow', async (t) => {
   const original = useKnowledgeStore.getState()
   t.after(() => { cleanup(); clearWorkspaceSessions(); useKnowledgeStore.setState(original, true) })

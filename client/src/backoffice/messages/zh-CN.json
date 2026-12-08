@@ -1280,6 +1280,7 @@
       "syncTarget": "课程目录",
       "allCoursesPlaceholder": "全部课程",
       "onlineCourses": "已上线课程",
+      "offlineCourses": "已下线课程",
       "legacyCourses": "旧知识库课程"
     },
     "search": {
