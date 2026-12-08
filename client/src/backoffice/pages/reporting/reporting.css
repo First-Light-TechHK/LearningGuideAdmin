@@ -15,6 +15,9 @@
 .reportKpi dd { margin: 6px 0 0; font-size: 1.45rem; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .reportScope, .reportHint { color: #495a71; font-size: .86rem; line-height: 1.5; }
 .reportScope, .reportNote { margin: 10px 0 0; font-size: .82rem; color: #495a71; }
+.reportPeriod { margin: 12px 0 6px; font-size: .9rem; line-height: 1.55; }
+.reportPage > .reportHint { margin: 6px 0; }
+.reportNotice { color: #70480a; background: #fff6e3; border-left: 3px solid #d59424; padding: 9px 12px; line-height: 1.55; font-size: .86rem; }
 .reportScope summary, .reportNote summary { cursor: pointer; }
 .reportScope p, .reportNote p { margin: 6px 0; }
 .reportStats { display: flex; flex-wrap: wrap; gap: 10px 24px; color: #56687b; font-size: .88rem; margin: 12px 0; }
@@ -55,6 +58,7 @@
   .reportPage { padding: 12px 4px; }
   .reportPage h1 { margin-bottom: 12px; }
   .reportKpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 10px 0; border: 1px solid #dbe3ec; border-radius: 8px; background: white; }
+  .reportOrderKpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .reportKpi { min-width: 0; border: 0; border-radius: 0; padding: 9px 7px; }
   .reportKpi + .reportKpi { border-left: 1px solid #e4eaf1; }
   .reportKpi dt { font-size: .72rem; line-height: 1.25; }
