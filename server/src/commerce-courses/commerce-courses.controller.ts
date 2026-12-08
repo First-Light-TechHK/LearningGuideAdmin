@@ -34,7 +34,7 @@ import {
 import { PackageJobsService } from './package-jobs.service';
 import { PackageWorker } from './package-worker';
 import { PackageError } from './package-inspector';
-import { PublishingService } from './publishing.service';
+import { parseChangeStatusBody, PublishingService } from './publishing.service';
 import { TrialService } from './trial.service';
 import { PricingService } from './pricing.service';
 import { PreviewService } from './preview.service';
@@ -742,6 +742,39 @@ export class CommerceCoursesController {
     @Req() request: BackofficeRequest,
   ) {
     return this.publishing.changeStatus(id, body, actor(request));
+  }
+
+  @Post(':id/archive')
+  @HttpCode(200)
+  async archiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    const { archivedAt } = await this.courses.archiveCourse(
+      id,
+      actor(request),
+      reason,
+    );
+    return { archivedAt, liveStatus: 'OFFLINE' };
+  }
+
+  @Post(':id/unarchive')
+  @HttpCode(200)
+  unarchiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    return this.courses.unarchiveCourse(id, actor(request), reason);
   }
 
   @Post(':id/restore')

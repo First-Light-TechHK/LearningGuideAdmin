@@ -59,8 +59,10 @@ export class SyncService {
   /**
    * 只返回课程管理目录中的同步候选。独立知识库课程通过知识库列表访问。
    */
-  async listExternalCourses(): Promise<ExternalCourseStatus[]> {
-    const courses = await this.catalogue.listCourses();
+  async listExternalCourses(
+    includeOffline = false,
+  ): Promise<ExternalCourseStatus[]> {
+    const courses = await this.catalogue.listCourses(undefined, includeOffline);
 
     const legacyIds = courses
       .filter((course) => !course.courseCode)

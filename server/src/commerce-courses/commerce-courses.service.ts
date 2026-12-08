@@ -341,7 +341,11 @@ export class CommerceCoursesService {
    * 软删除课程（PRD §22 / §8）：置 liveStatus=OFFLINE + archivedAt，清理运营位并写审计历史；
    * 不物理删除且不复用 Course ID，已存在的 Portal 历史记录仍可解析。
    */
-  async archiveCourse(id: string, actorEmployeeId: string | null) {
+  async archiveCourse(
+    id: string,
+    actorEmployeeId: string | null,
+    reason?: string,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       // Knowledge writers lock their course before acquiring the source course lock.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
@@ -381,7 +385,10 @@ export class CommerceCoursesService {
         data: {
           courseId: id,
           actorEmployeeId,
-          action: HISTORY_ACTIONS.DELETE_COURSE,
+          action: reason
+            ? HISTORY_ACTIONS.ARCHIVE
+            : HISTORY_ACTIONS.DELETE_COURSE,
+          ...(reason ? { reason } : {}),
           detail: {
             courseCode: course.code,
             fromLiveStatus: course.liveStatus,
@@ -395,6 +402,44 @@ export class CommerceCoursesService {
         code: course.code,
         archivedAt: archivedAt.toISOString(),
       };
+    });
+  }
+
+  async unarchiveCourse(
+    id: string,
+    actorEmployeeId: string | null,
+    reason: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      // The source-state trigger can update knowledge courses in this transaction.
+      await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "CommerceCourse" WHERE id = ${id} FOR UPDATE`;
+      const course = await tx.commerceCourse.findUnique({
+        where: { id },
+        select: { archivedAt: true, liveStatus: true },
+      });
+      if (!course) {
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
+      }
+      if (!course.archivedAt) return course;
+      const result = await tx.commerceCourse.update({
+        where: { id },
+        data: { archivedAt: null, liveStatus: 'OFFLINE' },
+        select: { archivedAt: true, liveStatus: true },
+      });
+      await tx.courseAuthoringActivity.create({
+        data: {
+          courseId: id,
+          actorEmployeeId,
+          action: HISTORY_ACTIONS.UNARCHIVE,
+          reason,
+          detail: { from: course.liveStatus, to: result.liveStatus },
+        },
+      });
+      return result;
     });
   }
 

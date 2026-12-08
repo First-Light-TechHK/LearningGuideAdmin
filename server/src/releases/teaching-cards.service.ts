@@ -1712,6 +1712,12 @@ export class TeachingCardsService {
             undefined,
             {
               ...draft,
+              ...(Array.isArray(draft.evidence) && {
+                evidence: (draft.evidence as unknown[]).filter(
+                  (excerpt) =>
+                    typeof excerpt !== 'string' || excerpt.trim() !== '',
+                ),
+              }),
               approvedPayload: {
                 ...content,
                 ...(draft.type === 'professor_qa' && { socraticOnly: true }),

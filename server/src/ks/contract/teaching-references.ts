@@ -89,29 +89,42 @@ export function teachingReferenceCatalogue(authored?: Record<string, unknown>) {
 
 export function wikiTeachingReferenceIds(markdown: string): string[] {
   const ids = new Set<string>();
-  let fence: string | undefined;
-  for (const line of markdown.split(/\r?\n/)) {
-    const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
-    if (fence) {
-      if (
-        mark &&
-        mark[1][0] === fence[0] &&
-        mark[1].length >= fence.length &&
-        !mark[2].trim()
-      )
-        fence = undefined;
-      continue;
-    }
-    if (mark) {
-      fence = mark[1];
-      continue;
-    }
-    if (/^(?: {4}|\t)/.test(line)) continue;
-    const prose = line.replace(/(`+)[^`]*\1/g, '');
-    for (const match of prose.matchAll(
-      /(?<!\\)\[[^\]\n]*\]\(refobj:([^\s)]+)\)/g,
-    ))
-      ids.add(match[1]);
-  }
+  mapTeachingReferenceLinks(markdown, (link, id) => {
+    ids.add(id);
+    return link;
+  });
   return [...ids];
+}
+
+export function mapTeachingReferenceLinks(
+  markdown: string,
+  replace: (link: string, id: string) => string,
+): string {
+  let fence: string | undefined;
+  return markdown
+    .split(/(\r?\n)/)
+    .map((line) => {
+      const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
+      if (fence) {
+        if (
+          mark &&
+          mark[1][0] === fence[0] &&
+          mark[1].length >= fence.length &&
+          !mark[2].trim()
+        )
+          fence = undefined;
+        return line;
+      }
+      if (mark) {
+        fence = mark[1];
+        return line;
+      }
+      if (/^(?: {4}|\t)/.test(line)) return line;
+      return line.replace(
+        /(`+)[^`]*\1|(?<![\\!])!?\[[^\]\n]*\]\(refobj:([^\s)]+)\)/g,
+        (link, _code: string | undefined, id: string | undefined) =>
+          id ? replace(link, id) : link,
+      );
+    })
+    .join('');
 }

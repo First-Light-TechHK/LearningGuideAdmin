@@ -36,6 +36,7 @@ export interface AiChatLogEntry {
   latencyMs: number;
   status: AiChatStatus;
   promptHash?: string;
+  socratic?: import('./tutor/socratic-dialogue').SocraticLog;
   retrieval?: { languages: Array<'en' | 'zh' | 'original'>; fallback: boolean };
   followUpRouting?: {
     kind:
@@ -192,6 +193,7 @@ export class AiChatLogger {
         latencyMs: entry.latencyMs,
         status: entry.status,
         ...(entry.promptHash ? { promptHash: entry.promptHash } : {}),
+        ...(entry.socratic ? { socratic: entry.socratic } : {}),
         ...(entry.retrieval ? { retrieval: entry.retrieval } : {}),
         ...(entry.followUpRouting
           ? { followUpRouting: entry.followUpRouting }

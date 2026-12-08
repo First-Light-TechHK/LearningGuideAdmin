@@ -19,6 +19,10 @@ import { renderMarkdownDocx } from './markdown-docx';
 import { CreateReleaseDto } from './dto/create-release.dto';
 import { ActivateReleaseDto } from './dto/activate-release.dto';
 import {
+  compileSocraticPackage,
+  type SocraticPackage,
+} from '../ks/contract/socratic-package';
+import {
   cleanProfessorQa,
   cleanProfessorQaPackage,
 } from '../ks/contract/professor-qa-content';
@@ -97,6 +101,7 @@ type EditorSnapshot = {
 interface SnapshotData {
   editor?: EditorSnapshot;
   teachingPackage?: unknown;
+  socraticPackage?: SocraticPackage;
   pages?: SnapshotPage[];
 }
 
@@ -196,6 +201,14 @@ export class ReleasesService {
         })),
       };
       const authored = mergeApprovedCards(base, managed);
+      let socraticPackage: SocraticPackage | undefined;
+      try {
+        socraticPackage = compileSocraticPackage(managed, authored);
+      } catch (error) {
+        throw new BadRequestException(
+          error instanceof Error ? error.message : 'INVALID_SOCRATIC_PACKAGE',
+        );
+      }
       const pageReferences = snapshot.pages.flatMap((page) =>
         wikiTeachingReferenceIds(page.contentMd).map((id) => ({
           id,
@@ -237,6 +250,8 @@ export class ReleasesService {
         stableJson({
           pages: (latest.snapshotData as SnapshotData).pages,
           editor: (latest.snapshotData as SnapshotData).editor,
+          socraticPackage: (latest.snapshotData as SnapshotData)
+            .socraticPackage,
           base: teachingPackageBase(latest.snapshotData),
           teachingPackageInput: (
             latest.snapshotData as {
@@ -250,6 +265,7 @@ export class ReleasesService {
           stableJson({
             ...snapshot,
             editor,
+            socraticPackage,
             base,
             teachingPackageInput: authored,
             teachingCardRevisions,
@@ -261,6 +277,13 @@ export class ReleasesService {
       let snapshotData: Prisma.InputJsonObject = {
         ...snapshot,
         editor,
+        ...(socraticPackage
+          ? {
+              socraticPackage: JSON.parse(
+                JSON.stringify(socraticPackage),
+              ) as Prisma.InputJsonObject,
+            }
+          : {}),
         ...(base
           ? { teachingPackageBase: base as Prisma.InputJsonObject }
           : {}),

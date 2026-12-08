@@ -43,6 +43,7 @@ export function Sidebar() {
   const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
   const options: SidebarCourseOption[] = [
     { label: text('sidebar.onlineCourses'), entries: courseOptions.online },
+    { label: text('sidebar.offlineCourses'), entries: courseOptions.offline },
     { label: text('sidebar.legacyCourses'), entries: courseOptions.legacy },
   ].filter(group => group.entries.length > 0).map(group => ({
     label: group.label,

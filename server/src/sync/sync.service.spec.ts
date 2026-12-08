@@ -161,6 +161,34 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
     expect(mockPrisma.page.update).not.toHaveBeenCalled();
   });
 
+  it('shows an offline catalogue entry without syncing it or the same-name legacy library', async () => {
+    const offline = {
+      externalId: 'sci001-uuid',
+      courseCode: 'SCI001',
+      courseStatus: 'offline',
+      title: 'Modeling life',
+      localCourseId: null,
+      lessons: [],
+    };
+    listCourses.mockResolvedValueOnce([offline]).mockResolvedValueOnce([]);
+
+    await expect(service.listExternalCourses(true)).resolves.toMatchObject([
+      {
+        externalId: offline.externalId,
+        courseStatus: 'offline',
+        localCourseId: null,
+      },
+    ]);
+    await expect(service.syncCourseTitles()).resolves.toMatchObject({
+      unchanged: true,
+    });
+    expect(listCourses).toHaveBeenNthCalledWith(1, undefined, true);
+    expect(listCourses).toHaveBeenNthCalledWith(2, mockPrisma);
+    expect(mockPrisma.course.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.course.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.course.update).not.toHaveBeenCalled();
+  });
+
   it('reads the winning association after a serializable write conflict', async () => {
     mockPrisma.$transaction.mockRejectedValueOnce(
       new Prisma.PrismaClientKnownRequestError('Write conflict', {

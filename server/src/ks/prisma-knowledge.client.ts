@@ -161,6 +161,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     const snapshot = release.snapshotData as {
       pages?: KnowledgeReleasePage[];
       teachingPackage?: unknown;
+      socraticPackage?: KnowledgeRelease['socraticPackage'];
     } | null;
     return {
       id: release.id,
@@ -170,6 +171,9 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
       ...(snapshot?.teachingPackage === undefined
         ? {}
         : { teachingPackage: snapshot.teachingPackage }),
+      ...(snapshot?.socraticPackage?.version === 1
+        ? { socraticPackage: snapshot.socraticPackage }
+        : {}),
       indexedChunkCount: release._count.knowledgeChunks,
     };
   }

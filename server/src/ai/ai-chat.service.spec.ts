@@ -143,6 +143,134 @@ function setup(
   return { service, write, entryOf, knowledge, configs, rateLimit };
 }
 
+it('continues an approved Socratic exercise on Portal and Backoffice using completed turn metadata', async () => {
+  const statement = 'The curve alone tells me the speed.';
+  const correction = 'The shape **alone** does not tell us the speed.';
+  const lowQuestion = 'What else do we need to record?';
+  const lowAnswer = 'We need the time taken.';
+  const mediumQuestion = 'How would you compare the average speed?';
+  const testReply = 'Time taken.';
+  const { service, knowledge, write } = setup(async function* (opts) {
+    if (!opts.messages[0].content.startsWith('You classify a Socratic')) {
+      yield 'Default Socratic reply.';
+      return;
+    }
+    const { message, pending } = JSON.parse(opts.messages[1].content) as {
+      message: string;
+      pending?: { professorAnswer: string };
+    };
+    if (pending) {
+      expect(pending.professorAnswer).toBe(lowAnswer);
+      yield JSON.stringify({ kind: 'correct', evidence: message });
+      return;
+    }
+    yield JSON.stringify(
+      message === statement
+        ? { kind: 'match', cardId: 'speed', depth: 'low', evidence: statement }
+        : { kind: 'none' },
+    );
+  });
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    pages: [
+      {
+        id: 'p1',
+        title: 'Trajectories',
+        contentMd: 'A trajectory is a curve through state space.',
+      },
+    ],
+    socraticPackage: {
+      version: 1,
+      references: [],
+      misunderstandings: [
+        {
+          id: 'speed',
+          name: 'Speed from shape',
+          description: statement,
+          answerMd: correction,
+          definitions: [],
+          questions: [
+            {
+              id: 'low',
+              depth: 'low',
+              question: lowQuestion,
+              answerMd: lowAnswer,
+            },
+            {
+              id: 'medium',
+              depth: 'medium',
+              question: mediumQuestion,
+              answerMd: 'Compare distance per unit time.',
+            },
+          ],
+        },
+      ],
+    },
+  }));
+  for (const channel of ['portal', 'backoffice'] as const) {
+    const send = (
+      message: string,
+      history: ChatStreamDto['history'],
+      onComplete?: (runtime: TutorRunMetadata) => void,
+    ) => {
+      const dto = {
+        message,
+        history,
+        conversationId: 'chat-1',
+        mode: 'SOCRATIC' as const,
+        locale: 'en-GB' as const,
+      };
+      return channel === 'portal'
+        ? service.streamLearnerChat(
+            { ...dto, externalCourseId: 'modeling-life', userId: 'student' },
+            undefined,
+            onComplete,
+          )
+        : service.streamChat(
+            { ...dto, courseId: COURSE_ID },
+            undefined,
+            onComplete,
+            'employee',
+          );
+    };
+    let trace: string | undefined;
+    const first = await collect(
+      send(statement, [], (runtime) => {
+        trace = runtime.socraticTrace;
+      }),
+    );
+    expect(first).toBe(`${correction}\n\n${lowQuestion}`);
+    expect(trace).toBeTruthy();
+    const history = [
+      { role: 'user' as const, content: statement },
+      { role: 'assistant' as const, content: first, socraticTrace: trace },
+    ];
+    expect(await collect(send(testReply, history))).toBe(
+      `${lowAnswer}\n\n${mediumQuestion}`,
+    );
+    expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      decision: 'correct',
+      nextDepth: 'medium',
+    });
+    expect(
+      await collect(
+        send(testReply, [
+          ...history,
+          { role: 'user', content: 'Lecture question' },
+          { role: 'assistant', content: 'Lecture answer' },
+        ]),
+      ),
+    ).toBe('Default Socratic reply.');
+    const onAbort = jest.fn();
+    const interrupted = send(statement, [], onAbort);
+    await interrupted.next();
+    await interrupted.return(undefined);
+    expect(onAbort).not.toHaveBeenCalled();
+  }
+});
+
 it('filters model-only references in Lecture without a teaching package', async () => {
   const { service } = setup(async function* () {
     yield 'The vector has two components. [[re';

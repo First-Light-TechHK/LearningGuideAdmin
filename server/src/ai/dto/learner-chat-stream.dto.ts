@@ -13,6 +13,11 @@ import { ChatHistoryItemDto } from './chat-stream.dto';
 
 /** POST /api/user/ai/chat-stream 请求体（2026-10-22，Portal 学员端专用） */
 export class LearnerChatStreamDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  conversationId?: string;
+
   /** Portal course.slug，对应 Course.externalId */
   @IsString()
   @MinLength(1)
