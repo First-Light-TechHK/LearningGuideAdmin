@@ -1,4 +1,8 @@
-import { OpenRouterHttpError, OpenRouterProvider } from './openrouter.provider';
+import {
+  OpenRouterHttpError,
+  OpenRouterProvider,
+  OpenRouterTransportError,
+} from './openrouter.provider';
 import { LlmTimeoutError } from './llm-provider.interface';
 
 function responseWith(data: string[]): Response {
@@ -213,6 +217,69 @@ describe('OpenRouterProvider', () => {
     ).rejects.toThrow('invalid LLM stream options');
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
+
+  it('fetch 失败仅保留有限的网络错误码', async () => {
+    const cause = new AggregateError([
+      Object.assign(new Error('private socket address'), {
+        code: 'ECONNRESET',
+      }),
+      Object.assign(new Error('private URL'), { code: 'https://private.test' }),
+      Object.assign(new Error('private socket address'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    ]);
+    globalThis.fetch = jest
+      .fn()
+      .mockRejectedValue(new TypeError('fetch failed', { cause }));
+    const error = new OpenRouterProvider()
+      .stream({
+        model: 'model',
+        messages: [],
+        apiKey: 'test-key',
+        baseUrl: 'https://example.invalid',
+      })
+      .next();
+
+    await expect(error).rejects.toBeInstanceOf(OpenRouterTransportError);
+    await expect(error).rejects.toMatchObject({
+      message: 'LLM 上游连接中断',
+      stage: 'response_headers',
+      codes: ['ECONNRESET', 'UND_ERR_SOCKET'],
+    });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    '识别连接超时，调用方同时取消时优先取消 (%s)',
+    async (cancelled) => {
+      const controller = new AbortController();
+      const cause = Object.assign(new Error('private socket address'), {
+        code: 'UND_ERR_CONNECT_TIMEOUT',
+      });
+      globalThis.fetch = jest.fn(() => {
+        if (cancelled) controller.abort();
+        return Promise.reject(new TypeError('fetch failed', { cause }));
+      });
+      const result = new OpenRouterProvider()
+        .stream({
+          model: 'model',
+          messages: [],
+          apiKey: 'test-key',
+          baseUrl: 'https://example.invalid',
+          signal: controller.signal,
+        })
+        .next();
+      if (cancelled) {
+        await expect(result).rejects.toBe(controller.signal.reason);
+      } else {
+        await expect(result).rejects.toBeInstanceOf(LlmTimeoutError);
+        await expect(result).rejects.toMatchObject({
+          stage: 'response_headers',
+          codes: ['UND_ERR_CONNECT_TIMEOUT'],
+        });
+      }
+    },
+  );
 
   it('Provider deadline 到期时抛出可识别的 timeout 错误', async () => {
     globalThis.fetch = jest.fn(

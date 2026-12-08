@@ -28,6 +28,21 @@ function client(fetchImpl: jest.Mock, timeoutMs?: number) {
 }
 
 describe('HttpKnowledgeClient（Agent 经 HTTP 读 KS）', () => {
+  it('preserves Tutor scope and distinguishes ambiguity from a missing course', async () => {
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce(json(200, { data: 'ambiguous' }))
+      .mockResolvedValueOnce(json(404, {}));
+    const ks = client(fetchImpl);
+    const ref = { source: 'legacy', key: 'modeling-life' } as const;
+    await expect(ks.resolveLearnerTutor(ref)).resolves.toBe('ambiguous');
+    const [url] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(
+      'http://ks.internal/api/ks/v1/courses/learner-tutor/legacy/modeling-life',
+    );
+    await expect(ks.resolveLearnerTutor(ref)).resolves.toBeNull();
+  });
+
   it('passes the version and eligible cards to QA retrieval and tolerates older KS releases', async () => {
     const data = { status: 'ready', cardIds: ['a'], generation: 'v1' };
     const fetchImpl = jest

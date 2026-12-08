@@ -47,6 +47,120 @@ const scope = {
   answer: 'a',
 };
 
+describe('Epicureanism published misconception example', () => {
+  const statement = '只要把 photo.png 改成 photo.jpg，它就是 JPEG 了。';
+  const extension = {
+    ...card('extension'),
+    name: '改扩展名就能转换文件格式',
+    description: `学生以为更改后缀会转换格式，例如「${statement}」`,
+    answerMd: '改扩展名只会改变文件名。',
+    questions: [
+      {
+        id: 'extension-low',
+        depth: 'low' as const,
+        question: '图片的数据编码变了吗？',
+        answerMd: '编码没有改变。',
+      },
+    ],
+  };
+
+  function replay(message: string, cards = [extension], state?: SocraticState) {
+    const stream = jest.fn(() => {
+      throw new Error('Classifier unavailable');
+    });
+    const result = runSocraticTurn({
+      pack: { ...pack, misunderstandings: cards },
+      message,
+      topic: '什么是 Token？',
+      locale: 'zh-CN',
+      pages: [],
+      state,
+      provider: { name: 'fake', stream },
+      runtime: { model: 'fake', apiKey: '', baseUrl: '' },
+    });
+    return { result, stream };
+  }
+
+  it('uses the approved correction and low question for a unique complete statement', async () => {
+    const { result, stream } = replay(statement.replace('。', ''));
+    await expect(result).resolves.toMatchObject({
+      blocks: [extension.answerMd, extension.questions[0].question],
+      state: { cardId: extension.id, questionId: 'extension-low' },
+      log: { action: 'matched', decision: 'published_example' },
+    });
+    expect(stream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    `${statement.slice(0, -1)}？`,
+    `有人说「${statement}」这是真的吗？`,
+  ])(
+    'uses semantic classification for a question or attributed quote %s',
+    async (message) => {
+      const { result, stream } = replay(message);
+      expect((await result).blocks).toBeUndefined();
+      expect(stream).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('leaves duplicate examples and pending answers to the classifier', async () => {
+    const duplicate = replay(statement, [
+      extension,
+      { ...extension, id: 'other' },
+    ]);
+    expect((await duplicate.result).blocks).toBeUndefined();
+    expect(duplicate.stream).toHaveBeenCalledTimes(1);
+    const state = {
+      cardId: extension.id,
+      questionId: 'extension-low',
+      lowMisses: 0,
+      answered: [],
+    };
+    const pending = replay(statement, [extension], state);
+    expect((await pending.result).state).toEqual(state);
+    expect(pending.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it('grades a fenced decision using the configured classifier reasoning policy', async () => {
+    const message = '编码没变，文件还是 PNG。';
+    const stream = jest.fn(
+      // The fixture emits a precomputed response in the provider stream format.
+      // eslint-disable-next-line @typescript-eslint/require-await
+      async function* () {
+        yield '```json\n' +
+          JSON.stringify({ kind: 'correct', evidence: message }) +
+          '\n```';
+      },
+    );
+    const result = await runSocraticTurn({
+      pack: { ...pack, misunderstandings: [extension] },
+      message,
+      topic: statement,
+      locale: 'zh-CN',
+      pages: [],
+      state: {
+        cardId: extension.id,
+        questionId: 'extension-low',
+        lowMisses: 0,
+        answered: [],
+      },
+      provider: { name: 'fake', stream },
+      runtime: { model: 'google/gemini-3.5-flash', apiKey: '', baseUrl: '' },
+    });
+    expect(stream).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reasoningEffort: 'minimal',
+        maxOutputTokens: 1024,
+      }),
+    );
+    expect(result.log).toMatchObject({
+      decision: 'correct',
+      action: 'missing_question',
+    });
+    expect(result.blocks?.[0]).toBe(extension.questions[0].answerMd);
+  });
+});
+
 function turn(
   kind: string,
   state?: SocraticState,

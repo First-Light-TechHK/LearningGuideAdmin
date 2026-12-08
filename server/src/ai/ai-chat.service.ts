@@ -3,6 +3,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -10,6 +12,8 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import {
   KNOWLEDGE_CLIENT,
+  findLearnerTutor,
+  parseTutorCourseRef,
   type KnowledgeClient,
 } from '../ks/contract/knowledge-client';
 import {
@@ -21,7 +25,11 @@ import { AiConfigService } from './ai-config.service';
 import { ChatHistoryItemDto, ChatStreamDto } from './dto/chat-stream.dto';
 import { DialogueTestStreamDto } from './dto/dialogue-test-stream.dto';
 import { LearnerChatStreamDto } from './dto/learner-chat-stream.dto';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { ProviderRegistry } from './providers/provider.registry';
 import { compileMotherbaseDialogue } from './tutor/motherbase-dialogue';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
@@ -212,8 +220,7 @@ export class AiChatService {
   }
 
   /**
-   * 学员端对话（2026-10-22）：按 Portal course.slug 匹配 Course.externalId，
-   * 强制 aiTutorOnline，且只读 currentReleaseId（绝不读 aiTestReleaseId）。
+   * 学员端对话按课程来源查找，只读上线 Release。
    */
   async *streamLearnerChat(
     dto: LearnerChatStreamDto,
@@ -234,8 +241,14 @@ export class AiChatService {
       signal,
       onComplete,
       resolve: async () => {
-        const course = await this.knowledge.getCourseByExternalId(
+        const course = await findLearnerTutor(
+          this.knowledge,
           dto.externalCourseId,
+          parseTutorCourseRef(
+            dto.courseRef?.source,
+            dto.courseRef?.key,
+            dto.courseRef?.knowledgeCourseId,
+          ),
         );
         if (!course) throw new NotFoundException('课程不存在');
         if (!course.aiTutorOnline) {
@@ -313,6 +326,7 @@ export class AiChatService {
     let finished = false;
     let status: AiChatStatus = 'ok';
     let errorText: string | undefined;
+    let upstreamError: AiChatLogEntry['upstreamError'];
     let finishReason: string | null | undefined;
     let usage:
       | {
@@ -2352,6 +2366,23 @@ export class AiChatService {
         status = 'aborted';
       } else {
         status = 'error';
+        if (
+          err instanceof OpenRouterTransportError ||
+          err instanceof LlmTimeoutError
+        ) {
+          const timedOut = err instanceof LlmTimeoutError;
+          errorText = err.message;
+          upstreamError = { stage: err.stage, codes: err.codes };
+          throw new HttpException(
+            {
+              code: timedOut
+                ? 'AI_TUTOR_UPSTREAM_TIMEOUT'
+                : 'AI_TUTOR_UPSTREAM_UNAVAILABLE',
+              message: 'AI 服务暂时不可用，请稍后重试',
+            },
+            timedOut ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY,
+          );
+        }
         errorText =
           err instanceof OpenRouterHttpError && err.diagnostic
             ? `${err.message} (${err.diagnostic})`
@@ -2410,6 +2441,7 @@ export class AiChatService {
           evidence: evidenceLog,
           ...(retrieval.languages.length ? { retrieval } : {}),
           error: errorText,
+          upstreamError,
           finishReason,
           usage,
           attempts,

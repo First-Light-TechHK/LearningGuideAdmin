@@ -11,6 +11,7 @@ import type {
   LlmProvider,
   LlmStreamOptions,
 } from '../providers/llm-provider.interface';
+import { tutorModelPolicy } from './model-policy';
 
 const MAX_ANSWERS = 5;
 const CANDIDATE_LIMIT = 6;
@@ -75,6 +76,28 @@ interface Turn {
   log: SocraticLog;
 }
 
+function publishedExampleMatch(pack: SocraticPackage, message: string) {
+  const normalize = (value: string) =>
+    value
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace(/[。.!！]+$/u, '');
+  const statement = normalize(message);
+  if (!statement || /[?？]/u.test(statement)) return;
+  const matches = pack.misunderstandings.filter(({ description }) =>
+    Array.from(
+      description.matchAll(
+        /(?:例如|比如|for example\b|e\.g\.)[\s:：,，]*(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|『([^』]+)』)/giu,
+      ),
+    ).some(
+      (example) =>
+        normalize(example.slice(1).find(Boolean) ?? '') === statement,
+    ),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function candidateCards(pack: SocraticPackage, message: string, topic: string) {
   const currentTerms = retrievalTerms(message);
   const topicTerms = retrievalTerms(topic);
@@ -115,13 +138,16 @@ async function decide(
   signal?: AbortSignal,
 ): Promise<Decision | undefined> {
   const timeout = AbortSignal.timeout(8_000);
+  const policy = tutorModelPolicy(runtime.model, 'SOCRATIC');
   try {
     let output = '';
     for await (const chunk of provider.stream({
       ...runtime,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       temperature: 0,
-      maxOutputTokens: 350,
+      maxOutputTokens: Math.min(policy.maxOutputTokens, 1024),
+      reasoningEffort: policy.reasoningEffort,
+      reasoningEnabled: policy.reasoningEnabled,
       messages: [
         { role: 'system', content: DECISION_PROMPT },
         { role: 'user', content: JSON.stringify(input) },
@@ -131,7 +157,9 @@ async function decide(
       if (output.length > 3000) return undefined;
     }
     timeout.throwIfAborted();
-    const value: unknown = JSON.parse(output);
+    const text = output.trim();
+    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
+    const value: unknown = JSON.parse(fenced?.[1] ?? text);
     if (
       value &&
       typeof value === 'object' &&
@@ -225,28 +253,32 @@ export async function runSocraticTurn(input: {
     return [heading, definition.answerMd].filter(Boolean).join('\n\n');
   };
 
-  const candidates = candidateCards(pack, message, topic);
-  if (!question && !candidates.length && !reviewCard)
+  signal?.throwIfAborted();
+  const exact = question ? undefined : publishedExampleMatch(pack, message);
+  const candidates = exact ? [] : candidateCards(pack, message, topic);
+  if (!question && !exact && !candidates.length && !reviewCard)
     return { log: { action: 'no_candidates' } };
-  const result = await decide(
-    provider,
-    runtime,
-    {
-      message,
-      topic: topic.slice(0, 600),
-      locale,
-      ...(question && {
-        pending: {
-          depth: question.depth,
-          question: question.question,
-          professorAnswer: question.answerMd,
+  const result: Decision | undefined = exact
+    ? { kind: 'match', depth: 'low', evidence: message }
+    : await decide(
+        provider,
+        runtime,
+        {
+          message,
+          topic: topic.slice(0, 600),
+          locale,
+          ...(question && {
+            pending: {
+              depth: question.depth,
+              question: question.question,
+              professorAnswer: question.answerMd,
+            },
+          }),
+          ...(reviewCard && { availableReview: reviewCard.name }),
+          candidates,
         },
-      }),
-      ...(reviewCard && { availableReview: reviewCard.name }),
-      candidates,
-    },
-    signal,
-  );
+        signal,
+      );
   signal?.throwIfAborted();
   const quote = (value: unknown) =>
     typeof value === 'string' && value.trim() && message.includes(value)
@@ -257,11 +289,11 @@ export async function runSocraticTurn(input: {
     typeof result?.missing === 'string'
       ? result.missing.slice(0, 300)
       : undefined;
-  const matched = candidates.some(
-    (candidate) => candidate.id === result?.cardId,
-  )
-    ? pack.misunderstandings.find((item) => item.id === result?.cardId)
-    : undefined;
+  const matched =
+    exact ??
+    (candidates.some((candidate) => candidate.id === result?.cardId)
+      ? pack.misunderstandings.find((item) => item.id === result?.cardId)
+      : undefined);
   const matchedDepth =
     result?.depth && SOCRATIC_DEPTHS.includes(result.depth)
       ? result.depth
@@ -454,6 +486,7 @@ export async function runSocraticTurn(input: {
     const log = {
       cardId: matched.id,
       evidence,
+      ...(exact && { decision: 'published_example' }),
       action: first ? 'matched' : 'missing_question',
     };
     return first

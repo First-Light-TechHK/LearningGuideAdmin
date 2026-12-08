@@ -70,16 +70,44 @@ const themeConfig = {
   },
 }
 
+function knowledgeCourseParams(params: URLSearchParams) {
+  const course = new URLSearchParams()
+  for (const key of ['courseId', 'catalogueId']) {
+    const value = params.get(key)
+    if (value !== null) course.set(key, value)
+  }
+  return course.size ? course.toString() : undefined
+}
+
 /** Knowledge 工作区：整宽 Tab 栏；课程树仅在 "Knowledge Pages" Tab 显示 */
 function KnowledgeWorkspace() {
   const [params, setParams] = useSearchParams()
   const session = useWorkspace()
   const selected = params.get('tab')
   const knowledgeTab: KnowledgeTabKey = selected === 'publish' || selected === 'teaching' ? selected : 'pages'
+  const sharesCourse = knowledgeTab === 'pages' || knowledgeTab === 'teaching'
+  const course = sharesCourse ? knowledgeCourseParams(params) : undefined
+  const rememberedCourse = session.read<string>('knowledge.course')
+  useEffect(() => {
+    if (course !== undefined) session.write('knowledge.course', course)
+  }, [course, session])
+
+  if (sharesCourse && course === undefined && rememberedCourse !== undefined) {
+    const next = new URLSearchParams(params)
+    for (const [key, value] of new URLSearchParams(rememberedCourse)) next.set(key, value)
+    return <Navigate replace to={{ search: next.toString() }} />
+  }
+
   return (
     <MainLayout
       topBar={<KnowledgeTabBar active={knowledgeTab} onChange={(tab) => setParams(() => {
-        const next = new URLSearchParams(session.read<string>("knowledge.tab." + tab))
+        let next = new URLSearchParams(session.read<string>("knowledge.tab." + tab))
+        if (tab === 'pages' || tab === 'teaching') {
+          const current = course ?? rememberedCourse
+          if (current !== undefined && current !== knowledgeCourseParams(next)) {
+            next = new URLSearchParams(current)
+          }
+        }
         if (tab === 'pages') next.delete('tab')
         else next.set('tab', tab)
         return next

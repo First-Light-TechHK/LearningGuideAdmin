@@ -1265,6 +1265,7 @@
     },
     "common": {
       "cancel": "取消",
+      "selectCourse": "请选择课程",
       "chooseFile": "选择文件",
       "noFileSelected": "未选择文件",
       "close": "关闭",

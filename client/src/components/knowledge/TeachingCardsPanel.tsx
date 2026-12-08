@@ -134,12 +134,20 @@ export function TeachingCardsPanel() {
   const session = useWorkspace()
   const [params, setParams] = useSearchParams()
   const courses = useKnowledgeStore(state => state.courses)
+  const catalogueId = params.get('catalogueId')
   const requested = params.get('courseId') ?? session.read<string>('teaching.course')
   const activeCourses = courses.filter(course => !inactiveCourse(course))
-  const courseId = activeCourses.find(course => course.id === requested)?.id ?? (params.has('courseId') ? '' : activeCourses[0]?.id ?? '')
-  const changeCourse = (id: string) => {
-    session.write('teaching.course', id)
-    setParams({ tab: 'teaching', courseId: id })
+  const courseId = catalogueId ? '' : activeCourses.find(course => course.id === requested)?.id
+    ?? (params.has('courseId') ? '' : activeCourses[0]?.id ?? '')
+  useEffect(() => {
+    if (courseId && !params.has('courseId') && !catalogueId) {
+      const next = new URLSearchParams(params)
+      next.set('courseId', courseId)
+      setParams(next, { replace: true })
+    }
+  }, [catalogueId, courseId, params, setParams])
+  const changeCourse = (id?: string) => {
+    setParams({ tab: 'teaching', courseId: id ?? '' })
   }
   return <CourseTeachingPanel key={courseId} courseId={courseId} changeCourse={changeCourse} session={session} />
 }
@@ -151,13 +159,14 @@ function hasUnsavedChanges(entry: TeachingEntry | null, copy: WorkingCopy | unde
     JSON.stringify(copy.draft) !== JSON.stringify(editableDraft(entry.draft)))
 }
 function CourseTeachingPanel({ courseId, changeCourse, session }: {
-  courseId: string; changeCourse: (id: string) => void; session: ReturnType<typeof useWorkspace>
+  courseId: string; changeCourse: (id?: string) => void; session: ReturnType<typeof useWorkspace>
 }) {
   const { locale, text } = useKText()
   const label = (key: string) => text(`teaching.${key}`)
   const { message } = App.useApp()
   const access = useWorkspaceAccess()
   const [params, setParams] = useSearchParams()
+  const requestedCourseId = params.get('courseId')
   const courses = useKnowledgeStore((state) => state.courses)
   const scope = 'teaching.' + courseId + '.'
   const owner = useContext(EmployeeContext)?.employeeId
@@ -539,12 +548,13 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </Space>
       </div>
       <Select aria-required aria-label={label('course')} value={courseId || undefined}
+        allowClear placeholder={text('common.selectCourse')}
         disabled={busy} showSearch optionFilterProp="label"
         options={courses.filter(course => !inactiveCourse(course)).map(course => ({ value: course.id, label: courseLabelText(course), course }))}
         optionRender={({ data }) => <CourseIdentityLabel course={data.course} focusable={false} />}
         labelRender={({ label }) => currentCourse ? <CourseIdentityLabel course={currentCourse} focusable={false} /> : label}
         onChange={changeCourse} />
-      <Input aria-label={label('searchEntries')} placeholder={label('searchEntries')} value={search} disabled={busy} onChange={(e) => { setChecked([]); session.write(scope + 'search', e.target.value) }} />
+      <Input aria-label={label('searchEntries')} placeholder={label('searchEntries')} value={search} disabled={busy || !courseId} onChange={(e) => { setChecked([]); session.write(scope + 'search', e.target.value) }} />
       {batchMode && access.canDelete && <Space wrap>
         <label><input type="checkbox" disabled={busy || !visibleEntries.length}
           checked={visibleEntries.length > 0 && visibleEntries.every(row => checked.includes(row.id))}
@@ -554,7 +564,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </Button>
       </Space>}
       <div ref={listScroll} aria-busy={loading} className="teaching-list">
-        {loading ? <Spin /> : loadError ? <Alert type="error" showIcon message={loadError}
+        {!courseId ? null : loading ? <Spin /> : loadError ? <Alert type="error" showIcon message={loadError}
           action={<Button size="small" onClick={() => {
             setListResult(null)
             setListRetry((value) => value + 1)
@@ -590,7 +600,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         <ul>{selectedRows.map(row => <li key={row.id}>{entryTitle(row.draft, locale)}</li>)}</ul>
       </details>}
       <div ref={editorScroll} className="teaching-editor-body">
-      {!draft && <Empty description={label('selectEntry')} />}
+      {!draft && <Empty description={courseId ? label('selectEntry')
+        : params.get('catalogueId') || requestedCourseId ? text('tree.emptyCourse') : text('common.selectCourse')} />}
       {entryId && !selected && !loading && !loadError && <Alert type="warning" message={label('entryUnavailable')} />}
       {conflict && <Alert type="warning" showIcon message={label('localConflict')} action={<Space wrap>
         <Button onClick={() => setLatestSlot(showLatest ? '' : slot)}>{label(showLatest ? 'viewLocal' : 'viewLatest')}</Button>

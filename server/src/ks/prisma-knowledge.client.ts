@@ -14,7 +14,9 @@ import type {
   KnowledgeRelease,
   KnowledgeReleaseMeta,
   KnowledgeReleasePage,
+  LearnerTutorMatch,
   RetrievedChunk,
+  TutorCourseRef,
 } from './contract/knowledge-client';
 
 /** RAG 检索参数（对齐系统设计 §9.4） */
@@ -115,6 +117,31 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     });
     const course = candidates.length === 1 ? candidates[0] : null;
     return course ? tutorCourse(course) : null;
+  }
+
+  async resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch> {
+    if (ref.source === 'commerce') {
+      const row = await this.prisma.course.findUnique({
+        where: { commerceCourseId: ref.key },
+        select: COURSE_STATE_FIELDS,
+      });
+      if (!row?.commerceCourse) return null;
+      const course = tutorCourse(row);
+      return course.inactive ? null : course;
+    }
+
+    const candidates = await this.prisma.course.findMany({
+      where: {
+        externalId: ref.key,
+        id: ref.knowledgeCourseId,
+        commerceCourseId: null,
+        retiredSource: { equals: Prisma.DbNull },
+      },
+      select: COURSE_STATE_FIELDS,
+      take: 2,
+    });
+    if (candidates.length > 1) return 'ambiguous';
+    return candidates[0] ? tutorCourse(candidates[0]) : null;
   }
 
   async listCourses(

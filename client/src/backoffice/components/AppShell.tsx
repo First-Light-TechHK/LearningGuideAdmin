@@ -96,7 +96,7 @@ export function AppShell({
     if (!activeMenu) return;
     const params = new URLSearchParams(search);
     const safe = new URLSearchParams();
-    for (const key of ['tab', 'courseId', 'pageId', 'entryId', 'draftId', 'lessonId', 'versionId', 'student', 'candidate']) {
+    for (const key of ['tab', 'courseId', 'catalogueId', 'pageId', 'entryId', 'draftId', 'lessonId', 'versionId', 'student', 'candidate']) {
       if (params.has(key)) safe.set(key, params.get(key)!);
     }
     const relativePath = pathname.split('/').slice(2).join('/');

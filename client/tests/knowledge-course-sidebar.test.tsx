@@ -63,7 +63,7 @@ test('a saved legacy course stays open when the online catalogue fails or become
   assert.equal(useKnowledgeStore.getState().draft, draft)
 })
 
-test('a saved filter for another course does not hide a legacy page opened by direct link', async (t) => {
+test('a direct link selects its legacy course ahead of a saved filter for another course', async (t) => {
   const original = useKnowledgeStore.getState()
   t.after(() => { cleanup(); clearWorkspaceSessions(); useKnowledgeStore.setState(original, true) })
   t.mock.method(knowledgeApi, 'listExternalCourses', async () => [])
@@ -73,7 +73,7 @@ test('a saved filter for another course does not hide a legacy page opened by di
   })
   renderSidebar('knowledge:other-library', `/en-GB/knowledge?courseId=${legacy.id}&pageId=${page.id}`)
   await screen.findByText(page.title)
-  assert.equal(useKnowledgeStore.getState().selectedExternalId, null)
+  assert.equal(useKnowledgeStore.getState().selectedExternalId, 'knowledge:old-library')
 })
 
 test('same-name offline courses and legacy knowledge have separate directory selections', async (t) => {

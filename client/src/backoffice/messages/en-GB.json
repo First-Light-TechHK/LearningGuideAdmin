@@ -1265,6 +1265,7 @@
     },
     "common": {
       "cancel": "Cancel",
+      "selectCourse": "Select a course",
       "chooseFile": "Choose file",
       "noFileSelected": "No file selected",
       "close": "Close",

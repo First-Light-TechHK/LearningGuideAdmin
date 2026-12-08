@@ -20,6 +20,7 @@ import { SaveAiConfigDto } from './dto/save-config.dto';
 import { ResetAiConfigDto } from './dto/reset-config.dto';
 import { SetOnlineDto } from './dto/set-online.dto';
 import { SetActiveReleaseDto } from './dto/set-active-release.dto';
+import { parseTutorCourseRef } from '../ks/contract/knowledge-client';
 
 type BackofficeRequest = Request & { employee?: { employeeId: string } };
 
@@ -153,8 +154,14 @@ export class UserAiController {
 
   /** 用户侧读取 Online AI Tutor 列表（仅 online + 有上线 Release 的课程） */
   @Get('ai-tutors')
-  listOnlineTutors() {
-    return this.configs.listOnlineTutorsForUser();
+  listOnlineTutors(
+    @Query('source') source?: unknown,
+    @Query('courseKey') courseKey?: unknown,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
+  ) {
+    return this.configs.listOnlineTutorsForUser(
+      parseTutorCourseRef(source, courseKey, knowledgeCourseId),
+    );
   }
 
   /** 学员端读取某课程两种模式的欢迎语（2026-10-22，只读上线 Release；locale 决定默认模板语言） */
@@ -162,10 +169,17 @@ export class UserAiController {
   getTutorWelcome(
     @Param('externalId') externalId: string,
     @Query('locale') locale?: string,
+    @Query('source') source?: unknown,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
   ) {
     return this.configs.resolveLearnerWelcome(
       externalId,
       locale === 'en-GB' ? 'en-GB' : 'zh-CN',
+      parseTutorCourseRef(
+        source,
+        source === undefined ? undefined : externalId,
+        knowledgeCourseId,
+      ),
     );
   }
 

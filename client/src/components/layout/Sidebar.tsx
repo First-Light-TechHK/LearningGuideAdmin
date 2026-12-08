@@ -1,5 +1,5 @@
 import { useWorkspace, useWorkspaceValue, useWorkspaceScroll } from '../../stores/workspaceSession'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type { CourseIdentity } from '../../api/knowledge'
 import { Panel, Select, Typography } from '../ui'
@@ -28,19 +28,29 @@ export function Sidebar() {
   const courses = useKnowledgeStore((s) => s.courses)
   const externalCourses = useKnowledgeStore((s) => s.externalCourses)
   const externalCoursesError = useKnowledgeStore((s) => s.externalCoursesError)
-  const selectedExternalId = useKnowledgeStore((s) => s.selectedExternalId)
   const loadExternalCourses = useKnowledgeStore((s) => s.loadExternalCourses)
   const selectExternal = useKnowledgeStore((s) => s.selectExternal)
 
   const workspace = useWorkspace()
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
+  const activeParams = useRef<URLSearchParams | null>(null)
+  useLayoutEffect(() => {
+    activeParams.current = params
+    return () => { activeParams.current = null }
+  }, [params])
   const requestedCourse = params.get('courseId')
+  const requestedCatalogue = params.get('catalogueId')
+  const lastTarget = useWorkspaceValue<string | null>(workspace, 'pages.target')
   const keyword = useWorkspaceValue<string>(workspace, 'pages.search') ?? ''
   const treeReady = useKnowledgeStore(s => s.courses.length > 0 && Object.keys(s.details).length > 0)
   const treeScroll = useWorkspaceScroll(workspace, 'pages.treeScroll', treeReady)
   const { text } = useKText()
   const courseOptions = useMemo(() => knowledgeCourseOptions(courses, externalCourses), [courses, externalCourses])
-  const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
+  const value = requestedCourse === null ? requestedCatalogue ?? lastTarget
+    : requestedCourse ? 'knowledge:' + requestedCourse : null
+  const selectedOption = findKnowledgeCourseOption(courseOptions, value)
+  const target = selectedOption?.value ?? null
+  const localCourseId = selectedOption?.localCourseId
   const options: SidebarCourseOption[] = [
     { label: text('sidebar.onlineCourses'), entries: courseOptions.online },
     { label: text('sidebar.offlineCourses'), entries: courseOptions.offline },
@@ -57,16 +67,19 @@ export function Sidebar() {
   }, [loadExternalCourses])
 
   useEffect(() => {
-    const match = findKnowledgeCourseOption(courseOptions, workspace.read<string>('pages.target'))
-    // 避免已保存的课程筛选隐藏直达链接中的页面。
-    const target = match && (!requestedCourse || match.localCourseId === requestedCourse) ? match.value : null
     if (useKnowledgeStore.getState().selectedExternalId !== target)
       useKnowledgeStore.setState({ selectedExternalId: target })
-  }, [workspace, courseOptions, requestedCourse])
+    if (requestedCourse === null && localCourseId) {
+      setParams({ courseId: localCourseId }, { replace: true })
+    }
+  }, [target, localCourseId, requestedCourse, setParams])
 
   const changeTarget = async (id: string | null) => {
     await selectExternal(id)
-    workspace.write('pages.target', useKnowledgeStore.getState().selectedExternalId)
+    if (activeParams.current !== params || useKnowledgeStore.getState().selectedExternalId !== id) return
+    const match = findKnowledgeCourseOption(courseOptions, id)
+    workspace.write('pages.target', id)
+    setParams(id && !match?.localCourseId ? { catalogueId: id } : { courseId: match?.localCourseId ?? '' })
   }
 
   return (
@@ -101,7 +114,7 @@ export function Sidebar() {
       <SearchBox value={keyword} onChange={value => workspace.write('pages.search', value)} />
       {/* 2026-10-22：只允许纵向滚动；长 lesson/heading 名称用省略号，不出现横向滚动条 */}
       <div ref={treeScroll} style={{ flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', marginTop: tokens.spacing.sm }}>
-        <CourseTree keyword={keyword} linkedPage={requestedCourse ? params.get('pageId') : null} />
+        <CourseTree keyword={keyword} target={target} linkedPage={requestedCourse ? params.get('pageId') : null} />
       </div>
       <div style={{ marginTop: tokens.spacing.sm }}>
         <SyncButtons />

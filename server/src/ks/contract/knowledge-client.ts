@@ -1,4 +1,8 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 
 /**
  * KS Engine 对 Agent Engine 的契约（v1）。
@@ -22,6 +26,58 @@ export interface KnowledgeCourse {
   aiTestReleaseId: string | null;
   aiTutorOnline: boolean;
   inactive?: boolean;
+}
+
+export type TutorCourseRef = {
+  source: 'commerce' | 'legacy';
+  key: string;
+  knowledgeCourseId?: string;
+};
+
+export type LearnerTutorMatch = KnowledgeCourse | 'ambiguous' | null;
+
+export function parseTutorCourseRef(
+  source: unknown,
+  key: unknown,
+  knowledgeCourseId?: unknown,
+): TutorCourseRef | undefined {
+  if (
+    source === undefined &&
+    key === undefined &&
+    knowledgeCourseId === undefined
+  )
+    return undefined;
+  const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+  if (
+    (source !== 'commerce' && source !== 'legacy') ||
+    typeof key !== 'string' ||
+    !key.trim() ||
+    key.length > 100 ||
+    (source === 'commerce' && !uuid.test(key)) ||
+    (knowledgeCourseId !== undefined &&
+      (source !== 'legacy' ||
+        typeof knowledgeCourseId !== 'string' ||
+        !uuid.test(knowledgeCourseId)))
+  ) {
+    throw new BadRequestException('AI 导师课程标识无效');
+  }
+  return { source, key, knowledgeCourseId };
+}
+
+export async function findLearnerTutor(
+  knowledge: KnowledgeClient,
+  externalId: string,
+  ref?: TutorCourseRef,
+): Promise<KnowledgeCourse | null> {
+  if (!ref) return knowledge.getCourseByExternalId(externalId);
+  const result = await knowledge.resolveLearnerTutor(ref);
+  if (result === 'ambiguous') {
+    throw new ConflictException({
+      code: 'TUTOR_COURSE_MAPPING_CONFLICT',
+      message: '旧知识库课程映射不唯一',
+    });
+  }
+  return result;
 }
 
 /** Release 元数据（不含正文） */
@@ -75,6 +131,7 @@ export interface KnowledgeClient {
   ): Promise<ProfessorQaSearch>;
   getCourse(courseId: string): Promise<KnowledgeCourse | null>;
   getCourseByExternalId(externalId: string): Promise<KnowledgeCourse | null>;
+  resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch>;
   /** 按标题升序；mappedOnly 只返回已对应 Portal 课程的 */
   listCourses(options?: { mappedOnly?: boolean }): Promise<KnowledgeCourse[]>;
   getReleaseMeta(releaseId: string): Promise<KnowledgeReleaseMeta | null>;

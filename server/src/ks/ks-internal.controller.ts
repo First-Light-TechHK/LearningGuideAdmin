@@ -14,6 +14,7 @@ import {
 } from './dto/tutor-settings.dto';
 import { PrismaKnowledgeClient } from './prisma-knowledge.client';
 import { MAX_PUBLISHED_TEACHING_CARDS } from './contract/teaching-package-compiler';
+import { parseTutorCourseRef } from './contract/knowledge-client';
 
 function found<T>(value: T | null, what: string): T {
   if (value === null) throw new NotFoundException(`${what}不存在`);
@@ -38,6 +39,19 @@ export class KsInternalController {
   async courseByExternalId(@Param('externalId') externalId: string) {
     return found(
       await this.knowledge.getCourseByExternalId(externalId),
+      '课程',
+    );
+  }
+
+  @Get('courses/learner-tutor/:source/:key')
+  async learnerTutor(
+    @Param('source') source: string,
+    @Param('key') key: string,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
+  ) {
+    const ref = parseTutorCourseRef(source, key, knowledgeCourseId);
+    return found(
+      ref ? await this.knowledge.resolveLearnerTutor(ref) : null,
       '课程',
     );
   }

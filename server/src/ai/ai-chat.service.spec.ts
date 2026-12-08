@@ -8,7 +8,10 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { AiChatLogger, type AiChatLogEntry } from './ai-chat-logger';
 import { AiConfigService } from './ai-config.service';
 import { ChatStreamDto } from './dto/chat-stream.dto';
@@ -3052,6 +3055,27 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     expect(entry.answer).toBe('');
   });
 
+  it('传输错误返回 502，底层错误码只写对话日志', async () => {
+    const { service, entryOf } = setup(async function* () {
+      throw new OpenRouterTransportError('response_headers', ['ECONNRESET']);
+    });
+
+    await expect(collect(service.streamChat(dto()))).rejects.toMatchObject({
+      status: 502,
+      response: {
+        code: 'AI_TUTOR_UPSTREAM_UNAVAILABLE',
+        message: 'AI 服务暂时不可用，请稍后重试',
+      },
+    });
+    expect(entryOf()).toMatchObject({
+      status: 'error',
+      upstreamError: {
+        stage: 'response_headers',
+        codes: ['ECONNRESET'],
+      },
+    });
+  });
+
   it.each([403, 404])(
     '上游 %s 拒绝不重复调用，诊断只写服务端日志',
     async (status) => {
@@ -4392,15 +4416,20 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     const { service, entryOf } = setup(
       async function* (): AsyncGenerator<string> {
         providerCalls += 1;
-        throw new LlmTimeoutError();
+        throw new LlmTimeoutError('first_token');
       },
     );
 
-    await expect(collect(service.streamChat(dto()))).rejects.toBeInstanceOf(
-      LlmTimeoutError,
-    );
+    await expect(collect(service.streamChat(dto()))).rejects.toMatchObject({
+      status: 504,
+      response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+    });
     expect(providerCalls).toBe(1);
     expect(entryOf().status).toBe('error');
+    expect(entryOf().upstreamError).toEqual({
+      stage: 'first_token',
+      codes: [],
+    });
   });
 
   it('个人与 Group Study 共用母版消息结构和 Lecture 参数', async () => {

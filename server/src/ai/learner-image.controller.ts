@@ -4,6 +4,7 @@ import {
   Inject,
   NotFoundException,
   Param,
+  Query,
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
@@ -13,6 +14,8 @@ import {
 } from '../contracts/tutor-image';
 import {
   KNOWLEDGE_CLIENT,
+  findLearnerTutor,
+  parseTutorCourseRef,
   type KnowledgeClient,
 } from '../ks/contract/knowledge-client';
 import { teachingReferenceCatalogue } from '../ks/contract/teaching-references';
@@ -43,6 +46,8 @@ export class LearnerImageController {
     @Param('externalId') externalId: string,
     @Param('assetId') assetId: string,
     @Res() res: Response,
+    @Query('source') source?: unknown,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
   ) {
     if (
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|gif|webp)$/i.test(
@@ -50,7 +55,15 @@ export class LearnerImageController {
       )
     )
       throw new NotFoundException('图片不存在');
-    const course = await this.knowledge.getCourseByExternalId(externalId);
+    const course = await findLearnerTutor(
+      this.knowledge,
+      externalId,
+      parseTutorCourseRef(
+        source,
+        source === undefined ? undefined : externalId,
+        knowledgeCourseId,
+      ),
+    );
     if (!course?.aiTutorOnline || !course.currentReleaseId)
       throw new NotFoundException('图片不存在');
     const release = await this.knowledge.getRelease(course.currentReleaseId);

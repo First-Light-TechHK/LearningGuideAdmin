@@ -5,6 +5,7 @@ import type {
   ApprovedLocale,
   TranslationFailure,
 } from '../common/approved-translation';
+import type { LlmStreamFailureStage } from './providers/llm-provider.interface';
 import type { AiRateLimitChannel } from './rate-limit.service';
 import type { passageSource } from './tutor/course-context';
 
@@ -130,6 +131,7 @@ export interface AiChatLogEntry {
     field4Hash?: string;
   };
   error?: string;
+  upstreamError?: { stage?: LlmStreamFailureStage; codes: string[] };
   finishReason?: string | null;
   usage?: {
     inputTokens?: number;
@@ -201,6 +203,7 @@ export class AiChatLogger {
         ...(entry.evidence ? { evidence: entry.evidence } : {}),
         ...(entry.teaching ? { teaching: entry.teaching } : {}),
         ...(entry.error ? { error: preview(entry.error, ERROR_LIMIT) } : {}),
+        ...(entry.upstreamError ? { upstreamError: entry.upstreamError } : {}),
         ...(entry.finishReason === undefined
           ? {}
           : { finishReason: entry.finishReason }),

@@ -11,6 +11,7 @@ import { useKnowledgeStore } from '../../stores/knowledgeStore'
 import type { CourseIdentity } from '../../api/knowledge'
 import { UploadDocumentModal } from './UploadDocumentModal'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState';
+import { useWorkspace } from '../../stores/workspaceSession'
 import { tokens } from '../../theme/tokens'
 import { PageFileIcon } from '../icons'
 import { CourseIdentityLabel } from './CourseIdentityLabel'
@@ -50,9 +51,10 @@ function parseHeadings(contentMd: string): HeadingInfo[] {
  * - Heading 节点点击→编辑器滚动定位
  * - Page 菜单：新建页面、上传文档建页、删除页面
  */
-export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPage?: string | null }) {
+export function CourseTree({ keyword, target, linkedPage }: { keyword: string; target?: string | null; linkedPage?: string | null }) {
   const { message, modal } = App.useApp()
   const { text } = useKText()
+  const workspace = useWorkspace()
   /** PRD §3.2/§3.3：新建/删除是 CREATE/DELETE 级写操作，View/Edit 角色不显示 */
   const access = useWorkspaceAccess()
   const courses = useKnowledgeStore((s) => s.courses)
@@ -92,7 +94,7 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
   } | null>(null)
 
   const courseOptions = useMemo(() => knowledgeCourseOptions(courses, externalCourses), [courses, externalCourses])
-  const selectedOption = findKnowledgeCourseOption(courseOptions, selectedExternalId)
+  const selectedOption = findKnowledgeCourseOption(courseOptions, target === undefined ? selectedExternalId : target)
   const visibleCourseId = selectedOption?.localCourseId ?? null
 
   /** 未选同步目标时展示全部知识库，以及尚无知识库的课程目录记录。 */
@@ -154,7 +156,7 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
       if (!st.details[visibleCourseId]) {
         await st.refreshDetail(visibleCourseId)
       }
-      const last = st.lastPageIdByCourse[visibleCourseId]
+      const last = st.lastPageIdByCourse[visibleCourseId] ?? workspace.read<string>('pages.last.' + visibleCourseId)
       const detail = useKnowledgeStore.getState().details[visibleCourseId]
       const exists = detail?.pages.some((p) => p.id === last)
       if (active && last && exists && st.selectedPageId !== last) {
@@ -162,7 +164,7 @@ export function CourseTree({ keyword, linkedPage }: { keyword: string; linkedPag
       }
     })()
     return () => { active = false }
-  }, [showAll, visibleCourseId, linkedPage])
+  }, [showAll, visibleCourseId, linkedPage, workspace])
 
   const kw = keyword.trim().toLowerCase()
 

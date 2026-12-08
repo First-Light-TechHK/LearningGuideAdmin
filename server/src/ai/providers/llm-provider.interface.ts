@@ -39,8 +39,14 @@ export interface LlmStructuredResult {
   finishReason: string | null;
 }
 
+export type LlmStreamFailureStage =
+  'response_headers' | 'first_token' | 'stream';
+
 export class LlmTimeoutError extends Error {
-  constructor() {
+  constructor(
+    readonly stage?: LlmStreamFailureStage,
+    readonly codes: string[] = [],
+  ) {
     super('LLM request timed out');
     this.name = 'LlmTimeoutError';
   }

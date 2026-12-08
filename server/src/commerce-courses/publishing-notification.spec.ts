@@ -13,6 +13,7 @@ const LIVE_VERSION_ID = 'version-9';
 type Fake = {
   onlineCount: number;
   missingVersion?: boolean;
+  archivedAt?: Date;
   publishedCategoryId?: string | null;
   lastPublishDetail: unknown;
   liveStatus: 'ONLINE' | 'HIDDEN' | 'OFFLINE';
@@ -41,6 +42,7 @@ function buildService(fake: Fake): PublishingService {
                 id: COURSE_ID,
                 liveVersionId: LIVE_VERSION_ID,
                 liveStatus: fake.liveStatus,
+                archivedAt: fake.archivedAt ?? null,
               }
             : {
                 code: 'C001',
@@ -137,6 +139,13 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
       liveStatus: 'OFFLINE',
       ...fake,
     }).changeStatus(COURSE_ID, { status: 'ONLINE', reason: 'Launch' }, null);
+
+  it('requires an archived course to be restored before it can go online', async () => {
+    await expect(goOnline({ archivedAt: new Date(0) })).rejects.toMatchObject({
+      response: { code: 'COURSE_ARCHIVED' },
+    });
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
 
   it('sends the event once on the first ONLINE', async () => {
     await goOnline({});

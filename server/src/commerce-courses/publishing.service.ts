@@ -586,16 +586,22 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const { from, liveVersionId, firstOnlineTransition } = await this.prisma.$transaction(async (tx) => {
+    const transition = await this.prisma.$transaction(async (tx) => {
       await lockCourse(tx, courseId);
       const course = await tx.commerceCourse.findUnique({
         where: { id: courseId },
-        select: { liveVersionId: true, liveStatus: true },
+        select: { liveVersionId: true, liveStatus: true, archivedAt: true },
       });
       if (!course) {
         throw new NotFoundException({
           code: 'COURSE_NOT_FOUND',
           message: 'Course not found',
+        });
+      }
+      if (course.archivedAt) {
+        throw new ConflictException({
+          code: 'COURSE_ARCHIVED',
+          message: 'Unarchive the course before changing its status.',
         });
       }
       if (!course.liveVersionId) {
@@ -606,7 +612,11 @@ export class PublishingService {
       }
       const from = course.liveStatus;
       if (status === 'ONLINE' && from !== 'ONLINE') {
-        await checkPublishedIdentity(tx, courseId, (body as Record<string, unknown>).confirmDuplicateTitle);
+        await checkPublishedIdentity(
+          tx,
+          courseId,
+          (body as Record<string, unknown>).confirmDuplicateTitle,
+        );
       }
       const priorOnlineCount =
         status === 'ONLINE' && from !== 'ONLINE'
@@ -638,6 +648,7 @@ export class PublishingService {
           status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
       };
     });
+    const { from, liveVersionId, firstOnlineTransition } = transition;
     if (firstOnlineTransition) {
       void this.emitCourseNewLaunch(courseId, liveVersionId).catch((error) => {
         this.logger.warn(
