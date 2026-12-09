@@ -27,6 +27,29 @@ import { AiChatService } from './ai-chat.service';
 const COURSE_ID = '11111111-1111-4111-8111-111111111111';
 const TEST_RELEASE = 'release-test';
 const LIVE_RELEASE = 'release-live';
+const bookReason =
+  'The first paragraph explains the context.\n\nThe second paragraph gives every qualification.';
+const bookPackage = {
+  cards: [
+    {
+      approvedPayload: {
+        refObjects: [
+          {
+            id: 'book-one',
+            kind: 'book',
+            label: 'Modeling for Beginners',
+            title: 'Modeling for Beginners',
+            value: bookReason,
+            author: 'A. Author',
+            sourceUrl: 'https://example.com/catalogue/book',
+            requires: [],
+          },
+        ],
+      },
+    },
+  ],
+};
+
 type StreamFn = (opts: LlmStreamOptions) => AsyncGenerator<string>;
 
 function setup(
@@ -145,6 +168,44 @@ function setup(
   return { service, write, entryOf, knowledge, configs, rateLimit };
 }
 
+it('answers reading requests from the selected release without involving the model', async () => {
+  const response = jest.fn(async function* () {
+    yield 'Model-generated content.';
+  });
+  const { service, knowledge } = setup(response);
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    pages: [],
+    ...(id === LIVE_RELEASE && { teachingPackage: bookPackage }),
+  }));
+  const request = { ...dto(), message: 'What books do you recommend?' };
+  const answer = await collect(
+    service.streamLearnerChat({
+      message: request.message,
+      history: [],
+      locale: 'en-GB',
+      mode: 'LECTURE',
+      externalCourseId: 'modeling-life',
+      userId: 'student',
+    }),
+  );
+  expect(answer).toContain('**Modeling for Beginners** · A. Author');
+  expect(
+    answer
+      .split('\n')
+      .filter((line) => line.startsWith('> '))
+      .map((line) => line.slice(2))
+      .join('\n'),
+  ).toBe(bookReason);
+  expect(answer).toContain('https://example.com/catalogue/book');
+  expect(await collect(service.streamChat(request))).toBe(
+    'The course reading list has no matching recommendations.',
+  );
+  expect(response).not.toHaveBeenCalled();
+});
+
 it('continues an approved Socratic exercise on Portal and Backoffice using completed turn metadata', async () => {
   const statement = 'The curve alone tells me the speed.';
   const correction = 'The shape **alone** does not tell us the speed.';
@@ -187,6 +248,7 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
     id,
     courseId: COURSE_ID,
     versionTag: 'v1',
+    teachingPackage: bookPackage,
     pages: [
       {
         id: 'p1',
@@ -282,6 +344,23 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
       { role: 'user' as const, content: statement },
       { role: 'assistant' as const, content: first, socraticTrace: trace },
     ];
+    let readingTrace: string | undefined;
+    const readingQuestion = 'What books do you recommend?';
+    const readingAnswer = await collect(
+      send(readingQuestion, history, (runtime) => {
+        readingTrace = runtime.socraticTrace;
+      }),
+    );
+    expect(readingAnswer).toContain(bookReason.split('\n\n')[1]);
+    expect(readingTrace).toBeTruthy();
+    history.push(
+      { role: 'user' as const, content: readingQuestion },
+      {
+        role: 'assistant' as const,
+        content: readingAnswer,
+        socraticTrace: readingTrace,
+      },
+    );
     let mediumTrace: string | undefined;
     const second = await collect(
       send(testReply, history, (runtime) => {

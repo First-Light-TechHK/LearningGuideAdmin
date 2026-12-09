@@ -74,6 +74,59 @@ function setup() {
 }
 
 describe('teaching entry types', () => {
+  it('validates and publishes a book with its entire recommendation reason', async () => {
+    const { service, cards } = setup();
+    const reason = 'First paragraph.\n\nSecond paragraph, with every detail.';
+    const payload = {
+      kind: 'book',
+      code: '',
+      name: 'A Book [Part 1]',
+      author: 'A. Author',
+      explanation: reason,
+      value: reason,
+    };
+    const save = (patch: Record<string, string>) =>
+      service.save(
+        'c',
+        undefined,
+        undefined,
+        { type: 'ref_obj', approvedPayload: { ...payload, ...patch } },
+        'editor',
+      );
+    for (const field of ['name', 'author', 'explanation', 'value']) {
+      await expect(save({ [field]: '  ' })).rejects.toThrow();
+    }
+    await expect(save({ sourceUrl: 'file:///book' })).rejects.toThrow();
+    expect(cards.create).not.toHaveBeenCalled();
+    await save({});
+    const { data } = cards.create.mock.calls[0][0];
+    const stored = (data.approved as { approvedPayload: { code: string } })
+      .approvedPayload;
+    expect(stored.code).toMatch(/^BK-/);
+    expect(data).toMatchObject({
+      approved: {
+        approvedPayload: { ...payload, code: stored.code },
+      },
+    });
+    const authored = mergeApprovedCards(undefined, [data]);
+    expect(authored).toMatchObject({
+      cards: [
+        {
+          approvedPayload: {
+            refObjects: [
+              {
+                kind: 'book',
+                title: payload.name,
+                author: payload.author,
+                value: reason,
+              },
+            ],
+          },
+        },
+      ],
+    });
+  });
+
   const misunderstanding = {
     type: 'misunderstanding',
     approvedPayload: {

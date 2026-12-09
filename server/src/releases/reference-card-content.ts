@@ -1,6 +1,9 @@
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { readLectureReferences } from '../ks/contract/teaching-references';
+import {
+  bookReferenceLabel,
+  readLectureReferences,
+} from '../ks/contract/teaching-references';
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -44,6 +47,8 @@ export function expandReferenceCard<T>(value: T, id: string): T {
     kind,
     value: asset,
     aliases,
+    author,
+    sourceUrl,
   } = record(card.approvedPayload);
   const wordMath = referenceWordMath(value);
   return {
@@ -66,8 +71,16 @@ export function expandReferenceCard<T>(value: T, id: string): T {
           code,
           kind,
           value: asset,
-          label: [code, name].join(' · '),
+          label:
+            kind === 'book' && typeof name === 'string'
+              ? bookReferenceLabel(name, String(code))
+              : [code, name].join(' · '),
           requires: [],
+          ...(kind === 'book' && {
+            title: name,
+            author,
+            ...(sourceUrl !== undefined && { sourceUrl }),
+          }),
         },
       ],
     },
@@ -102,6 +115,10 @@ export function storeReferenceContent(
       explanation,
       kind: ref.kind,
       value: ref.value,
+      ...(ref.kind === 'book' && {
+        author: ref.author,
+        ...(ref.sourceUrl && { sourceUrl: ref.sourceUrl }),
+      }),
     },
     ...(aliases.length && { referenceAliases: aliases }),
     ...(wordMath &&
@@ -155,6 +172,10 @@ export function migrateReferenceContent(card: unknown, id: string) {
       explanation,
       kind: refs[0].kind,
       value: refs[0].value,
+      ...(refs[0].kind === 'book' && {
+        author: refs[0].author,
+        ...(refs[0].sourceUrl && { sourceUrl: refs[0].sourceUrl }),
+      }),
     },
     ...(aliases.length && { referenceAliases: aliases }),
   };

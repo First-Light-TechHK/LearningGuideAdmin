@@ -918,6 +918,7 @@
   "knowledge": {
     "batchTeaching": {
       "workbookHint": "Use one Excel file for the selected sheets. Use Insert → Equation in Excel and place one equation object in the Formula area for each entry. Older LaTeX text cells are also accepted. Place local pictures inside their cells. Omitting the Similar Questions column keeps existing questions. A blank cell in that column clears them.",
+      "readingListHint": "Keep the recommendation reason in one cell. Leave the course reference number blank to assign one automatically. Give the book a number if another sheet in this workbook refers to it. On update, omit the Source URL column to keep the existing link, or leave its cell blank to clear it.",
       "workbookExample": "Download example",
       "workbookSize": "Up to {size} MB per workbook and {image} MB per picture.",
       "workbookUploading": "Uploading {percent}%",
@@ -953,6 +954,8 @@
         "referenceNumber": "Check the characters in the course reference number and name.",
         "duplicateReferenceNumber": "This reference number occurs more than once in the selected sheets.",
         "referenceConflict": "This number belongs to an incompatible or non-editable reference.",
+        "bookSourceUrl": "Enter a valid HTTP or HTTPS URL.",
+        "singleLine": "Enter this field on one line.",
         "fileSize": "This file exceeds {limit} MB. Split it and try again.",
         "fileMissing": "Choose a file to preview.",
         "fileType": "Use a file in this format: {expected}.",
@@ -1004,7 +1007,8 @@
         "concept": "Search definition names",
         "professor_qa": "Search student questions",
         "image": "Search image references",
-        "latex": "Search formula references"
+        "latex": "Search formula references",
+        "book": "Search book titles"
       },
       "selectCategory": "Select this category",
       "selectMatches": "Select search results",
@@ -1055,6 +1059,7 @@
         "professor_qa": "Professor Q&A",
         "latex": "Formula references",
         "image": "Image references",
+        "book": "Reading List",
         "workbook": "Definitions and Professor Q&A"
       },
       "concept": "Import definitions",
@@ -1170,6 +1175,12 @@
       "referenceName": "Name",
       "referenceSummary": "Explanation",
       "referenceNamePreview": "Name preview",
+      "readingList": "Reading List",
+      "book": "Book",
+      "bookTitle": "Book title",
+      "bookAuthor": "Author",
+      "bookReason": "Recommendation reason",
+      "bookSource": "Source URL",
       "studentQuestion": "Student question",
       "similarQuestions": "Similar Questions",
       "similarQuestionsHint": "One question per line.",

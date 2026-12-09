@@ -918,6 +918,7 @@
   "knowledge": {
     "batchTeaching": {
       "workbookHint": "用同一份 Excel 上传所选工作表。在 Excel 中使用「插入 → 公式」，每条词条的 公式区域放一个公式对象。旧版文件中的 LaTeX 文本也可上传。请将本地图片置于单元格中。更新教授问答时，省略相似问题列会保留旧问法，在该列留空则清空旧问法。",
+      "readingListHint": "推荐理由填在同一个单元格中。课程引用编号可留空，由系统自动生成。同一工作簿里的其他工作表要引用新书时，请为它填写编号。更新书目时，省略来源链接列会保留旧链接，列存在但单元格留空则清空。",
       "workbookExample": "下载示例",
       "workbookSize": "单份工作簿最多 {size} MB，单张图片最多 {image} MB。",
       "workbookUploading": "正在上传 {percent}%",
@@ -953,6 +954,8 @@
         "referenceNumber": "请检查课程引用编号和名称中的字符。",
         "duplicateReferenceNumber": "课程引用编号在所选工作表中重复。",
         "referenceConflict": "此编号已归属于不同类型或不可编辑的引用对象。",
+        "bookSourceUrl": "请填写有效的 http:// 或 https:// 链接。",
+        "singleLine": "此字段请填写在一行内。",
         "fileSize": "文件超过 {limit} MB，请拆分后重试。",
         "fileMissing": "请选择要预览的文件。",
         "fileType": "请使用 {expected} 格式。",
@@ -1004,7 +1007,8 @@
         "concept": "搜索定义名称",
         "professor_qa": "搜索学生问题",
         "image": "搜索图片引用",
-        "latex": "搜索公式引用"
+        "latex": "搜索公式引用",
+        "book": "搜索书名"
       },
       "selectCategory": "全选本类",
       "selectMatches": "勾选搜索结果",
@@ -1055,6 +1059,7 @@
         "professor_qa": "教授问答",
         "latex": "公式引用",
         "image": "图片引用",
+        "book": "推荐书目",
         "workbook": "定义与教授问答"
       },
       "concept": "导入定义",
@@ -1170,6 +1175,12 @@
       "referenceName": "名称",
       "referenceSummary": "解释",
       "referenceNamePreview": "名称预览",
+      "readingList": "推荐书目",
+      "book": "书籍",
+      "bookTitle": "书名",
+      "bookAuthor": "作者",
+      "bookReason": "推荐理由",
+      "bookSource": "来源链接",
       "studentQuestion": "学生问题",
       "similarQuestions": "相似问题",
       "similarQuestionsHint": "每行填写一个问题。",

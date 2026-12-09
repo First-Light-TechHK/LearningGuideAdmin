@@ -254,15 +254,44 @@ export function translate(
     if (Array.isArray(v)) return (v as unknown[]).map((x) => walk(x, field));
     if (v === null || typeof v !== 'object') return v;
     const obj = object(v);
+    const payload = obj.approvedPayload;
+    const bookCard =
+      obj.type === 'ref_obj' &&
+      payload &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      Array.isArray(payload.refObjects) &&
+      payload.refObjects.some(
+        (ref) =>
+          ref &&
+          typeof ref === 'object' &&
+          !Array.isArray(ref) &&
+          ref.kind === 'book',
+      );
     return Object.fromEntries(
       Object.entries(obj).map(([k, x]) => {
+        if (bookCard && (k === 'canonicalPoint' || k === 'bilingual'))
+          return [k, x];
         if (
           k === 'id' &&
           typeof x === 'string' &&
-          (obj.kind === 'image' || obj.kind === 'latex')
+          (obj.kind === 'image' || obj.kind === 'latex' || obj.kind === 'book')
         )
           return [k, lookup(m.cards, x)];
         if (k === 'value' && obj.kind === 'image') return [k, image(string(x))];
+        if (
+          obj.kind === 'book' &&
+          [
+            'name',
+            'title',
+            'label',
+            'explanation',
+            'value',
+            'author',
+            'sourceUrl',
+          ].includes(k)
+        )
+          return [k, x];
         return [k, walk(x, k)];
       }),
     );

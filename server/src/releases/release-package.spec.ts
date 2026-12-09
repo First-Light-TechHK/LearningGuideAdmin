@@ -42,6 +42,71 @@ function content(markdown: string) {
   });
 }
 
+it('remaps linked books on restore while preserving the recommendation and URL', () => {
+  const reason =
+    'First paragraph.\n\nThe second paragraph includes [a literal marker](refobj:book-1).';
+  const draft = {
+    type: 'ref_obj',
+    approvedPayload: {
+      kind: 'book',
+      code: 'BK-1',
+      name: 'Course Reader',
+      author: 'A. Author',
+      explanation: reason,
+      value: reason,
+      sourceUrl: 'https://example.com/reader',
+    },
+  };
+  const cards = [
+    {
+      id: 'book-1',
+      draft,
+      approved: draft,
+      revision: 1,
+      approvedRevision: 1,
+      reviewerId: 'editor',
+      deletedAt: null,
+      createdAt: null,
+      additionPosition: 0,
+    },
+  ];
+  const base = content('Read [Course Reader](refobj:book-1) for more.');
+  const original = {
+    ...base,
+    editor: { ...base.editor, cards },
+    teachingPackageInput: mergeApprovedCards(
+      undefined,
+      cards,
+    ) as Prisma.JsonObject,
+  };
+  const ids = makeMapping(original, origin, 'target');
+  const restored = rebuild(
+    translate(original, origin.courseId, 'target', ids, new Set()),
+    'target',
+    'r2',
+    compileTeachingPublication,
+  );
+  expect(restored.pages[0].contentMd).toContain(
+    '(refobj:' + ids.cards['book-1'] + ')',
+  );
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [
+      {
+        cardId: ids.cards['book-1'],
+        approvedPayload: {
+          refObjects: [
+            {
+              id: ids.cards['book-1'],
+              value: reason,
+              sourceUrl: 'https://example.com/reader',
+            },
+          ],
+        },
+      },
+    ],
+  });
+});
+
 it('rebuilds the approved Socratic package after remapping Release ZIP links', () => {
   const label = { en: 'Trajectory', zh: '' };
   const entry = (

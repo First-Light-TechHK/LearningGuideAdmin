@@ -93,6 +93,7 @@ import {
 } from './tutor/lecture-references';
 import { validateTutorTurn } from './tutor/validator';
 import { classifyLectureTopic } from './tutor/lecture-topic-classifier';
+import { readingListAnswer } from './tutor/reading-list';
 import {
   runSocraticTurn,
   socraticPromptHash,
@@ -410,14 +411,34 @@ export class AiChatService {
           courseId,
           releaseId,
         };
-        const previousState =
-          previousUser && previousAssistant?.role === 'assistant'
-            ? readSocraticTrace(previousAssistant.socraticTrace, {
-                ...socraticScope,
-                question: previousUser.content,
-                answer: previousAssistant.content,
-              })
-            : undefined;
+      }
+      const previousState =
+        socraticScope && previousUser && previousAssistant?.role === 'assistant'
+          ? readSocraticTrace(previousAssistant.socraticTrace, {
+              ...socraticScope,
+              question: previousUser.content,
+              answer: previousAssistant.content,
+            })
+          : undefined;
+      const reading =
+        input.testRoute?.useKnowledge !== false
+          ? readingListAnswer(
+              release.teachingPackage,
+              question,
+              lectureLanguage(question, previousUser?.content, input.locale),
+            )
+          : undefined;
+      if (reading !== undefined) {
+        input.signal?.throwIfAborted();
+        socraticState = previousState;
+        providerName = 'local';
+        progress('reading_list_direct_answer');
+        answer = reading;
+        yield answer;
+        finished = true;
+        return;
+      }
+      if (socraticScope && pack) {
         const { runtime } = await resolveDialogueRun();
         const decisionModel = input.testRoute?.model ?? runtime.model;
         const turn = await runSocraticTurn({

@@ -3,8 +3,37 @@ export interface LectureReference {
   code?: string;
   label: string;
   requires: string[];
-  kind: 'image' | 'latex';
+  kind: 'image' | 'latex' | 'book';
   value: string;
+  title?: string;
+  author?: string;
+  sourceUrl?: string;
+}
+
+export function isBookSource(value: unknown): boolean {
+  if (
+    typeof value !== 'string' ||
+    !/^https?:\/\//i.test(value) ||
+    value.length > 2048 ||
+    /[\s<>]/u.test(value)
+  )
+    return false;
+  try {
+    const url = new URL(value);
+    return !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function bookReferenceLabel(title: string, code: string): string {
+  return title.replace(/[[\]\\]/g, ' ').trim() || code;
+}
+
+export function referenceContentIdentity(ref: LectureReference) {
+  return ref.kind === 'book'
+    ? JSON.stringify([ref.title, ref.author, ref.value, ref.sourceUrl ?? ''])
+    : ref.value;
 }
 
 export function normalizeReferenceLatex(value: string) {
@@ -42,7 +71,21 @@ export function readLectureReferences(
       ) ||
       typeof object.value !== 'string' ||
       !object.value.trim() ||
-      (object.kind !== 'image' && object.kind !== 'latex') ||
+      (object.kind !== 'image' &&
+        object.kind !== 'latex' &&
+        object.kind !== 'book') ||
+      (object.kind === 'book' &&
+        (typeof object.title !== 'string' ||
+          !object.title.trim() ||
+          object.title.length > 100 ||
+          /[\r\n]/.test(object.title) ||
+          typeof object.author !== 'string' ||
+          !object.author.trim() ||
+          object.author.length > 200 ||
+          /[\r\n]/.test(object.author) ||
+          object.value.length > 2000 ||
+          (object.sourceUrl !== undefined &&
+            !isBookSource(object.sourceUrl)))) ||
       (object.kind === 'image' &&
         !/^[a-f0-9-]{36}\.(png|jpg|gif|webp)$/i.test(object.value)) ||
       (object.kind === 'latex' &&
@@ -76,7 +119,8 @@ export function teachingReferenceCatalogue(authored?: Record<string, unknown>) {
       if (
         existing &&
         (existing.kind !== object.kind ||
-          existing.value !== object.value ||
+          referenceContentIdentity(existing) !==
+            referenceContentIdentity(object) ||
           existing.label !== object.label ||
           JSON.stringify(existing.requires) !== JSON.stringify(object.requires))
       )

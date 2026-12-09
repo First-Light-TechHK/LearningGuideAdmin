@@ -315,20 +315,27 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
         $queryRaw: jest.fn(),
         course: {
           findUnique: () => Promise.resolve({ updatedAt: stamp }),
-          findUniqueOrThrow: () => Promise.resolve({ updatedAt: stamp }),
+          findUniqueOrThrow: () =>
+            Promise.resolve({ updatedAt: stamp, title: 'Course' }),
         },
         tutorTeachingCard: {
           findMany: ({
             where,
           }: {
-            where: { deletedAt?: { not: null } | null; draft?: unknown };
+            where: {
+              deletedAt?: { not: null } | null;
+              draft?: unknown;
+              id?: { in: string[] };
+            };
           }) =>
             Promise.resolve(
               where.deletedAt?.not === null
                 ? []
                 : where.draft
                   ? data.filter((entry) => entry.draft.type === 'ref_obj')
-                  : data,
+                  : data.filter(
+                      ({ id }) => !where.id || where.id.in.includes(id),
+                    ),
             ),
           create: ({ data: entry }: { data: Card }) =>
             Promise.resolve(data.push({ ...entry, revision: 1 })),
@@ -349,6 +356,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       'professor_qa',
       'image',
       'latex',
+      'book',
     ]);
     expect(() =>
       uploads.start('course', 'author', 'old.docx', 10, ['image']),
@@ -361,7 +369,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       'author',
       'terms.xlsx',
       bytes.length,
-      ['professor_qa', 'image', 'latex'],
+      ['professor_qa', 'image', 'latex', 'book'],
     );
     await uploads.append('course', 'author', upload.id, 0, bytes);
     await expect(
@@ -386,6 +394,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       requires: [
         { key: 'latex:2', code: 'L3-F01' },
         { key: 'image:2', code: 'L3-I01' },
+        { key: 'book:2', code: 'BK-01' },
       ],
     });
     const question = {
@@ -397,6 +406,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       question,
       { kind: 'image', row: 2 },
       { kind: 'latex', row: 2 },
+      { kind: 'book', row: 2 },
     ];
     await expect(
       uploads.apply('course', 'author', upload.id, [question], false),
@@ -409,11 +419,12 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     expect(committed).toHaveLength(0);
     await expect(
       uploads.apply('course', 'author', upload.id, selection, false),
-    ).resolves.toEqual({ saved: 3 });
+    ).resolves.toEqual({ saved: 4 });
     await expect(
       uploads.apply('course', 'author', upload.id, selection, false),
-    ).resolves.toEqual({ saved: 3 });
+    ).resolves.toEqual({ saved: 4 });
     expect(committed.map((row) => row.draft.type)).toEqual([
+      'ref_obj',
       'ref_obj',
       'ref_obj',
       'professor_qa',
@@ -421,14 +432,48 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     expect(
       committed.map((row) => referenceWordMath(row.draft)?.xml).filter(Boolean),
     ).toEqual([expect.stringContaining('<m:mr>')]);
-    expect(committed[2].draft.approvedPayload.answerMd).toContain(
-      'refobj:' + committed[0].id,
-    );
-    expect(committed[2].draft.approvedPayload.answerMd).toContain(
-      'refobj:' + committed[1].id,
-    );
+    const [image, formula, book, answer] = committed;
+    for (const reference of [image, formula, book]) {
+      expect(answer.draft.approvedPayload.answerMd).toContain(
+        'refobj:' + reference.id,
+      );
+    }
+    expect(book.approved).toMatchObject({
+      approvedPayload: {
+        code: 'BK-01',
+        kind: 'book',
+        author: 'Example author',
+        value:
+          'Start with the chapter on state variables.\n\nThen compare its examples of model assumptions.',
+        sourceUrl: 'https://example.com/books/modeling',
+      },
+    });
     expect(assets.size).toBe(1);
     expect(stored.size).toBe(0);
+
+    const exported = await cards.downloadTeachingWorkbook('course', [
+      { kind: 'professor_qa', ids: [answer.id] },
+      { kind: 'book', ids: [book.id] },
+    ]);
+    const reimport = await readTeachingWorkbookSheets(exported.buffer, [
+      'professor_qa',
+      'book',
+    ]);
+    const exportedQuestion = reimport.sheets.find(
+      (sheet) => sheet.kind === 'professor_qa',
+    )!.rows[0];
+    expect(exportedQuestion.values[2]).toContain('{{ref:BK-01}}');
+    expect(exportedQuestion.dependencies?.get('bk-01')).toMatch(
+      /^[a-f0-9]{64}$/,
+    );
+    const review = await cards.previewTeachingWorkbook(
+      'course',
+      reimport.sheets,
+    );
+    expect(review.sheets.map((sheet) => sheet.rows[0].status)).toEqual([
+      'same',
+      'same',
+    ]);
   } finally {
     uploads.onModuleDestroy();
   }

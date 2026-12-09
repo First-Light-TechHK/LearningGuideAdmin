@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import {
+  referenceContentIdentity,
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
 } from '../ks/contract/teaching-references';
@@ -112,7 +113,10 @@ export async function fingerprintReference(
   ref: LectureReference,
   getImage: (name: string) => Promise<Buffer | undefined>,
 ) {
-  const value = ref.kind === 'latex' ? ref.value : await getImage(ref.value);
+  const value =
+    ref.kind === 'image'
+      ? await getImage(ref.value)
+      : referenceContentIdentity(ref);
   return value === undefined ? undefined : transferHash(value);
 }
 

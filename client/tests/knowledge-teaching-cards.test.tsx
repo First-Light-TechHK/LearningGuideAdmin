@@ -49,6 +49,10 @@ test('previews the primary reference name and saves a single name and summary', 
   const name = await screen.findByRole<HTMLInputElement>('textbox', { name: 'Name' })
   const summary = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Explanation' })
   const preview = screen.getByRole('status', { name: 'Name preview' })
+  const entryType = screen.getByRole('combobox', { name: 'Entry type' })
+  const objectType = screen.getByRole('combobox', { name: 'Reference type' })
+  assert.equal(objectType.closest('.teaching-select-row'), entryType.closest('.teaching-select-row'))
+  assert.ok(objectType.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING)
   assert.equal(name.value, 'Vector norm')
   assert.equal(summary.value, 'A vector norm')
   assert.equal(preview.textContent, 'F-01 · Vector norm')
@@ -64,6 +68,53 @@ test('previews the primary reference name and saves a single name and summary', 
   assert.equal(Object.hasOwn(saved[0].approvedPayload, 'displayName'), false)
 })
 
+test('edits a book in Reading List and requires the three authoring fields', async () => {
+  const course = { id: 'book-course', title: 'Modeling', description: null, externalId: null, createdAt: '', updatedAt: '' }
+  useKnowledgeStore.setState({ courses: [course] })
+  knowledgeApi.getCourse = async () => ({ ...course, pages: [] })
+  const reason = 'First paragraph.\n\nComplete second paragraph.'
+  const draft: TeachingEntry['draft'] = {
+    type: 'ref_obj', topic: '*', conceptId: 'book-1', canonicalPoint: reason,
+    bilingual: { conceptLabel: { en: 'Modeling Methods', zh: '' }, summary: { en: reason, zh: '' }, triggers: { en: [], zh: [] } },
+    approvedPayload: { answerMd: '', code: 'BK-book-1', refObjects: [{
+      id: 'book-1', kind: 'book', label: 'Modeling Methods', title: 'Modeling Methods', author: 'A. Author', value: reason, requires: [],
+    }] },
+    useWhen: ['*'], doNotUseWhen: [], links: [], evidence: [], priority: 10,
+  }
+  const entry: TeachingEntry = { id: 'book-1', revision: 1, createdAt: null, additionPosition: 0, draft, approved: draft, approvedRevision: 1 }
+  teachingCardsApi.list = async () => [entry]
+  const saved: TeachingEntry['draft'][] = []
+  teachingCardsApi.update = async (_, id, revision, next) => {
+    assert.deepEqual([id, revision], [entry.id, 1])
+    saved.push(next)
+    return { ...entry, revision: 2, draft: next, approved: next, approvedRevision: 2 }
+  }
+  render(<MemoryRouter initialEntries={['/en-GB/knowledge?tab=teaching&courseId=book-course&entryId=book-1']}><Routes>
+    <Route path="/:locale/knowledge" element={<ConfigProvider virtual={false} theme={{ token: { motion: false } }}><App>
+      <WorkspaceAccessContext.Provider value={buildAccess('ADMIN', 'knowledge')}><TeachingCardsPanel /></WorkspaceAccessContext.Provider>
+    </App></ConfigProvider>} />
+  </Routes></MemoryRouter>)
+  const title = await screen.findByRole<HTMLInputElement>('textbox', { name: 'Book title' })
+  const entryType = screen.getByRole('combobox', { name: 'Entry type' })
+  const objectType = screen.getByRole('combobox', { name: 'Reference type' })
+  assert.equal(objectType.closest('.teaching-select-row'), entryType.closest('.teaching-select-row'))
+  assert.ok(objectType.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING)
+  const author = screen.getByRole<HTMLInputElement>('textbox', { name: 'Author' })
+  const recommendation = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Recommendation reason' })
+  const source = screen.getByRole<HTMLInputElement>('textbox', { name: 'Source URL' })
+  assert.ok(screen.getByRole('button', { name: /Reading List.*1/ }))
+  assert.deepEqual([title.required, author.required, recommendation.required, source.required], [true, true, true, false])
+  fireEvent.change(author, { target: { value: '   ' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  assert.equal(saved.length, 0)
+  assert.equal(author.getAttribute('aria-invalid'), 'true')
+  fireEvent.change(author, { target: { value: 'B. Author' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  await waitFor(() => assert.equal(saved.length, 1))
+  assert.equal(saved[0].approvedPayload.author, 'B. Author')
+  assert.equal(saved[0].approvedPayload.explanation, reason)
+})
+
 test('previews and imports selected Excel rows in a single three-step dialog', async () => {
   const course = { id: 'lesson', title: 'Lesson 3', description: null, externalId: null, createdAt: '', updatedAt: '' }
   useKnowledgeStore.setState({ courses: [course] })
@@ -73,7 +124,7 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   let previews = 0
   teachingCardsApi.previewWorkbook = async (...args) => {
     previews += 1
-    assert.deepEqual(args.slice(0, 3), ['lesson', file, ['concept', 'professor_qa']])
+    assert.deepEqual(args.slice(0, 3), ['lesson', file, ['concept', 'professor_qa', 'book']])
     if (previews === 1) throw Object.assign(new Error('Workbook error'), {
       details: { issues: [{ code: 'fileSize', limit: 100 }] },
     })
@@ -86,12 +137,16 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
       { kind: 'professor_qa', name: 'Professor Q&A', targets: [], rows: [
         { row: 2, values: ['What is a state?', '', 'A quantity describing a system.'], status: 'new', issues: [], targetId: null },
       ] },
+      { kind: 'book', name: 'Reading List', targets: [], rows: [
+        { row: 2, values: ['BK-01', 'Learning Models', 'A. Author', 'First paragraph.\n\nSecond paragraph.', 'https://example.com/book'],
+          status: 'new', issues: [], targetId: null },
+      ] },
     ] }
   }
   const writes: unknown[][] = []
   teachingCardsApi.applyWorkbook = async (...args) => {
     writes.push(args)
-    return { saved: 2 }
+    return { saved: 3 }
   }
   render(<MemoryRouter initialEntries={['/en-GB/knowledge?tab=teaching']}><Routes>
     <Route path="/:locale/knowledge" element={<ConfigProvider virtual={false} theme={{ token: { motion: false } }}><App>
@@ -110,11 +165,13 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.equal(dialog.getByRole<HTMLButtonElement>('button', { name: 'Next' }).disabled, true)
   fireEvent.click(dialog.getByRole('checkbox', { name: /^Definitions\b/ }))
   fireEvent.click(dialog.getByRole('checkbox', { name: /^Professor Q&A/ }))
+  fireEvent.click(dialog.getByRole('checkbox', { name: /^Reading List/ }))
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
   assert.equal(within(dialog.getByRole('list', { name: 'Transfer progress' })).getByText('Upload file').getAttribute('aria-current'), 'step')
   assert.ok(dialog.getByRole('heading', { name: 'Template and format' }))
   assert.ok(dialog.getByRole('heading', { name: 'Upload file' }))
   assert.match(dialog.getByRole('link', { name: 'Download template' }).getAttribute('href') ?? '', /templates\/workbook/)
+  assert.ok(new URL(dialog.getByRole<HTMLAnchorElement>('link', { name: 'Download template' }).href).searchParams.get('kinds')?.includes('book'))
   await act(async () => fireEvent.change(dialog.getByLabelText('Excel file'), { target: { files: [file] } }))
   assert.equal(previews, 0)
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Preview file' })))
@@ -124,6 +181,10 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.ok(dialog.getByRole('heading', { name: 'Import preview' }))
   assert.ok(dialog.getByRole('heading', { name: 'Definitions' }))
   assert.ok(dialog.getByRole('heading', { name: 'Professor Q&A' }))
+  assert.ok(dialog.getByRole('heading', { name: 'Reading List' }))
+  assert.ok(dialog.getByRole('checkbox', { name: /Learning Models/ }))
+  assert.ok(dialog.getByText('A. Author'))
+  assert.ok(dialog.getByText('https://example.com/book'))
   assert.ok(dialog.getByText('Skipped sheets: Notes'))
   assert.ok(dialog.getByText('B3 · Definition · Required.'))
   assert.equal(dialog.queryByText(/Linked passage/), null)
@@ -132,8 +193,8 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Preview file' })))
   assert.equal(previews, 2)
   assert.deepEqual(screen.getAllByRole('dialog'), [modal])
-  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Import 2 entries' })))
-  assert.deepEqual(writes, [['lesson', 'stage-1', [{ kind: 'concept', row: 2 }, { kind: 'professor_qa', row: 2 }]]])
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Import 3 entries' })))
+  assert.deepEqual(writes, [['lesson', 'stage-1', [{ kind: 'concept', row: 2 }, { kind: 'professor_qa', row: 2 }, { kind: 'book', row: 2 }]]])
 })
 
 test('downloads the selected sheets and keeps selections across search, tabs, and pages', async (t) => {
@@ -156,6 +217,14 @@ test('downloads the selected sheets and keeps selections across search, tabs, an
       bilingual: { conceptLabel: { en: '', zh: '' }, summary: { en: '', zh: '' }, triggers: { en: [], zh: [] } },
       evidence: [], useWhen: ['*'], doNotUseWhen: [], links: [], priority: 10,
     },
+  }, {
+    id: 'book', createdAt: null, additionPosition: 103, revision: 1, approved: null, approvedRevision: null,
+    draft: {
+      type: 'ref_obj', topic: '*', conceptId: 'book', canonicalPoint: 'Explanation.',
+      approvedPayload: { answerMd: '', refObjects: [{ id: 'book', kind: 'book', label: 'Learning Models', title: 'Learning Models', author: 'A. Author', value: 'Explanation.', requires: [] }] },
+      bilingual: { conceptLabel: { en: 'Learning Models', zh: '' }, summary: { en: '', zh: '' }, triggers: { en: [], zh: [] } },
+      evidence: [], useWhen: ['*'], doNotUseWhen: [], links: [], priority: 10,
+    },
   })
   const calls: unknown[][] = []
   teachingCardsApi.downloadWorkbook = async (...args) => {
@@ -175,12 +244,13 @@ test('downloads the selected sheets and keeps selections across search, tabs, an
   const dialog = within(await screen.findByRole('dialog', { name: 'Download teaching entries' }))
   fireEvent.click(dialog.getByRole('checkbox', { name: /^Definitions\b/ }))
   fireEvent.click(dialog.getByRole('checkbox', { name: /^Professor Q&A/ }))
+  fireEvent.click(dialog.getByRole('checkbox', { name: /^Reading List/ }))
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
   fireEvent.click(dialog.getByRole('button', { name: 'Clear selection' }))
   assert.equal(dialog.getByRole<HTMLButtonElement>('button', { name: 'Next' }).disabled, true)
-  assert.ok(dialog.getByText('0 of 103 entries selected'))
+  assert.ok(dialog.getByText('0 of 104 entries selected'))
   fireEvent.click(dialog.getByRole('button', { name: 'Select all' }))
-  assert.ok(dialog.getByText('103 of 103 entries selected'))
+  assert.ok(dialog.getByText('104 of 104 entries selected'))
   fireEvent.click(dialog.getByRole('button', { name: 'Clear this category' }))
   assert.equal(dialog.getAllByRole('checkbox').length, 20)
   fireEvent.click(dialog.getByRole('checkbox', { name: 'Vector field' }))
@@ -191,17 +261,20 @@ test('downloads the selected sheets and keeps selections across search, tabs, an
   fireEvent.click(dialog.getByRole('button', { name: 'Select search results' }))
   fireEvent.click(dialog.getByRole('tab', { name: 'Professor Q&A (1/1)' }))
   assert.equal(dialog.getByRole<HTMLInputElement>('checkbox', { name: 'How does a vector change?' }).checked, true)
+  fireEvent.click(dialog.getByRole('tab', { name: 'Reading List (1/1)' }))
+  assert.equal(dialog.getByRole<HTMLInputElement>('checkbox', { name: 'Learning Models' }).checked, true)
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
   assert.equal(dialog.getByText('Confirm download').getAttribute('aria-current'), 'step')
   assert.ok(dialog.getByText('Definitions · 2 entries'))
   assert.ok(dialog.getByText('Professor Q&A · 1 entries'))
+  assert.ok(dialog.getByText('Reading List · 1 entries'))
   assert.equal(calls.length, 0)
   fireEvent.click(dialog.getByRole('button', { name: 'Back' }))
   fireEvent.click(dialog.getByRole('tab', { name: 'Definitions (2/102)' }))
   assert.equal(dialog.getByRole<HTMLInputElement>('checkbox', { name: 'Vector field' }).checked, true)
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
-  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Download 3 entries' })))
-  assert.deepEqual(calls, [['lesson', [{ kind: 'concept', ids: ['card-0', 'card-101'] }, { kind: 'professor_qa', ids: ['question'] }]]])
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Download 4 entries' })))
+  assert.deepEqual(calls, [['lesson', [{ kind: 'concept', ids: ['card-0', 'card-101'] }, { kind: 'professor_qa', ids: ['question'] }, { kind: 'book', ids: ['book'] }]]])
 })
 
 test('saves a course-scoped teaching entry ready for release in one action', async () => {
