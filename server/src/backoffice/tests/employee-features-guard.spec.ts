@@ -46,6 +46,7 @@ jest.mock('../modules/user-authentication/services/session', () => ({
 jest.setTimeout(30_000);
 
 const mockGrantMaps = new Map<string, Map<string, boolean>>();
+const findCourseCategories = jest.fn();
 jest.mock('../repositories/featureGrantRepository', () => ({
   mapForEmployee: jest.fn((employeeId: string) =>
     Promise.resolve(
@@ -143,7 +144,10 @@ async function createApp(
     controllers: [FakeBackofficeController, BackofficeOrdersController],
     providers: [
       PortalOrdersClient,
-      { provide: PrismaService, useValue: {} },
+      {
+        provide: PrismaService,
+        useValue: { courseCatalogueEntry: { findMany: findCourseCategories } },
+      },
       {
         provide: ConfigService,
         useValue: {
@@ -167,6 +171,8 @@ describe('BackofficeAccessGuard: account feature grants', () => {
 
   beforeEach(() => {
     mockGrantMaps.clear();
+    findCourseCategories.mockReset();
+    findCourseCategories.mockResolvedValue([]);
     (resolveSession as jest.Mock).mockImplementation((token?: string) =>
       Promise.resolve(
         token && (EMPLOYEE_ROLES as readonly string[]).includes(token)
@@ -244,6 +250,65 @@ describe('BackofficeAccessGuard: account feature grants', () => {
         body: '{"operatorId":"emp-ADMIN"}',
       }),
     );
+  });
+
+  it('returns the approved course categories to order readers without course access', async () => {
+    app = await createApp(undefined);
+    grant('COURSE_CREATOR', [['course.view', false]]);
+    findCourseCategories.mockResolvedValue(
+      [
+        'Science',
+        'Chinese Humanities',
+        'European Humanities',
+        'Society',
+        'Additional category',
+      ].map((name, index) => ({ id: String(index), name })),
+    );
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() =>
+        Promise.resolve(
+          Response.json({ items: [], total: 0, page: 1, pageSize: 10 }),
+        ),
+      );
+    const cookie = as('COURSE_CREATOR');
+    await request(server())
+      .get('/api/backoffice/courses')
+      .set('Cookie', cookie)
+      .expect(403);
+    const response = await request(server())
+      .get('/api/orders')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(response.body as unknown).toMatchObject({
+      data: {
+        categories: [
+          { id: 'category:Science', name: 'Science' },
+          { id: 'category:Chinese Humanities', name: 'Chinese Humanities' },
+          { id: 'category:European Humanities', name: 'European Humanities' },
+          { id: 'category:Society', name: 'Society' },
+        ],
+      },
+    });
+    expect(findCourseCategories).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { parentId: null, status: 'ACTIVE' },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      }),
+    );
+    findCourseCategories.mockRejectedValueOnce(new Error('unavailable'));
+    const degraded = await request(server())
+      .get('/api/orders')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(degraded.body as unknown).toMatchObject({
+      data: { categories: null, items: [] },
+    });
   });
 
   async function expectStatus(

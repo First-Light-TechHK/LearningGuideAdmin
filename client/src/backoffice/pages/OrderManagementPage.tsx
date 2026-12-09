@@ -6,6 +6,7 @@ import { usePageSize } from '../components/paginationState'
 import { useEmployee } from '../employeeSession'
 import type { ApiResult } from '../lib/api'
 import { menuEffectiveLevel } from '../lib/capabilities'
+import { categoryLabel } from '../lib/categoryLabel'
 import { t } from '../lib/i18n/messages'
 import { useLocale } from '../lib/navigation'
 import { ordersApi, orderStatuses, type OrderDetail, type OrderRow, type OrdersPage, type OrderStatus } from '../lib/ordersApi'
@@ -14,11 +15,19 @@ import { MenuGuard } from './ModulePages'
 import '../orders.css'
 
 const EMPTY_FILTERS = { search: '', status: '', product: '', from: '', to: '' }
+const EVERYTHING_FILTER = 'scope:everything'
 const columns = ['id', 'student', 'product', 'paymentDate', 'amount', 'paymentStatus', 'validPeriod', 'actions']
 const missing = '—'
 
 function statusBadge(locale: ReturnType<typeof useLocale>, status: OrderStatus) {
   return <span className={`orderBadge orderBadge-${status}`}>{t(locale, `orders.status.${status}`)}</span>
+}
+
+function orderCategory(locale: ReturnType<typeof useLocale>, order: OrderRow) {
+  const scope = order.purchaseScope
+  if (scope?.kind === 'everything') return t(locale, 'orders.everything')
+  const name = scope?.kind === 'category' ? scope.name : scope === undefined ? order.productScope : null
+  return name ? categoryLabel(locale, name) : t(locale, 'orders.uncategorized')
 }
 
 function formatDate(locale: string, value: string | null) {
@@ -66,7 +75,7 @@ function OrderList() {
   const key = `${query}:${revision}`
   const current = loaded?.key === key ? loaded.result : undefined
   const data = current?.data
-  const products = loaded?.result.data?.products ?? []
+  const categories = loaded?.result.data?.categories
 
   useEffect(() => {
     const controller = new AbortController()
@@ -124,14 +133,13 @@ function OrderList() {
           <option value="">{t(locale, 'orders.paymentStatus')}</option>
           {orderStatuses.map(status => <option key={status} value={status}>{t(locale, `orders.status.${status}`)}</option>)}
         </select>
-        <select aria-label={t(locale, 'orders.product')} value={filters.product} onChange={event => update({ product: event.target.value })}>
-          <option value="">{t(locale, 'orders.product')}</option>
-          {products.some(product => product.category) && <optgroup label={t(locale, 'orders.categories')}>
-            {products.filter(product => product.category).map(product => <option key={product.id} value={product.id}>{product.name}</option>)}
-          </optgroup>}
-          {products.some(product => !product.category) && <optgroup label={t(locale, 'orders.products')}>
-            {products.filter(product => !product.category).map(product => <option key={product.id} value={product.id}>{product.name}</option>)}
-          </optgroup>}
+        <select aria-label={t(locale, 'orders.categories')} value={filters.product} disabled={categories === undefined} onChange={event => update({ product: event.target.value })}>
+          <option value="">{t(locale, 'orders.allCategories')}</option>
+          {categories?.map(category => <option key={category.id} value={category.id}>{categoryLabel(locale, category.name)}</option>)}
+          <option value={EVERYTHING_FILTER}>{t(locale, 'orders.everything')}</option>
+          {filters.product && filters.product !== EVERYTHING_FILTER && !categories?.some(category => category.id === filters.product) && (
+            <option value={filters.product} disabled>{categoryLabel(locale, filters.product.slice('category:'.length))}</option>
+          )}
         </select>
         <details ref={dateFilter} className="orderDateFilter">
           <summary>{filters.from || filters.to ? `${filters.from || missing} – ${filters.to || missing}` : t(locale, 'orders.dateRange')}</summary>
@@ -148,6 +156,9 @@ function OrderList() {
           update(EMPTY_FILTERS)
         }}>{t(locale, 'orders.clear')}</button>
       </div>
+      {categories === null && <p role="status">{t(locale, 'orders.categoriesUnavailable')}{' '}
+        <button type="button" className="button buttonGhost" onClick={() => setRevision(value => value + 1)}>{t(locale, 'common.retry')}</button>
+      </p>}
       <div className="tableWrap orderTable" aria-busy={!current}>
         <table className="table" aria-label={t(locale, 'orders.title')}>
           <thead><tr>{columns.map(column => <th key={column} scope="col">{t(locale, `orders.${column}`)}</th>)}</tr></thead>
@@ -155,7 +166,7 @@ function OrderList() {
             {data?.items.map(order => (
               <tr key={order.id}>
                 <td title={order.id}>{order.id}</td><td title={order.studentEmail || undefined}>{order.studentEmail || missing}</td>
-                <td title={order.product}>{order.product}{order.productScope && order.productScope !== order.product && <small>{order.productScope}</small>}</td>
+                <td>{orderCategory(locale, order)}{' '}<small>Learning Guide</small></td>
                 <td>{formatDate(locale, order.paymentDate)}</td><td>{amount(locale, order)}</td>
                 <td>{statusBadge(locale, order.status)}</td><td>{displayPeriod(locale, order)}</td>
                 <td><button type="button" className="button orderView" aria-label={t(locale, 'orders.viewNamed', { id: order.id })} onClick={event => {

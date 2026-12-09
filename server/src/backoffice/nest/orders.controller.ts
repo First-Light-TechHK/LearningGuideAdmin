@@ -4,6 +4,7 @@ import {
   Header,
   HttpCode,
   HttpException,
+  Logger,
   Param,
   Post,
   Query,
@@ -12,9 +13,18 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 
+import { listCourseCategories } from '../../commerce-courses/course-categories';
+import { PrismaService } from '../../prisma/prisma.service';
 import { PortalOrdersClient } from '../modules/orders/portalOrdersClient';
 import { signedInEmployee } from './helpdesk-http';
 import type { BackofficeRequest } from './request-context';
+
+const orderCategoryNames = new Set([
+  'Science',
+  'Chinese Humanities',
+  'European Humanities',
+  'Society',
+]);
 
 function orderPath(orderId: string) {
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(orderId)) {
@@ -25,11 +35,16 @@ function orderPath(orderId: string) {
 
 @Controller('orders')
 export class BackofficeOrdersController {
-  constructor(private readonly portal: PortalOrdersClient) {}
+  private readonly logger = new Logger(BackofficeOrdersController.name);
+
+  constructor(
+    private readonly portal: PortalOrdersClient,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @Get()
   @Header('Cache-Control', 'private, no-store')
-  list(@Query() raw: Record<string, unknown>) {
+  async list(@Query() raw: Record<string, unknown>) {
     const query = new URLSearchParams();
     for (const key of [
       'search',
@@ -47,7 +62,26 @@ export class BackofficeOrdersController {
       }
       query.set(key, value);
     }
-    return this.portal.request(`?${query}`);
+    const [orders, catalog] = await Promise.all([
+      this.portal.request(`?${query}`),
+      listCourseCategories(this.prisma).catch(() => {
+        this.logger.warn('Course categories unavailable for order filters');
+        return null;
+      }),
+    ]);
+    if (!catalog) return { ...orders, categories: null };
+    const names = new Set(
+      catalog.flatMap((category) =>
+        category && orderCategoryNames.has(category.name)
+          ? [category.name]
+          : [],
+      ),
+    );
+    const categories = [...names].map((name) => ({
+      id: `category:${name}`,
+      name,
+    }));
+    return { ...orders, categories };
   }
 
   @Get(':orderId')

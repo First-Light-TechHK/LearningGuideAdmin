@@ -3412,8 +3412,11 @@
       "refunded": "已退款"
     },
     "product": "产品 / 分类",
-    "products": "产品",
     "categories": "分类",
+    "allCategories": "全部分类",
+    "everything": "全部课程",
+    "categoriesUnavailable": "课程分类筛选暂不可用。",
+    "uncategorized": "未分类",
     "dateRange": "日期范围",
     "from": "开始日期",
     "to": "结束日期",

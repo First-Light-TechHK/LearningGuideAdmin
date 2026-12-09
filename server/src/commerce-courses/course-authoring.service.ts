@@ -58,7 +58,8 @@ import {
   type ValidatedMedia,
 } from './media-validate';
 import { CourseStorageService } from './storage.service';
-import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
+import { listCourseCategories } from './course-categories';
+import { EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized } from '../common/i18n/localized';
 
 /** 读取可以走事务外的连接，也可以走写入事务里的连接。 */
@@ -89,12 +90,7 @@ export class CourseAuthoringService {
   ) {}
 
   async listCategories() {
-    const rows = await this.prisma.courseCatalogueEntry.findMany({
-      where: { parentId: null, status: 'ACTIVE' },
-      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-      select: { id: true, name: true, localized: true },
-    });
-    return rows.map((row) => categoryRef(row));
+    return listCourseCategories(this.prisma);
   }
 
   async uploadMedia(

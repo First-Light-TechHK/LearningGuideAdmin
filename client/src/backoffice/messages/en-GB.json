@@ -3412,8 +3412,11 @@
       "refunded": "Refunded"
     },
     "product": "Product / Category",
-    "products": "Products",
-    "categories": "Categories",
+    "categories": "Category",
+    "allCategories": "All categories",
+    "everything": "Everything",
+    "categoriesUnavailable": "Course category filtering is temporarily unavailable.",
+    "uncategorized": "Uncategorized",
     "dateRange": "Date Range",
     "from": "Start date",
     "to": "End date",

@@ -8,6 +8,7 @@ export type OrderRow = {
   studentEmail: string | null
   product: string
   productScope: string | null
+  purchaseScope?: { kind: 'category'; name: string } | { kind: 'everything' } | null
   paymentDate: string | null
   amountMinor: number
   currency: string
@@ -24,7 +25,7 @@ export type OrderDetail = OrderRow & {
 
 export type OrdersPage = {
   items: OrderRow[]
-  products: { id: string; name: string; category?: true }[]
+  categories: { id: string; name: string }[] | null
   total: number
   page: number
   pageSize: number
