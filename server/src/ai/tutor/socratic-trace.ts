@@ -11,6 +11,14 @@ export interface SocraticScope {
 }
 
 const localKey = randomBytes(32);
+const MAX_PAYLOAD_LENGTH = 4096;
+
+export function fitsSocraticTrace(state: SocraticState) {
+  return (
+    Math.ceil((Buffer.byteLength(JSON.stringify(state)) * 4) / 3) <=
+    MAX_PAYLOAD_LENGTH
+  );
+}
 
 function sign(payload: string, scope: SocraticScope) {
   const key =
@@ -42,10 +50,10 @@ export function readSocraticTrace(
   token: string | undefined,
   scope: SocraticScope,
 ): SocraticState | undefined {
-  const match =
-    token && /^([A-Za-z0-9_-]{1,4096})\.([A-Za-z0-9_-]{43})$/.exec(token);
+  const match = token && /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(token);
   if (
     !match ||
+    match[1].length > MAX_PAYLOAD_LENGTH ||
     !timingSafeEqual(Buffer.from(match[2], 'base64url'), sign(match[1], scope))
   )
     return;

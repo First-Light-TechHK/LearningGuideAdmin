@@ -27,7 +27,6 @@ import { AiChatService } from './ai-chat.service';
 const COURSE_ID = '11111111-1111-4111-8111-111111111111';
 const TEST_RELEASE = 'release-test';
 const LIVE_RELEASE = 'release-live';
-
 type StreamFn = (opts: LlmStreamOptions) => AsyncGenerator<string>;
 
 function setup(
@@ -152,6 +151,9 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
   const lowQuestion = 'What else do we need to record?';
   const lowAnswer = 'We need the time taken.';
   const mediumQuestion = 'How would you compare the average speed?';
+  const mediumAnswer = 'Compare distance per unit time.';
+  const practiceQuestion = 'What does the initial condition specify?';
+  const practiceAnswer = 'It specifies the starting state.';
   const testReply = 'Time taken.';
   const { service, knowledge, write } = setup(async function* (opts) {
     if (!opts.messages[0].content.startsWith('You classify a Socratic')) {
@@ -160,10 +162,18 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
     }
     const { message, pending } = JSON.parse(opts.messages[1].content) as {
       message: string;
-      pending?: { professorAnswer: string };
+      pending?: { professorAnswer: string; independentPractice?: boolean };
     };
     if (pending) {
-      expect(pending.professorAnswer).toBe(lowAnswer);
+      expect(pending.professorAnswer).toBe(
+        message === testReply
+          ? lowAnswer
+          : message === 'Distance per time.'
+            ? mediumAnswer
+            : practiceAnswer,
+      );
+      if (message === 'The starting state.')
+        expect(pending.independentPractice).toBe(true);
       yield JSON.stringify({ kind: 'correct', evidence: message });
       return;
     }
@@ -205,7 +215,29 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
               id: 'medium',
               depth: 'medium',
               question: mediumQuestion,
-              answerMd: 'Compare distance per unit time.',
+              answerMd: mediumAnswer,
+            },
+          ],
+        },
+        {
+          id: 'initial',
+          name: 'Initial condition',
+          description:
+            'A final state is sometimes mistaken for an initial state.',
+          answerMd: 'The initial condition specifies the starting state.',
+          definitions: [
+            {
+              id: 'initial-condition',
+              name: 'Initial condition',
+              sourcePageId: 'p1',
+            },
+          ],
+          questions: [
+            {
+              id: 'initial-low',
+              depth: 'low',
+              question: practiceQuestion,
+              answerMd: practiceAnswer,
             },
           ],
         },
@@ -250,12 +282,48 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
       { role: 'user' as const, content: statement },
       { role: 'assistant' as const, content: first, socraticTrace: trace },
     ];
-    expect(await collect(send(testReply, history))).toBe(
-      `${lowAnswer}\n\n${mediumQuestion}`,
+    let mediumTrace: string | undefined;
+    const second = await collect(
+      send(testReply, history, (runtime) => {
+        mediumTrace = runtime.socraticTrace;
+      }),
     );
+    expect(second).toBe(`Correct.\n\n${lowAnswer}\n\n${mediumQuestion}`);
+    const gradedHistory = [
+      ...history,
+      { role: 'user' as const, content: testReply },
+      {
+        role: 'assistant' as const,
+        content: second,
+        socraticTrace: mediumTrace,
+      },
+    ];
     expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
       decision: 'correct',
       nextDepth: 'medium',
+    });
+    let practiceTrace: string | undefined;
+    const third = await collect(
+      send('Distance per time.', gradedHistory, (runtime) => {
+        practiceTrace = runtime.socraticTrace;
+      }),
+    );
+    expect(third).toBe(`Correct.\n\n${mediumAnswer}\n\n${practiceQuestion}`);
+    expect(practiceTrace).toBeTruthy();
+    const gradedPractice = await collect(
+      send('The starting state.', [
+        ...gradedHistory,
+        { role: 'user', content: 'Distance per time.' },
+        { role: 'assistant', content: third, socraticTrace: practiceTrace },
+      ]),
+    );
+    expect(gradedPractice.startsWith(`Correct.\n\n${practiceAnswer}`)).toBe(
+      true,
+    );
+    expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      decision: 'correct',
+      action: 'practice_answer',
+      practiceSource: 'approved',
     });
     expect(
       await collect(

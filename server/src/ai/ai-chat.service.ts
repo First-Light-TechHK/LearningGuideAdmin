@@ -431,6 +431,17 @@ export class AiChatService {
               ? 'zh-CN'
               : 'en-GB',
           pages: release.pages,
+          practiceSeed: input.conversationId,
+          retrievePracticePassages: async (topic) => {
+            const context = await buildTutorContext(
+              this.knowledge,
+              release,
+              topic,
+            );
+            return context.strategy === 'retrieval'
+              ? (context.passages ?? [])
+              : undefined;
+          },
           provider: this.registry.get(runtime.provider),
           runtime: {
             apiKey: runtime.apiKey,
