@@ -139,15 +139,22 @@ function grant(role: EmployeeRole, entries: Array<[string, boolean]>): void {
 
 async function createApp(
   rawCapabilities: string | undefined,
+  includePrisma = true,
 ): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     controllers: [FakeBackofficeController, BackofficeOrdersController],
     providers: [
       PortalOrdersClient,
-      {
-        provide: PrismaService,
-        useValue: { courseCatalogueEntry: { findMany: findCourseCategories } },
-      },
+      ...(includePrisma
+        ? [
+            {
+              provide: PrismaService,
+              useValue: {
+                courseCatalogueEntry: { findMany: findCourseCategories },
+              },
+            },
+          ]
+        : []),
       {
         provide: ConfigService,
         useValue: {
@@ -309,6 +316,27 @@ describe('BackofficeAccessGuard: account feature grants', () => {
     expect(degraded.body as unknown).toMatchObject({
       data: { categories: null, items: [] },
     });
+  });
+
+  it('lists orders when no course catalogue provider is registered', async () => {
+    app = await createApp(undefined, false);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(Response.json({ items: [{ id: 'order-example' }] }));
+    await request(server())
+      .get('/api/orders')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body as unknown).toMatchObject({
+          data: { items: [{ id: 'order-example' }], categories: null },
+        });
+      });
   });
 
   async function expectStatus(

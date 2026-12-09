@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpException,
   Logger,
+  Optional,
   Param,
   Post,
   Query,
@@ -39,7 +40,7 @@ export class BackofficeOrdersController {
 
   constructor(
     private readonly portal: PortalOrdersClient,
-    private readonly prisma: PrismaService,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   @Get()
@@ -62,12 +63,15 @@ export class BackofficeOrdersController {
       }
       query.set(key, value);
     }
+    const catalogRequest = this.prisma
+      ? listCourseCategories(this.prisma).catch(() => {
+          this.logger.warn('Course categories unavailable for order filters');
+          return null;
+        })
+      : null;
     const [orders, catalog] = await Promise.all([
       this.portal.request(`?${query}`),
-      listCourseCategories(this.prisma).catch(() => {
-        this.logger.warn('Course categories unavailable for order filters');
-        return null;
-      }),
+      catalogRequest,
     ]);
     if (!catalog) return { ...orders, categories: null };
     const names = new Set(
