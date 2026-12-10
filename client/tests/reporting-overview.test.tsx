@@ -143,3 +143,31 @@ test('course emptiness distinguishes verified periods, observed zero with gaps a
     }
   }
 })
+
+test('only a strict legacy report with complete consecutive verified dates can say the period had no course views', async () => {
+  const server = installFakeServer()
+  const date = '2026-12-08'
+  const data = { startDate:date, endDate:date, timeZone:'Asia/Hong_Kong', coverageStartDate:'2026-12-02',
+    totalViews:0, uniqueViewers:0, coursesViewed:0, courses:[], daily:[{date,views:0}] }
+  let variant: 'complete' | 'gap' | 'unattested' = 'complete'
+  server.on('GET','/api/reporting/students', { data:{ ...data, uniqueVisitors:0, newRegistrations:0, totalRegisteredStudents:0, newPayingStudents:null } })
+  server.on('GET','/api/reporting/course-views', () => {
+    if (variant === 'gap') return { data:{ ...data,startDate:'2026-12-02' } }
+    if (variant === 'unattested') return { data:{ ...data,coverageStartDate:null } }
+    return { data }
+  })
+  try {
+    render(<MemoryRouter initialEntries={['/en-GB/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button',{name:'Course Views'}))
+    assert.ok(await screen.findByText('No courses viewed in this period'))
+    assert.ok(screen.getByText('No activity in this period'))
+    variant = 'gap'
+    fireEvent.change(screen.getByLabelText('Period'), { target:{ value:'1' } })
+    assert.ok(await screen.findByText('Data unavailable'))
+    assert.equal(screen.queryByText('No activity in this period'),null)
+    variant = 'unattested'
+    fireEvent.change(screen.getByLabelText('Period'), { target:{ value:'30' } })
+    assert.ok(await screen.findByText('Data unavailable'))
+    assert.equal(screen.queryByText('No courses viewed in this period'),null)
+  } finally { server.restore() }
+})

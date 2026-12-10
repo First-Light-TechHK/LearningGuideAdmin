@@ -44,10 +44,31 @@ async function fetchReport(tab: Tab, period: number, signal: AbortSignal): Promi
   return res.success ? { tab, data: res.data } : null
 }
 
-function emptyCourseRanking(report: CourseReport) {
-  if (report.courses == null || report.coverageStatus === 'unavailable') return 'unavailable'
-  if (report.coverageStatus === 'complete' && report.totalViews === 0) return 'verified-empty'
-  if (report.coverageStatus === 'partial' || report.coverageStatus === 'unverified') {
+function epochDay(date: string | null | undefined) {
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+  const instant = Date.parse(date + 'T00:00:00Z')
+  return Number.isFinite(instant) && new Date(instant).toISOString().slice(0, 10) === date ? instant / 86_400_000 : null
+}
+
+function courseCoverage(report: CourseReport): Period['coverageStatus'] {
+  if (report.coverageStatus !== undefined) return report.coverageStatus
+  if (report.coverageVerifiedThrough !== undefined) return undefined
+  // The legacy strict response was emitted only for a fully covered window.
+  // Identify that response through its start date and continuous numeric series.
+  const coverageStart = epochDay(report.coverageStartDate)
+  const start = epochDay(report.startDate)
+  const end = epochDay(report.endDate)
+  if (coverageStart == null || start == null || end == null || coverageStart > start || end < start) return undefined
+  const continuous = report.daily.length === end - start + 1 &&
+    report.daily.every(({ date, views }, i) => epochDay(date) === start + i &&
+      views !== null && Number.isSafeInteger(views) && views >= 0)
+  return continuous ? 'complete' : undefined
+}
+
+function emptyCourseRanking(report: CourseReport, coverage: Period['coverageStatus']) {
+  if (report.courses == null || coverage === 'unavailable') return 'unavailable'
+  if (coverage === 'complete' && report.totalViews === 0) return 'verified-empty'
+  if (coverage === 'partial' || coverage === 'unverified') {
     // An unverified aggregate can be null even when individual verified days have zero views.
     if (report.totalViews === 0 || (report.totalViews == null && report.daily.some(day => day.views === 0))) return 'observed-empty'
   }
@@ -81,7 +102,7 @@ export function ReportingPage() {
   }, [tab, period, key, disconnected])
   const report = !disconnected && response?.key === key ? response.report : undefined
   const periodInfo = report?.data
-  const coverage = periodInfo?.coverageStatus
+  const coverage = report?.tab === 'course-views' ? courseCoverage(report.data) : periodInfo?.coverageStatus
   const incomplete = coverage === 'partial' || coverage === 'unverified'
   const observedLabel = (label: string) => incomplete ? label + L('（已采集）', ' (observed)') : label
   const unavailable = L('数据暂不可用', 'Data unavailable')
@@ -117,8 +138,8 @@ export function ReportingPage() {
       unavailable,
     }
     content = <><dl className="reportKpis">{kpi(observedLabel(views),valueText(d.totalViews))}{kpi(observedLabel(viewers),valueText(d.uniqueViewers))}{kpi(observedLabel(L('被浏览课程数','Courses viewed')),valueText(d.coursesViewed))}</dl>
-      <div className="reportCourseGrid"><section><h2>{L('每日课程浏览量','Daily course views')}</h2>{!incomplete && stats(d.daily.map(p => ({ date: p.date, value: p.views })))}<ReportingChart dates={d.daily.map(p=>p.date)} line={{ label: views, values: d.daily.map(p=>p.views), format }} title={views} locale={locale} allowEmptyPeriod={coverage === 'complete'}/></section>
-      <section><h2>{L('课程浏览排行','Course ranking')}</h2>{!d.courses?.length ? <p>{emptyRankingText[emptyCourseRanking(d)]}</p> :
+      <div className="reportCourseGrid"><section><h2>{L('每日课程浏览量','Daily course views')}</h2>{coverage === 'complete' && stats(d.daily.map(p => ({ date: p.date, value: p.views })))}<ReportingChart dates={d.daily.map(p=>p.date)} line={{ label: views, values: d.daily.map(p=>p.views), format }} title={views} locale={locale} allowEmptyPeriod={coverage === 'complete'}/></section>
+      <section><h2>{L('课程浏览排行','Course ranking')}</h2>{!d.courses?.length ? <p>{emptyRankingText[emptyCourseRanking(d, coverage)]}</p> :
         <><p className="reportHint">{L('按总浏览量排序。各课程独立访客不可相加。','Ranked by total views. Unique viewers across courses cannot be added together.')}</p>
         {d.totalViews != null && d.totalViews > 0 && <p className="reportInsight">{L('排名第一课程的浏览量占总浏览量','Top course share of total views')} · <strong>{(d.courses[0].totalViews / d.totalViews * 100).toLocaleString(locale, { maximumFractionDigits: 1 })}%</strong></p>}
         <div className="reportRankingHead"><span>{L('课程','Course')}</span><span>{L('浏览量 / 独立访客','Views / viewers')}</span><span>{L('平均次数','Avg. views')}</span></div>
