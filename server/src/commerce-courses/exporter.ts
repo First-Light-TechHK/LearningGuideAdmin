@@ -18,10 +18,20 @@ import {
   type PackageReading,
 } from './contracts/manifest';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
-import type { VersionSnapshot } from './version-snapshot';
+import type { SnapshotUnderstanding, VersionSnapshot } from './version-snapshot';
 
 type AggregateLesson = CourseAggregate['lessons'][number];
 /** Present storage failures without exposing object keys or bucket details. */
+function packageUnderstanding(understanding: SnapshotUnderstanding): Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'> {
+  const questions = understanding.questions.filter(question => question.enabled)
+    .map(({ code, question, referenceAnswer }) => ({ code, question, referenceAnswer: referenceAnswer ?? undefined }));
+  const applicationTest = understanding.applicationTest;
+  return {
+    knowledgeTest: { enabled: questions.length > 0, questions },
+    applicationTest: applicationTest ? { ...applicationTest, referenceAnswer: applicationTest.referenceAnswer ?? undefined } : undefined,
+  };
+}
+
 export async function readExportMedia(
   storage: CourseStorageService,
   key: string,
@@ -51,7 +61,7 @@ type DraftAggregate = Omit<CourseAggregate, 'lessons'> & {
   lessons: Array<
     Omit<AggregateLesson, 'applicationTest' | 'questions'> & {
       questions: Array<
-        AggregateLesson['questions'][number] & { language: string }
+        AggregateLesson['questions'][number] & { language: string; enabled: boolean }
       >;
       applicationTests: Array<
         NonNullable<AggregateLesson['applicationTest']> & { language: string }
@@ -98,11 +108,20 @@ export async function buildCoursePackage(
     },
   })) as unknown as DraftAggregate | null;
   if (!draft) throw new Error('Course not found');
-  // 测试按语言存；包格式在 B14 之前仍只带默认内容语言的那一份。
+  // Preserve the established default fields and carry other languages as an optional map.
   const agg: CourseAggregate = {
     ...draft,
     lessons: draft.lessons.map((lesson) => ({
       ...lesson,
+      understandingByLanguage: Object.fromEntries(((draft.learningLanguages as string[]) ?? [])
+        .filter(language => language !== draft.defaultContentLanguage).flatMap(language => {
+          const understanding = {
+            questions: defaultLanguageRows(lesson.questions, language),
+            applicationTest: defaultLanguageTest(lesson.applicationTests, language),
+          };
+          return understanding.questions.length || understanding.applicationTest
+            ? [[language, packageUnderstanding(understanding)]] : [];
+        })),
       questions: defaultLanguageRows(
         lesson.questions,
         draft.defaultContentLanguage,
@@ -292,6 +311,10 @@ export async function buildCoursePackageFromSnapshot(
           localized,
           exhibits,
           recommendedReading: groupReadings(lesson.readings),
+          ...(lesson.understandingByLanguage ? {
+            understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
+              .map(([language, understanding]) => [language, packageUnderstanding(understanding)])),
+          } : {}),
           knowledgeTest: {
             enabled: lesson.questions.length > 0,
             questions: lesson.questions

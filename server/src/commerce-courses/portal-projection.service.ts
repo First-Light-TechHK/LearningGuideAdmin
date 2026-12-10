@@ -5,6 +5,7 @@ import {
   captureVersionSnapshot,
   isVersionSnapshot,
   snapshotCategoryId,
+  snapshotUnderstanding,
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
@@ -567,8 +568,20 @@ export class PortalProjectionService {
                 ];
               }),
             );
+            const assessmentByLanguage = Object.fromEntries([...requestedLanguages].map(language => {
+              const definition = snapshotUnderstanding(lesson, language, snapshot.course.defaultContentLanguage);
+              const questions = definition.questions.filter(question => question.enabled)
+                .map(({ code, question, referenceAnswer }) => ({ id: code, prompt: question, referenceAnswer: referenceAnswer ?? '' }));
+              const application = definition.applicationTest?.enabled
+                ? { id: lesson.code, paragraphs: [definition.applicationTest.scenario], reference: [definition.applicationTest.referenceAnswer ?? ''] }
+                : null;
+              return [language, { knowledge: questions, application }];
+            }));
+            const hasAuthoredAssessments = Object.values(assessmentByLanguage).some(definition =>
+              definition.knowledge.length || definition.application);
             return {
               id: lesson.id,
+              ...(hasAuthoredAssessments ? { assessmentByLanguage } : {}),
               title: lessonLoc?.title ?? lesson.code,
               titlesByLanguage: titleMap(lesson.localizations),
               summary: lessonLoc?.description ?? null,

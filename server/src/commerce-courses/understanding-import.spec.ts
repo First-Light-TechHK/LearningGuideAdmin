@@ -20,6 +20,7 @@ const config: CommerceCourseConfig = {
 
 function makeTxMock(options?: {
   defaultContentLanguage?: string;
+  learningLanguages?: string[];
   lessons?: Array<{
     id: string;
     code: string;
@@ -47,10 +48,15 @@ function makeTxMock(options?: {
       return Promise.resolve([{ id: 'course-1' }]);
     }),
     commerceCourse: {
+      findUniqueOrThrow: jest.fn().mockResolvedValue({
+        defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+        learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
+      }),
       findUnique: jest.fn().mockResolvedValue({
         id: 'course-1',
         code: 'C001',
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+        learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
         liveVersionId: null,
       }),
       update: jest.fn().mockResolvedValue({}),
@@ -305,6 +311,54 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         },
       },
     ]);
+  });
+
+  it('imports explicit Chinese Knowledge and Application rows without modifying the English application', async () => {
+    const { prisma, createdKnowledge, createdApps, updatedApps, tx } = makeTxMock({
+      lessons: [{
+        id: 'l1', code: 'L001', sortOrder: 1,
+        applicationTests: [{ id: 'app-en', language: 'en-GB', code: 'A-0101', enabled: true }],
+      }],
+    });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const file = {
+      originalname: 'zh.csv',
+      buffer: Buffer.from([
+        'Course ID,Lesson ID,Type,Question,Reference answer',
+        'C001,L001,Knowledge,什么是模型？,简化表示。',
+        'C001,L001,Application,雨量建模,说明原因。',
+        'C001,L001,Application,重复场景,不得覆盖。',
+      ].join('\n')),
+    };
+    const result = await authoring.importUnderstanding('course-1', 'zh-CN', file, 'l1');
+
+    expect(result.added).toBe(2);
+    expect(result.errors).toEqual([{ row: 4, message: 'L001 already has an Application Test' }]);
+    expect(tx.knowledgeQuestion.count).toHaveBeenCalledWith({ where: { lessonId: 'l1', language: 'zh-CN' } });
+    expect(createdKnowledge).toMatchObject([{ language: 'zh-CN', sortOrder: 0 }]);
+    expect(createdApps).toMatchObject([{ language: 'zh-CN', scenario: '雨量建模' }]);
+    expect(updatedApps).toEqual([]);
+  });
+
+  it('uses the course default for a legacy upload without a language', async () => {
+    const { prisma, createdKnowledge } = makeTxMock({ defaultContentLanguage: 'zh-CN' });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await authoring.importUnderstanding('course-1', undefined, {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
+    });
+    expect(result.added).toBe(1);
+    expect(createdKnowledge).toMatchObject([{ language: 'zh-CN' }]);
+  });
+
+  it('refuses to append to an explicit language not enabled for study', async () => {
+    const { prisma, createdKnowledge } = makeTxMock({ learningLanguages: ['en-GB'] });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    await expect(authoring.importUnderstanding('course-1', 'zh-CN', {
+      originalname: 'zh.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
+    })).rejects.toMatchObject({ response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' } });
+    expect(createdKnowledge).toEqual([]);
   });
 
   it('reports invalid Lesson IDs even during single-lesson import while skipping other valid lessons', async () => {

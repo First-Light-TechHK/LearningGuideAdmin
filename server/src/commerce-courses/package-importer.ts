@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import type {
   PackageManifest,
   PackageLessonLocalization,
+  PackageLesson,
   PackageExhibit,
   PackageValidationIssue,
   PackageTrial,
@@ -20,7 +21,7 @@ import {
 import { validateMediaFile } from './media-validate';
 import { probeVideoDurationSeconds } from './media-duration';
 export { probeVideoDurationSeconds } from './media-duration';
-import { applyVersionSnapshotInTx, type VersionSnapshot } from './version-snapshot';
+import { applyVersionSnapshotInTx, type SnapshotUnderstanding, type VersionSnapshot } from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
 
 export interface ImportOptions {
@@ -189,6 +190,20 @@ function effectiveVideoDuration(
     return Math.round(declared);
   }
   return probed ?? null;
+}
+
+function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
+  return {
+    questions: (lesson.knowledgeTest?.questions ?? []).map((question, index) => ({
+      code: question.code, question: question.question, referenceAnswer: question.referenceAnswer ?? null,
+      sortOrder: index, enabled: true,
+    })),
+    applicationTest: lesson.applicationTest?.enabled ? {
+      scenario: lesson.applicationTest.scenario,
+      referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
+      enabled: true,
+    } : null,
+  };
 }
 
 function importedVideoFields(loc: PackageLessonLocalization, media: ReadonlyMap<string, ImportedMediaMeta>) {
@@ -625,23 +640,11 @@ export class PackageImporter {
                     sortOrder: index,
                   })),
               ),
-              questions: (lesson.knowledgeTest?.questions ?? []).map(
-                (question, index) => ({
-                  code: question.code,
-                  question: question.question,
-                  referenceAnswer: question.referenceAnswer ?? null,
-                  sortOrder: index,
-                  enabled: true,
-                }),
-              ),
-              applicationTest: lesson.applicationTest?.enabled
-                ? {
-                    scenario: lesson.applicationTest.scenario,
-                    referenceAnswer:
-                      lesson.applicationTest.referenceAnswer ?? null,
-                    enabled: true,
-                  }
-                : null,
+              ...importedUnderstanding(lesson),
+              ...(lesson.understandingByLanguage ? {
+                understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
+                  .map(([language, variant]) => [language, importedUnderstanding(variant)])),
+              } : {}),
             };
           }),
       },
@@ -1028,49 +1031,24 @@ export class PackageImporter {
         }
       }
 
-      // 知识测试（包格式在 B14 之前不带语言：归默认内容语言；编号在课程内唯一，重复或为空的重新给）
-      if (lesson.knowledgeTest?.questions?.length) {
-        let order = 0;
-        let sequence = 0;
-        for (const q of lesson.knowledgeTest.questions) {
-          let code = q.code;
-          while (!code || takenKnowledgeCodes.has(code)) {
-            sequence += 1;
-            code = formatKnowledgeCode(
-              lessonNumber(lesson.code, lesson.order ?? 0),
-              sequence,
-            );
-          }
+      const variants = { ...lesson.understandingByLanguage, [course.defaultContentLanguage]: lesson };
+      let knowledgeSequence = 0;
+      let applicationSequence = 0;
+      const lessonNo = lessonNumber(lesson.code, lesson.order ?? 0);
+      for (const [language, variant] of Object.entries(variants)) {
+        const definition = importedUnderstanding(variant);
+        for (const question of definition.questions) {
+          let code = question.code;
+          while (!code || takenKnowledgeCodes.has(code)) code = formatKnowledgeCode(lessonNo, ++knowledgeSequence);
           takenKnowledgeCodes.add(code);
-          await tx.knowledgeQuestion.create({
-            data: {
-              lessonId,
-              courseId,
-              language: course.defaultContentLanguage,
-              code,
-              question: q.question,
-              referenceAnswer: q.referenceAnswer ?? null,
-              sortOrder: order++,
-            },
-          });
+          await tx.knowledgeQuestion.create({ data: { ...question, lessonId, courseId, language, code } });
         }
-      }
-      // 应用测试
-      if (lesson.applicationTest?.enabled) {
-        await tx.applicationTest.create({
-          data: {
-            lessonId,
-            courseId,
-            language: course.defaultContentLanguage,
-            code: formatApplicationCode(
-              lessonNumber(lesson.code, lesson.order ?? 0),
-              1,
-            ),
-            scenario: lesson.applicationTest.scenario,
-            referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-            enabled: true,
-          },
-        });
+        if (definition.applicationTest) {
+          await tx.applicationTest.create({ data: {
+            ...definition.applicationTest, lessonId, courseId, language,
+            code: formatApplicationCode(lessonNo, ++applicationSequence),
+          } });
+        }
       }
     }
 

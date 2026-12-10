@@ -34,6 +34,7 @@ type LessonLocRow = {
   textLearningPoints: unknown;
 };
 type LessonRow = Lesson & {
+  understandingByLanguage?: PackageLesson["understandingByLanguage"];
   localizations: LessonLocRow[];
   exhibits: ExhibitRow[];
   readings: {
@@ -266,6 +267,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         localized,
         exhibits,
         recommendedReading: reading,
+        ...(Object.keys(lesson.understandingByLanguage ?? {}).length ? { understandingByLanguage: lesson.understandingByLanguage } : {}),
         knowledgeTest: { enabled: questions.length > 0, questions },
         applicationTest: lesson.applicationTest
           ? {

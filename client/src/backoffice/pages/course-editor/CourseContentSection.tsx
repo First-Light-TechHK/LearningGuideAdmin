@@ -1594,7 +1594,8 @@ export function CourseContentSection({
             <UnderstandingPanel
               locale={locale}
               courseId={course.id}
-              lesson={activeLesson}
+              key={`${activeLesson.id}:${contentLanguage}`}
+              lesson={{ ...activeLesson, ...activeLesson.understandingByLanguage?.[contentLanguage] }}
               language={contentLanguage}
               issues={lessonIssues}
               issueFocus={focusReady ? issueFocus : null}

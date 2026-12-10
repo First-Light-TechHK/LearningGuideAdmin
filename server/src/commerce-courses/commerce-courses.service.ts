@@ -305,13 +305,13 @@ export class CommerceCoursesService {
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
       });
-    // 测试按语言保存；在 B14 之前页面仍只认默认内容语言的那一份（lesson.applicationTest）。
+    // Retain the default-language fields for older BackOffice clients.
     const shaped = withDefaultLanguageTests(course);
     // 完成度和 Publish 门禁用同一条路径（先拍快照再算），详情里看到的就是发布时会判的。
     const completeness = await this.publishing.completenessForDraft(course.id);
     return {
       ...shaped,
-      lessons: shaped.lessons.map((lesson) => ({
+      lessons: shaped.lessons.map((lesson, index) => ({
         ...lesson,
         localizations: lesson.localizations.map(({ videoSegments, ...loc }) => ({
           ...loc,
@@ -319,6 +319,11 @@ export class CommerceCoursesService {
         })),
         readingListVersion: lessonListVersion(lesson.id, lesson.readings),
         knowledgeListVersion: lessonListVersion(course.defaultContentLanguage, lesson.questions),
+        understandingByLanguage: Object.fromEntries((parseLearningLanguages(course.learningLanguages) ?? [course.defaultContentLanguage]).map(language => {
+          const questions = course.lessons[index].questions.filter(question => question.language === language);
+          const applicationTest = lesson.applicationTests.find(test => test.language === language) ?? null;
+          return [language, { questions, applicationTest, knowledgeListVersion: lessonListVersion(language, questions) }];
+        })),
       })),
       category: categoryRef(course.category),
       completeness,

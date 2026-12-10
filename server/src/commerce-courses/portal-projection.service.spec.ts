@@ -119,6 +119,13 @@ function buildSnapshot(
 describe('PortalProjectionService provides and video learning points (BUG-0403, BUG-0401)', () => {
   it('projects each trial media variant by content language and keeps the default fields for older Portal clients', async () => {
     const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].questions = [{ code: 'K-0101', question: 'What is a model?', referenceAnswer: 'A representation.', sortOrder: 0, enabled: true }];
+    snapshot.course.lessons[0].understandingByLanguage = {
+      'zh-CN': {
+        questions: [{ code: 'K-0102', question: '什么是模型？', referenceAnswer: '简化表示。', sortOrder: 0, enabled: true }],
+        applicationTest: { scenario: '比较降雨模型。', referenceAnswer: '说明你的选择。', enabled: true },
+      },
+    };
     snapshot.course.localizations.push({ language: 'zh-CN', title: '职场沟通', shortDescription: '提升结构化沟通能力。', overview: '中文课程介绍', whatYouLearn: [], provides: [] });
     snapshot.course.lessons[0].localizations.push({
       language: 'zh-CN',
@@ -146,6 +153,13 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     };
     const service = new PortalProjectionService(prisma as never);
     const detail = await service.getCourseById('course-uuid-1');
+    expect(detail!.sections[0].lessons[0].assessmentByLanguage).toEqual({
+      'en-GB': { knowledge: [{ id: 'K-0101', prompt: 'What is a model?', referenceAnswer: 'A representation.' }], application: null },
+      'zh-CN': {
+        knowledge: [{ id: 'K-0102', prompt: '什么是模型？', referenceAnswer: '简化表示。' }],
+        application: { id: 'L001', paragraphs: ['比较降雨模型。'], reference: ['说明你的选择。'] },
+      },
+    });
     const lesson = detail!.sections[0].lessons[0] as any;
     expect(detail).toMatchObject({ title: 'Workplace Communication', titlesByLanguage: { 'en-GB': 'Workplace Communication', 'zh-CN': '职场沟通' } });
     expect(lesson).toMatchObject({ title: 'Lesson 1 EN', titlesByLanguage: { 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' } });

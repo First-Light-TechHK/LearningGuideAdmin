@@ -7,6 +7,7 @@ import {
   formatKnowledgeCode,
   lessonNumber,
 } from './code-allocator';
+import { parseLearningLanguages } from './course-info';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
 import type {
   CompletenessInput,
@@ -128,6 +129,15 @@ export interface SnapshotLesson {
     referenceAnswer: string | null;
     enabled: boolean;
   } | null;
+  /** Additional content languages. Existing snapshots store only the default fields above. */
+  understandingByLanguage?: Record<string, SnapshotUnderstanding>;
+}
+
+export type SnapshotUnderstanding = Pick<SnapshotLesson, 'questions' | 'applicationTest'>;
+
+export function snapshotUnderstanding(lesson: SnapshotLesson, language: string, defaultLanguage: string): SnapshotUnderstanding {
+  if (language === defaultLanguage) return { questions: lesson.questions, applicationTest: lesson.applicationTest };
+  return lesson.understandingByLanguage?.[language] ?? { questions: [], applicationTest: null };
 }
 
 export async function captureVersionSnapshot(
@@ -160,8 +170,8 @@ export async function captureVersionSnapshot(
       code: 'COURSE_NOT_FOUND',
       message: 'Course not found',
     });
-  // 测试按语言存；快照在 B14 之前只带默认内容语言的那一份。
   const testLanguage = course.defaultContentLanguage;
+  const learningLanguages = parseLearningLanguages(course.learningLanguages) ?? [testLanguage];
 
   return {
     formatVersion: 2,
@@ -173,7 +183,7 @@ export async function captureVersionSnapshot(
       coverAssetId: course.coverAssetId,
       learningMode: course.learningMode,
       defaultContentLanguage: course.defaultContentLanguage,
-      learningLanguages: (course.learningLanguages as string[]) ?? [],
+      learningLanguages,
       localizations: course.localizations.map((loc) => ({
         language: loc.language,
         title: loc.title,
@@ -239,22 +249,31 @@ export async function captureVersionSnapshot(
             whyRecommended: reading.whyRecommended,
             sortOrder: reading.sortOrder,
           })),
-          questions: defaultLanguageRows(lesson.questions, testLanguage).map(
-            (question) => ({
-              code: question.code,
-              question: question.question,
-              referenceAnswer: question.referenceAnswer,
-              sortOrder: question.sortOrder,
-              enabled: question.enabled,
-            }),
-          ),
-          applicationTest: capturedTest(
-            defaultLanguageTest(lesson.applicationTests, testLanguage),
-          ),
+          ...capturedUnderstanding(lesson, testLanguage),
+          ...capturedOtherLanguages(lesson, learningLanguages, testLanguage),
         };
       }),
     },
   };
+}
+
+function capturedUnderstanding(lesson: {
+  questions: Array<SnapshotLesson['questions'][number] & { language: string }>;
+  applicationTests: Array<NonNullable<SnapshotLesson['applicationTest']> & { language: string }>;
+}, language: string): SnapshotUnderstanding {
+  return {
+    questions: defaultLanguageRows(lesson.questions, language).map(({ code, question, referenceAnswer, sortOrder, enabled }) =>
+      ({ code, question, referenceAnswer, sortOrder, enabled })),
+    applicationTest: capturedTest(defaultLanguageTest(lesson.applicationTests, language)),
+  };
+}
+
+function capturedOtherLanguages(lesson: Parameters<typeof capturedUnderstanding>[0], languages: string[], defaultLanguage: string) {
+  const variants = Object.fromEntries(languages.filter(language => language !== defaultLanguage).flatMap(language => {
+    const understanding = capturedUnderstanding(lesson, language);
+    return understanding.questions.length || understanding.applicationTest ? [[language, understanding]] : [];
+  }));
+  return Object.keys(variants).length ? { understandingByLanguage: variants } : {};
 }
 
 function capturedTest(
@@ -496,7 +515,11 @@ export async function applyVersionSnapshotInTx(
       ).map((row) => row.code),
     );
     let sequence = 0;
-    for (const question of lesson.questions) {
+    const variants = {
+      ...lesson.understandingByLanguage,
+      [snapshot.course.defaultContentLanguage]: snapshotUnderstanding(lesson, snapshot.course.defaultContentLanguage, snapshot.course.defaultContentLanguage),
+    };
+    for (const [language, variant] of Object.entries(variants)) for (const question of variant.questions) {
       let code = question.code;
       while (!code || takenKnowledge.has(code)) {
         sequence += 1;
@@ -507,7 +530,7 @@ export async function applyVersionSnapshotInTx(
         data: {
           lessonId,
           courseId,
-          language: snapshot.course.defaultContentLanguage,
+          language,
           code,
           question: question.question,
           referenceAnswer: question.referenceAnswer,
@@ -516,7 +539,8 @@ export async function applyVersionSnapshotInTx(
         },
       });
     }
-    if (lesson.applicationTest) {
+    for (const [language, { applicationTest }] of Object.entries(variants)) {
+      if (!applicationTest) continue;
       const takenApplication = new Set(
         (
           await tx.applicationTest.findMany({
@@ -537,11 +561,11 @@ export async function applyVersionSnapshotInTx(
         data: {
           lessonId,
           courseId,
-          language: snapshot.course.defaultContentLanguage,
+          language,
           code: formatApplicationCode(lessonNo, applicationSequence),
-          scenario: lesson.applicationTest.scenario,
-          referenceAnswer: lesson.applicationTest.referenceAnswer,
-          enabled: lesson.applicationTest.enabled,
+          scenario: applicationTest.scenario,
+          referenceAnswer: applicationTest.referenceAnswer,
+          enabled: applicationTest.enabled,
         },
       });
     }

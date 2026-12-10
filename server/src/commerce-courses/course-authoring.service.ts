@@ -17,7 +17,7 @@ import {
   lessonNumber,
 } from './code-allocator';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
-import { parseLanguage } from './course-info';
+import { parseLanguage, parseLearningLanguages, parseOptionalLanguage } from './course-info';
 import { runCourseWrite, type CourseTx } from './course-write';
 import {
   parseTriggers,
@@ -682,10 +682,11 @@ export class CourseAuthoringService {
     enabled: boolean,
     rows: Array<{ code?: string; question: string; referenceAnswer: string }>,
     expectedVersion?: string | null,
+    requestedLanguage?: string,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.defaultLanguageOf(courseId, tx);
+      const language = await this.understandingLanguageOf(courseId, requestedLanguage, tx);
       if (expectedVersion !== undefined) {
         const current = await tx.knowledgeQuestion.findMany({ where: { lessonId, language } });
         checkLessonListVersion(expectedVersion, lessonListVersion(language, current));
@@ -736,11 +737,11 @@ export class CourseAuthoringService {
   async saveApplicationTest(
     courseId: string,
     lessonId: string,
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string },
+    body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.defaultLanguageOf(courseId, tx);
+      const language = await this.understandingLanguageOf(courseId, body.language, tx);
       if (!body.enabled) {
         await tx.applicationTest.deleteMany({ where: { lessonId, language } });
       } else {
@@ -916,11 +917,10 @@ export class CourseAuthoringService {
 
   async importUnderstanding(
     courseId: string,
-    language: string,
+    language: string | undefined,
     file: { originalname: string; buffer: Buffer } | undefined,
     singleLessonId?: string,
   ) {
-    void language;
     const table = this.readTable(file);
     const requiredColumns = [
       ['Lesson ID', 'LessonID'],
@@ -944,7 +944,7 @@ export class CourseAuthoringService {
     }
 
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const defaultLanguage = await this.defaultLanguageOf(courseId, tx);
+      const importLanguage = await this.understandingLanguageOf(courseId, language, tx);
       const lessons = await tx.lesson.findMany({
         where: { courseId, archivedAt: null },
         include: { applicationTests: true },
@@ -998,7 +998,7 @@ export class CourseAuthoringService {
         if (type === 'Application') {
           const existingApp = defaultLanguageTest(
             lesson.applicationTests,
-            defaultLanguage,
+            importLanguage,
           );
           if (
             (existingApp && existingApp.enabled !== false) ||
@@ -1025,7 +1025,7 @@ export class CourseAuthoringService {
               data: {
                 lessonId: lesson.id,
                 courseId,
-                language: defaultLanguage,
+                language: importLanguage,
                 code: await this.freeApplicationCode(courseId, lesson, tx),
                 scenario: question,
                 referenceAnswer,
@@ -1035,13 +1035,13 @@ export class CourseAuthoringService {
           }
         } else {
           const count = await tx.knowledgeQuestion.count({
-            where: { lessonId: lesson.id, language: defaultLanguage },
+            where: { lessonId: lesson.id, language: importLanguage },
           });
           await tx.knowledgeQuestion.create({
             data: {
               lessonId: lesson.id,
               courseId,
-              language: defaultLanguage,
+              language: importLanguage,
               code: await this.freeKnowledgeCode(courseId, lesson, tx),
               question,
               referenceAnswer,
@@ -1082,15 +1082,20 @@ export class CourseAuthoringService {
       });
   }
 
-  private async defaultLanguageOf(
-    courseId: string,
-    db: Db = this.prisma,
-  ): Promise<string> {
-    const course = await db.commerceCourse.findUnique({
+  private async understandingLanguageOf(courseId: string, language: unknown, db: Db) {
+    const requested = parseOptionalLanguage(language, 'language');
+    const course = await db.commerceCourse.findUniqueOrThrow({
       where: { id: courseId },
-      select: { defaultContentLanguage: true },
+      select: { defaultContentLanguage: true, learningLanguages: true },
     });
-    return course?.defaultContentLanguage ?? 'en-GB';
+    const languages = parseLearningLanguages(course.learningLanguages) ?? [course.defaultContentLanguage];
+    if (requested && !languages.includes(requested)) {
+      throw new BadRequestException({
+        code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE',
+        message: 'Choose a learning language enabled for this course.',
+      });
+    }
+    return requested ?? course.defaultContentLanguage;
   }
 
   /** 过渡用：本课程里还没被占用的 A-{课时号}{序号}。 */

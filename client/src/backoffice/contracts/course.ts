@@ -103,7 +103,10 @@ export type Reading = { id?: string; type: string; title: string; author: string
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
 export type ApplicationTest = { scenario: string; referenceAnswer: string | null; enabled?: boolean };
 
+type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
+
 export type Lesson = {
+  understandingByLanguage?: Record<string, LessonUnderstanding>;
   id: string;
   code: string;
   sortOrder: number;

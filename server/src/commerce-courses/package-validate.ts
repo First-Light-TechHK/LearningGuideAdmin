@@ -285,6 +285,16 @@ function validateLesson(
     seenLp.set(lang, new Set());
   }
 
+  for (const [language, variant] of Object.entries(lesson.understandingByLanguage ?? {})) {
+    const path = `lessons.${lesson.code}.understandingByLanguage.${language}`;
+    if (!languages.includes(language) || !variant || typeof variant !== 'object' ||
+      (variant.knowledgeTest !== undefined && (!Array.isArray(variant.knowledgeTest?.questions) ||
+        variant.knowledgeTest.questions.some(question => typeof question?.question !== 'string' || !question.question.trim()))) ||
+      (variant.applicationTest !== undefined && typeof variant.applicationTest?.scenario !== 'string')) {
+      out.err('UNDERSTANDING_INVALID', 'Invalid localized test or learning language.', path);
+    }
+  }
+
   // 推荐阅读
   for (const [lang, rows] of Object.entries(lesson.recommendedReading ?? {})) {
     for (const r of rows ?? []) {

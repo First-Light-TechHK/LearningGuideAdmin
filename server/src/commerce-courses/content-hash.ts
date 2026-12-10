@@ -151,6 +151,7 @@ function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
       (q) => q.code,
     ),
     applicationTest: lesson.applicationTest,
+    ...(lesson.understandingByLanguage ? { understandingByLanguage: lesson.understandingByLanguage } : {}),
   };
 }
 

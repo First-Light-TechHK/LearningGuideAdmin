@@ -169,7 +169,7 @@ export function UnderstandingPanel({
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/knowledge-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled: sentEnabled, questions: sentQuestions, expectedVersion: lesson.knowledgeListVersion }),
+      body: JSON.stringify({ language, enabled: sentEnabled, questions: sentQuestions, expectedVersion: lesson.knowledgeListVersion }),
     });
     setBusy(false);
     if (result.success) {
@@ -190,7 +190,7 @@ export function UnderstandingPanel({
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
+      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
     });
     setBusy(false);
     if (result.success) {

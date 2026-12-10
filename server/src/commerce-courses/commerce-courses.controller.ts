@@ -662,6 +662,7 @@ export class CommerceCoursesController {
     body: {
       expectedVersion?: string;
       enabled: boolean;
+      language?: string;
       questions: Array<{
         code?: string;
         question: string;
@@ -675,6 +676,7 @@ export class CommerceCoursesController {
       Boolean(body.enabled),
       body.questions ?? [],
       body.expectedVersion ?? (ifMatch ? null : undefined),
+      body.language,
     );
   }
 
@@ -685,7 +687,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body()
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string },
+    body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
   ) {
     return this.authoring.saveApplicationTest(id, lessonId, body);
   }
@@ -700,7 +702,7 @@ export class CommerceCoursesController {
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body?.language || 'en-GB',
+      body?.language,
       file,
       body?.lessonId,
     );

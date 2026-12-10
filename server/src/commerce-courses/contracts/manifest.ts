@@ -83,6 +83,7 @@ export interface PackageLesson {
   localized: Record<string, PackageLessonLocalization>;
   exhibits?: PackageExhibit[];
   recommendedReading?: Record<string, PackageReading[]>;
+  understandingByLanguage?: Record<string, Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>>;
   knowledgeTest?: { enabled: boolean; questions: PackageKnowledgeQuestion[] };
   applicationTest?: {
     enabled: boolean;
