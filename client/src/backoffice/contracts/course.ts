@@ -323,12 +323,24 @@ export type PortalPreviewLink = {
   versionId: string | null;
 };
 
+type PortalPreviewContent = {
+  id: string;
+  title?: string;
+  type: string;
+  mode?: string;
+  url?: string;
+  startSeconds?: number | null;
+  html?: string;
+  nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
+};
+
 /** Admin 自建 Portal 风格预览页读取的投影详情（与 Portal v1 投影同构）。 */
 export type PortalPreviewDetail = {
   id: string;
   slug: string;
   code: string;
   title: string;
+  titlesByLanguage?: Record<string, string>;
   subtitle: string | null;
   shortDescription: string | null;
   description: string | null;
@@ -343,6 +355,12 @@ export type PortalPreviewDetail = {
   defaultContentLanguage: string | null;
   whatYouLearn: unknown;
   provides: unknown;
+  detailByLanguage?: Record<string, {
+    shortDescription: string | null;
+    overview: string | null;
+    whatYouLearn: unknown;
+    provides: unknown;
+  }>;
   lessonCount: number;
   totalDurationSeconds: number;
   trial?: { enabled: boolean; lessonIds: string[] };
@@ -369,15 +387,13 @@ export type PortalPreviewDetail = {
         textCutoffLearningPointId: string | null;
         textCutoffCode: string | null;
       } | null;
-      contents: Array<{
-        id: string;
-        title?: string;
-        type: string;
-        mode?: string;
-        url?: string;
-        startSeconds?: number | null;
-        html?: string;
-        nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
+      titlesByLanguage?: Record<string, string>;
+      contents: PortalPreviewContent[];
+      mediaByLanguage?: Record<string, {
+        summary?: string | null;
+        durationSeconds: number | null;
+        contents: PortalPreviewContent[];
+        videoCutoffSeconds?: number | null;
       }>;
     }>;
   }>;

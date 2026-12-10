@@ -74,6 +74,7 @@ function versionSourceLabel(version: CourseVersion, locale: string): string {
 export function CourseVersionsSection({
   locale,
   course,
+  selectedContentLanguage,
   versions: versionsProp,
   history,
   historyPage,
@@ -86,6 +87,7 @@ export function CourseVersionsSection({
 }: {
   locale: string;
   course: CourseDetail;
+  selectedContentLanguage?: string | null;
   versions: CourseVersion[];
   history: HistoryPage | null;
   historyPage: number;
@@ -362,14 +364,16 @@ export function CourseVersionsSection({
   ].filter(Boolean) as string[];
 
   async function openVersionPreview(version: CourseVersion) {
+    const query = new URLSearchParams({ versionId: version.id });
+    if (selectedContentLanguage) query.set('contentLanguage', selectedContentLanguage);
     if (previewEntry !== 'portal') {
-      navigate(`/${locale}/course/${course.id}/preview?versionId=${version.id}`);
+      navigate(`/${locale}/course/${course.id}/preview?${query.toString()}`);
       return;
     }
     // portal 模式：带 versionId 生成短时效预览链接并在新标签打开（与编辑器顶部预览同一套逻辑）。
     setPreviewOpeningId(version.id);
     const popup = window.open('about:blank', '_blank');
-    const query = new URLSearchParams({ locale, versionId: version.id });
+    query.set('locale', locale);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${course.id}/portal-preview?${query.toString()}`,
     );

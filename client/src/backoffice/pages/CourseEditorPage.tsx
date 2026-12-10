@@ -47,7 +47,8 @@ export function CourseEditorPage() {
   const [historyPage, setHistoryPage] = useState(1);
   const [tab, setTab] = useState<Tab>(() => query.get('tab') === 'content' ? 'content' : 'info');
   const [activeLessonId, setActiveLessonId] = useState(() => query.get('lessonId') ?? '');
-  const [contentLanguage, setContentLanguage] = useState('en-GB');
+  const [selectedContentLanguage, setContentLanguage] = useState<string | null>(null);
+  const contentLanguage = selectedContentLanguage || course?.defaultContentLanguage || course?.learningLanguages[0] || 'en-GB';
   const [issueFocus, setIssueFocus] = useState<CourseIssue | null>(null);
   const clearIssueFocus = useCallback(() => setIssueFocus(null), []);
   const [loading, setLoading] = useState(true);
@@ -111,9 +112,7 @@ export function CourseEditorPage() {
       const firstLoad = languageInitFor.current !== detail.data.id;
       languageInitFor.current = detail.data.id;
       setContentLanguage((current) =>
-        !firstLoad && detail.data.learningLanguages.includes(current)
-          ? current
-          : detail.data.defaultContentLanguage || detail.data.learningLanguages[0] || 'en-GB',
+        !firstLoad && current && detail.data.learningLanguages.includes(current) ? current : null,
       );
       setActiveLessonId((current) =>
         detail.data.lessons.some((lesson) => lesson.id === current)
@@ -157,7 +156,8 @@ export function CourseEditorPage() {
 
   async function openPreview() {
     if (previewEntry !== 'portal') {
-      navigate(`/${locale}/course/${courseId}/preview`);
+      const query = selectedContentLanguage ? `?contentLanguage=${encodeURIComponent(selectedContentLanguage)}` : '';
+      navigate(`/${locale}/course/${courseId}/preview${query}`);
       return;
     }
     if (!course) return;
@@ -166,6 +166,7 @@ export function CourseEditorPage() {
     setPreviewOpening(true);
     const popup = window.open('about:blank', '_blank');
     const query = new URLSearchParams({ locale });
+    if (selectedContentLanguage) query.set('contentLanguage', selectedContentLanguage);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${course.id}/portal-preview?${query.toString()}`,
     );
@@ -416,7 +417,7 @@ export function CourseEditorPage() {
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
           {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} onContentLanguageChange={setContentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
-          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
+          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>
       </div>
       {toast && (

@@ -403,3 +403,21 @@ describe('UnderstandingPanel server issues and focus', () => {
     assert.equal(focused.count, 5)
   })
 })
+
+test('the learner preview sends explicit content language without replacing the interface locale or version', async () => {
+  const server = installFakeServer()
+  const path = '/api/backoffice/courses/c1/preview'
+  server.on('GET', path, { data: previewCourse([]) })
+  try {
+    render(
+      <MemoryRouter initialEntries={['/en-GB/course/c1/preview?versionId=v1&contentLanguage=zh-CN']}>
+        <Routes><Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    assert.ok(await screen.findByRole('heading', { name: 'Preview Course', exact: true }))
+    assert.ok(screen.getByRole('heading', { name: 'Course outline', exact: true }))
+    const [request] = server.callsTo('GET', path)
+    assert.equal(request.query.get('versionId'), 'v1')
+    assert.equal(request.query.get('contentLanguage'), 'zh-CN')
+  } finally { server.restore() }
+})

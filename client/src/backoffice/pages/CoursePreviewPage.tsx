@@ -38,10 +38,11 @@ export function CoursePreviewPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
   const [search] = useSearchParams();
   const versionId = search.get('versionId') ?? '';
-  return <CoursePreview key={JSON.stringify([locale, courseId, versionId])} locale={locale} courseId={courseId} versionId={versionId} />;
+  const contentLanguage = search.get('contentLanguage') ?? '';
+  return <CoursePreview key={JSON.stringify([locale, courseId, versionId, contentLanguage])} locale={locale} courseId={courseId} versionId={versionId} contentLanguage={contentLanguage} />;
 }
 
-function CoursePreview({ locale, courseId, versionId }: { locale: string; courseId: string; versionId: string }) {
+function CoursePreview({ locale, courseId, versionId, contentLanguage }: { locale: string; courseId: string; versionId: string; contentLanguage: string }) {
   const [course, setCourse] = useState<PreviewCourse | null>(null);
   const [error, setError] = useState('');
   const [activeLessonId, setActiveLessonId] = useState('');
@@ -51,8 +52,11 @@ function CoursePreview({ locale, courseId, versionId }: { locale: string; course
 
   useEffect(() => {
     let current = true;
-    const query = versionId ? `?versionId=${encodeURIComponent(versionId)}` : '';
-    boRequest<PreviewCourse>(`/api/backoffice/courses/${courseId}/preview${query}`).then((result) => {
+    const query = new URLSearchParams();
+    if (versionId) query.set('versionId', versionId);
+    if (contentLanguage) query.set('contentLanguage', contentLanguage);
+    const suffix = query.size ? `?${query.toString()}` : '';
+    boRequest<PreviewCourse>(`/api/backoffice/courses/${courseId}/preview${suffix}`).then((result) => {
       if (!current) return;
       if (result.success) {
         setCourse(result.data);
@@ -62,7 +66,7 @@ function CoursePreview({ locale, courseId, versionId }: { locale: string; course
       }
     });
     return () => { current = false; };
-  }, [courseId, locale, versionId]);
+  }, [courseId, locale, versionId, contentLanguage]);
 
   async function openPortalPreview() {
     setPortalOpening(true);
@@ -70,6 +74,7 @@ function CoursePreview({ locale, courseId, versionId }: { locale: string; course
     const popup = window.open('about:blank', '_blank');
     const query = new URLSearchParams({ locale });
     if (versionId) query.set('versionId', versionId);
+    if (contentLanguage) query.set('contentLanguage', contentLanguage);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${courseId}/portal-preview?${query.toString()}`,
     );

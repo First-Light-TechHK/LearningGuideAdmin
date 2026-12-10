@@ -173,8 +173,9 @@ export class CommerceCoursesController {
   previewCourse(
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
-    return this.preview.preview(id, versionId || undefined);
+    return this.preview.preview(id, versionId || undefined, contentLanguage);
   }
 
   /** 生成短时效课程预览链接（Admin 自建 Portal 风格预览页）。 */
@@ -183,11 +184,13 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
     @Query('locale') locale?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
     return this.portalPreview.createLink(
       id,
       versionId || undefined,
       locale || undefined,
+      contentLanguage,
     );
   }
 

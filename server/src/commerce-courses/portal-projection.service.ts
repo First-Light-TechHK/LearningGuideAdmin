@@ -562,6 +562,7 @@ export class PortalProjectionService {
                 return [
                   language,
                   {
+                    summary: localized.description ?? null,
                     durationSeconds: lessonVideoDuration(lesson.id, language, localized),
                     contents: this.rebuildContents(
                       lesson,

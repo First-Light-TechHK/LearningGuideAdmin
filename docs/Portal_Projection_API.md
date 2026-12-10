@@ -405,6 +405,8 @@ GET /api/backoffice/courses/:id/portal-preview?locale=zh-CN&versionId=<可选>
 
 员工会话鉴权。`versionId` 为空表示当前草稿；传入表示指定版本快照。
 
+`locale` 选择预览页面语言。`contentLanguage` 可选，接受 `en-GB` 或 `zh-CN`，由编辑器明确选择后传入，独立于页面语言。未选择时，Portal 风格预览按页面语言读取 Course Information；课程没有对应的学习媒体时显示其实际支持的学习语言。学员视角入口 `/api/backoffice/courses/:id/preview` 也接受 `contentLanguage`，未传入时继续使用所选快照的默认学习语言。
+
 成功响应：
 
 ```json
