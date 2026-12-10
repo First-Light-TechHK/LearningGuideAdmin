@@ -324,6 +324,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `sections[].lessons[].mediaByLanguage[language]` | 可选语言变体；`contents`、`durationSeconds` 与对应语言的试看截止字段。只包含课程已启用且快照中有本地化内容的语言 |
 | `contents[].url` | Portal 媒体端点相对路径 |
 | `contents[].nodes` | 展品 / 触发器节点 |
+| 文本 `contents[].previewHtml` | 试看课时为当前内容语言按指定 H1 学习点截出的正文。空字符串表示没有可公开的正文。完整 `html` 须经 Portal 课程权限验证后提供。 |
 
 > 所有媒体端点（正式 Portal 与 Admin 预览）都支持 HTTP `Range`（返回 `206` + `Content-Range` + `Accept-Ranges: bytes`），
 > 视频可直接拖动进度；三个入口（课程编辑、学员视角预览、在 Portal 中预览）与正式 Portal 读的是
@@ -825,6 +826,7 @@ components:
         mode: { type: string }
         url: { type: string }
         html: { type: string }
+        previewHtml: { type: string }
         nodes:
           type: array
           items:

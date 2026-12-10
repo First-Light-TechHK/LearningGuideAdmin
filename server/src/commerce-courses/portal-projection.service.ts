@@ -14,6 +14,7 @@ import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
 import { computeCompleteness } from './completeness';
+import { previewTextThroughPoint } from './text-structure';
 
 function videoContentId(...parts: string[]) {
   return 'video-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -164,6 +165,15 @@ export class PortalProjectionService {
       where: { id },
       include: {
         trialRows: true,
+        lessons: {
+          select: {
+            id: true,
+            learningPoints: {
+              where: { source: 'TEXT' },
+              select: { id: true, language: true, code: true },
+            },
+          },
+        },
         plans: {
           where: { active: true },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -205,6 +215,15 @@ export class PortalProjectionService {
       where: { id: courseId },
       include: {
         trialRows: true,
+        lessons: {
+          select: {
+            id: true,
+            learningPoints: {
+              where: { source: 'TEXT' },
+              select: { id: true, language: true, code: true },
+            },
+          },
+        },
         plans: {
           where: { active: true },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -449,6 +468,7 @@ export class PortalProjectionService {
       category: { name: string; localized: unknown } | null;
       cover: { storageKey: string } | null;
       trialEnabled: boolean;
+      lessons?: Array<{ id: string; learningPoints: Array<{ id: string; language: string; code: string }> }>;
       trialRows: Array<{
         lessonId: string;
         status: string;
@@ -543,22 +563,29 @@ export class PortalProjectionService {
             );
             const trialRow = trialRowByLesson.get(lesson.id);
             const isPublic = publicLessonIds.has(lesson.id);
+            const defaultLanguage = snapshot.course.defaultContentLanguage;
+            const draftPoints = row.lessons?.find((item) => item.id === lesson.id)?.learningPoints ?? [];
+            const textCutoff = (language: string) => {
+              const configured = trialRow?.textCutoffByLanguage as Record<string, string | null> | undefined;
+              const id = !isPublic ? null : configured && Object.prototype.hasOwnProperty.call(configured, language)
+                ? configured[language]
+                : language === defaultLanguage ? trialRow?.textCutoffLearningPointId ?? null : null;
+              const confirmedCode = language === defaultLanguage && id === trialRow?.textCutoffLearningPointId
+                ? trialRow?.confirmedTextCutoffCode
+                : null;
+              const code = id
+                ? confirmedCode ?? draftPoints.find((point) => point.id === id && point.language === language)?.code ?? null
+                : null;
+              return { id, code };
+            };
+            const defaultTextCutoff = textCutoff(lessonLoc?.language ?? defaultLanguage);
             const requestedLanguages = snapshot.course.learningLanguages?.length
               ? new Set(snapshot.course.learningLanguages)
               : new Set(lesson.localizations.map((localized) => localized.language));
             const mediaByLanguage = Object.fromEntries(
               lesson.localizations.filter((localized) => requestedLanguages.has(localized.language)).map((localized) => {
                 const language = localized.language;
-                const textCutoffByLanguage = trialRow?.textCutoffByLanguage as
-                  | Record<string, string | null>
-                  | undefined;
-                const hasTextCutoff = Boolean(
-                  textCutoffByLanguage &&
-                    Object.prototype.hasOwnProperty.call(
-                      textCutoffByLanguage,
-                      language,
-                    ),
-                );
+                const cutoff = textCutoff(language);
                 return [
                   language,
                   {
@@ -569,6 +596,7 @@ export class PortalProjectionService {
                       snapshot,
                       row.id,
                       language,
+                      isPublic ? cutoff.code : undefined,
                     ),
                     videoCutoffSeconds: isPublic
                       ? this.cutoffForLanguage(
@@ -578,24 +606,8 @@ export class PortalProjectionService {
                           snapshot.course.defaultContentLanguage,
                         )
                       : null,
-                    textCutoffLearningPointId: isPublic
-                      ? hasTextCutoff
-                        ? textCutoffByLanguage![language]
-                        : language === snapshot.course.defaultContentLanguage
-                          ? trialRow?.textCutoffLearningPointId ?? null
-                          : null
-                      : null,
-                    textCutoffCode: isPublic
-                      ? hasTextCutoff
-                        ? language === snapshot.course.defaultContentLanguage &&
-                          textCutoffByLanguage![language] ===
-                            trialRow?.textCutoffLearningPointId
-                          ? trialRow?.confirmedTextCutoffCode ?? null
-                          : null
-                        : language === snapshot.course.defaultContentLanguage
-                          ? trialRow?.confirmedTextCutoffCode ?? null
-                          : null
-                      : null,
+                    textCutoffLearningPointId: cutoff.id,
+                    textCutoffCode: cutoff.code,
                   },
                 ];
               }),
@@ -629,12 +641,14 @@ export class PortalProjectionService {
                       lessonLoc?.language,
                       snapshot.course.defaultContentLanguage,
                     ),
-                    textCutoffLearningPointId:
-                      trialRow?.textCutoffLearningPointId ?? null,
-                    textCutoffCode: trialRow?.confirmedTextCutoffCode ?? null,
+                    textCutoffLearningPointId: defaultTextCutoff.id,
+                    textCutoffCode: defaultTextCutoff.code,
                   }
                 : null,
-              contents: this.rebuildContents(lesson, snapshot, row.id),
+              contents: this.rebuildContents(
+                lesson, snapshot, row.id, defaultLanguage,
+                isPublic ? defaultTextCutoff.code : undefined,
+              ),
               mediaByLanguage,
             };
           }),
@@ -648,6 +662,7 @@ export class PortalProjectionService {
     snapshot: VersionSnapshot,
     courseId: string,
     language = snapshot.course.defaultContentLanguage,
+    textCutoffCode?: string | null,
   ) {
     const loc = this.pickLocalization(
       lesson.localizations,
@@ -776,6 +791,10 @@ export class PortalProjectionService {
         type: 'text',
         mode: 'lecture',
         html: loc.textHtml,
+        ...(textCutoffCode !== undefined ? {
+          previewHtml: previewTextThroughPoint(loc.textHtml, textCutoffCode, (lesson.learningPoints ?? [])
+            .filter((point) => point.source === 'TEXT' && point.language === loc.language)),
+        } : {}),
         nodes: [],
       });
     }

@@ -119,6 +119,8 @@ function buildSnapshot(
 describe('PortalProjectionService provides and video learning points (BUG-0403, BUG-0401)', () => {
   it('projects each trial media variant by content language and keeps the default fields for older Portal clients', async () => {
     const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].localizations[0].textHtml =
+      '<h1 data-lp="T1">Intro</h1><p>Public EN</p><h1 data-lp="T2">Outro</h1><p>Paid EN</p>';
     snapshot.course.lessons[0].questions = [{ code: 'K-0101', question: 'What is a model?', referenceAnswer: 'A representation.', sortOrder: 0, enabled: true }];
     snapshot.course.lessons[0].understandingByLanguage = {
       'zh-CN': {
@@ -133,7 +135,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       description: '中文简介',
       videoAssetId: 'asset-video-zh',
       videoDurationSeconds: 390,
-      textHtml: '<h1 data-lp="T1-ZH">中文</h1>',
+      textHtml: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p><h1 data-lp="T2-ZH">第二节</h1><p>中文二</p><h1 data-lp="T3-ZH">第三节</h1><p>付费内容</p>',
       textLearningPoints: [],
     });
     const prisma = {
@@ -142,6 +144,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
         level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
         archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
         localizations: snapshot.course.localizations, trialEnabled: true,
+        lessons: [{ id: 'lesson-1', learningPoints: [{ id: 'lp-zh', language: 'zh-CN', code: 'T2-ZH' }] }],
         trialRows: [{ lessonId: 'lesson-1', status: 'READY', videoCutoffSeconds: 4,
           textCutoffLearningPointId: 'lp-en', confirmedTextCutoffCode: 'T1',
           videoCutoffByLanguage: { 'en-GB': 4, 'zh-CN': 3 },
@@ -173,6 +176,12 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       durationSeconds: 390, videoCutoffSeconds: 3, textCutoffLearningPointId: 'lp-zh',
     });
     expect(lesson.mediaByLanguage['zh-CN'].contents[0].url).toContain('asset-video-zh');
+    const englishText = lesson.mediaByLanguage['en-GB'].contents.find((item: { type: string }) => item.type === 'text');
+    const chineseText = lesson.mediaByLanguage['zh-CN'].contents.find((item: { type: string }) => item.type === 'text');
+    expect(englishText.html).toContain('Paid EN');
+    expect(englishText.previewHtml).toBe('<h1 data-lp="T1">Intro</h1><p>Public EN</p>');
+    expect(chineseText.html).toContain('付费内容');
+    expect(chineseText.previewHtml).toBe('<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p><h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>');
     snapshot.course.learningLanguages = ['en-GB'];
     const singleLanguageDetail = await service.getCourseById('course-uuid-1');
     expect((singleLanguageDetail!.sections[0].lessons[0] as any).mediaByLanguage).not.toHaveProperty('zh-CN');
