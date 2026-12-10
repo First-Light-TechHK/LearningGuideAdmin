@@ -292,12 +292,20 @@ export class PortalProjectionService {
       : null;
   }
 
-  async getPreviewMediaBytes(courseId: string, assetId: string) {
+  async getPreviewMediaBytes(courseId: string, assetId: string, versionId?: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { archivedAt: true },
     });
     if (!course || course.archivedAt) return null;
+    if (versionId) {
+      const version = await this.prisma.courseVersion.findFirst({
+        where: { id: versionId, courseId },
+        select: { snapshotData: true },
+      });
+      const snapshot = version?.snapshotData;
+      if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(snapshot).includes(assetId)) return null;
+    }
     const asset = await this.prisma.courseMediaAsset.findFirst({
       where: { id: assetId, courseId },
       select: { storageKey: true, extension: true, size: true },
