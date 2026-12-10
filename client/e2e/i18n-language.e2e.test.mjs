@@ -56,6 +56,9 @@ async function rendered(page) {
       const text = node.textContent?.trim()
       if (!text || !parent || ['SCRIPT', 'STYLE', 'NOSCRIPT', 'OPTION'].includes(parent.tagName)) continue
       if (parent.closest("[hidden], .sr-only, [aria-hidden='true']")) continue
+      if (parent.closest('code[lang="en"][translate="no"], cite[lang="en"]')) continue
+      const collapsed = parent.closest('details:not([open])')
+      if (collapsed && parent.closest('summary') !== collapsed.querySelector(':scope > summary')) continue
       if (visible(parent)) out.push(text)
     }
     for (const el of document.querySelectorAll('[placeholder], [aria-label], [title]')) {
@@ -79,7 +82,7 @@ const ok = (data, status = 200) => ({ status, contentType: 'application/json', b
 const fail = (status, code, message) => ({ status, contentType: 'application/json', body: JSON.stringify({ success: false, data: null, error: { code, message } }) })
 
 // 课程内容、人名是数据不是界面文案。
-const DATA = ['Olive', 'olive@example.com', 'Modelling Life', '生命建模', 'CRS-1', 'LS-1', 'V1.0', 'L1', 'L2', 'name@company.com', 'name@example.com', '学习点一', 'Point one', 'Science', 'x.mp4', 'modelling-life', 'k1']
+const DATA = ['Olive', 'olive@example.com', 'Modelling Life', '生命建模', 'CRS-1', 'LS-1', 'V1.0', 'L1', 'L2', 'name@company.com', 'name@example.com', '学习点一', 'Point one', 'Science', 'x.mp4', 'modelling-life', 'k1', 'Garfinkel, Shevtsov, Guo']
 const SESSION = { employee: { employeeId: 'e1', loginEmail: 'olive@example.com', role: 'ADMIN', displayName: 'Olive', accountStatus: 'ACTIVE', emailVerification: 'VERIFIED', displayStatus: 'Active', isBootstrapAdmin: false }, sidebarState: 'expanded' }
 const WHEN = '2026-11-02T08:30:00.000Z'
 const SUMMARY = { id: 'c1', code: 'CRS-1', slug: 'modelling-life', title: 'Modelling Life', subtitle: null, category: { id: 'cat', name: 'Science' }, learningMode: 'VIDEO_AND_TEXT', learningLanguages: ['en-GB', 'zh-CN'], lessonCount: 1, lifecycleStatus: 'PUBLISHED', liveStatus: 'ONLINE', liveVersionId: 'v1', liveVersionLabel: 'V1.0', liveVersionWentLiveAt: WHEN, hasDraft: true, trialEnabled: true, published: true, updatedAt: WHEN }
@@ -166,6 +169,13 @@ for (const locale of ['en-GB', 'zh-CN']) {
         if (await tab.count()) {
           await tab.click()
           await page.waitForTimeout(200)
+          if (name === '课程内容' || name === 'Course Content') {
+            const help = page.locator('details').filter({ hasText: 'Modeling Life' }).first()
+            await help.locator('summary').click()
+            await help.getByText(locale === 'zh-CN' ? '介绍状态空间的入门读物。' : 'An introduction to state spaces.').waitFor()
+            const typeToken = help.locator('code[lang="en"][translate="no"]').getByText('Book', { exact: true }).first()
+            await typeToken.waitFor()
+          }
           await expectOneLanguage(page, locale, `课程编辑/${name}`)
         } else {
           assert.fail(`没找到区块 ${name}，当前按钮：${tabs.join(' | ')}`)
@@ -213,16 +223,21 @@ test('后端英文报错：中文页面不显示英文句子', async () => {
   }
 })
 
-test('课程加载失败：BackOffice 请求层同样按页面语言显示', async () => {
-  const { context, page } = await open('en-GB', { '/api/backoffice/courses/c1': () => fail(404, 'NOT_FOUND', '课程不存在') })
-  try {
-    await page.goto(`${base}/en-GB/course/c1`)
-    await page.getByText('Could not load course: The course does not exist.').first().waitFor()
-    await expectOneLanguage(page, 'en-GB', '课程加载失败')
-  } finally {
-    await context.close()
-  }
-})
+for (const [locale, message, expected] of [
+  ['en-GB', '课程不存在', 'Could not load course: This course no longer exists.'],
+  ['zh-CN', 'Course not found', '课程加载失败: 这门课程已不存在。'],
+]) {
+  test(`课程加载失败 ${locale}：按服务端错误码翻译`, async () => {
+    const { context, page } = await open(locale, { '/api/backoffice/courses/c1': () => fail(404, 'COURSE_NOT_FOUND', message) })
+    try {
+      await page.goto(`${base}/${locale}/course/c1`)
+      await page.getByText(expected).first().waitFor()
+      await expectOneLanguage(page, locale, '课程加载失败')
+    } finally {
+      await context.close()
+    }
+  })
+}
 
 test('日期按页面语言显示，不跟浏览器语言', async () => {
   const en = await open('en-GB')

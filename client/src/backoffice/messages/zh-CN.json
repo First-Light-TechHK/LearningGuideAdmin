@@ -97,6 +97,7 @@
       "titlePlaceholder": "标题",
       "messagePlaceholder": "消息",
       "subjectPlaceholder": "主题",
+      "emailFooter": "你收到这封邮件是因为你订阅了 Learning Guide。Learning Guide Ltd · 隐私政策",
       "emailBodyPlaceholder": "邮件正文"
     },
     "tabs": {
@@ -390,6 +391,15 @@
     "versions": "版本与历史",
     "publish": "发布",
     "deleteDraft": "删除草稿",
+    "importStatus": {
+      "VALIDATING": "正在校验",
+      "AWAITING_CONFIRM": "等待确认",
+      "IMPORTING": "正在导入",
+      "READY": "已完成",
+      "FAILED": "失败",
+      "CANCELLED": "已取消",
+      "unknown": "状态未知"
+    },
     "importPackage": "导入课程包",
     "exportPackage": "导出课程包",
     "changeStatus": "变更状态",

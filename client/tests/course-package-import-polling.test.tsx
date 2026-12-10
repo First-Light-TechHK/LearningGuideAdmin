@@ -161,9 +161,9 @@ function fakeServer(): FakeServer {
   return server
 }
 
-function renderCourseManagement() {
+function renderCourseManagement(locale = 'en-GB') {
   return render(
-    <MemoryRouter initialEntries={['/en-GB/course']}>
+    <MemoryRouter initialEntries={[`/${locale}/course`]}>
       <Routes>
         <Route
           path="/:locale/course"
@@ -178,9 +178,9 @@ function renderCourseManagement() {
   )
 }
 
-function choosePackageFile(file: File) {
-  fireEvent.click(screen.getByRole('button', { name: /^Import/ }))
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Import course package' }))
+function choosePackageFile(file: File, chinese = false) {
+  fireEvent.click(screen.getByRole('button', { name: chinese ? /^导入/ : /^Import/ }))
+  fireEvent.click(screen.getByRole('menuitem', { name: chinese ? '导入课程包' : 'Import course package' }))
   const input = document.querySelector<HTMLInputElement>('input[accept=".zip,.lgcourse.zip"]')
   assert.ok(input, 'package file input should be rendered')
   fireEvent.change(input, { target: { files: [file] } })
@@ -198,6 +198,7 @@ test('课程列表：分块导入 complete 返回 VALIDATING 时先轮询，AWAI
 
   // complete 已返回 VALIDATING/PACKAGE_QUEUED：显示校验进度，确认按钮不出现，也还没开始轮询。
   assert.ok(screen.getByTestId('import-validating'), 'validating progress should be visible')
+  assert.ok(screen.getByText('Validating'))
   absent(screen.queryByTestId('import-confirm'), 'confirm must not render while VALIDATING')
   assert.equal(fake.callsTo('GET', '/api/backoffice/courses/import/job-1').length, 0)
   assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/package/job-1/complete').length, 1)
@@ -209,6 +210,19 @@ test('课程列表：分块导入 complete 返回 VALIDATING 时先轮询，AWAI
   assert.equal(screen.queryByTestId('import-validating'), null)
   assert.equal(fake.callsTo('GET', '/api/backoffice/courses/import/job-1').length, 1)
   assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-1/confirm').length, 0)
+})
+
+test('the Chinese import panel localises current and unknown server status codes', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', { data: VALIDATING_JOB })
+  fake.on('GET', '/api/backoffice/courses/import/job-1', { data: { ...VALIDATING_JOB, status: 'UNRECOGNISED_PHASE' } })
+  const view = renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  assert.ok(screen.getByText('正在校验'))
+  await nextPoll()
+  assert.ok(screen.getByText('状态未知'))
+  assert.doesNotMatch(view.container.textContent ?? '', /UNRECOGNISED_PHASE/)
 })
 
 test('课程列表：轮询到 FAILED 显示校验错误并可取消导入', async () => {

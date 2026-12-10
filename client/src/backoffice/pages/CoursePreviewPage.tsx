@@ -5,6 +5,7 @@ import type { PortalPreviewLink, PreviewCourse } from '../contracts/course';
 import { providerItems, strings } from '../contracts/course';
 import { boRequest } from '../lib/api';
 import { formatCourseIssue } from '../lib/courseIssues';
+import { courseErrorText } from '../lib/courseErrors';
 import { localizedName } from '../lib/i18n/localized';
 import { languageLabel, learningModeLabel, localizeMissing } from './course-editor/shared-utils';
 
@@ -37,6 +38,10 @@ export function CoursePreviewPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
   const [search] = useSearchParams();
   const versionId = search.get('versionId') ?? '';
+  return <CoursePreview key={JSON.stringify([locale, courseId, versionId])} locale={locale} courseId={courseId} versionId={versionId} />;
+}
+
+function CoursePreview({ locale, courseId, versionId }: { locale: string; courseId: string; versionId: string }) {
   const [course, setCourse] = useState<PreviewCourse | null>(null);
   const [error, setError] = useState('');
   const [activeLessonId, setActiveLessonId] = useState('');
@@ -45,15 +50,18 @@ export function CoursePreviewPage() {
   const [portalError, setPortalError] = useState('');
 
   useEffect(() => {
+    let current = true;
     const query = versionId ? `?versionId=${encodeURIComponent(versionId)}` : '';
     boRequest<PreviewCourse>(`/api/backoffice/courses/${courseId}/preview${query}`).then((result) => {
+      if (!current) return;
       if (result.success) {
         setCourse(result.data);
         setActiveLessonId(result.data.lessons[0]?.id ?? '');
       } else {
-        setError(L(locale, '加载失败：', 'Load failed: ') + result.error);
+        setError(L(locale, '加载失败：', 'Load failed: ') + courseErrorText(locale, result));
       }
     });
+    return () => { current = false; };
   }, [courseId, locale, versionId]);
 
   async function openPortalPreview() {
@@ -68,7 +76,7 @@ export function CoursePreviewPage() {
     setPortalOpening(false);
     if (!result.success) {
       popup?.close();
-      setPortalError(result.message ?? L(locale, '无法生成 Portal 预览链接。', 'Could not create Portal preview link.'));
+      setPortalError(courseErrorText(locale, result));
       return;
     }
     if (popup) {
@@ -125,7 +133,7 @@ export function CoursePreviewPage() {
         </p>
       )}
 
-      {course.coverUrl && <img src={course.coverUrl} alt="cover" style={{ width: '100%', maxHeight: 320, objectFit: 'cover', borderRadius: 16 }} />}
+      {course.coverUrl && <img src={course.coverUrl} alt={L(locale, '课程封面', 'Course cover')} style={{ width: '100%', maxHeight: 320, objectFit: 'cover', borderRadius: 16 }} />}
 
       {course.category && (
         <div style={{ marginTop: 20 }}>
@@ -256,8 +264,14 @@ export function CoursePreviewPage() {
           <h2 style={{ fontSize: 22 }}>{L(locale, '课时', 'Lesson')} {activeLesson.index}　{activeLesson.title}</h2>
           {activeLesson.trial && (
             <p style={{ fontSize: 13, color: '#2B58C8' }}>
-              {L(locale, '试看范围', 'Trial')}：{activeLesson.trial.videoCutoffSeconds ? `video ${fmtMMSS(activeLesson.trial.videoCutoffSeconds)}` : ''}
-              {activeLesson.trial.textCutoffLearningPointId ? ` · text LP ${activeLesson.trial.textCutoffLearningPointId}` : ''}
+              {L(locale, '试看范围：', 'Trial: ')}
+              {activeLesson.trial.videoCutoffSeconds !== null && <>
+                {L(locale, '视频', 'Video')} {fmtMMSS(activeLesson.trial.videoCutoffSeconds)}
+              </>}
+              {activeLesson.trial.textCutoffLearningPointId && <>
+                {activeLesson.trial.videoCutoffSeconds !== null && ' · '}
+                {L(locale, '文本学习点', 'Text learning point')} {activeLesson.trial.textCutoffLearningPointId}
+              </>}
             </p>
           )}
           {previewSegments.length > 1 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>

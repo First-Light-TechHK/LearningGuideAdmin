@@ -44,6 +44,8 @@ test('TextEditor toolbar sticks to the top, labels H1 and Body clearly, and pres
     const pButton = screen.getByTestId('text-editor-p')
     assert.match(h1Button.textContent ?? '', /H1 一级标题/)
     assert.match(pButton.textContent ?? '', /正文/)
+    assert.ok(screen.getByRole('button', { name: '• 列表' }))
+    assert.ok(screen.getByRole('button', { name: '1. 列表' }))
 
     // mousedown on formatting buttons must call preventDefault so the editor keeps focus & selection.
     const mouseDownNotCancelled = fireEvent.mouseDown(h1Button)
@@ -78,4 +80,6 @@ test('TextEditor uses clear English heading labels under en-GB locale', () => {
 
   assert.match(screen.getByTestId('text-editor-h1').textContent ?? '', /H1 Heading/)
   assert.match(screen.getByTestId('text-editor-p').textContent ?? '', /Body/)
+  assert.ok(screen.getByRole('button', { name: '• List' }))
+  assert.ok(screen.getByRole('button', { name: '1. List' }))
 })

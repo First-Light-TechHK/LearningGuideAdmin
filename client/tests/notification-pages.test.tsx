@@ -1,3 +1,4 @@
+import { NotificationPreview } from "../src/backoffice/pages/notification/NotificationPreview";
 import './support/dom'
 
 import assert from 'node:assert/strict'
@@ -790,4 +791,13 @@ test('"Send test to me" does not send invalid content (NTF-BC-014)', async () =>
   fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }))
   assert.ok(await screen.findByRole('alert'))
   assert.equal(requests.filter((r) => r.method !== 'GET').length, 0)
+})
+
+
+test('notification email preview localises the footer in the message language', () => {
+  const view = render(<NotificationPreview copy={{ emailBody: '中文邮件内容' }} channel="email" locale="en-GB" messageLocale="zh-CN" />)
+  assert.ok(screen.getByText(/因为你订阅了 Learning Guide/))
+  assert.match(view.container.textContent ?? '', /隐私政策/)
+  view.rerender(<NotificationPreview copy={{ emailBody: 'English message body' }} channel="email" locale="zh-CN" messageLocale="en-GB" />)
+  assert.ok(screen.getByText(/have a Learning Guide subscription/))
 })

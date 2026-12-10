@@ -14,7 +14,7 @@ import { courseErrorText, courseFailureNotice, type CourseFailure } from '../lib
 import { createCourseBody } from '../lib/courseRequests'
 import { uploadCoursePackage, waitForImportJob } from '../lib/packageUpload'
 import { uploadFileWithProgress } from '../lib/upload'
-import { t } from '../lib/i18n/messages'
+import { getMessages, t } from '../lib/i18n/messages'
 import type { Locale } from '../lib/i18n/config'
 import { serverText } from '../lib/i18n/serverText'
 import { useLocale } from '../lib/navigation'
@@ -966,12 +966,14 @@ function ImportPanel({
 }: {
   job: JobView
   busy: boolean
-  locale: string
+  locale: Locale
   notice: { kind: 'overwrite' | 'refused'; courseCode?: string } | null
   onConfirm: (onConflict: string, overwriteDraft?: boolean) => void
   onIgnore: () => void
 }) {
-  const zh = locale.startsWith('zh')
+  const zh = locale === 'zh-CN'
+  const labels = getMessages(locale).course.importStatus
+  const label = Object.hasOwn(labels, job.status) ? labels[job.status as keyof typeof labels] : labels.unknown
   const terminal = job.status === 'AWAITING_CONFIRM' || job.status === 'FAILED' || job.status === 'CANCELLED'
   const errors = job.report?.errors ?? []
   const warnings = job.report?.warnings ?? []
@@ -989,11 +991,11 @@ function ImportPanel({
     <div style={{ marginTop: 16, padding: 16, border: '1px solid #E8EDF5', borderRadius: 12 }}>
       <h3 style={{ margin: 0 }}>{zh ? '导入校验' : 'Import validation'}</h3>
       <p style={{ margin: '8px 0', fontSize: 13 }}>
-        {zh ? '状态' : 'Status'}: <strong>{job.status}</strong>
+        {zh ? '状态' : 'Status'}: <strong>{label}</strong>
         {job.package && (
           <>
             {' · '}{zh ? '课程' : 'Course'} {job.package.courseCode} · {job.package.lessons} {zh ? '课时' : 'lessons'} · {job.package.mediaFiles} {zh ? '媒体' : 'media'}
-            {job.package.incomplete ? ' · incomplete' : ''}
+            {job.package.incomplete ? (zh ? ' · 未完成' : ' · incomplete') : ''}
           </>
         )}
       </p>

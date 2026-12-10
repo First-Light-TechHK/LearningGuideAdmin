@@ -97,6 +97,8 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -104,5 +106,10 @@ jobs:
           cache-dependency-path: client/package-lock.json
       - run: npm ci
       - run: npm run lint
+
+      - name: Audit i18n catalogues and source regressions
+        env:
+          I18N_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: npm run audit:i18n -- --base "$I18N_BASE"
       - run: npm run build
       - run: npm test

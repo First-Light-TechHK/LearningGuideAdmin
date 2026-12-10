@@ -97,6 +97,7 @@
       "titlePlaceholder": "Title",
       "messagePlaceholder": "Message",
       "subjectPlaceholder": "Subject",
+      "emailFooter": "You're receiving this email because you have a Learning Guide subscription. Learning Guide Ltd · Privacy policy",
       "emailBodyPlaceholder": "Email body"
     },
     "tabs": {
@@ -390,6 +391,15 @@
     "versions": "Versions & history",
     "publish": "Publish",
     "deleteDraft": "Delete draft",
+    "importStatus": {
+      "VALIDATING": "Validating",
+      "AWAITING_CONFIRM": "Awaiting confirmation",
+      "IMPORTING": "Importing",
+      "READY": "Ready",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled",
+      "unknown": "Unknown status"
+    },
     "importPackage": "Import package",
     "exportPackage": "Export package",
     "changeStatus": "Change status",
