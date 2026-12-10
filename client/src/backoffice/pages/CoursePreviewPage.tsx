@@ -1,4 +1,5 @@
-﻿import { useEffect, useMemo, useState } from 'react';
+﻿import { courseCount } from '../lib/courseCount';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 
 import type { PortalPreviewLink, PreviewCourse } from '../contracts/course';
@@ -148,7 +149,7 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
       <h1 style={{ margin: '12px 0 8px', fontSize: 30 }}>{course.title}</h1>
       {course.shortDescription && <p style={{ fontSize: 16, opacity: 0.8, margin: 0 }}>{course.shortDescription}</p>}
       <div style={{ marginTop: 10, opacity: 0.7, fontSize: 14 }}>
-        {course.lessonCount} {L(locale, '节课', 'lessons')}
+        {courseCount(locale, 'lessons', course.lessonCount)}
         {course.totalDurationSeconds ? ` · ${fmtTotal(course.totalDurationSeconds, locale)}` : ''} · {learningModeLabel(locale, course.learningMode)} · {course.learningLanguages.map((language) => languageLabel(locale, language)).join(', ')}
         {course.trial.enabled ? ` · ${L(locale, '试看', 'Trial')} ${course.trial.available ? '✓' : L(locale, '未完成', 'incomplete')}` : ` · ${L(locale, '无试看', 'No trial')}`}
       </div>
@@ -170,7 +171,7 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
       <div style={{ marginTop: 28, borderTop: '1px solid #E8EDF5', paddingTop: 20 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
           <h2 style={{ fontSize: 20, margin: 0 }}>{L(locale, '课程大纲', 'Course outline')}</h2>
-          <span style={{ opacity: 0.7, fontSize: 14 }}>{course.lessonCount} {L(locale, '节课', 'lessons')}</span>
+          <span style={{ opacity: 0.7, fontSize: 14 }}>{courseCount(locale, 'lessons', course.lessonCount)}</span>
         </div>
         <div style={{ display: 'grid', gap: 10, marginTop: 14 }}>
           {course.lessons.map((lesson) => {

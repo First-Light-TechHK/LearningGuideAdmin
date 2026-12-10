@@ -1,3 +1,4 @@
+import { courseCount } from '../../lib/courseCount';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue } from '../../contracts/course';
@@ -512,7 +513,7 @@ export function CourseInfoSection({
             <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '推荐 6 条 · 至少 4 条 · 可排序', '6 recommended · minimum 4 · drag to reorder')}</p>
           </div>
           <Chip tone={listHasIssue('learn') ? 'amber' : 'green'}>
-            {learnRows.length} {L(locale, '条', 'items')} · {learnRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : L(locale, '已足够', 'ready')}
+            {courseCount(locale, 'items', learnRows.length)} · {learnRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : L(locale, '已足够', 'ready')}
           </Chip>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, marginTop: 12, fontSize: 12, fontWeight: 600, color: '#5A6577' }}>

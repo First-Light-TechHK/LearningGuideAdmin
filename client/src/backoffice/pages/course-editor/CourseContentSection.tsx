@@ -1,10 +1,11 @@
+import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
 import { boRequest, type ApiFailure } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
-import { questionImportError, questionImportSummary } from '../../lib/courseImportFeedback';
+import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
 import { exhibitOrderBody, lessonCreateBody, lessonInfoBody, lessonOrderBody, lessonTextBody, movedIds, readingsBody, timeToSend, triggersBody, understandingImportForm, videoPointsBody, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
@@ -1144,14 +1145,14 @@ export function CourseContentSection({
           const videoCount = lesson.learningPoints.filter((point) => point.language === contentLanguage && point.source === 'VIDEO').length;
           const textCount = lesson.learningPoints.filter((point) => point.language === contentLanguage && point.source === 'TEXT').length;
           const lpMeta = course.learningMode === 'TEXT_ONLY'
-            ? `${textCount} ${L(locale, '文字学习点', 'Text LPs')}`
+            ? courseCount(locale, 'textPoints', textCount)
             : course.learningMode === 'VIDEO_ONLY'
-              ? `${videoCount} ${L(locale, '视频学习点', 'Video LPs')}`
+              ? courseCount(locale, 'videoPoints', videoCount)
               : `${L(locale, '视频点', 'Video LPs')} ${videoCount} · ${L(locale, '文字点', 'Text LPs')} ${textCount}`;
           const durationMeta = hasVideo ? fmtDuration(lessonVideoDuration(lessonLoc)) : null;
           const meta = part === 'study'
-            ? [durationMeta, lpMeta, `${lesson.exhibits.length} ${L(locale, '个展品', 'exhibits')}`].filter(Boolean).join(' · ')
-            : `${lesson.questions.length} ${L(locale, '题', 'questions')} · ${lesson.applicationTest ? L(locale, '有应用测试', 'App test') : L(locale, '无应用测试', 'no App test')}`;
+            ? [durationMeta, lpMeta, courseCount(locale, 'exhibits', lesson.exhibits.length)].filter(Boolean).join(' · ')
+            : `${courseCount(locale, 'questions', lesson.questions.length)} · ${lesson.applicationTest ? L(locale, '有应用测试', 'App test') : L(locale, '无应用测试', 'no App test')}`;
           return (
             <button key={lesson.id} type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', width: '100%', textAlign: 'left', marginBottom: 6, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
               <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
@@ -1647,7 +1648,7 @@ export function CourseContentSection({
           </div>
           {allImportResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
-              <p style={{ fontWeight: 600 }}>{questionImportSummary(asLocale(locale), allImportResult.added)}</p>
+              <p style={{ fontWeight: 600 }}>{courseCount(locale, 'importedQuestions', allImportResult.added)}</p>
               {allImportResult.byLesson && Object.entries(allImportResult.byLesson).map(([lessonCode, count]) => (
                 <p key={lessonCode}>{lessonCode} · {L(locale, '知识测试', 'Knowledge Test')} +{count}</p>
               ))}
@@ -1682,7 +1683,10 @@ export function CourseContentSection({
               ) : (
                 <>
                   <p data-testid="reading-import-summary" style={{ fontWeight: 600 }}>
-                    {t(asLocale(locale), 'course.ui.readingsImportSummary', { rowsRead: String(readingImportResult.rowsRead ?? '-'), added: String(readingImportResult.added) })}
+                    {t(asLocale(locale), 'course.ui.readingsImportSummary', {
+                      rows: courseCount(locale, 'rows', readingImportResult.rowsRead ?? null),
+                      readings: courseCount(locale, 'readings', readingImportResult.added),
+                    })}
                   </p>
                   {readingImportResult.byLesson.map((item) => (
                     <p key={item.lessonCode}>{t(asLocale(locale), 'course.ui.readingsImportLesson', { code: item.lessonCode, added: String(item.added) })}</p>

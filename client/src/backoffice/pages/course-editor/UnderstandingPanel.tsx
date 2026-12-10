@@ -1,3 +1,4 @@
+import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useRef, useState } from 'react';
 
@@ -11,7 +12,7 @@ import { Field, IssueText, Modal } from './shared';
 import { L, buttonStyle, card, inputStyle, languageLabel, primaryBtn } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { t } from '../../lib/i18n/messages';
-import { questionImportError, questionImportSummary } from '../../lib/courseImportFeedback';
+import { questionImportError } from '../../lib/courseImportFeedback';
 import { mergeUnderstandingDraft, parseUnderstandingDraft, understandingDraftOf, type UnderstandingDraft, type UnderstandingQuestionDraft } from './drafts/understandingDraft';
 import { isDirty } from './drafts/merge';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
@@ -300,7 +301,10 @@ export function UnderstandingPanel({
             {serverDraft.questions.length > questions.length && (
               <details style={{ marginTop: 12 }}>
                 <summary style={{ cursor: 'pointer' }}>
-                  {L(locale, `当前草稿有 ${questions.length} 题，查看已保存的 ${serverDraft.questions.length} 题`, `This draft has ${questions.length} questions. View the ${serverDraft.questions.length} saved questions`)}
+                  {t(locale as Locale, 'course.ui.understandingDraftQuestionCounts', {
+                    draft: courseCount(locale, 'questions', questions.length),
+                    saved: courseCount(locale, 'savedQuestions', serverDraft.questions.length),
+                  })}
                 </summary>
                 <ol>{serverDraft.questions.map((row) => <li key={row.code}>{row.question} · {row.referenceAnswer}</li>)}</ol>
               </details>
@@ -408,7 +412,7 @@ export function UnderstandingPanel({
           </div>
           {singleResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
-              <p style={{ fontWeight: 600 }}>{questionImportSummary(locale as Locale, singleResult.added)}</p>
+              <p style={{ fontWeight: 600 }}>{courseCount(locale, 'importedQuestions', singleResult.added)}</p>
               {singleResult.errors.map((error, index) => (
                 <p key={index} style={{ color: '#b42318' }}>{questionImportError(locale as Locale, error)}</p>
               ))}

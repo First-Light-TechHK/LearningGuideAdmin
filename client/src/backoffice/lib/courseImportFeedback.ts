@@ -2,11 +2,6 @@ import type { Locale } from './i18n/config';
 import { t } from './i18n/messages';
 import { serverText } from './i18n/serverText';
 
-export function questionImportSummary(locale: Locale, count: number): string {
-  const form = new Intl.PluralRules(locale).select(count);
-  return t(locale, form === 'one' ? 'course.ui.questionsImportedOne' : 'course.ui.questionsImportedOther', { count });
-}
-
 export function questionImportError(locale: Locale, { row, message }: { row: number; message: string }): string {
   // Import results keep the legacy row message format. The same diagnostic is
   // also returned by the reading importer.

@@ -1,3 +1,4 @@
+import { courseCount } from '../lib/courseCount';
 import type { CSSProperties } from 'react'
 import { useEffect, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
@@ -230,7 +231,7 @@ export function PortalCoursePreviewPage() {
           <h1 style={{ margin: '26px 0 20px', fontSize: 46, fontWeight: 600, lineHeight: 1.2 }} lang={titleLanguage}>{title}</h1>
           <p style={{ maxWidth: 811, margin: 0, fontSize: 16, lineHeight: 1.4, color: 'rgba(255,255,255,0.72)' }} lang={detailLanguage}>{(localized ? localized.shortDescription : detail.shortDescription) ?? ''}</p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, marginTop: 44, color: '#D1D5DC', fontSize: 15 }}>
-            <span>{detail.lessonCount} {L(locale, '节课', 'lessons')}</span>
+            <span>{courseCount(locale, 'lessons', detail.lessonCount)}</span>
             <span style={{ borderLeft: '1px solid rgba(209,213,220,0.5)', paddingLeft: 20 }}>{formatDuration(duration, locale)}</span>
           </div>
         </div>
@@ -259,7 +260,7 @@ export function PortalCoursePreviewPage() {
               <p style={{ fontSize: 13 }}>{L(locale, '学习语言', 'Learning language')} · {languageLabel(locale, learningLanguage)}</p>
             )}
             <div style={{ display: 'flex', gap: 24, margin: '10px 0 16px', color: '#99A1AF', fontSize: 14 }}>
-              <span>{detail.lessonCount} {L(locale, '节课', 'lessons')}</span>
+              <span>{courseCount(locale, 'lessons', detail.lessonCount)}</span>
               <span>{formatDuration(duration, locale)}</span>
             </div>
             {lessons.length === 0 ? (

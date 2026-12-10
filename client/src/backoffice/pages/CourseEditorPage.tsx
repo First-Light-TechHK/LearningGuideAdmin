@@ -1,4 +1,5 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { courseCount } from '../lib/courseCount';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import type {
@@ -305,7 +306,7 @@ export function CourseEditorPage() {
               {' · '}
               {course.learningLanguages.map((language) => languageLabel(locale, language)).join(locale.startsWith('zh') ? '、' : ', ')}
               {' · '}
-              {course.lessons.length} {L(locale, '个课时', 'lessons')}
+              {courseCount(locale, 'lessons', course.lessons.length)}
             </span>
           </div>
         </div>

@@ -61,3 +61,28 @@ for (const scenario of [
     } finally { server.restore() }
   })
 }
+
+
+for (const [locale, expected] of [
+  ['en-GB', ['0 lessons', '1 lesson', '2 lessons']],
+  ['zh-CN', ['0 个课时', '1 个课时', '2 个课时']],
+] as const) {
+  for (const [lessonCount, label] of expected.entries()) {
+    test(`Portal-style preview both surfaces use ${label} in ${locale}`, async () => {
+      const server = installFakeServer()
+      const data = projection('version', ['en-GB', 'zh-CN'])
+      data.lessonCount = lessonCount
+      const lesson = data.sections[0].lessons[0]
+      data.sections[0].lessons = Array.from({ length: lessonCount }, (_, index) => ({ ...lesson, id: `lesson-${index}` }))
+      server.on('GET', '/api/backoffice/courses/course/portal-preview/content', { data })
+      try {
+        render(
+          <MemoryRouter initialEntries={[`/${locale}/portal-preview/course?token=local-test`]}>
+            <Routes><Route path="/:locale/portal-preview/:courseId" element={<PortalCoursePreviewPage />} /></Routes>
+          </MemoryRouter>,
+        )
+        assert.equal((await screen.findAllByText(label)).length, 2)
+      } finally { server.restore() }
+    })
+  }
+}
