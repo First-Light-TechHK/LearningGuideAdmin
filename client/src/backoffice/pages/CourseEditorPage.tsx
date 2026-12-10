@@ -53,6 +53,7 @@ export function CourseEditorPage() {
   const [issueFocus, setIssueFocus] = useState<CourseIssue | null>(null);
   const clearIssueFocus = useCallback(() => setIssueFocus(null), []);
   const [loading, setLoading] = useState(true);
+  const [loadFailure, setLoadFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   // 失败提示按服务器的错误码写成当前语言；stale = 别人在你打开后保存过（页面上已输入的内容保持不动，由用户决定是否重新载入）。
@@ -107,9 +108,12 @@ export function CourseEditorPage() {
       if (loadId !== latestLoad.current) return null;
       setLoading(false);
       if (!detail.success) {
-        reportFailure(L(locale, '课程加载失败', 'Could not load course'), detail);
+        const action = L(locale, '课程加载失败', 'Could not load course');
+        if (languageInitFor.current === courseId) reportFailure(action, detail);
+        else setLoadFailure(courseFailureNotice(locale, action, detail));
         return null;
       }
+      setLoadFailure(null);
       setFailure(null);
       setCourse(detail.data);
       // 保存后会重新载入：正在编辑的内容语言保持不变，只有它已不在学习语言里才回到默认语言。
@@ -142,7 +146,10 @@ export function CourseEditorPage() {
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
   const load = useCallback((): Promise<CourseDetail | null> => {
-    if (course?.id !== courseId) setLoading(true);
+    if (course?.id !== courseId) {
+      setLoadFailure(null);
+      setLoading(true);
+    }
     return fetchLoad();
   }, [course, courseId, fetchLoad]);
   const loadVoid = useCallback(async () => {
@@ -253,8 +260,8 @@ export function CourseEditorPage() {
   if (course?.id !== courseId) {
     return (
       <section className="card cardGrow">
-        {failure && <p role="alert" style={{ color: '#b42318' }}>{failure.text}</p>}
-        <button type="button" style={buttonStyle} onClick={() => { setFailure(null); setToast(null); void load(); }}>{t(locale as Locale, 'common.retry')}</button>
+        {loadFailure && <p role="alert" style={{ color: '#b42318' }}>{loadFailure}</p>}
+        <button type="button" style={buttonStyle} onClick={() => void load()}>{t(locale as Locale, 'common.retry')}</button>
       </section>
     );
   }
