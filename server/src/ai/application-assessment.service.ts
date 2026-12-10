@@ -10,8 +10,10 @@ import {
 } from '@nestjs/common';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  findLearnerTutor,
   KNOWLEDGE_CLIENT,
   type KnowledgeClient,
+  type TutorCourseRef,
 } from '../ks/contract/knowledge-client';
 import {
   APPLICATION_FEEDBACK_SCHEMA,
@@ -21,7 +23,11 @@ import {
   type ApplicationAssessmentResult,
 } from '../contracts/application-assessment';
 import { AiConfigService } from './ai-config.service';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { ProviderRegistry } from './providers/provider.registry';
 import { RateLimitService } from './rate-limit.service';
 import { buildTutorContext, loadTutorRelease } from './tutor/course-context';
@@ -30,6 +36,20 @@ import { readPromptFile } from './prompt-files';
 
 const prompt = readPromptFile('application-assessment.md');
 const DEADLINE_MS = 60_000;
+
+function providerFailureDetails(error: unknown) {
+  if (
+    error instanceof OpenRouterTransportError ||
+    error instanceof LlmTimeoutError
+  )
+    return { upstreamStage: error.stage, upstreamCodes: error.codes };
+  if (error instanceof OpenRouterHttpError)
+    return {
+      upstreamStatus: error.upstreamStatus,
+      upstreamDiagnostic: error.diagnostic || undefined,
+    };
+  return {};
+}
 
 function assessmentRequestId(requestId: string | undefined) {
   return requestId && /^[0-9a-f-]{36}$/i.test(requestId)
@@ -66,17 +86,28 @@ export class ApplicationAssessmentService {
     private readonly limits: RateLimitService,
   ) {}
 
-  private async availableCourse(externalCourseId: string) {
-    const course = await this.knowledge.getCourseByExternalId(externalCourseId);
+  private async availableCourse(
+    externalCourseId: string,
+    courseRef?: TutorCourseRef,
+  ) {
+    const course = await findLearnerTutor(
+      this.knowledge,
+      externalCourseId,
+      courseRef,
+    );
     if (!course) throw new NotFoundException('COURSE_NOT_FOUND');
     if (!course.aiTutorOnline) throw new ForbiddenException('AI_TUTOR_OFFLINE');
     return course;
   }
 
-  async currentRelease(externalCourseId: string, requestId?: string) {
+  async currentRelease(
+    externalCourseId: string,
+    requestId?: string,
+    courseRef?: TutorCourseRef,
+  ) {
     const startedAt = Date.now();
     try {
-      const course = await this.availableCourse(externalCourseId);
+      const course = await this.availableCourse(externalCourseId, courseRef);
       if (!course.currentReleaseId)
         throw new ConflictException('NO_LIVE_RELEASE');
       this.logger.log(
@@ -105,6 +136,7 @@ export class ApplicationAssessmentService {
   async evaluate(
     input: ApplicationAssessmentRequest,
     requestId?: string,
+    courseRef?: TutorCourseRef,
   ): Promise<ApplicationAssessmentResult> {
     const startedAt = Date.now();
     const signal = AbortSignal.timeout(DEADLINE_MS);
@@ -121,7 +153,7 @@ export class ApplicationAssessmentService {
     let generationMs: number | undefined;
     try {
       const course = await beforeTimeout(
-        this.availableCourse(input.externalCourseId),
+        this.availableCourse(input.externalCourseId, courseRef),
         signal,
       );
       if (!course.currentReleaseId)
@@ -184,9 +216,13 @@ export class ApplicationAssessmentService {
           signal,
         );
       } catch (error) {
+        const retryable =
+          error instanceof OpenRouterTransportError ||
+          error instanceof LlmTimeoutError ||
+          (error instanceof OpenRouterHttpError &&
+            [500, 502, 503, 504].includes(error.upstreamStatus));
         if (
-          !(error instanceof OpenRouterHttpError) ||
-          ![500, 502, 503, 504].includes(error.upstreamStatus) ||
+          !retryable ||
           signal.aborted ||
           Date.now() - startedAt > DEADLINE_MS - 5000
         )
@@ -199,7 +235,7 @@ export class ApplicationAssessmentService {
             model,
             event: 'retrying',
             stage,
-            upstreamStatus: error.upstreamStatus,
+            ...providerFailureDetails(error),
             elapsedMs: Date.now() - startedAt,
           }),
         );
@@ -258,10 +294,7 @@ export class ApplicationAssessmentService {
           reason: signal.aborted ? 'timeout' : undefined,
           status:
             error instanceof HttpException ? error.getStatus() : undefined,
-          upstreamStatus:
-            error instanceof OpenRouterHttpError
-              ? error.upstreamStatus
-              : undefined,
+          ...providerFailureDetails(error),
           field:
             error instanceof InvalidApplicationFeedbackError
               ? error.field

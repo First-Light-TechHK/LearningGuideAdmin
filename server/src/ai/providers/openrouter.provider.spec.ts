@@ -369,6 +369,76 @@ describe('OpenRouterProvider', () => {
 });
 
 describe('OpenRouter structured completion', () => {
+  const options = {
+    model: 'fixture',
+    apiKey: 'fixture',
+    baseUrl: 'https://fixture.test',
+    messages: [],
+    schema: {},
+  };
+
+  it('classifies a reset before response headers without exposing socket details', async () => {
+    const cause = Object.assign(new Error('private socket address'), {
+      code: 'ECONNRESET',
+    });
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause }));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        name: 'OpenRouterTransportError',
+        message: 'LLM 上游连接中断',
+        stage: 'response_headers',
+        codes: ['ECONNRESET'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('classifies a timeout while reading the response body', async () => {
+    const cause = Object.assign(new Error('private response detail'), {
+      code: 'UND_ERR_BODY_TIMEOUT',
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError('terminated', { cause }));
+      },
+    });
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(stream));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        name: 'LlmTimeoutError',
+        stage: 'stream',
+        codes: ['UND_ERR_BODY_TIMEOUT'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('redacts a malformed provider response body', async () => {
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('private non-JSON response'));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        upstreamStatus: 200,
+        diagnostic: 'invalid_json_response',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('requires schema support and exposes the completion reason', async () => {
     const schema = {
       type: 'object',
