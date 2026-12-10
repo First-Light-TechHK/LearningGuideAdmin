@@ -50,19 +50,19 @@ function epochDay(date: string | null | undefined) {
   return Number.isFinite(instant) && new Date(instant).toISOString().slice(0, 10) === date ? instant / 86_400_000 : null
 }
 
-function courseCoverage(report: CourseReport): Period['coverageStatus'] {
+function courseCoverage(report: CourseReport): NonNullable<Period['coverageStatus']> {
   if (report.coverageStatus !== undefined) return report.coverageStatus
-  if (report.coverageVerifiedThrough !== undefined) return undefined
+  if (report.coverageVerifiedThrough !== undefined) return 'unavailable'
   // The legacy strict response was emitted only for a fully covered window.
   // Identify that response through its start date and continuous numeric series.
   const coverageStart = epochDay(report.coverageStartDate)
   const start = epochDay(report.startDate)
   const end = epochDay(report.endDate)
-  if (coverageStart == null || start == null || end == null || coverageStart > start || end < start) return undefined
+  if (coverageStart == null || start == null || end == null || coverageStart > start || end < start) return 'unavailable'
   const continuous = report.daily.length === end - start + 1 &&
     report.daily.every(({ date, views }, i) => epochDay(date) === start + i &&
       views !== null && Number.isSafeInteger(views) && views >= 0)
-  return continuous ? 'complete' : undefined
+  return continuous ? 'complete' : 'unavailable'
 }
 
 function emptyCourseRanking(report: CourseReport, coverage: Period['coverageStatus']) {
@@ -132,24 +132,28 @@ export function ReportingPage() {
     const d = report.data
     const views = L('总浏览量', 'Total views')
     const viewers = L('独立访客', 'Unique viewers')
+    const unavailableCoverage = coverage === 'unavailable'
+    const metricText = (value: Metric) => valueText(unavailableCoverage ? null : value)
+    const dailyViews = d.daily.map(({ date, views }) => ({ date, value: unavailableCoverage ? null : views }))
+    const ranking = unavailableCoverage ? null : d.courses
     const emptyRankingText = {
       'verified-empty': L('此期间没有课程浏览记录', 'No courses viewed in this period'),
       'observed-empty': L('已核实日期暂无课程浏览，其他日期数据未核实。', 'No course views on verified dates. Other dates have not been verified.'),
       unavailable,
     }
-    content = <><dl className="reportKpis">{kpi(observedLabel(views),valueText(d.totalViews))}{kpi(observedLabel(viewers),valueText(d.uniqueViewers))}{kpi(observedLabel(L('被浏览课程数','Courses viewed')),valueText(d.coursesViewed))}</dl>
-      <div className="reportCourseGrid"><section><h2>{L('每日课程浏览量','Daily course views')}</h2>{coverage === 'complete' && stats(d.daily.map(p => ({ date: p.date, value: p.views })))}<ReportingChart dates={d.daily.map(p=>p.date)} line={{ label: views, values: d.daily.map(p=>p.views), format }} title={views} locale={locale} allowEmptyPeriod={coverage === 'complete'}/></section>
-      <section><h2>{L('课程浏览排行','Course ranking')}</h2>{!d.courses?.length ? <p>{emptyRankingText[emptyCourseRanking(d, coverage)]}</p> :
+    content = <><dl className="reportKpis">{kpi(observedLabel(views),metricText(d.totalViews))}{kpi(observedLabel(viewers),metricText(d.uniqueViewers))}{kpi(observedLabel(L('被浏览课程数','Courses viewed')),metricText(d.coursesViewed))}</dl>
+      <div className="reportCourseGrid"><section><h2>{L('每日课程浏览量','Daily course views')}</h2>{coverage === 'complete' && stats(dailyViews)}<ReportingChart dates={dailyViews.map(p=>p.date)} line={{ label: views, values: dailyViews.map(p=>p.value), format }} title={views} locale={locale} allowEmptyPeriod={coverage === 'complete'}/></section>
+      <section><h2>{L('课程浏览排行','Course ranking')}</h2>{!ranking?.length ? <p>{emptyRankingText[emptyCourseRanking(d, coverage)]}</p> :
         <><p className="reportHint">{L('按总浏览量排序。各课程独立访客不可相加。','Ranked by total views. Unique viewers across courses cannot be added together.')}</p>
-        {d.totalViews != null && d.totalViews > 0 && <p className="reportInsight">{L('排名第一课程的浏览量占总浏览量','Top course share of total views')} · <strong>{(d.courses[0].totalViews / d.totalViews * 100).toLocaleString(locale, { maximumFractionDigits: 1 })}%</strong></p>}
+        {d.totalViews != null && d.totalViews > 0 && <p className="reportInsight">{L('排名第一课程的浏览量占总浏览量','Top course share of total views')} · <strong>{(ranking[0].totalViews / d.totalViews * 100).toLocaleString(locale, { maximumFractionDigits: 1 })}%</strong></p>}
         <div className="reportRankingHead"><span>{L('课程','Course')}</span><span>{L('浏览量 / 独立访客','Views / viewers')}</span><span>{L('平均次数','Avg. views')}</span></div>
-        <ol className="reportRanking">{(expanded ? d.courses : d.courses.slice(0,5)).map((row, i) => <li key={row.courseId}>
+        <ol className="reportRanking">{(expanded ? ranking : ranking.slice(0,5)).map((row, i) => <li key={row.courseId}>
           <div className="reportRankTitle"><span className="reportRankNumber">{i + 1}</span><strong>{row.courseName || row.courseId}</strong></div>
-          <div className="reportCompare" aria-label={views + ': ' + format(row.totalViews) + ', ' + viewers + ': ' + valueText(row.uniqueViewers)}><div className="reportCompareTrack"><div className="reportViewsBar" style={{ width: `${d.courses![0].totalViews ? row.totalViews / d.courses![0].totalViews * 100 : 0}%` }}/>{row.uniqueViewers != null && <div className="reportViewersBar" style={{ width: `${d.courses![0].totalViews ? row.uniqueViewers / d.courses![0].totalViews * 100 : 0}%` }}/>}</div><span>{views}: {format(row.totalViews)} · {viewers}: {valueText(row.uniqueViewers)}</span></div>
+          <div className="reportCompare" aria-label={views + ': ' + format(row.totalViews) + ', ' + viewers + ': ' + valueText(row.uniqueViewers)}><div className="reportCompareTrack"><div className="reportViewsBar" style={{ width: `${ranking[0].totalViews ? row.totalViews / ranking[0].totalViews * 100 : 0}%` }}/>{row.uniqueViewers != null && <div className="reportViewersBar" style={{ width: `${ranking[0].totalViews ? row.uniqueViewers / ranking[0].totalViews * 100 : 0}%` }}/>}</div><span>{views}: {format(row.totalViews)} · {viewers}: {valueText(row.uniqueViewers)}</span></div>
           <div className="reportRatio"><span className="reportMobileLabel">{L('平均每位访客浏览次数','Average views per viewer')}</span>{row.uniqueViewers == null ? unavailable : row.uniqueViewers === 0 ? '—' : (row.totalViews / row.uniqueViewers).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + L(' 次 / 位访客',' views / viewer')}</div>
         </li>)}</ol>
-        {d.courses.length > 5 && <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded ? L('显示前五','Show top 5') : L('查看全部','View all') + ' ('+d.courses.length+')'}</button>}</>}</section>
-      </div>{(d.totalViews == null || d.uniqueViewers == null || d.coursesViewed == null || d.courses == null) && reload}</>
+        {ranking.length > 5 && <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded ? L('显示前五','Show top 5') : L('查看全部','View all') + ' ('+ranking.length+')'}</button>}</>}</section>
+      </div>{(unavailableCoverage || d.totalViews == null || d.uniqueViewers == null || d.coursesViewed == null || d.courses == null) && reload}</>
   }
   if (report?.tab === 'orders') {
     const d = report.data

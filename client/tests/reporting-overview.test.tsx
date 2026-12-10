@@ -15,7 +15,7 @@ test('period is shared, courses expand and orders remain disconnected', async ()
   server.on('GET','/api/reporting/students', call => call.query.get('period') === '7' ?
     { data: { ...period, uniqueVisitors: null, newRegistrations: 17, newPayingStudents: null, totalRegisteredStudents: 42,
       daily: dates.map(date=>({ date,visitors:null,registrations:1,paying:null })) } } : delayed.promise)
-  server.on('GET','/api/reporting/course-views', { data:{ ...period,totalViews:6,uniqueViewers:1,coursesViewed:6,
+  server.on('GET','/api/reporting/course-views', { data:{ ...period,coverageStatus:'complete',totalViews:6,uniqueViewers:1,coursesViewed:6,
     daily:dates.map(date=>({ date,views:3 })),courses:Array.from({length:6},(_,i)=>({ courseId:'c'+i, courseName:'Course '+i,totalViews:1,uniqueViewers:1 })) } })
   server.on('GET','/api/reporting/orders',{ status:503,error:'SOURCE_UNAVAILABLE' })
   try {
@@ -50,7 +50,7 @@ test('course metrics distinguish missing viewers from zero and do not invent a r
   const server = installFakeServer()
   const period = { startDate: '2026-11-23', endDate: '2026-11-29', timeZone: 'Asia/Hong_Kong' }
   server.on('GET','/api/reporting/students', { data: { ...period, uniqueVisitors: 0, newRegistrations: 0, newPayingStudents: 0, totalRegisteredStudents: 0, daily: [{ date:'2026-11-23', visitors:0, registrations:0, paying:0 }] } })
-  server.on('GET','/api/reporting/course-views', { data: { ...period, totalViews: 3, uniqueViewers: null, coursesViewed: 2, daily: [{ date:'2026-11-23', views:3 }], courses: [{ courseId:'a', courseName:'Missing viewers', totalViews:2, uniqueViewers:null }, { courseId:'b', courseName:'Zero viewers', totalViews:1, uniqueViewers:0 }] } })
+  server.on('GET','/api/reporting/course-views', { data: { ...period, coverageStatus:'complete', totalViews: 3, uniqueViewers: null, coursesViewed: 2, daily: [{ date:'2026-11-23', views:3 }], courses: [{ courseId:'a', courseName:'Missing viewers', totalViews:2, uniqueViewers:null }, { courseId:'b', courseName:'Zero viewers', totalViews:1, uniqueViewers:0 }] } })
   try {
     render(<MemoryRouter initialEntries={['/en-GB/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
     await screen.findByText('No activity in this period')
@@ -118,10 +118,12 @@ test('course emptiness distinguishes verified periods, observed zero with gaps a
       await screen.findByText(copy.partial)
       assert.equal(screen.queryByText(copy.complete),null)
       assert.ok(screen.getByRole('group',{ name:copy.chart }))
+      assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['0','0','0'])
       const setPeriod = (value: string) => fireEvent.change(screen.getByLabelText(copy.period),{ target:{ value } })
       setPeriod('1')
       await screen.findByText(copy.complete)
       assert.equal(screen.queryByText(copy.partial),null)
+      assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['0','0','0'])
       setPeriod('30')
       await screen.findByText(copy.partial)
       assert.ok(screen.getByRole('group',{ name:copy.chart }))
@@ -129,6 +131,7 @@ test('course emptiness distinguishes verified periods, observed zero with gaps a
       setPeriod('1')
       assert.ok(await screen.findByText(copy.unavailable))
       assert.equal(screen.queryByText(copy.complete),null)
+      assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['—','—','—'])
       thirtyDays = 'failed'
       setPeriod('30')
       const retry = await screen.findByRole('button',{ name:copy.retry })
@@ -161,13 +164,16 @@ test('only a strict legacy report with complete consecutive verified dates can s
     fireEvent.click(screen.getByRole('button',{name:'Course Views'}))
     assert.ok(await screen.findByText('No courses viewed in this period'))
     assert.ok(screen.getByText('No activity in this period'))
+    assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['0','0','0'])
     variant = 'gap'
     fireEvent.change(screen.getByLabelText('Period'), { target:{ value:'1' } })
     assert.ok(await screen.findByText('Data unavailable'))
     assert.equal(screen.queryByText('No activity in this period'),null)
+    assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['—','—','—'])
     variant = 'unattested'
     fireEvent.change(screen.getByLabelText('Period'), { target:{ value:'30' } })
     assert.ok(await screen.findByText('Data unavailable'))
     assert.equal(screen.queryByText('No courses viewed in this period'),null)
+    assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['—','—','—'])
   } finally { server.restore() }
 })
