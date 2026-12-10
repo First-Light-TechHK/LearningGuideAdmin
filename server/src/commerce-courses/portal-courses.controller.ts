@@ -30,16 +30,17 @@ export class PortalCoursesController {
     @Query('limit') limit?: string,
     @Query('paged') paged?: string,
     @Query('afterId') afterId?: string,
+    @Query('audience') audience?: string,
   ) {
     const parsedLimit = limit ? Number(limit) : undefined;
     return paged === '1'
-      ? this.projection.listCourses(parsedLimit, { afterId })
+      ? this.projection.listCourses(parsedLimit, { afterId, ...(audience === 'enrolled' ? { includeHidden: true } : {}) })
       : this.projection.listCourses(parsedLimit);
   }
 
   @Get('courses/:id')
-  async detail(@Param('id') id: string) {
-    const course = await this.projection.getCourseById(id);
+  async detail(@Param('id') id: string, @Query('audience') audience?: string) {
+    const course = await this.projection.getCourseById(id, audience === 'enrolled');
     if (!course)
       throw new NotFoundException({
         code: 'COURSE_NOT_FOUND',
@@ -65,8 +66,8 @@ export class PortalCoursesController {
   }
 
   @Get('media/:courseId/cover')
-  async cover(@Param('courseId') courseId: string, @Res() res: Response) {
-    const media = await this.projection.getCoverBytes(courseId);
+  async cover(@Param('courseId') courseId: string, @Res() res: Response, @Query('audience') audience?: string) {
+    const media = await this.projection.getCoverBytes(courseId, audience === 'enrolled');
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new NotFoundException({
         code: 'COURSE_MEDIA_NOT_FOUND',
@@ -80,8 +81,9 @@ export class PortalCoursesController {
     @Param('courseId') courseId: string,
     @Param('assetId') assetId: string,
     @Res() res: Response,
+    @Query('audience') audience?: string,
   ) {
-    const media = await this.projection.getMediaBytes(courseId, assetId);
+    const media = await this.projection.getMediaBytes(courseId, assetId, audience === 'enrolled');
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new NotFoundException({
         code: 'COURSE_MEDIA_NOT_FOUND',

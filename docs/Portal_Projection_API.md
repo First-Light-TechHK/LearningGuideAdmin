@@ -33,6 +33,11 @@ Portal 页面不应直接读 Admin 的工作区草稿；草稿预览走短时效
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `limit` | number | `50` | 返回条数上限 |
+| `audience` | string | 无 | Portal 服务可在 `paged=1` 目录同步时传 `enrolled`；额外返回已发布、未归档的 Hidden 摘要并标记 `liveStatus: "HIDDEN"`。公开列表继续只返回 Online。 |
+
+### 已报名学习与媒体
+
+课程详情和封面、媒体端点支持服务端查询参数 `audience=enrolled`。Portal 仅在校验学员会话、当前有效权益以及该课的单课权益或已获授权的历史学习记录后，才用该参数获取 Hidden 课程内容。目录、搜索、推荐和公开试看不使用这一访问范围。Offline、未发布和已归档课程始终不返回；媒体仍须属于该课程的当前线上版本。
 
 ### 1.2 统一响应信封
 
@@ -456,7 +461,7 @@ GET /api/backoffice/courses/:id/portal-preview/content?token=<token>
 | 预览用途 | 数据来源 | 媒体端点 |
 |---|---|---|
 | 在 Portal 中预览 | `GET portal-preview/content`（内部调用 `PortalProjectionService.getPreviewCourse`，与 `/api/portal/v1/courses/:id` 同一 `toDetail`） | `portal-preview/cover`、`portal-preview/media/:assetId`（草稿可用、支持 Range） |
-| 正式 Portal | `GET /api/portal/v1/courses/:id` / `GET /api/portal/v1/preview/course` | `/api/portal/v1/media/**`（要求 ONLINE） |
+| 正式 Portal | `GET /api/portal/v1/courses/:id` / `GET /api/portal/v1/preview/course` | `/api/portal/v1/media/**`（Online；已报名服务读取可含 Hidden） |
 
 ### 7.4 Token 载荷
 

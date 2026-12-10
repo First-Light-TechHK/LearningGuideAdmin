@@ -45,18 +45,22 @@ function snapshotCoverAssetId(
  * P1b：线上内容来自 **live version 快照**，而不是工作区行。
  * 这样保存草稿不会提前改变 Portal，Publish 后才切换。
  */
+function canProjectLiveStatus(status: string, enrolledAudience: boolean) {
+  return status === 'ONLINE' || enrolledAudience && status === 'HIDDEN';
+}
+
 @Injectable()
 export class PortalProjectionService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async listCourses(limit = 50, pagination?: { afterId?: string }) {
+  async listCourses(limit = 50, pagination?: { afterId?: string; includeHidden?: boolean }) {
     const summaries: ReturnType<PortalProjectionService['toSummary']>[] = [];
     let cursor: string | undefined;
     while (summaries.length < limit) {
       const take = limit - summaries.length;
       const rows = await this.prisma.commerceCourse.findMany({
         where: {
-          liveStatus: 'ONLINE', liveVersionId: { not: null }, archivedAt: null,
+          liveStatus: pagination?.includeHidden ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE', liveVersionId: { not: null }, archivedAt: null,
           ...(pagination?.afterId ? { id: { gt: pagination.afterId } } : {}),
         },
         orderBy: pagination ? { id: 'asc' } : [{ updatedAt: 'desc' }, { id: 'desc' }],
@@ -131,7 +135,7 @@ export class PortalProjectionService {
     return summaries;
   }
 
-  async getCourseById(id: string) {
+  async getCourseById(id: string, enrolledAudience = false) {
     const row = await this.prisma.commerceCourse.findUnique({
       where: { id },
       include: {
@@ -144,7 +148,7 @@ export class PortalProjectionService {
     });
     if (
       !row ||
-      row.liveStatus !== 'ONLINE' ||
+      !canProjectLiveStatus(row.liveStatus, enrolledAudience) ||
       row.archivedAt ||
       !row.liveVersionId
     )
@@ -166,6 +170,7 @@ export class PortalProjectionService {
     );
     return {
       ...this.toDetail({ ...row, category, cover }, snapshot),
+      ...(row.liveStatus === 'HIDDEN' ? { liveStatus: 'HIDDEN' as const } : {}),
       publishedVersionId: row.liveVersionId,
     };
   }
@@ -216,7 +221,7 @@ export class PortalProjectionService {
     };
   }
 
-  async getCoverBytes(courseId: string) {
+  async getCoverBytes(courseId: string, enrolledAudience = false) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
@@ -228,7 +233,7 @@ export class PortalProjectionService {
     });
     if (
       !course ||
-      course.liveStatus !== 'ONLINE' ||
+      !canProjectLiveStatus(course.liveStatus, enrolledAudience) ||
       course.archivedAt ||
       !course.liveVersionId
     )
@@ -243,12 +248,12 @@ export class PortalProjectionService {
     return this.snapshotCover(courseId, snapshot, course.coverAssetId);
   }
 
-  async getMediaBytes(courseId: string, assetId: string) {
+  async getMediaBytes(courseId: string, assetId: string, enrolledAudience = false) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { liveStatus: true, archivedAt: true, liveVersionId: true },
     });
-    if (!course || course.liveStatus !== 'ONLINE' || course.archivedAt || !course.liveVersionId)
+    if (!course || !canProjectLiveStatus(course.liveStatus, enrolledAudience) || course.archivedAt || !course.liveVersionId)
       return null;
     const live = await this.prisma.courseVersion.findFirst({
       where: { id: course.liveVersionId, courseId },
@@ -354,6 +359,7 @@ export class PortalProjectionService {
 
   private toSummary(
     row: {
+      liveStatus?: string;
       id: string;
       slug: string;
       code: string;
@@ -377,6 +383,7 @@ export class PortalProjectionService {
     const lessons = snapshot.course.lessons;
     return {
       id: row.id,
+      ...(row.liveStatus === 'HIDDEN' ? { liveStatus: 'HIDDEN' as const } : {}),
       slug: snapshot.course.slug ?? row.slug,
       code: snapshot.course.code ?? row.code,
       title: loc?.title ?? row.slug,

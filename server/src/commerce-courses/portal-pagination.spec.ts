@@ -57,3 +57,20 @@ describe('public media with corrupt live pointer', () => {
     expect(await service.getMediaBytes('c1', 'a1')).toBeNull();
   });
 });
+
+test('only the trusted learner projection may resolve Hidden and both routes reject Offline', async () => {
+  const row = { id: 'c1', liveStatus: 'HIDDEN', archivedAt: null, liveVersionId: 'v1', coverAssetId: null,
+    trialRows: [], plans: [] };
+  const snapshotData = { course: { code: 'C001', localizations: [], lessons: [], defaultContentLanguage: 'en-GB', learningLanguages: [] } };
+  const findUnique = jest.fn().mockResolvedValue(row);
+  const service = new PortalProjectionService({
+    commerceCourse: { findUnique },
+    courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: row.id, snapshotData }) },
+  } as never);
+  expect(await service.getCourseById(row.id)).toBeNull();
+  // Apply with a dynamic argument list so the same regression also runs against the older single-argument signature.
+  expect(await Reflect.apply(service.getCourseById, service, [row.id, true])).toMatchObject({ id: row.id, liveStatus: 'HIDDEN' });
+  findUnique.mockResolvedValue({ ...row, liveStatus: 'OFFLINE' });
+  expect(await service.getCourseById(row.id)).toBeNull();
+  expect(await Reflect.apply(service.getCourseById, service, [row.id, true])).toBeNull();
+});

@@ -136,8 +136,8 @@ export interface SnapshotLesson {
 export type SnapshotUnderstanding = Pick<SnapshotLesson, 'questions' | 'applicationTest'>;
 
 export function snapshotUnderstanding(lesson: SnapshotLesson, language: string, defaultLanguage: string): SnapshotUnderstanding {
-  if (language === defaultLanguage) return { questions: lesson.questions, applicationTest: lesson.applicationTest };
-  return lesson.understandingByLanguage?.[language] ?? { questions: [], applicationTest: null };
+  const definition = language === defaultLanguage ? lesson : lesson.understandingByLanguage?.[language];
+  return { questions: definition?.questions ?? [], applicationTest: definition?.applicationTest ?? null };
 }
 
 export async function captureVersionSnapshot(
