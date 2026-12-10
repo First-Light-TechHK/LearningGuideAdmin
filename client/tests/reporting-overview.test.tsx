@@ -63,3 +63,29 @@ test('course metrics distinguish missing viewers from zero and do not invent a r
     assert.ok(screen.getByText(/66.7%/))
   } finally { server.restore() }
 })
+
+test('orders show the recorded payment amount in USD and handle a legacy response without an amount', async () => {
+  const server = installFakeServer()
+  const dates = { startDate: '2026-12-02', endDate: '2026-12-08', timeZone: 'Asia/Hong_Kong' }
+  server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+    uniqueVisitors: 0, newRegistrations: 0, totalRegisteredStudents: 0, newPayingStudents: null, daily: [] } })
+  server.on('GET', '/api/reporting/orders', call => {
+    const period = call.query.get('period')
+    return { data: { ...dates, scope: 'order_records', currency: 'USD', recordedOrders: period === '1' ? 0 : 2,
+      ...(period === '7' ? { recordedAmountMinor: 13800 } : period === '1' ? { recordedAmountMinor: 0 } : {}),
+      undatedOrders: 0, daily: [] } }
+  })
+  try {
+    render(<MemoryRouter initialEntries={['/zh-CN/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    await screen.findByText('截至期末注册学员总数 · 0')
+    fireEvent.click(screen.getByRole('button', { name: '订单' }))
+    const amount = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
+    await screen.findByText(amount.format(138))
+    const amountLabel = screen.getByText('已付款订单总额 · USD')
+    assert.equal(amountLabel.nextElementSibling?.textContent, amount.format(138))
+    fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '1' } })
+    await screen.findByText(amount.format(0))
+    fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '30' } })
+    await waitFor(() => assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, '—'))
+  } finally { server.restore() }
+})

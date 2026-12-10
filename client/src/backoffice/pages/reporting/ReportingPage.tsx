@@ -13,7 +13,7 @@ type Period = {
   coverageStatus?: 'complete' | 'partial' | 'unverified' | 'unavailable'
 }
 type OrderReport = Period & {
-  scope: 'order_records'; recordedOrders: number; currency: string; undatedOrders: number
+  scope: 'order_records'; recordedOrders: number; recordedAmountMinor?: number; currency: 'USD'; undatedOrders: number
   daily: { date: string; recordedOrders: number }[]
 }
 type StudentReport = Period & {
@@ -118,10 +118,15 @@ export function ReportingPage() {
   if (report?.tab === 'orders') {
     const d = report.data
     const count = L('已付款订单记录', 'Paid order records')
+    const amountMinor = d.recordedAmountMinor
+    const orderAmount = d.currency === 'USD' && amountMinor != null && Number.isSafeInteger(amountMinor) && amountMinor >= 0
+      ? new Intl.NumberFormat(locale, { style: 'currency', currency: d.currency }).format(amountMinor / 100)
+      : unavailable
     content = <>
-      <p className="reportNotice">{L('测试环境 · 数据来自订单管理，可能含测试交易。按付款日统计，后续退款不扣减原订单笔数。', 'Test environment · Order Management may include test transactions. Orders count on their payment date, even if refunded later.')}</p>
-      <dl className="reportKpis reportOrderKpis">
+      <p className="reportNotice">{L('测试环境 · 数据来自订单管理，可能含测试交易。按付款日统计，后续退款不扣减原订单笔数或金额。', 'Test environment · Order Management may include test transactions. Counts and amounts reflect the original payment date, even if refunded later.')}</p>
+      <dl className="reportKpis">
         {kpi(count + ' · ' + d.currency, format(d.recordedOrders))}
+        {kpi(L('已付款订单总额', 'Paid order total') + ' · ' + d.currency, orderAmount)}
         {kpi(L('净收款', 'Net collected') + ' · ' + d.currency, unavailable)}
       </dl>
       <p className="reportHint">{L('缺少正式交易标识和逐笔退款成功时间，暂无法核算净收款。', 'Net collected requires live transaction identifiers and the successful refund date for each refund.')}</p>
