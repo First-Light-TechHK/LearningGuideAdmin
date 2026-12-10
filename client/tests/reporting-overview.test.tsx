@@ -89,3 +89,57 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
     await waitFor(() => assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, '—'))
   } finally { server.restore() }
 })
+
+test('course emptiness distinguishes verified periods, observed zero with gaps and unavailable days in both locales', async () => {
+  for (const copy of [
+    { locale:'en-GB', tab:'Course Views', ranking:'Course ranking', period:'Period', partial:'No course views on verified dates. Other dates have not been verified.', complete:'No courses viewed in this period', unavailable:'Data unavailable', retry:'Retry', chart:'Total views' },
+    { locale:'zh-CN', tab:'课程浏览', ranking:'课程浏览排行', period:'统计周期', partial:'已核实日期暂无课程浏览，其他日期数据未核实。', complete:'此期间没有课程浏览记录', unavailable:'数据暂不可用', retry:'重试', chart:'总浏览量' },
+  ]) {
+    const server = installFakeServer()
+    const dates = { startDate:'2026-12-02', endDate:'2026-12-08', timeZone:'Asia/Hong_Kong' }
+    const data = { ...dates, totalViews:0, uniqueViewers:0, coursesViewed:0, courses:[] }
+    let oneDay: 'complete' | 'unavailable' = 'complete'
+    let thirtyDays: 'unverified' | 'unavailable' | 'failed' = 'unverified'
+    const chartDays = [{ date:'2026-12-07', views:0 }, { date:'2026-12-08', views:null }]
+    server.on('GET','/api/reporting/students', { data:{ ...dates, uniqueVisitors:0, newRegistrations:0, totalRegisteredStudents:0,
+      newPayingStudents:null, daily:[] } })
+    server.on('GET','/api/reporting/course-views', call => {
+      const period = call.query.get('period')
+      if (period === '7') return { data:{ ...data, coverageStatus:'partial', daily:chartDays } }
+      const coverageStatus = period === '1' ? oneDay : thirtyDays
+      if (coverageStatus === 'failed') return { status:503, error:'SOURCE_UNAVAILABLE' }
+      if (coverageStatus === 'complete') return { data:{ ...data, coverageStatus, daily:[{ date:'2026-12-08',views:0 }] } }
+      return { data:{ ...data, coverageStatus, totalViews:null,
+        daily:coverageStatus === 'unverified' ? chartDays : chartDays.map(day => ({ ...day, views:null })) } }
+    })
+    try {
+      render(<MemoryRouter initialEntries={['/' + copy.locale + '/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      fireEvent.click(screen.getByRole('button',{ name:copy.tab }))
+      await screen.findByText(copy.partial)
+      assert.equal(screen.queryByText(copy.complete),null)
+      assert.ok(screen.getByRole('group',{ name:copy.chart }))
+      const setPeriod = (value: string) => fireEvent.change(screen.getByLabelText(copy.period),{ target:{ value } })
+      setPeriod('1')
+      await screen.findByText(copy.complete)
+      assert.equal(screen.queryByText(copy.partial),null)
+      setPeriod('30')
+      await screen.findByText(copy.partial)
+      assert.ok(screen.getByRole('group',{ name:copy.chart }))
+      oneDay = 'unavailable'
+      setPeriod('1')
+      assert.ok(await screen.findByText(copy.unavailable))
+      assert.equal(screen.queryByText(copy.complete),null)
+      thirtyDays = 'failed'
+      setPeriod('30')
+      const retry = await screen.findByRole('button',{ name:copy.retry })
+      assert.equal(screen.queryByRole('heading',{ name:copy.ranking }),null)
+      thirtyDays = 'unavailable'
+      fireEvent.click(retry)
+      await screen.findByRole('heading',{ name:copy.ranking })
+      assert.ok(screen.getByText(copy.unavailable))
+    } finally {
+      server.restore()
+      cleanup()
+    }
+  }
+})

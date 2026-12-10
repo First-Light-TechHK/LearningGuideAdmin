@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 
 type Series = { label: string; values: (number | null)[]; format: (n: number) => string }
-type Props = { dates: string[]; line: Series; bars?: Series; locale: string; title: string }
+type Props = { dates: string[]; line: Series; bars?: Series; locale: string; title: string; allowEmptyPeriod?: boolean }
 
-export function ReportingChart({ dates, line, locale, title }: Props) {
+export function ReportingChart({ dates, line, locale, title, allowEmptyPeriod = true }: Props) {
   const [active, select] = useState<number | null>(null)
   const [width, setWidth] = useState(740)
   const figure = useRef<HTMLElement>(null)
   const defined = line.values.filter((v): v is number => v != null)
-  const empty = defined.length === line.values.length && defined.every(v => v === 0)
+  const empty = allowEmptyPeriod && defined.length === line.values.length && defined.every(v => v === 0)
   const showPlot = defined.length > 0 && !empty
   useEffect(() => {
     const element = figure.current
