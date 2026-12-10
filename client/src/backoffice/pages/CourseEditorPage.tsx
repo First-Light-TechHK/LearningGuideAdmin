@@ -91,7 +91,9 @@ export function CourseEditorPage() {
   const previewEntry = cachedPreviewEntry();
   const [previewOpening, setPreviewOpening] = useState(false);
 
+  const latestLoad = useRef(0);
   const fetchLoad = useCallback((): Promise<CourseDetail | null> => {
+    const loadId = ++latestLoad.current;
     return Promise.all([
       boRequest<CourseDetail>(`/api/backoffice/courses/${courseId}`),
       boRequest<TrialSettings>(`/api/backoffice/courses/${courseId}/trial`),
@@ -101,6 +103,7 @@ export function CourseEditorPage() {
       ),
       boRequest<Array<{ id: string; name: string }>>(`/api/backoffice/courses/categories`),
     ]).then(([detail, trialResult, versionsResult, historyResult, categoriesResult]) => {
+      if (loadId !== latestLoad.current) return null;
       setLoading(false);
       if (!detail.success) {
         reportFailure(L(locale, '课程加载失败', 'Could not load course'), detail);
@@ -138,9 +141,9 @@ export function CourseEditorPage() {
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
   const load = useCallback((): Promise<CourseDetail | null> => {
-    if (!course) setLoading(true);
+    if (course?.id !== courseId) setLoading(true);
     return fetchLoad();
-  }, [course, fetchLoad]);
+  }, [course, courseId, fetchLoad]);
   const loadVoid = useCallback(async () => {
     await load();
   }, [load]);
@@ -243,8 +246,16 @@ export function CourseEditorPage() {
     return () => window.cancelAnimationFrame(frame);
   }, [issueFocus, tab, trial, clearIssueFocus]);
 
-  if (loading || !course) {
-    return <section className="card cardGrow"><p style={{ margin: 0, opacity: 0.7 }}>{L(locale, '加载中…', 'Loading…')}</p>{(failure || notice) && <p style={{ color: '#b42318' }}>{failure?.text ?? notice}</p>}</section>;
+  if (loading) {
+    return <section className="card cardGrow"><p role="status" style={{ margin: 0, opacity: 0.7 }}>{t(locale as Locale, 'common.loading')}</p></section>;
+  }
+  if (course?.id !== courseId) {
+    return (
+      <section className="card cardGrow">
+        {failure && <p role="alert" style={{ color: '#b42318' }}>{failure.text}</p>}
+        <button type="button" style={buttonStyle} onClick={() => { setFailure(null); setToast(null); void load(); }}>{t(locale as Locale, 'common.retry')}</button>
+      </section>
+    );
   }
 
   // 页签只表达名称与完成标记；状态（草稿 / 线上）只在头部摘要出现一次。

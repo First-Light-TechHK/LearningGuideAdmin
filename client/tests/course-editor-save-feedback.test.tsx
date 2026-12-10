@@ -24,15 +24,16 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
-function renderEditor(data: CourseDetail): FakeServer {
+function renderEditor(data: CourseDetail, locale = 'en-GB', setup?: (server: FakeServer) => void): FakeServer {
   const server = installFakeServer()
   server.on('GET', base, { data })
   server.on('GET', `${base}/trial`, { data: { enabled: false, learningMode: data.learningMode, learningLanguages: data.learningLanguages, rows: [] } })
   server.on('GET', `${base}/versions`, { data: [] })
   server.on('GET', `${base}/history`, { data: { items: [], total: 0, page: 1, pages: 1 } })
   server.on('GET', '/api/backoffice/courses/categories', { data: [] })
+  setup?.(server)
   render(
-    <MemoryRouter initialEntries={[`/en-GB/course/${detail.id}`]}>
+    <MemoryRouter initialEntries={[`/${locale}/course/${detail.id}`]}>
       <EmployeeContext.Provider value={employee('ADMIN')}>
         <Routes>
           <Route path="/:locale/course/:courseId" element={<CourseEditorPage />} />
@@ -233,3 +234,69 @@ test('Bug 6: 部分保存失败时列出已保存部分与本地化错误原因�
     server.restore()
   }
 })
+
+for (const [locale, loading, error, retry] of [
+  ['en-GB', 'Loading…', /This course no longer exists/, 'Try again'],
+  ['zh-CN', '加载中…', /课程已不存在/, '重试'],
+] as const) {
+  test(`course load failure exits the loading state and can recover in ${locale}`, async () => {
+    let releaseFailure!: () => void
+    const blocked = new Promise<void>((resolve) => { releaseFailure = resolve })
+    const server = renderEditor(detail, locale, (routes) => {
+      routes.on('GET', base, async () => {
+        await blocked
+        return { status: 404, error: 'COURSE_NOT_FOUND' }
+      })
+    })
+    try {
+      assert.ok(screen.getByText(loading))
+      releaseFailure()
+      await screen.findByText(error)
+      assert.ok(!screen.queryByText(loading), 'Loading must stop after the detail request fails')
+      assert.ok(!screen.queryByTestId('course-editor-page'), 'Failure must not expose the editor')
+      server.on('GET', base, { data: detail })
+      fireEvent.click(screen.getByRole('button', { name: retry }))
+      await screen.findByTestId('course-editor-page')
+      assert.ok(!screen.queryByText(error), 'Successful retry must clear stale load errors')
+      assert.equal(server.callsTo('GET', base).length, 2)
+    } finally {
+      server.restore()
+    }
+  })
+}
+
+for (const [locale, importLabel, allLessons, submit, close, summaries, invalidCode] of [
+  ['en-GB', 'Import ▾', 'Understanding (all lessons)', 'Import', 'Done', ['Imported 0 questions', 'Imported 1 question', 'Imported 2 questions'], /Row 2.*Lesson ID L999/],
+  ['zh-CN', '导入 ▾', '理解测试（全部课时）', '导入', '完成', ['已导入 0 题', '已导入 1 题', '已导入 2 题'], /第 2 行.*课时 ID L999/],
+] as const) {
+  test(`Understanding import shows the precise count and actionable row error in ${locale}`, async () => {
+    const server = renderEditor(detail, locale)
+    const modal = () => document.querySelector('.modalBackdrop') as HTMLElement
+    function buttonWithin(container: ParentNode, name: string) {
+      const button = [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === name)
+      assert.ok(button, name)
+      return button
+    }
+    try {
+      fireEvent.click(await screen.findByTestId('course-tab-content'))
+      for (const [added, summary] of summaries.entries()) {
+        server.on('POST', `${base}/understanding/import`, {
+          data: { added, errors: added === 0 ? [{ row: 2, message: "Lesson ID L999 doesn't exist" }] : [] },
+        })
+        fireEvent.click(buttonWithin(document, importLabel))
+        fireEvent.click(buttonWithin(document, allLessons))
+        const file = new File(['Lesson ID,Type,Question,Reference answer\n'], 'questions.csv', { type: 'text/csv' })
+        const picker = modal().querySelector('input[type="file"]')
+        assert.ok(picker)
+        fireEvent.change(picker, { target: { files: [file] } })
+        fireEvent.click(buttonWithin(modal(), submit))
+        assert.ok(await screen.findByText(summary))
+        if (added === 0) assert.ok(screen.getByText(invalidCode))
+        fireEvent.click(buttonWithin(modal(), close))
+      }
+      assert.equal(server.callsTo('POST', `${base}/understanding/import`).length, 3)
+    } finally {
+      server.restore()
+    }
+  })
+}

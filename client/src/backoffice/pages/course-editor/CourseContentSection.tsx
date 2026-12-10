@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
 import { boRequest, type ApiFailure } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
+import { questionImportError, questionImportSummary } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
 import { exhibitOrderBody, lessonCreateBody, lessonInfoBody, lessonOrderBody, lessonTextBody, movedIds, readingsBody, timeToSend, triggersBody, understandingImportForm, videoPointsBody, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
@@ -1646,12 +1647,12 @@ export function CourseContentSection({
           </div>
           {allImportResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
-              <p style={{ fontWeight: 600 }}>{L(locale, '已导入', 'Imported')} {allImportResult.added} {L(locale, '题', 'questions')}</p>
+              <p style={{ fontWeight: 600 }}>{questionImportSummary(asLocale(locale), allImportResult.added)}</p>
               {allImportResult.byLesson && Object.entries(allImportResult.byLesson).map(([lessonCode, count]) => (
                 <p key={lessonCode}>{lessonCode} · {L(locale, '知识测试', 'Knowledge Test')} +{count}</p>
               ))}
               {allImportResult.errors.map((error, index) => (
-                <p key={index} style={{ color: '#b42318' }}>{L(locale, '第', 'Row')} {error.row} · {serverText(error.message, locale as Locale)}</p>
+                <p key={index} style={{ color: '#b42318' }}>{questionImportError(asLocale(locale), error)}</p>
               ))}
               <button type="button" style={primaryBtn} onClick={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
                 {L(locale, '完成', 'Done')}
