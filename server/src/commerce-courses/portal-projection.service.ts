@@ -17,7 +17,6 @@ function videoContentId(...parts: string[]) {
 }
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
-type SnapshotLocalization = VersionSnapshot['course']['localizations'][number];
 
 function titleMap(localizations: Array<{ language: string; title: string }>) {
   return Object.fromEntries(
@@ -62,7 +61,6 @@ export class PortalProjectionService {
         orderBy: pagination ? { id: 'asc' } : [{ updatedAt: 'desc' }, { id: 'desc' }],
         take,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-        include: { localizations: true },
       });
       if (!rows.length) break;
       const versions = await this.prisma.courseVersion.findMany({
@@ -136,7 +134,6 @@ export class PortalProjectionService {
     const row = await this.prisma.commerceCourse.findUnique({
       where: { id },
       include: {
-        localizations: true,
         trialRows: true,
         plans: {
           where: { active: true },
@@ -166,7 +163,10 @@ export class PortalProjectionService {
         coverAssetId: row.coverAssetId,
       },
     );
-    return this.toDetail({ ...row, category, cover }, snapshot);
+    return {
+      ...this.toDetail({ ...row, category, cover }, snapshot),
+      publishedVersionId: row.liveVersionId,
+    };
   }
 
   /** 预览投影：草稿或指定版本，仅在 Portal preview token 校验通过后调用。 */
@@ -174,7 +174,6 @@ export class PortalProjectionService {
     const row = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       include: {
-        localizations: true,
         trialRows: true,
         plans: {
           where: { active: true },
@@ -365,23 +364,23 @@ export class PortalProjectionService {
       referencePrice: number | null;
       discount: number | null;
       category: { name: string; localized: unknown } | null;
-      localizations: SnapshotLocalization[];
+      liveVersionId: string | null;
       cover: { storageKey: string } | null;
     },
-    snapshot: VersionSnapshot | null,
+    snapshot: VersionSnapshot,
   ) {
-    const loc =
-      this.pickLocalization(
-        snapshot?.course.localizations,
-        snapshot?.course.defaultContentLanguage,
-      ) ?? row.localizations[0];
-    const lessons = snapshot?.course.lessons ?? [];
+    const loc = this.pickLocalization(
+      snapshot.course.localizations,
+      snapshot.course.defaultContentLanguage,
+    );
+    const lessons = snapshot.course.lessons;
     return {
       id: row.id,
-      slug: snapshot?.course.slug ?? row.slug,
-      code: snapshot?.course.code ?? row.code,
+      slug: snapshot.course.slug ?? row.slug,
+      code: snapshot.course.code ?? row.code,
       title: loc?.title ?? row.slug,
-      titlesByLanguage: titleMap(snapshot?.course.localizations ?? row.localizations),
+      publishedVersionId: row.liveVersionId,
+      titlesByLanguage: titleMap(snapshot.course.localizations),
       subtitle: row.subtitle ?? null,
       shortDescription: loc?.shortDescription ?? null,
       description: loc?.overview ?? null,
@@ -398,10 +397,10 @@ export class PortalProjectionService {
       lessonCount: lessons.length,
       totalDurationSeconds: this.totalDuration(
         lessons,
-        snapshot?.course.defaultContentLanguage,
+        snapshot.course.defaultContentLanguage,
       ),
-      learningMode: snapshot?.course.learningMode ?? null,
-      learningLanguages: snapshot?.course.learningLanguages ?? [],
+      learningMode: snapshot.course.learningMode ?? null,
+      learningLanguages: snapshot.course.learningLanguages ?? [],
     };
   }
 
@@ -417,7 +416,6 @@ export class PortalProjectionService {
       discount: number | null;
       category: { name: string; localized: unknown } | null;
       cover: { storageKey: string } | null;
-      localizations: SnapshotLocalization[];
       trialEnabled: boolean;
       trialRows: Array<{
         lessonId: string;
@@ -442,11 +440,10 @@ export class PortalProjectionService {
     media?: { coverUrl: string | null; assetUrl: (assetId: string) => string },
   ) {
     void media;
-    const loc =
-      this.pickLocalization(
-        snapshot.course.localizations,
-        snapshot.course.defaultContentLanguage,
-      ) ?? row.localizations[0];
+    const loc = this.pickLocalization(
+      snapshot.course.localizations,
+      snapshot.course.defaultContentLanguage,
+    );
     const publicLessonIds = new Set(
       row.trialRows
         .filter((trial) => row.trialEnabled && trial.status === 'READY')
@@ -482,6 +479,9 @@ export class PortalProjectionService {
       defaultContentLanguage: snapshot.course.defaultContentLanguage,
       whatYouLearn: loc?.whatYouLearn ?? [],
       provides: this.normalizeProvides(loc?.provides),
+      detailByLanguage: Object.fromEntries(
+        snapshot.course.localizations.map((entry) => [entry.language, this.localizedDetail(entry)]),
+      ),
       lessonCount: lessons.length,
       totalDurationSeconds: this.totalDuration(
         lessons,
@@ -795,6 +795,15 @@ export class PortalProjectionService {
       }
     }
     return nodes;
+  }
+
+  private localizedDetail(localization: VersionSnapshot['course']['localizations'][number]) {
+    return {
+      shortDescription: localization.shortDescription ?? null,
+      overview: localization.overview ?? null,
+      whatYouLearn: localization.whatYouLearn ?? [],
+      provides: this.normalizeProvides(localization.provides),
+    };
   }
 
   /**

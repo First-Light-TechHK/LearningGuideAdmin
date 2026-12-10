@@ -157,6 +157,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 |---|---|
 | `id` | Admin 内部课程 UUID（详情寻址用） |
 | `code` | 对外课程主键（如 `C001`） |
+| `publishedVersionId` | 线上快照的不透明标识；发布新版本或切换版本后变更，供 Portal 刷新详情 |
 | `slug` | 路由别名 |
 | `title` / `shortDescription` / `description` | live 快照默认内容语言 |
 | `titlesByLanguage` | live 快照中有非空标题的课程语言映射；可缺省 |
@@ -308,6 +309,8 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 |---|---|
 | `whatYouLearn` | 课程本地化 JSON，通常是字符串数组 |
 | `provides` | 课程本地化 JSON，通常是 `{ type, title }[]` |
+| `detailByLanguage` | 发布快照里的各语言课程信息，键为语言代码。每个值含 `shortDescription`、`overview`、`whatYouLearn` 和 `provides`。空数组表示该语言没有条目。 |
+| `publishedVersionId` | 正式课程详情与课程列表使用同一线上快照标识；签名预览没有此字段。 |
 | `totalDurationSeconds` | 默认内容语言课时视频时长之和 |
 | `trial` | `enabled` 来自课程；`lessonIds` 来自 `TrialSetting.status='READY'` |
 | `plans` | 当前环境有效订阅计划；价格不属于版本快照 |

@@ -164,6 +164,40 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     expect((singleLanguageDetail!.sections[0].lessons[0] as any).mediaByLanguage).not.toHaveProperty('zh-CN');
   });
 
+  it('projects localized course information only from the published version, including custom item removals', async () => {
+    const first = buildSnapshot();
+    first.course.localizations[0].provides = ['Dual mode', 'Custom credit'];
+    first.course.localizations.push({
+      language: 'zh-CN', title: '中文课程', shortDescription: '中文简介',
+      overview: '中文完整概览', whatYouLearn: ['目标'], provides: [{ text: '双模式' }, { title: '自定义署名' }],
+    });
+    const next = structuredClone(first);
+    next.course.localizations[0].provides = ['Dual mode'];
+    next.course.localizations[1].provides = [{ text: '双模式' }];
+    const row = { id: 'course', slug: 'course', code: 'C014', liveStatus: 'ONLINE', liveVersionId: 'first',
+      localizations: next.course.localizations, trialRows: [], plans: [] };
+    const versions: Record<string, VersionSnapshot> = { first, next };
+    const service = new PortalProjectionService({
+      commerceCourse: { findUnique: async () => row },
+      courseVersion: { findUnique: async ({ where }: { where: { id: string } }) =>
+        ({ courseId: row.id, snapshotData: versions[where.id] }) },
+      courseCatalogueEntry: { findUnique: async () => null },
+      courseMediaAsset: { findFirst: async () => null },
+    } as never);
+    expect(await service.getCourseById(row.id)).toMatchObject({
+      provides: [{ title: 'Dual mode' }, { title: 'Custom credit' }],
+      detailByLanguage: {
+        'zh-CN': { shortDescription: '中文简介', overview: '中文完整概览', whatYouLearn: ['目标'],
+          provides: [{ title: '双模式' }, { title: '自定义署名' }] },
+      },
+    });
+    row.liveVersionId = 'next';
+    expect(await service.getCourseById(row.id)).toMatchObject({
+      provides: [{ title: 'Dual mode' }],
+      detailByLanguage: { 'en-GB': { provides: [{ title: 'Dual mode' }] }, 'zh-CN': { provides: [{ title: '双模式' }] } },
+    });
+  });
+
   it('normalizes string and object provides and projects video learning points with startSeconds and unique localized nodes', async () => {
     const snapshot = buildSnapshot();
     const prisma = {

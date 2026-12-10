@@ -1,4 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
+import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 import { optionalString, requireArray } from './input';
 import { normalizeHeader, sheetCell } from './sheet-table';
 
@@ -13,12 +15,10 @@ import { normalizeHeader, sheetCell } from './sheet-table';
  * Type、Title、Author、Why 四列都空的行（模板里没动过的预填行）直接跳过，不算错。
  */
 
-export const READING_TYPES: ReadonlySet<string> = new Set([
-  'BOOK',
-  'ARTICLE',
-  'PAPER',
-  'OTHER',
-]);
+const READING_TYPE_LABELS = ['Book', 'Article', 'Paper', 'Other'];
+export const READING_TYPES: ReadonlySet<string> = new Set(
+  READING_TYPE_LABELS.map((label) => label.toUpperCase()),
+);
 
 export interface ReadingInput {
   /** 已有的一行：带上它的 id 就改这一行，不换 id。 */
@@ -161,7 +161,6 @@ export function checkReadingRows(
   return result;
 }
 
-const BOM = String.fromCharCode(0xfeff);
 const TEMPLATE_HEADER = [
   'Course ID',
   'Lesson ID',
@@ -171,25 +170,31 @@ const TEMPLATE_HEADER = [
   'Why we recommend it',
 ];
 
-/** CSV 单元格：含逗号、引号、换行的加引号；以 = + - @ 开头的加 ' 前缀，Excel 不会当公式执行。 */
-function csvField(value: string): string {
-  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-}
-
 /**
- * 导入模板：BOM 开头，一个启用课时一行，只预填 Course ID 和 Lesson ID，
- * 每行的列数与表头相同。同一个课时要几条阅读，就把那一行复制几行。
+ * Blank import rows carry only the course and lesson IDs. The Type options
+ * belong to Excel's cell validation, including rows added after download.
  */
-export function readingTemplateCsv(
+export async function readingTemplateWorkbook(
   courseCode: string,
   lessons: ReadonlyArray<{ code: string }>,
-): string {
-  const lines = [TEMPLATE_HEADER.join(',')];
-  for (const lesson of lessons) {
-    const cells = [courseCode, lesson.code];
-    while (cells.length < TEMPLATE_HEADER.length) cells.push('');
-    lines.push(cells.map(csvField).join(','));
-  }
-  return `${BOM}${lines.join('\r\n')}\r\n`;
+): Promise<Buffer> {
+  const rows = lessons.map(({ code }) => [courseCode, code, '', '', '', '']);
+  const sheet = XLSX.utils.aoa_to_sheet([TEMPLATE_HEADER, ...rows]);
+  sheet['!cols'] = [14, 14, 14, 30, 25, 45].map((wch) => ({ wch }));
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Readings');
+  const bytes = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+  // SheetJS writes the worksheet data but does not write Excel dropdown rules.
+  const archive = await JSZip.loadAsync(bytes);
+  const sheetPath = 'xl/worksheets/sheet1.xml';
+  const worksheet = await archive.file(sheetPath)!.async('string');
+  const choices = READING_TYPE_LABELS.join(',');
+  const validation =
+    '<dataValidations count="1">' +
+    '<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="C2:C1048576">' +
+    `<formula1>"${choices}"</formula1>` +
+    '</dataValidation></dataValidations>';
+  archive.file(sheetPath, worksheet.replace('</sheetData>', '</sheetData>' + validation));
+  return archive.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }

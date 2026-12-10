@@ -259,6 +259,23 @@ describe('CourseInfoSection issue highlighting and focus', () => {
     assert.equal(screen.getByTestId('info-title-zh').getAttribute('aria-invalid'), null)
   })
 
+  test('explains that 400 × 185 px describes the fitted cover and the size limit applies to the original', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ success: true, data: { imageBytes: 20 * 1024 * 1024 } });
+    try {
+      const props = {
+        course: baseCourse, categories: [], busy: false, setBusy: () => {},
+        onReload: async () => {}, onNotice: () => {}, onNext: () => {}, canEdit: true,
+      };
+      const view = render(<CourseInfoSection {...props} locale="en-GB" />);
+      assert.ok(await screen.findByText(/fitted automatically to 400 × 185 px.*original image up to 20\.0 MB/i));
+      view.rerender(<CourseInfoSection {...props} locale="zh-CN" />);
+      assert.ok(screen.getByText(/自动适配为 400 × 185 px.*原图不得超过 20\.0 MB/));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test('issueFocus focuses category, cover trigger, learn, and provides add buttons', async () => {
     const focused = { count: 0 }
     const props = {

@@ -423,8 +423,12 @@ export function CourseInfoSection({
             label={L(locale, '课程封面 *', 'Course cover *')}
             hint={
               mediaLimits
-                ? L(locale, `JPG 或 PNG，自动适配 400 × 185 px，单文件最大 ${formatBytes(mediaLimits.imageBytes)}。`, `JPG or PNG, fitted to 400 × 185 px, up to ${formatBytes(mediaLimits.imageBytes)}.`)
-                : L(locale, 'JPG 或 PNG，自动适配 400 × 185 px。', 'JPG or PNG, fitted to 400 × 185 px.')
+                ? L(
+                    locale,
+                    `上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。原图不得超过 ${formatBytes(mediaLimits.imageBytes)}。`,
+                    `JPG or PNG covers are fitted automatically to 400 × 185 px. Upload an original image up to ${formatBytes(mediaLimits.imageBytes)}.`,
+                  )
+                : L(locale, '上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。', 'JPG or PNG covers are fitted automatically to 400 × 185 px.')
             }
           >
             {(() => {

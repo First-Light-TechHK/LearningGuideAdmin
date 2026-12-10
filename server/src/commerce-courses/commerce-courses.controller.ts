@@ -642,13 +642,13 @@ export class CommerceCoursesController {
 
   @Get(':id/readings/template')
   async readingsTemplate(@Param('id') id: string, @Res() res: Response) {
-    const csv = await this.authoring.downloadReadingTemplate(id);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    const workbook = await this.authoring.downloadReadingTemplate(id);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="readings-template.csv"',
+      'attachment; filename="readings-template.xlsx"',
     );
-    res.send(csv);
+    res.send(workbook);
   }
 
   @Put(':id/lessons/:lessonId/knowledge-test')

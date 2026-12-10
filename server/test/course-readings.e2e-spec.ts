@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { App } from 'supertest/types';
 import type TestAgent from 'supertest/lib/agent';
+import * as XLSX from 'xlsx';
 
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
@@ -371,15 +372,9 @@ describe('Recommended reading (e2e)', () => {
   });
 
   describe('template', () => {
-    it('starts with a BOM, is prefilled, and has the same width on every row', async () => {
-      const { course: made, lessons } = await course(2);
-      await agent
-        .put(`/api/backoffice/courses/${made.id}/lessons/${lessons[0].id}`)
-        .send({ language: 'en-GB', title: 'Models, and more' })
-        .expect(200);
-
-      const response = await agent
-        .get(`/api/backoffice/courses/${made.id}/readings/template`)
+    async function download(courseId: string) {
+      return agent
+        .get(`/api/backoffice/courses/${courseId}/readings/template`)
         .buffer(true)
         .parse((res, done) => {
           const chunks: Buffer[] = [];
@@ -387,39 +382,51 @@ describe('Recommended reading (e2e)', () => {
           res.on('end', () => done(null, Buffer.concat(chunks)));
         })
         .expect(200);
+    }
 
-      const bytes = response.body as Buffer;
-      expect(response.headers['content-type']).toContain('text/csv');
-      expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
-      const text = bytes.toString('utf8').slice(1);
-      const lines = text.trim().split(/\r?\n/);
-      expect(lines[0]).toBe(
-        'Course ID,Lesson ID,Type,Title,Author,Why we recommend it',
+    it('downloads an Excel template with course and lesson IDs and no reading values', async () => {
+      const { course: made, lessons } = await course(2);
+      await agent
+        .put(`/api/backoffice/courses/${made.id}/lessons/${lessons[0].id}`)
+        .send({ language: 'en-GB', title: 'Models, and more' })
+        .expect(200);
+
+      const template = await download(made.id);
+      expect(template.headers['content-type']).toContain(
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      expect(lines).toHaveLength(3);
-      expect(lines.slice(1)).toEqual(
-        lessons.map((lesson) => `${made.code},${lesson.code},,,,`),
-      );
+      expect(template.headers['content-disposition']).toBe('attachment; filename="readings-template.xlsx"');
+      const workbook = XLSX.read(template.body as Buffer);
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      expect(XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' })).toEqual([
+        ['Course ID', 'Lesson ID', 'Type', 'Title', 'Author', 'Why we recommend it'],
+        ...lessons.map((lesson) => [made.code, lesson.code, '', '', '', '']),
+      ]);
+      await agent
+        .post(`/api/backoffice/courses/${made.id}/readings/import`)
+        .attach('file', template.body as Buffer, 'readings-template.xlsx')
+        .expect(201)
+        .expect(({ body }: { body: SuccessResponse<ImportResult> }) => {
+          expect(body.data).toEqual({ rowsRead: 0, added: 0, errors: [], byLesson: [] });
+        });
+      expect(await stored(lessons[0].id)).toHaveLength(0);
     });
 
     it('round-trips five readings for a single lesson with IDs on every row', async () => {
       const { course: made, lessons } = await course();
-      const template = await agent
-        .get(`/api/backoffice/courses/${made.id}/readings/template`)
-        .expect(200);
-      const rows = String(template.text).trim().split(/\r?\n/);
-      expect(rows[1]).toBe(`${made.code},${lessons[0].code},,,,`);
-      rows[1] = rows[1].replace(
-        /,,,,$/,
-        ',Book,"Modeling Life, pp 16–23","Garfinkel, Shevtsov, Guo",Because',
-      );
-      for (let n = 2; n <= 5; n++)
-        rows.push(
-          `${made.code},${lessons[0].code},Article,Reading ${n},Author ${n},Reason ${n}`,
-        );
+      const template = await download(made.id);
+      const workbook = XLSX.read(template.body as Buffer);
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      XLSX.utils.sheet_add_aoa(sheet, [
+        ['Book', 'Modeling Life, pp 16–23', 'Garfinkel, Shevtsov, Guo', 'Because'],
+      ], { origin: 'C2' });
+      XLSX.utils.sheet_add_aoa(sheet, [2, 3, 4, 5].map((n) => [
+        made.code, lessons[0].code, 'Article', `Reading ${n}`, `Author ${n}`, `Reason ${n}`,
+      ]), { origin: 'A3' });
+      const filled = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
       const response: SuccessResponse<ImportResult> = await agent
         .post(`/api/backoffice/courses/${made.id}/readings/import`)
-        .attach('file', Buffer.from(`${rows.join('\r\n')}\r\n`), 'filled.csv');
+        .attach('file', filled, 'filled.xlsx');
       expect(response.status).toBe(201);
       expect(response.body.data).toEqual({
         rowsRead: 5,

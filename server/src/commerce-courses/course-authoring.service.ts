@@ -42,7 +42,7 @@ import {
   checkReadingRows,
   missingReadingColumns,
   parseReadingList,
-  readingTemplateCsv,
+  readingTemplateWorkbook,
 } from './reading-import';
 import {
   normalizeHeader,
@@ -909,9 +909,9 @@ export class CourseAuthoringService {
     return { courseCode: course.code, lessons };
   }
 
-  async downloadReadingTemplate(courseId: string): Promise<string> {
+  async downloadReadingTemplate(courseId: string): Promise<Buffer> {
     const { courseCode, lessons } = await this.templateIdentifiers(courseId);
-    return readingTemplateCsv(courseCode, lessons);
+    return readingTemplateWorkbook(courseCode, lessons);
   }
 
   async importUnderstanding(
