@@ -29,7 +29,7 @@ export class OpenRouterTransportError extends Error {
   }
 }
 
-function streamTransportError(
+function transportError(
   error: unknown,
   stage: LlmStreamFailureStage,
 ): OpenRouterTransportError | LlmTimeoutError | undefined {
@@ -159,9 +159,18 @@ export class OpenRouterProvider implements LlmProvider {
         },
       }),
       signal: opts.signal,
+    }).catch((error: unknown) => {
+      opts.signal?.throwIfAborted();
+      throw transportError(error, 'response_headers') ?? error;
     });
     if (!response.ok) throw await openRouterError(response);
-    const payload = (await response.json()) as {
+    const payload = (await response.json().catch((error: unknown) => {
+      opts.signal?.throwIfAborted();
+      throw (
+        transportError(error, 'stream') ??
+        new OpenRouterHttpError(response.status, 'invalid_json_response')
+      );
+    })) as {
       error?: unknown;
       choices?: Array<{
         error?: unknown;
@@ -267,7 +276,7 @@ export class OpenRouterProvider implements LlmProvider {
       if (timeoutSignal?.aborted || connectionController?.signal.aborted) {
         throw new LlmTimeoutError('response_headers');
       }
-      throw streamTransportError(error, 'response_headers') ?? error;
+      throw transportError(error, 'response_headers') ?? error;
     } finally {
       if (connectionTimer) clearTimeout(connectionTimer);
     }
@@ -302,7 +311,7 @@ export class OpenRouterProvider implements LlmProvider {
         } catch (error) {
           opts.signal?.throwIfAborted();
           if (timeoutSignal?.aborted) throw new LlmTimeoutError(stage);
-          throw streamTransportError(error, stage) ?? error;
+          throw transportError(error, stage) ?? error;
         }
         const { done, value } = read;
         if (done) {
