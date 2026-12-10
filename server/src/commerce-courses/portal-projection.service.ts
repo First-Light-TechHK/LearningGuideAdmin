@@ -6,12 +6,14 @@ import {
   isVersionSnapshot,
   snapshotCategoryId,
   snapshotUnderstanding,
+  snapshotToCompletenessInput,
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
+import { computeCompleteness } from './completeness';
 
 function videoContentId(...parts: string[]) {
   return 'video-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -49,6 +51,28 @@ function canProjectLiveStatus(status: string, enrolledAudience: boolean) {
   return status === 'ONLINE' || enrolledAudience && status === 'HIDDEN';
 }
 
+function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
+  let visible = snapshot.visibleStudyLessonIds;
+  if (!Array.isArray(visible)) {
+    // Legacy projections with a partial snapshot retain their existing shape.
+    // A complete publishable snapshot carries enough information to reapply the Study gate.
+    if (!snapshot.course.learningLanguages?.length || !snapshot.course.learningMode) return snapshot;
+    const completeness = computeCompleteness(snapshotToCompletenessInput(snapshot, {
+      trialEnabled: false,
+      trialRows: [],
+    }));
+    if (!completeness.canPublish) return snapshot;
+    visible = completeness.steps.content.lessons
+      .filter((lesson) => lesson.studyComplete)
+      .map((lesson) => lesson.lessonId);
+  }
+  const ids = new Set(visible);
+  return {
+    ...snapshot,
+    course: { ...snapshot.course, lessons: snapshot.course.lessons.filter((lesson) => ids.has(lesson.id)) },
+  };
+}
+
 @Injectable()
 export class PortalProjectionService {
   constructor(private readonly prisma: PrismaService) {}
@@ -78,7 +102,7 @@ export class PortalProjectionService {
         if (!version || version.courseId !== row.id) return [];
         const snapshot = version.snapshotData;
         if (!isVersionSnapshot(snapshot)) return [];
-        return [{ row, snapshot }];
+        return [{ row, snapshot: learnerSnapshot(snapshot) }];
       });
       const categoryIds = [
         ...new Set(
@@ -169,7 +193,7 @@ export class PortalProjectionService {
       },
     );
     return {
-      ...this.toDetail({ ...row, category, cover }, snapshot),
+      ...this.toDetail({ ...row, category, cover }, learnerSnapshot(snapshot)),
       ...(row.liveStatus === 'HIDDEN' ? { liveStatus: 'HIDDEN' as const } : {}),
       publishedVersionId: row.liveVersionId,
     };
@@ -260,7 +284,7 @@ export class PortalProjectionService {
       select: { snapshotData: true },
     });
     const snapshot = live?.snapshotData;
-    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(snapshot).includes(assetId)) return null;
+    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(learnerSnapshot(snapshot)).includes(assetId)) return null;
     const asset = await this.prisma.courseMediaAsset.findFirst({
       where: { id: assetId, courseId },
       select: { storageKey: true, extension: true, size: true },

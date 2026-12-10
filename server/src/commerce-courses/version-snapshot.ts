@@ -26,6 +26,8 @@ import type {
 export interface VersionSnapshot {
   formatVersion: 2;
   capturedAt: string;
+  /** Lesson IDs approved by the publish-time Study & Exploration check. */
+  visibleStudyLessonIds?: string[];
   course: {
     code: string;
     slug: string;
@@ -223,7 +225,7 @@ export async function captureVersionSnapshot(
             sourceText: exhibit.sourceText,
             localized: exhibit.localized,
           })),
-          learningPoints: lesson.learningPoints.map((lp) => ({
+          learningPoints: (lesson.learningPoints ?? []).map((lp) => ({
             language: lp.language,
             code: lp.code,
             title: lp.title,

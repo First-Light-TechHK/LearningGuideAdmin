@@ -424,3 +424,75 @@ describe('course preview policy in the live projection', () => {
     },
   );
 });
+
+describe('published Study & Exploration visibility', () => {
+  it('excludes an incomplete bilingual lesson and its media from an otherwise publishable legacy snapshot', async () => {
+    const snapshot = buildSnapshot({ learningMode: 'VIDEO_ONLY' });
+    snapshot.course.localizations = ['en-GB', 'zh-CN'].map((language) => ({
+      language,
+      title: 'Course title',
+      shortDescription: 'Summary',
+      overview: 'Overview',
+      whatYouLearn: ['One', 'Two', 'Three', 'Four'],
+      provides: ['One', 'Two', 'Three', 'Four'],
+    }));
+    const complete = snapshot.course.lessons[0];
+    complete.localizations = ['en-GB', 'zh-CN'].map((language) => ({
+      language,
+      title: 'Complete lesson',
+      description: 'Summary',
+      videoAssetId: 'complete-' + language,
+      videoDurationSeconds: 120,
+      textHtml: null,
+      textLearningPoints: [],
+    }));
+    complete.learningPoints = complete.localizations.map(({ language }) => ({
+      language,
+      code: 'V1',
+      title: 'Start here',
+      source: 'VIDEO',
+      timeSeconds: 0,
+      anchorHeading: null,
+      sortOrder: 0,
+    }));
+    complete.exhibits = [];
+    complete.triggers = [];
+    complete.readings = [{
+      language: 'en-GB', type: 'BOOK', title: 'A book', author: 'An author',
+      whyRecommended: 'Further reading', sortOrder: 0,
+    }];
+    const incomplete = structuredClone(complete);
+    incomplete.id = 'lesson-2';
+    incomplete.code = 'L002';
+    incomplete.sortOrder = 0;
+    incomplete.localizations[0].videoAssetId = null;
+    incomplete.localizations[1].videoAssetId = 'incomplete-zh';
+    snapshot.course.lessons.push(incomplete);
+    const row = {
+      id: 'course', slug: 'course', code: 'C012', categoryId: 'cat-1', coverAssetId: 'cover-1',
+      liveStatus: 'ONLINE', liveVersionId: 'version', trialRows: [], plans: [],
+    };
+    const version = { id: 'version', courseId: 'course', snapshotData: snapshot, versionLabel: '1.1' };
+    const service = new PortalProjectionService({
+      commerceCourse: { findMany: async () => [row], findUnique: async () => row },
+      courseVersion: {
+        findMany: async () => [version],
+        findUnique: async () => version,
+        findFirst: async () => version,
+      },
+      courseCatalogueEntry: { findMany: async () => [], findUnique: async () => null },
+      courseMediaAsset: {
+        findMany: async () => [],
+        findFirst: async () => ({ storageKey: 'file.mp4', extension: 'mp4', size: 42 }),
+      },
+    } as never);
+
+    expect(await service.listCourses()).toMatchObject([{ lessonCount: 1, totalDurationSeconds: 120 }]);
+    const detail = await service.getCourseById(row.id);
+    expect(detail?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([complete.id]);
+    expect(await service.getMediaBytes(row.id, 'incomplete-zh')).toBeNull();
+    expect(await service.getMediaBytes(row.id, 'complete-en-GB')).not.toBeNull();
+    const preview = await service.getPreviewCourse(row.id, version.id);
+    expect(preview?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([incomplete.id, complete.id]);
+  });
+});
