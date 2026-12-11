@@ -1,4 +1,5 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { courseCount } from '../lib/courseCount';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import type {
@@ -47,10 +48,12 @@ export function CourseEditorPage() {
   const [historyPage, setHistoryPage] = useState(1);
   const [tab, setTab] = useState<Tab>(() => query.get('tab') === 'content' ? 'content' : 'info');
   const [activeLessonId, setActiveLessonId] = useState(() => query.get('lessonId') ?? '');
-  const [contentLanguage, setContentLanguage] = useState('en-GB');
+  const [selectedContentLanguage, setContentLanguage] = useState<string | null>(null);
+  const contentLanguage = selectedContentLanguage || course?.defaultContentLanguage || course?.learningLanguages[0] || 'en-GB';
   const [issueFocus, setIssueFocus] = useState<CourseIssue | null>(null);
   const clearIssueFocus = useCallback(() => setIssueFocus(null), []);
   const [loading, setLoading] = useState(true);
+  const [loadFailure, setLoadFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   // 失败提示按服务器的错误码写成当前语言；stale = 别人在你打开后保存过（页面上已输入的内容保持不动，由用户决定是否重新载入）。
@@ -90,7 +93,9 @@ export function CourseEditorPage() {
   const previewEntry = cachedPreviewEntry();
   const [previewOpening, setPreviewOpening] = useState(false);
 
+  const latestLoad = useRef(0);
   const fetchLoad = useCallback((): Promise<CourseDetail | null> => {
+    const loadId = ++latestLoad.current;
     return Promise.all([
       boRequest<CourseDetail>(`/api/backoffice/courses/${courseId}`),
       boRequest<TrialSettings>(`/api/backoffice/courses/${courseId}/trial`),
@@ -100,20 +105,22 @@ export function CourseEditorPage() {
       ),
       boRequest<Array<{ id: string; name: string }>>(`/api/backoffice/courses/categories`),
     ]).then(([detail, trialResult, versionsResult, historyResult, categoriesResult]) => {
+      if (loadId !== latestLoad.current) return null;
       setLoading(false);
       if (!detail.success) {
-        reportFailure(L(locale, '课程加载失败', 'Could not load course'), detail);
+        const action = L(locale, '课程加载失败', 'Could not load course');
+        if (languageInitFor.current === courseId) reportFailure(action, detail);
+        else setLoadFailure(courseFailureNotice(locale, action, detail));
         return null;
       }
+      setLoadFailure(null);
       setFailure(null);
       setCourse(detail.data);
       // 保存后会重新载入：正在编辑的内容语言保持不变，只有它已不在学习语言里才回到默认语言。
       const firstLoad = languageInitFor.current !== detail.data.id;
       languageInitFor.current = detail.data.id;
       setContentLanguage((current) =>
-        !firstLoad && detail.data.learningLanguages.includes(current)
-          ? current
-          : detail.data.defaultContentLanguage || detail.data.learningLanguages[0] || 'en-GB',
+        !firstLoad && current && detail.data.learningLanguages.includes(current) ? current : null,
       );
       setActiveLessonId((current) =>
         detail.data.lessons.some((lesson) => lesson.id === current)
@@ -139,9 +146,12 @@ export function CourseEditorPage() {
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
   const load = useCallback((): Promise<CourseDetail | null> => {
-    if (!course) setLoading(true);
+    if (course?.id !== courseId) {
+      setLoadFailure(null);
+      setLoading(true);
+    }
     return fetchLoad();
-  }, [course, fetchLoad]);
+  }, [course, courseId, fetchLoad]);
   const loadVoid = useCallback(async () => {
     await load();
   }, [load]);
@@ -157,7 +167,8 @@ export function CourseEditorPage() {
 
   async function openPreview() {
     if (previewEntry !== 'portal') {
-      navigate(`/${locale}/course/${courseId}/preview`);
+      const query = selectedContentLanguage ? `?contentLanguage=${encodeURIComponent(selectedContentLanguage)}` : '';
+      navigate(`/${locale}/course/${courseId}/preview${query}`);
       return;
     }
     if (!course) return;
@@ -166,6 +177,7 @@ export function CourseEditorPage() {
     setPreviewOpening(true);
     const popup = window.open('about:blank', '_blank');
     const query = new URLSearchParams({ locale });
+    if (selectedContentLanguage) query.set('contentLanguage', selectedContentLanguage);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${course.id}/portal-preview?${query.toString()}`,
     );
@@ -242,8 +254,16 @@ export function CourseEditorPage() {
     return () => window.cancelAnimationFrame(frame);
   }, [issueFocus, tab, trial, clearIssueFocus]);
 
-  if (loading || !course) {
-    return <section className="card cardGrow"><p style={{ margin: 0, opacity: 0.7 }}>{L(locale, '加载中…', 'Loading…')}</p>{(failure || notice) && <p style={{ color: '#b42318' }}>{failure?.text ?? notice}</p>}</section>;
+  if (loading) {
+    return <section className="card cardGrow"><p role="status" style={{ margin: 0, opacity: 0.7 }}>{t(locale as Locale, 'common.loading')}</p></section>;
+  }
+  if (course?.id !== courseId) {
+    return (
+      <section className="card cardGrow">
+        {loadFailure && <p role="alert" style={{ color: '#b42318' }}>{loadFailure}</p>}
+        <button type="button" style={buttonStyle} onClick={() => void load()}>{t(locale as Locale, 'common.retry')}</button>
+      </section>
+    );
   }
 
   // 页签只表达名称与完成标记；状态（草稿 / 线上）只在头部摘要出现一次。
@@ -293,7 +313,7 @@ export function CourseEditorPage() {
               {' · '}
               {course.learningLanguages.map((language) => languageLabel(locale, language)).join(locale.startsWith('zh') ? '、' : ', ')}
               {' · '}
-              {course.lessons.length} {L(locale, '个课时', 'lessons')}
+              {courseCount(locale, 'lessons', course.lessons.length)}
             </span>
           </div>
         </div>
@@ -416,7 +436,7 @@ export function CourseEditorPage() {
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
           {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} onContentLanguageChange={setContentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
-          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
+          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>
       </div>
       {toast && (

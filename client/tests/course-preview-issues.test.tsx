@@ -51,6 +51,60 @@ function previewCourse(lessons: PreviewCourse['completeness']['steps']['content'
 }
 
 describe('CoursePreviewPage pending lesson issues', () => {
+  test('the preview labels trial boundaries in the route language', async () => {
+    const server = installFakeServer()
+    server.on('GET', '/api/backoffice/courses/c1/preview', {
+      data: {
+        ...previewCourse([]),
+        lessons: [{
+          id: 'l1', index: 1, code: 'L001', title: 'Trial lesson', description: null,
+          videoAssetId: null, videoDurationSeconds: 60, textHtml: null,
+          learningPoints: [], exhibits: [], readings: [],
+          knowledgeTest: { enabled: false, questions: [] }, applicationTest: null,
+          trial: { status: 'READY', videoCutoffSeconds: 30, textCutoffLearningPointId: 'LP1' },
+        }],
+      } satisfies PreviewCourse,
+    })
+    try {
+      for (const [locale, expected] of [
+        ['zh-CN', '试看范围：视频 0:30 · 文本学习点 LP1'],
+        ['en-GB', 'Trial: Video 0:30 · Text learning point LP1'],
+      ]) {
+        const page = render(
+          <MemoryRouter initialEntries={[`/${locale}/course/c1/preview`]}>
+            <Routes><Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} /></Routes>
+          </MemoryRouter>,
+        )
+        assert.ok(await screen.findByText(expected))
+        page.unmount()
+      }
+    } finally {
+      server.restore()
+    }
+  })
+
+  test('the preview reports a course error in the route language instead of the API code', async () => {
+    const server = installFakeServer()
+    server.on('GET', '/api/backoffice/courses/c1/preview', { status: 404, error: 'COURSE_NOT_FOUND' })
+    try {
+      for (const [locale, message] of [
+        ['zh-CN', '加载失败：这门课程已不存在。'],
+        ['en-GB', 'Load failed: This course no longer exists.'],
+      ]) {
+        const page = render(
+          <MemoryRouter initialEntries={[`/${locale}/course/c1/preview`]}>
+            <Routes><Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} /></Routes>
+          </MemoryRouter>,
+        )
+        assert.ok(await screen.findByText(message))
+        assert.doesNotMatch(page.container.textContent ?? '', /INTERNAL_ERROR|COURSE_NOT_FOUND/)
+        page.unmount()
+      }
+    } finally {
+      server.restore()
+    }
+  })
+
   test('prefers structured lesson.issues with language and field instead of bare Required or Text is required', async () => {
     const server = installFakeServer()
     server.on('GET', '/api/backoffice/courses/c1/preview', {
@@ -205,6 +259,23 @@ describe('CourseInfoSection issue highlighting and focus', () => {
     assert.equal(screen.getByTestId('info-title-zh').getAttribute('aria-invalid'), null)
   })
 
+  test('explains that 400 × 185 px describes the fitted cover and the size limit applies to the original', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ success: true, data: { imageBytes: 20 * 1024 * 1024 } });
+    try {
+      const props = {
+        course: baseCourse, categories: [], busy: false, setBusy: () => {},
+        onReload: async () => {}, onNotice: () => {}, onNext: () => {}, canEdit: true,
+      };
+      const view = render(<CourseInfoSection {...props} locale="en-GB" />);
+      assert.ok(await screen.findByText(/fitted automatically to 400 × 185 px.*original image up to 20\.0 MB/i));
+      view.rerender(<CourseInfoSection {...props} locale="zh-CN" />);
+      assert.ok(screen.getByText(/自动适配为 400 × 185 px.*原图不得超过 20\.0 MB/));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test('issueFocus focuses category, cover trigger, learn, and provides add buttons', async () => {
     const focused = { count: 0 }
     const props = {
@@ -331,4 +402,22 @@ describe('UnderstandingPanel server issues and focus', () => {
     assert.equal(document.activeElement, screen.getByTestId('application-answer'))
     assert.equal(focused.count, 5)
   })
+})
+
+test('the learner preview sends explicit content language without replacing the interface locale or version', async () => {
+  const server = installFakeServer()
+  const path = '/api/backoffice/courses/c1/preview'
+  server.on('GET', path, { data: previewCourse([]) })
+  try {
+    render(
+      <MemoryRouter initialEntries={['/en-GB/course/c1/preview?versionId=v1&contentLanguage=zh-CN']}>
+        <Routes><Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    assert.ok(await screen.findByRole('heading', { name: 'Preview Course', exact: true }))
+    assert.ok(screen.getByRole('heading', { name: 'Course outline', exact: true }))
+    const [request] = server.callsTo('GET', path)
+    assert.equal(request.query.get('versionId'), 'v1')
+    assert.equal(request.query.get('contentLanguage'), 'zh-CN')
+  } finally { server.restore() }
 })

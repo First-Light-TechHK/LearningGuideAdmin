@@ -1,9 +1,9 @@
-import { usePathname, useRouter } from "../lib/navigation";
 import { useState } from "react";
+import { useLocation } from "react-router-dom";
 
 import { ChevronDownIcon } from "./icons";
 import { localeHref, otherLocale } from "../lib/i18n/config";
-import { useLocale } from "../lib/navigation";
+import { useLocale, useRouter } from "../lib/navigation";
 import { boFetch } from "../lib/api";
 import { t } from "../lib/i18n/messages";
 
@@ -19,7 +19,7 @@ export function LocaleSwitch({
 }) {
   const locale = useLocale();
   const router = useRouter();
-  const pathname = usePathname();
+  const { pathname, search, hash } = useLocation();
   const target = otherLocale(locale);
   const [busy, setBusy] = useState(false);
 
@@ -27,7 +27,7 @@ export function LocaleSwitch({
     if (busy) return;
     setBusy(true);
     try {
-      const href = localeHref(pathname ?? `/${locale}/course`, target);
+      const href = localeHref(pathname, target) + search + hash;
       if (persist) {
         try {
           await boFetch("/api/preferences/locale", {

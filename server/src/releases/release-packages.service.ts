@@ -21,6 +21,7 @@ import {
   type TeachingPackageCompiler,
 } from '../ks/contract/teaching-package-compiler';
 import {
+  referenceContentIdentity,
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
 } from '../ks/contract/teaching-references';
@@ -704,8 +705,8 @@ export class ReleasePackagesService {
       if (!local) continue;
       const same =
         local.kind === ref.kind &&
-        (local.kind === 'latex'
-          ? local.value === ref.value
+        (local.kind !== 'image'
+          ? referenceContentIdentity(local) === referenceContentIdentity(ref)
           : (await this.files.getImage(courseId, local.value))?.bytes.equals(
               images.get(ref.value) ?? Buffer.alloc(0),
             ));

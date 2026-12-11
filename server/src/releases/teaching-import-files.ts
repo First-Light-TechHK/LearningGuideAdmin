@@ -55,6 +55,17 @@ const workbookDefinitions = {
     en: ['Course reference number', 'Name', 'Explanation', 'Formula'],
     zh: ['课程引用编号', '名称', '解释', '公式'],
   },
+  book: {
+    name: 'Reading List',
+    en: [
+      'Course reference number',
+      'Book title',
+      'Author',
+      'Recommendation reason',
+      'Source URL',
+    ],
+    zh: ['课程引用编号', '书名', '作者', '推荐理由', '来源链接'],
+  },
 };
 export type WorkbookKind = keyof typeof workbookDefinitions;
 export const workbookKinds = Object.keys(workbookDefinitions) as WorkbookKind[];
@@ -148,7 +159,7 @@ function writeWorkbook(
         ? definitionColumns
         : kind === 'professor_qa'
           ? workbookColumns
-          : [0, 1, 2, 3];
+          : definition[language].map((_, column) => column);
     const header = columns.map(
       (column) =>
         definition[language][column] +
@@ -418,7 +429,12 @@ function readTeachingSheet(
       issues.push({ ...location, code: 'headerDuplicate', field: en[column] });
     else columns.set(column, c);
   }
-  for (const column of isTextSheet(kind) ? [0, 2] : [0, 1, 2, 3]) {
+  const requiredColumns = isTextSheet(kind)
+    ? [0, 2]
+    : kind === 'book'
+      ? [1, 2, 3]
+      : [0, 1, 2, 3];
+  for (const column of requiredColumns) {
     if (!columns.has(column))
       issues.push({ code: 'headerMissing', sheet: name, field: en[column] });
   }
@@ -698,6 +714,13 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
     'The two variables at the same time.',
     'x(t)=\\begin{bmatrix}\nS(t) \\\\\nT(t)\n\\end{bmatrix}',
   ];
+  const book = [
+    'BK-01',
+    'Modeling a system',
+    'Example author',
+    'Start with the chapter on state variables.\n\nThen compare its examples of model assumptions.',
+    'https://example.com/books/modeling',
+  ];
   const sheets: SheetOutput[] = [];
   for (const kind of kinds) {
     if (kind === 'image') {
@@ -733,6 +756,8 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
           ],
         ],
       });
+    } else if (kind === 'book') {
+      sheets.push({ kind, rows: [book] });
     } else if (kind === 'concept')
       sheets.push({
         kind,
@@ -742,6 +767,7 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
       const examples = [
         kinds.includes('latex') && '{{ref:L3-F01}}',
         kinds.includes('image') && '{{ref:L3-I01}}',
+        kinds.includes('book') && '{{ref:' + book[0] + '}}',
       ].filter(Boolean);
       sheets.push({
         kind,

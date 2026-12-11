@@ -33,6 +33,11 @@ Portal 页面不应直接读 Admin 的工作区草稿；草稿预览走短时效
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `limit` | number | `50` | 返回条数上限 |
+| `audience` | string | 无 | Portal 服务可在 `paged=1` 目录同步时传 `enrolled`；额外返回已发布、未归档的 Hidden 摘要并标记 `liveStatus: "HIDDEN"`。公开列表继续只返回 Online。 |
+
+### 已报名学习与媒体
+
+课程详情和封面、媒体端点支持服务端查询参数 `audience=enrolled`。Portal 仅在校验学员会话、当前有效权益以及该课的单课权益或已获授权的历史学习记录后，才用该参数获取 Hidden 课程内容。目录、搜索、推荐和公开试看不使用这一访问范围。Offline、未发布和已归档课程始终不返回；媒体仍须属于该课程的当前线上版本。
 
 ### 1.2 统一响应信封
 
@@ -157,6 +162,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 |---|---|
 | `id` | Admin 内部课程 UUID（详情寻址用） |
 | `code` | 对外课程主键（如 `C001`） |
+| `publishedVersionId` | 线上快照的不透明标识；发布新版本或切换版本后变更，供 Portal 刷新详情 |
 | `slug` | 路由别名 |
 | `title` / `shortDescription` / `description` | live 快照默认内容语言 |
 | `titlesByLanguage` | live 快照中有非空标题的课程语言映射；可缺省 |
@@ -308,6 +314,8 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 |---|---|
 | `whatYouLearn` | 课程本地化 JSON，通常是字符串数组 |
 | `provides` | 课程本地化 JSON，通常是 `{ type, title }[]` |
+| `detailByLanguage` | 发布快照里的各语言课程信息，键为语言代码。每个值含 `shortDescription`、`overview`、`whatYouLearn` 和 `provides`。空数组表示该语言没有条目。 |
+| `publishedVersionId` | 正式课程详情与课程列表使用同一线上快照标识；签名预览没有此字段。 |
 | `totalDurationSeconds` | 默认内容语言课时视频时长之和 |
 | `trial` | `enabled` 来自课程；`lessonIds` 来自 `TrialSetting.status='READY'` |
 | `plans` | 当前环境有效订阅计划；价格不属于版本快照 |
@@ -316,6 +324,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `sections[].lessons[].mediaByLanguage[language]` | 可选语言变体；`contents`、`durationSeconds` 与对应语言的试看截止字段。只包含课程已启用且快照中有本地化内容的语言 |
 | `contents[].url` | Portal 媒体端点相对路径 |
 | `contents[].nodes` | 展品 / 触发器节点 |
+| 文本 `contents[].previewHtml` | 试看课时为当前内容语言按指定 H1 学习点截出的正文。空字符串表示没有可公开的正文。完整 `html` 须经 Portal 课程权限验证后提供。 |
 
 > 所有媒体端点（正式 Portal 与 Admin 预览）都支持 HTTP `Range`（返回 `206` + `Content-Range` + `Accept-Ranges: bytes`），
 > 视频可直接拖动进度；三个入口（课程编辑、学员视角预览、在 Portal 中预览）与正式 Portal 读的是
@@ -397,6 +406,8 @@ GET /api/backoffice/courses/:id/portal-preview?locale=zh-CN&versionId=<可选>
 
 员工会话鉴权。`versionId` 为空表示当前草稿；传入表示指定版本快照。
 
+`locale` 选择预览页面语言。`contentLanguage` 可选，接受 `en-GB` 或 `zh-CN`，由编辑器明确选择后传入，独立于页面语言。未选择时，Portal 风格预览按页面语言读取 Course Information；课程没有对应的学习媒体时显示其实际支持的学习语言。学员视角入口 `/api/backoffice/courses/:id/preview` 也接受 `contentLanguage`，未传入时继续使用所选快照的默认学习语言。
+
 成功响应：
 
 ```json
@@ -453,7 +464,7 @@ GET /api/backoffice/courses/:id/portal-preview/content?token=<token>
 | 预览用途 | 数据来源 | 媒体端点 |
 |---|---|---|
 | 在 Portal 中预览 | `GET portal-preview/content`（内部调用 `PortalProjectionService.getPreviewCourse`，与 `/api/portal/v1/courses/:id` 同一 `toDetail`） | `portal-preview/cover`、`portal-preview/media/:assetId`（草稿可用、支持 Range） |
-| 正式 Portal | `GET /api/portal/v1/courses/:id` / `GET /api/portal/v1/preview/course` | `/api/portal/v1/media/**`（要求 ONLINE） |
+| 正式 Portal | `GET /api/portal/v1/courses/:id` / `GET /api/portal/v1/preview/course` | `/api/portal/v1/media/**`（Online；已报名服务读取可含 Hidden） |
 
 ### 7.4 Token 载荷
 
@@ -815,6 +826,7 @@ components:
         mode: { type: string }
         url: { type: string }
         html: { type: string }
+        previewHtml: { type: string }
         nodes:
           type: array
           items:

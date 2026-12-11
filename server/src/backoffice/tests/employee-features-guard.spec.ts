@@ -17,6 +17,7 @@ import request from 'supertest';
 import { configureApp } from '../../common/app-setup';
 import { AllExceptionsFilter } from '../../common/filters/all-exceptions.filter';
 import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   EMPLOYEE_ROLES,
   type EmployeeRole,
@@ -24,6 +25,8 @@ import {
 } from '../contracts/employee';
 import { resolveSession } from '../modules/user-authentication/services/session';
 import { BackofficeAccessGuard } from '../nest/backoffice-access.guard';
+import { BackofficeOrdersController } from '../nest/orders.controller';
+import { PortalOrdersClient } from '../modules/orders/portalOrdersClient';
 
 /**
  * 守卫层证明（owner 2026-11-20）：
@@ -43,6 +46,7 @@ jest.mock('../modules/user-authentication/services/session', () => ({
 jest.setTimeout(30_000);
 
 const mockGrantMaps = new Map<string, Map<string, boolean>>();
+const findCourseCategories = jest.fn();
 jest.mock('../repositories/featureGrantRepository', () => ({
   mapForEmployee: jest.fn((employeeId: string) =>
     Promise.resolve(
@@ -135,10 +139,22 @@ function grant(role: EmployeeRole, entries: Array<[string, boolean]>): void {
 
 async function createApp(
   rawCapabilities: string | undefined,
+  includePrisma = true,
 ): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    controllers: [FakeBackofficeController],
+    controllers: [FakeBackofficeController, BackofficeOrdersController],
     providers: [
+      PortalOrdersClient,
+      ...(includePrisma
+        ? [
+            {
+              provide: PrismaService,
+              useValue: {
+                courseCatalogueEntry: { findMany: findCourseCategories },
+              },
+            },
+          ]
+        : []),
       {
         provide: ConfigService,
         useValue: {
@@ -162,6 +178,8 @@ describe('BackofficeAccessGuard: account feature grants', () => {
 
   beforeEach(() => {
     mockGrantMaps.clear();
+    findCourseCategories.mockReset();
+    findCourseCategories.mockResolvedValue([]);
     (resolveSession as jest.Mock).mockImplementation((token?: string) =>
       Promise.resolve(
         token && (EMPLOYEE_ROLES as readonly string[]).includes(token)
@@ -174,10 +192,152 @@ describe('BackofficeAccessGuard: account feature grants', () => {
   afterEach(async () => {
     await app?.close();
     app = undefined;
+    jest.restoreAllMocks();
   });
 
   const server = (): Server => app!.getHttpServer() as Server;
   const as = (role: EmployeeRole) => `lgbo_session=${role}`;
+
+  it('allows order viewing and Stripe receipts to readers, and binds confirmation to the authenticated editor', async () => {
+    app = await createApp(undefined);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    const portalFetch = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return Promise.resolve(
+          Response.json(
+            url.endsWith('/receipt')
+              ? { url: 'https://invoice.stripe.com/i/test' }
+              : { ok: true },
+          ),
+        );
+      });
+    await request(server()).get('/api/orders').expect(401);
+    await request(server())
+      .get('/api/orders?search=order&status=paid')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(200);
+    const [listUrl, listInit] = portalFetch.mock.calls.at(-1)!;
+    expect(listUrl).toBe(
+      'http://portal.example.test/api/integration/orders?search=order&status=paid',
+    );
+    expect(listInit?.method).toBe('GET');
+    expect(new Headers(listInit?.headers).get('authorization')).toBe(
+      'Bearer order-transport-test-token',
+    );
+    await request(server())
+      .get('/api/orders/order-test/receipt')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(302)
+      .expect('Location', 'https://invoice.stripe.com/i/test');
+    await request(server())
+      .post('/api/orders/order-test/confirm-refund')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(403);
+    expect(portalFetch).toHaveBeenCalledTimes(2);
+    await request(server())
+      .post('/api/orders/order-test/confirm-refund')
+      .set('Cookie', as('ADMIN'))
+      .send({ operatorId: 'forged' })
+      .expect(200);
+    expect(portalFetch).toHaveBeenLastCalledWith(
+      'http://portal.example.test/api/integration/orders/order-test/confirm-refund',
+      expect.objectContaining({
+        method: 'POST',
+        body: '{"operatorId":"emp-ADMIN"}',
+      }),
+    );
+  });
+
+  it('returns the approved course categories to order readers without course access', async () => {
+    app = await createApp(undefined);
+    grant('COURSE_CREATOR', [['course.view', false]]);
+    findCourseCategories.mockResolvedValue(
+      [
+        'Science',
+        'Chinese Humanities',
+        'European Humanities',
+        'Society',
+        'Additional category',
+      ].map((name, index) => ({ id: String(index), name })),
+    );
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() =>
+        Promise.resolve(
+          Response.json({ items: [], total: 0, page: 1, pageSize: 10 }),
+        ),
+      );
+    const cookie = as('COURSE_CREATOR');
+    await request(server())
+      .get('/api/backoffice/courses')
+      .set('Cookie', cookie)
+      .expect(403);
+    const response = await request(server())
+      .get('/api/orders')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(response.body as unknown).toMatchObject({
+      data: {
+        categories: [
+          { id: 'category:Science', name: 'Science' },
+          { id: 'category:Chinese Humanities', name: 'Chinese Humanities' },
+          { id: 'category:European Humanities', name: 'European Humanities' },
+          { id: 'category:Society', name: 'Society' },
+        ],
+      },
+    });
+    expect(findCourseCategories).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { parentId: null, status: 'ACTIVE' },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      }),
+    );
+    findCourseCategories.mockRejectedValueOnce(new Error('unavailable'));
+    const degraded = await request(server())
+      .get('/api/orders')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(degraded.body as unknown).toMatchObject({
+      data: { categories: null, items: [] },
+    });
+  });
+
+  it('lists orders when no course catalogue provider is registered', async () => {
+    app = await createApp(undefined, false);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(Response.json({ items: [{ id: 'order-example' }] }));
+    await request(server())
+      .get('/api/orders')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body as unknown).toMatchObject({
+          data: { items: [{ id: 'order-example' }], categories: null },
+        });
+      });
+  });
 
   async function expectStatus(
     role: EmployeeRole,

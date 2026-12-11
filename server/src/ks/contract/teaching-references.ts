@@ -3,8 +3,37 @@ export interface LectureReference {
   code?: string;
   label: string;
   requires: string[];
-  kind: 'image' | 'latex';
+  kind: 'image' | 'latex' | 'book';
   value: string;
+  title?: string;
+  author?: string;
+  sourceUrl?: string;
+}
+
+export function isBookSource(value: unknown): boolean {
+  if (
+    typeof value !== 'string' ||
+    !/^https?:\/\//i.test(value) ||
+    value.length > 2048 ||
+    /[\s<>]/u.test(value)
+  )
+    return false;
+  try {
+    const url = new URL(value);
+    return !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function bookReferenceLabel(title: string, code: string): string {
+  return title.replace(/[[\]\\]/g, ' ').trim() || code;
+}
+
+export function referenceContentIdentity(ref: LectureReference) {
+  return ref.kind === 'book'
+    ? JSON.stringify([ref.title, ref.author, ref.value, ref.sourceUrl ?? ''])
+    : ref.value;
 }
 
 export function normalizeReferenceLatex(value: string) {
@@ -42,7 +71,21 @@ export function readLectureReferences(
       ) ||
       typeof object.value !== 'string' ||
       !object.value.trim() ||
-      (object.kind !== 'image' && object.kind !== 'latex') ||
+      (object.kind !== 'image' &&
+        object.kind !== 'latex' &&
+        object.kind !== 'book') ||
+      (object.kind === 'book' &&
+        (typeof object.title !== 'string' ||
+          !object.title.trim() ||
+          object.title.length > 100 ||
+          /[\r\n]/.test(object.title) ||
+          typeof object.author !== 'string' ||
+          !object.author.trim() ||
+          object.author.length > 200 ||
+          /[\r\n]/.test(object.author) ||
+          object.value.length > 2000 ||
+          (object.sourceUrl !== undefined &&
+            !isBookSource(object.sourceUrl)))) ||
       (object.kind === 'image' &&
         !/^[a-f0-9-]{36}\.(png|jpg|gif|webp)$/i.test(object.value)) ||
       (object.kind === 'latex' &&
@@ -76,7 +119,8 @@ export function teachingReferenceCatalogue(authored?: Record<string, unknown>) {
       if (
         existing &&
         (existing.kind !== object.kind ||
-          existing.value !== object.value ||
+          referenceContentIdentity(existing) !==
+            referenceContentIdentity(object) ||
           existing.label !== object.label ||
           JSON.stringify(existing.requires) !== JSON.stringify(object.requires))
       )
@@ -89,29 +133,42 @@ export function teachingReferenceCatalogue(authored?: Record<string, unknown>) {
 
 export function wikiTeachingReferenceIds(markdown: string): string[] {
   const ids = new Set<string>();
-  let fence: string | undefined;
-  for (const line of markdown.split(/\r?\n/)) {
-    const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
-    if (fence) {
-      if (
-        mark &&
-        mark[1][0] === fence[0] &&
-        mark[1].length >= fence.length &&
-        !mark[2].trim()
-      )
-        fence = undefined;
-      continue;
-    }
-    if (mark) {
-      fence = mark[1];
-      continue;
-    }
-    if (/^(?: {4}|\t)/.test(line)) continue;
-    const prose = line.replace(/(`+)[^`]*\1/g, '');
-    for (const match of prose.matchAll(
-      /(?<!\\)\[[^\]\n]*\]\(refobj:([^\s)]+)\)/g,
-    ))
-      ids.add(match[1]);
-  }
+  mapTeachingReferenceLinks(markdown, (link, id) => {
+    ids.add(id);
+    return link;
+  });
   return [...ids];
+}
+
+export function mapTeachingReferenceLinks(
+  markdown: string,
+  replace: (link: string, id: string) => string,
+): string {
+  let fence: string | undefined;
+  return markdown
+    .split(/(\r?\n)/)
+    .map((line) => {
+      const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
+      if (fence) {
+        if (
+          mark &&
+          mark[1][0] === fence[0] &&
+          mark[1].length >= fence.length &&
+          !mark[2].trim()
+        )
+          fence = undefined;
+        return line;
+      }
+      if (mark) {
+        fence = mark[1];
+        return line;
+      }
+      if (/^(?: {4}|\t)/.test(line)) return line;
+      return line.replace(
+        /(`+)[^`]*\1|(?<![\\!])!?\[[^\]\n]*\]\(refobj:([^\s)]+)\)/g,
+        (link, _code: string | undefined, id: string | undefined) =>
+          id ? replace(link, id) : link,
+      );
+    })
+    .join('');
 }

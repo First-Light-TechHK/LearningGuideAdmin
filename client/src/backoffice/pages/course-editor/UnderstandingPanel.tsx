@@ -1,3 +1,4 @@
+import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useRef, useState } from 'react';
 
@@ -11,7 +12,7 @@ import { Field, IssueText, Modal } from './shared';
 import { L, buttonStyle, card, inputStyle, languageLabel, primaryBtn } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { t } from '../../lib/i18n/messages';
-import { serverText } from '../../lib/i18n/serverText';
+import { questionImportError } from '../../lib/courseImportFeedback';
 import { mergeUnderstandingDraft, parseUnderstandingDraft, understandingDraftOf, type UnderstandingDraft, type UnderstandingQuestionDraft } from './drafts/understandingDraft';
 import { isDirty } from './drafts/merge';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
@@ -169,7 +170,7 @@ export function UnderstandingPanel({
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/knowledge-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled: sentEnabled, questions: sentQuestions }),
+      body: JSON.stringify({ language, enabled: sentEnabled, questions: sentQuestions, expectedVersion: lesson.knowledgeListVersion }),
     });
     setBusy(false);
     if (result.success) {
@@ -190,7 +191,7 @@ export function UnderstandingPanel({
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
+      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
     });
     setBusy(false);
     if (result.success) {
@@ -297,6 +298,17 @@ export function UnderstandingPanel({
               <button type="button" style={buttonStyle} onClick={downloadTemplate}>{L(locale, '下载模板', 'Download template')}</button>
               <ImportTemplateHelp locale={locale} kind="questions" />
             </div>
+            {serverDraft.questions.length > questions.length && (
+              <details style={{ marginTop: 12 }}>
+                <summary style={{ cursor: 'pointer' }}>
+                  {t(locale as Locale, 'course.ui.understandingDraftQuestionCounts', {
+                    draft: courseCount(locale, 'questions', questions.length),
+                    saved: courseCount(locale, 'savedQuestions', serverDraft.questions.length),
+                  })}
+                </summary>
+                <ol>{serverDraft.questions.map((row) => <li key={row.code}>{row.question} · {row.referenceAnswer}</li>)}</ol>
+              </details>
+            )}
             <IssueText>{knowledgeIssue}</IssueText>
 
             <div style={{ marginTop: 12 }}>
@@ -400,9 +412,9 @@ export function UnderstandingPanel({
           </div>
           {singleResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
-              <p style={{ fontWeight: 600 }}>{L(locale, '已导入', 'Imported')} {singleResult.added} {L(locale, '题', 'questions')}</p>
+              <p style={{ fontWeight: 600 }}>{courseCount(locale, 'importedQuestions', singleResult.added)}</p>
               {singleResult.errors.map((error, index) => (
-                <p key={index} style={{ color: '#b42318' }}>{error.row ? `${L(locale, '第', 'Row')} ${error.row} · ` : ''}{serverText(error.message, locale as Locale)}</p>
+                <p key={index} style={{ color: '#b42318' }}>{questionImportError(locale as Locale, error)}</p>
               ))}
             </div>
           )}

@@ -1,6 +1,7 @@
 import {
   IsArray,
   IsIn,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
@@ -10,14 +11,40 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ChatHistoryItemDto } from './chat-stream.dto';
+import type { TutorCourseRef } from '../../ks/contract/knowledge-client';
+
+class TutorCourseRefDto implements TutorCourseRef {
+  @IsIn(['commerce', 'legacy'])
+  source!: TutorCourseRef['source'];
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  key!: string;
+
+  @IsOptional()
+  @IsUUID()
+  knowledgeCourseId?: string;
+}
 
 /** POST /api/user/ai/chat-stream 请求体（2026-10-22，Portal 学员端专用） */
 export class LearnerChatStreamDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  conversationId?: string;
+
   /** Portal course.slug，对应 Course.externalId */
   @IsString()
   @MinLength(1)
   @MaxLength(100)
   externalCourseId!: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => TutorCourseRefDto)
+  courseRef?: TutorCourseRefDto;
 
   /** Portal 已读取的上线版本，用于防止版本切换后继续旧对话。 */
   @IsOptional()

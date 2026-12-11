@@ -1183,7 +1183,23 @@ model LessonLocalization {
   knowledgeTestEnabled   Boolean        @default(false)
   applicationTestEnabled Boolean        @default(false)
 
+  videoSegments LessonVideoSegment[]
+
   @@unique([lessonId, language])
+}
+
+model LessonVideoSegment {
+  localizationId  String
+  localization    LessonLocalization @relation(fields: [localizationId], references: [id], onDelete: Cascade)
+  id              String
+  assetId         String
+  asset           CourseMediaAsset @relation(fields: [assetId], references: [id], onDelete: NoAction)
+  durationSeconds Int?
+  sortOrder       Int
+
+  @@id([localizationId, id])
+  @@unique([localizationId, sortOrder])
+  @@index([assetId])
 }
 
 model Exhibit {
@@ -1223,6 +1239,7 @@ model LearningPoint {
   source        LearningPointSource
   timeSeconds   Int?
   anchorHeading String?
+  videoSegmentId String?
   sortOrder     Int
 
   /// 学习点身份 = 课时 + 语言 + 来源 + 编号（包规范 §4.2：视频与文本学习点可以同编号）
@@ -1239,10 +1256,10 @@ model ExhibitTrigger {
   language    String
   /// null = 还没填时间点
   timeSeconds Int?
+  videoSegmentId String?
   sortOrder   Int      @default(0)
 
-  /// 同一展品可在多个时间点触发；NULL 值互不相同，所以未填的行不互相冲突
-  @@unique([lessonId, language, exhibitId, timeSeconds])
+  @@unique([lessonId, language, exhibitId, timeSeconds, videoSegmentId], map: "ExhibitTrigger_unique_video_segment_time")
 }
 
 model RecommendedReading {
@@ -1375,6 +1392,7 @@ model CourseMediaAsset {
   exhibitMedia     Exhibit[]          @relation("ExhibitMedia")
   exhibitThumbnail Exhibit[]          @relation("ExhibitThumbnail")
   lessonVideos     LessonLocalization[] @relation("LessonVideo")
+  lessonVideoSegments LessonVideoSegment[]
 
   @@index([courseId, kind])
 }

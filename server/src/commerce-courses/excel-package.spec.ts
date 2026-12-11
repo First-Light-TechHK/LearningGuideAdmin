@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
@@ -203,6 +205,111 @@ async function readManifest(bytes: Buffer): Promise<PackageManifest> {
     await zip.file('manifest.json')!.async('string'),
   ) as PackageManifest;
 }
+
+describe('lesson and exhibit identity in raw course packages', () => {
+  it('reads all four numbered exhibits from the shipped authoring workbook', async () => {
+    const zip = new JSZip();
+    zip.file('course.xlsx', readFileSync(resolve(__dirname, '../../../docs/Course_Content_Template_modeling_life.xlsx')));
+    for (const number of [1, 2, 3, 4]) {
+      const lesson = number <= 2 ? 1 : 2;
+      zip.file(`lesson${lesson}-exhibit-${number}.png`, Buffer.from(String(number)));
+    }
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    const { course } = await readManifest(built.bytes);
+    expect(course.lessons.map(lesson => lesson.exhibits?.map(item => item.code)))
+      .toEqual([['E01', 'E02'], ['E03', 'E04']]);
+  });
+
+  async function convert(rows: string[][]) {
+    const workbook = XLSX.read(timedWorkbook([], '00:37', 'Other'), { type: 'buffer' });
+    workbook.Sheets.Lessons = XLSX.utils.aoa_to_sheet([
+      ['Lesson', 'Lesson 1'], ['Lesson ID', 'L1'], ['Lesson title (EN)', 'First'],
+      ['Lesson', 'Lesson 10'], ['Lesson ID', 'L10'], ['Lesson title (EN)', 'Tenth'],
+    ]);
+    workbook.Sheets.Exhibits = XLSX.utils.aoa_to_sheet([
+      ['Lesson ID', 'Lesson', 'Exhibit ID', 'Media type', 'Title'],
+      ...rows,
+    ]);
+    const zip = new JSZip();
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    for (const n of [10, 1]) {
+      zip.file(`lesson${n}-exhibit-2.mp4`, fakeMp4(13));
+      zip.file(`Lesson ${n}视频课件.mp4`, fakeMp4(n * 100));
+      zip.file(`lesson${n}-exhibit-${n}.png`, Buffer.from(`image-${n}`));
+      zip.file(`lesson${n}-exhibit-${n}-thumb.png`, Buffer.from(`thumb-${n}`));
+    }
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    return { manifest: await readManifest(built.bytes), archive: await JSZip.loadAsync(built.bytes) };
+  }
+
+  it('keeps L1 and L10 separate regardless of archive order', async () => {
+    const { manifest, archive } = await convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First image'],
+      ['C001-L10-E10', 'Lesson 10', 'E10', 'Image', 'Tenth image'],
+    ]);
+    for (const [i, n] of [1, 10].entries()) {
+      const lesson = manifest.course.lessons[i];
+      expect(lesson.localized['en-GB'].video?.durationSeconds).toBe(n * 100);
+      expect(lesson.exhibits).toHaveLength(1);
+      const exhibit = lesson.exhibits![0];
+      expect(await archive.file(exhibit.file!)!.async('string')).toBe(`image-${n}`);
+      expect(await archive.file(exhibit.thumbnail!)!.async('string')).toBe(`thumb-${n}`);
+    }
+  });
+
+  it('blocks another lesson from reusing the same exhibit number', async () => {
+    await expect(convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First'],
+      ['L10', 'Lesson 10', 'E001', 'Image', 'Second'],
+    ])).rejects.toThrow(/Exhibits.*2.*3.*L1.*L10.*E001/);
+  });
+
+  it('reports both conflicting rows instead of silently renumbering a duplicate', async () => {
+    await expect(convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First'],
+      ['L1', 'Lesson 1', 'e01', 'Image', 'Second'],
+    ])).rejects.toThrow(/Exhibits.*2.*3.*L1.*E01/);
+  });
+
+  it('rejects a contradictory lesson ID and label before assigning the exhibit', async () => {
+    await expect(convert([['L10', 'Lesson 1', 'E01', 'Image', 'Tenth']]))
+      .rejects.toThrow(/Exhibits.*2.*L10.*Lesson 1/);
+  });
+});
+
+describe('legacy exhibit media ownership', () => {
+  async function convert(names: string[]) {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['课程标题', 'Test']]), 'course info');
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([1, 10].flatMap(n => [
+      ['Lesson ' + n], ['标题', 'Title ' + n], ['视频开始节点'], ['', '', '', 0, 'Image ' + n],
+    ])), 'Lessons');
+    for (const name of ['exploration-reading list', 'knowledge test', 'application test']) {
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([]), name);
+    }
+    const zip = new JSZip();
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    for (const name of names) zip.file(name, name);
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    return { manifest: await readManifest(built.bytes), archive: await JSZip.loadAsync(built.bytes) };
+  }
+
+  it('matches lesson and exhibit numbers exactly even with reversed files', async () => {
+    const { manifest, archive } = await convert([
+      'Lesson 1-exhibit-10.png', 'Lesson 10-exhibit-1.png', 'Lesson 1-exhibit-1.png',
+      'Lesson 10-exhibit1缩略图.png', 'Lesson 1-exhibit1缩略图.png',
+    ]);
+    for (const [i, n] of [1, 10].entries()) {
+      const exhibit = manifest.course.lessons[i].exhibits![0];
+      expect(await archive.file(exhibit.file!)!.async('string')).toBe('Lesson ' + n + '-exhibit-1.png');
+      expect(await archive.file(exhibit.thumbnail!)!.async('string')).toBe('Lesson ' + n + '-exhibit1缩略图.png');
+    }
+  });
+
+  it('rejects an unscoped file that could belong to either lesson', async () => {
+    await expect(convert(['exhibit-1.png'])).rejects.toThrow(/exhibit-1.png.*课时/);
+  });
+});
 
 describe('buildPackageFromRawZip video times (Modeling life)', () => {
   async function build(

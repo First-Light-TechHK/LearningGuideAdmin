@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Headers,
   Param,
   Post,
   Put,
@@ -33,7 +34,7 @@ import {
 import { PackageJobsService } from './package-jobs.service';
 import { PackageWorker } from './package-worker';
 import { PackageError } from './package-inspector';
-import { PublishingService } from './publishing.service';
+import { parseChangeStatusBody, PublishingService } from './publishing.service';
 import { TrialService } from './trial.service';
 import { PricingService } from './pricing.service';
 import { PreviewService } from './preview.service';
@@ -172,8 +173,9 @@ export class CommerceCoursesController {
   previewCourse(
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
-    return this.preview.preview(id, versionId || undefined);
+    return this.preview.preview(id, versionId || undefined, contentLanguage);
   }
 
   /** 生成短时效课程预览链接（Admin 自建 Portal 风格预览页）。 */
@@ -182,11 +184,13 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
     @Query('locale') locale?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
     return this.portalPreview.createLink(
       id,
       versionId || undefined,
       locale || undefined,
+      contentLanguage,
     );
   }
 
@@ -257,7 +261,11 @@ export class CommerceCoursesController {
         'Preview token does not match this course.',
       );
     }
-    const media = await this.portalProjection.getPreviewMediaBytes(id, assetId);
+    const media = await this.portalProjection.getPreviewMediaBytes(
+      id,
+      assetId,
+      payload.versionId ?? undefined,
+    );
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new PackageError('COURSE_MEDIA_NOT_FOUND', 404, 'Media not found.');
     }
@@ -445,6 +453,26 @@ export class CommerceCoursesController {
     return this.authoring.deleteCover(id);
   }
 
+  @Get(':id/lessons/:lessonId/video-segments')
+  getLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Query('language') language: string,
+  ) {
+    return this.authoring.getLessonVideoSegments(id, lessonId, language);
+  }
+
+  @Put(':id/lessons/:lessonId/video-segments')
+  @UseInterceptors(DraftRevisionInterceptor)
+  @HttpCode(200)
+  setLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Body() body: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+  ) {
+    return this.authoring.setLessonVideoSegments(id, lessonId, body ?? {});
+  }
+
   @Put(':id/lessons/:lessonId/video')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
@@ -575,8 +603,10 @@ export class CommerceCoursesController {
   saveReadings(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       /** 已忽略：推荐阅读只有一份英文列表，存成 en-GB。 */
       language?: string;
       /** 每行：id（已有的行）、type（Book / Article / Paper / Other）、title、author、whyRecommended。 */
@@ -588,6 +618,7 @@ export class CommerceCoursesController {
       lessonId,
       body.language,
       body.readings ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
     );
   }
 
@@ -614,13 +645,13 @@ export class CommerceCoursesController {
 
   @Get(':id/readings/template')
   async readingsTemplate(@Param('id') id: string, @Res() res: Response) {
-    const csv = await this.authoring.downloadReadingTemplate(id);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    const workbook = await this.authoring.downloadReadingTemplate(id);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="readings-template.csv"',
+      'attachment; filename="readings-template.xlsx"',
     );
-    res.send(csv);
+    res.send(workbook);
   }
 
   @Put(':id/lessons/:lessonId/knowledge-test')
@@ -629,9 +660,12 @@ export class CommerceCoursesController {
   saveKnowledgeTest(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       enabled: boolean;
+      language?: string;
       questions: Array<{
         code?: string;
         question: string;
@@ -644,6 +678,8 @@ export class CommerceCoursesController {
       lessonId,
       Boolean(body.enabled),
       body.questions ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
+      body.language,
     );
   }
 
@@ -654,7 +690,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body()
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string },
+    body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
   ) {
     return this.authoring.saveApplicationTest(id, lessonId, body);
   }
@@ -669,7 +705,7 @@ export class CommerceCoursesController {
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body?.language || 'en-GB',
+      body?.language,
       file,
       body?.lessonId,
     );
@@ -692,7 +728,7 @@ export class CommerceCoursesController {
   @HttpCode(200)
   publish(
     @Param('id') id: string,
-    @Body() body: { notifyLearners?: boolean },
+    @Body() body: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
     @Req() request: BackofficeRequest,
   ) {
     return this.publishing.publish(id, actor(request), body ?? {});
@@ -715,6 +751,39 @@ export class CommerceCoursesController {
     @Req() request: BackofficeRequest,
   ) {
     return this.publishing.changeStatus(id, body, actor(request));
+  }
+
+  @Post(':id/archive')
+  @HttpCode(200)
+  async archiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    const { archivedAt } = await this.courses.archiveCourse(
+      id,
+      actor(request),
+      reason,
+    );
+    return { archivedAt, liveStatus: 'OFFLINE' };
+  }
+
+  @Post(':id/unarchive')
+  @HttpCode(200)
+  unarchiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    return this.courses.unarchiveCourse(id, actor(request), reason);
   }
 
   @Post(':id/restore')

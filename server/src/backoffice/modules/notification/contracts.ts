@@ -82,6 +82,13 @@ export type NotificationBroadcast = {
 
 export type NotificationAudienceCounts = { all: number; paid: number };
 
+export const IN_APP_LOG_STATUSES = [
+  'delivered',
+  'read',
+  'withdrawn',
+  'failed',
+] as const;
+
 export type NotificationSendLogItem = {
   id: string;
   occurredAt: string;
@@ -91,8 +98,9 @@ export type NotificationSendLogItem = {
   templateId: string | null;
   broadcastId: string | null;
   notificationName: string;
-  channel: NotificationChannel;
-  status: 'delivered' | 'read' | 'withdrawn' | 'sent' | 'failed';
+  channel: 'in_app';
+  category?: 'subscription';
+  status: (typeof IN_APP_LOG_STATUSES)[number];
   failureReason: string | null;
   isTest: boolean;
   related: string | null;
@@ -113,6 +121,7 @@ export type NotificationSendLogDetail = {
     withdrawnAt: string | null;
   } | null;
   timeline: Array<{
+    channel: 'in_app';
     status: NotificationSendLogItem['status'];
     occurredAt: string;
     failureReason: string | null;

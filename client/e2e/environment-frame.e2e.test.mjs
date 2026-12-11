@@ -141,6 +141,7 @@ async function open(kind, viewport, locale = 'en-GB', options = {}) {
   page.setDefaultTimeout(15000)
   page.on('pageerror', (error) => console.error('pageerror', error.message))
   const state = makeState(kind === 'neutral' ? 'sandbox' : kind)
+  let sidebarState = SESSION.sidebarState
   if (options.noDraft) state.hasDraft = false
   if (options.liveStatus) state.liveStatus = options.liveStatus
   if (options.clipboard === 'granted') await context.grantPermissions(['clipboard-read', 'clipboard-write'])
@@ -150,7 +151,11 @@ async function open(kind, viewport, locale = 'en-GB', options = {}) {
     const request = route.request()
     const path = new URL(request.url()).pathname
     const method = request.method()
-    if (path === '/api/session') return route.fulfill(ok(SESSION))
+    if (path === '/api/session') return route.fulfill(ok({ ...SESSION, sidebarState }))
+    if (path === '/api/preferences/sidebar' && method === 'POST') {
+      sidebarState = request.postDataJSON().state
+      return route.fulfill(ok({ state: sidebarState }))
+    }
     if (path === '/api/health') return route.fulfill(ok({ status: 'ok', service: 'learning-guide-admin', environment: appEnv }))
     if (path === '/api/backoffice/environment') {
       return route.fulfill(ok({ label: state.kind === 'production' ? 'Production' : 'Sandbox', publicSiteUrl: 'https://example.com', versionNumberingMode: state.kind, stripeConfigured: false }))
@@ -217,6 +222,113 @@ for (const kind of ['sandbox', 'production', 'neutral']) {
 }
 
 const SIZES = [[1440, 900], [1280, 800]]
+
+test('Order Management filters orders and confirms a refund through the detail drawer', async () => {
+  const { context, page } = await open('sandbox', { width: 1440, height: 900 })
+  const order = {
+    id: 'order-sophia', studentEmail: 'sophia@example.test', product: 'Science', productScope: null,
+    paymentDate: '2026-11-02T08:30:00.000Z', amountMinor: 7800, currency: 'usd', status: 'paid',
+    validFrom: '2026-11-02T00:00:00.000Z', validTo: '2027-11-02T00:00:00.000Z',
+    stripeInvoiceId: 'in_fixture', stripePaymentIntentId: 'pi_fixture', receiptAvailable: true,
+  }
+  const products = [{ id: 'science', name: 'Science' }]
+  let attempts = 0
+  await page.route(url => url.pathname === '/api/orders' || url.pathname.startsWith('/api/orders/'), route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/confirm-refund')) {
+      if (++attempts === 1) return route.fulfill(fail(503, 'ORDERS_UNAVAILABLE', 'Unavailable'))
+      order.status = 'refunded'
+      return route.fulfill(ok({ order, duplicate: false }))
+    }
+    if (url.pathname === '/api/orders/' + order.id) return route.fulfill(ok(order))
+    const search = url.searchParams.get('search')
+    const status = url.searchParams.get('status')
+    const items = (!search || order.studentEmail.includes(search)) && (!status || order.status === status) ? [order] : []
+    return route.fulfill(ok({ items, products, total: items.length, page: 1, pageSize: 10 }))
+  })
+  try {
+    await page.goto(`${base}/en-GB/order`)
+    const search = page.getByRole('searchbox')
+    const view = page.getByRole('button', { name: 'View order order-sophia' })
+    await view.waitFor()
+    await search.fill('missing')
+    await page.getByText('No orders match these filters.').waitFor()
+    await search.fill('sophia')
+    await view.click()
+    const detail = page.getByRole('dialog', { name: 'Order Detail' })
+    const receipt = detail.getByRole('link', { name: 'View receipt' })
+    assert.equal(await receipt.getAttribute('href'), '/api/orders/order-sophia/receipt')
+    const start = detail.getByRole('button', { name: 'Confirm Refund & Revoke Access' })
+    const confirm = page.getByRole('dialog', { name: 'Confirm Refund & Revoke Access' })
+    await start.click()
+    assert.equal(await page.locator('dialog[open]').count(), 2)
+    assert.equal(await confirm.getByText('Learning Guide will not issue a refund from this screen.').isVisible(), true)
+    await shot(page, 'order-management-confirmation')
+    await page.keyboard.press('Escape')
+    await confirm.waitFor({ state: 'hidden' })
+    assert.equal(attempts, 0)
+    await start.click()
+    const submit = confirm.getByRole('button', { name: 'Confirm & Revoke Access' })
+    await submit.click()
+    await confirm.getByRole('alert').waitFor()
+    assert.equal(order.status, 'paid')
+    await submit.click()
+    await detail.getByRole('status').getByText('Refund recorded and course access revoked.').waitFor()
+    assert.equal(await start.count(), 0)
+    assert.equal(await receipt.isVisible(), true)
+    await detail.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await page.getByRole('table', { name: 'Order Management' }).getByText('Refunded', { exact: true }).waitFor()
+    await shot(page, 'order-management-refunded')
+    await page.getByRole('combobox', { name: 'Payment Status' }).selectOption('paid')
+    await page.getByText('No orders match these filters.').waitFor()
+    assert.equal(attempts, 2)
+
+    await page.setViewportSize({ width: 600, height: 800 })
+    await page.locator('.orderDateFilter summary').click()
+    const dateRange = await page.locator('.orderDateFilter form').boundingBox()
+    assert.ok(dateRange && dateRange.x >= 0 && dateRange.x + dateRange.width <= 600)
+  } finally {
+    await context.close()
+  }
+})
+
+test('collapsed sidebar keeps menu icons visible and restores the saved preference', async () => {
+  const { context, page } = await open('sandbox', { width: 1440, height: 900 })
+  try {
+    await page.goto(`${base}/en-GB/course`)
+    const sidebar = page.locator('.sidebar')
+    const course = sidebar.getByRole('link', { name: 'Course', exact: true })
+    const reporting = sidebar.getByRole('link', { name: 'Reporting', exact: true })
+    const collapse = sidebar.getByRole('button', { name: 'Collapse sidebar' })
+    const expand = sidebar.getByRole('button', { name: 'Expand sidebar' })
+    const courseLabel = course.getByText('Course', { exact: true })
+    await courseLabel.waitFor()
+    const icons = await sidebar.locator('.navIcon svg').all()
+    assert.ok(icons.length >= 2)
+    const preferenceSaved = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/preferences/sidebar' && response.ok(),
+    )
+    await collapse.click()
+    await preferenceSaved
+    await expand.waitFor()
+    for (const icon of icons) assert.ok(await icon.isVisible())
+    assert.match(await course.getAttribute('class'), /\bnavItemActive\b/)
+    assert.equal(await courseLabel.evaluate(el => getComputedStyle(el).clipPath), 'inset(50%)')
+
+    await reporting.locator('.navIcon svg').click()
+    await page.waitForURL('**/en-GB/reporting')
+    assert.match(await reporting.getAttribute('class'), /\bnavItemActive\b/)
+    await page.reload()
+    await expand.waitFor()
+    assert.ok(await reporting.locator('.navIcon svg').isVisible())
+
+    await expand.click()
+    await collapse.waitFor()
+    assert.equal(await courseLabel.evaluate(el => getComputedStyle(el).clipPath), 'none')
+  } finally {
+    await context.close()
+  }
+})
 
 async function openVersions(page, tab = 'versions') {
   await page.goto(`${base}/${page.locale ?? 'en-GB'}/course/c1`)

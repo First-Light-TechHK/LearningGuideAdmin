@@ -11,6 +11,8 @@ import { t } from "./messages";
  */
 export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> = [
   ["Type 列请填写 Knowledge（知识测试）或 Application（应用测试）。","Type must be Knowledge or Application"],
+  ["问题不能为空。", "Question is empty"],
+  ["参考答案不能为空。", "Reference answer is empty"],
   ["版本不存在","The release does not exist."],
   ["此知识库已失效，内容仅可下载。", "This knowledge course is inactive. Its content is available for download."],
   ["请在课程管理中修改课程名称。", "Update the course title in Course Management."],
@@ -81,6 +83,8 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["课程不存在", "The course does not exist."],
   ["所属课程不存在", "The course this belongs to does not exist."],
   ["该课程 AI 导师未开放", "AI Tutor is not available for this course."],
+  ["AI 导师课程标识无效", "The AI Tutor course identifier is invalid."],
+  ["旧知识库课程映射不唯一", "More than one knowledge course matches this legacy course reference."],
   ["该课程尚未发布可用版本", "This course has no published version yet."],
   ["该课程没有可用的测试或上线版本", "This course has no test or live version."],
   ["AI 回答达到输出上限，内容未完成", "The AI answer reached its length limit and is incomplete."],
@@ -118,6 +122,7 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["Lessons Sheet 中没有可导入的课时", "The Lessons sheet has no lessons to import."],
   ["操作成功", "Done."],
   ["AI 服务返回空回答，请重试或检查模型配置", "The AI service returned an empty answer. Try again or check the model settings."],
+  ["AI 服务暂时不可用，请稍后重试", "The AI service is temporarily unavailable. Try again shortly."],
   ["该课程尚未发布知识库版本，请先在 Knowledge 模块 Releases 页创建版本", "This course has no knowledge release yet. Create one on the Releases tab in Knowledge."],
   ["没有检索到当前课程版本的知识证据，请改为课程范围内的问题", "No knowledge was found for this course version. Ask a question within the course."],
   ["课程知识证据超出当前上下文预算，未调用 AI Tutor", "The course knowledge is over the context budget, so AI Tutor was not called."],

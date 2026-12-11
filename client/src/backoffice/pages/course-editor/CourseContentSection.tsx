@@ -1,21 +1,25 @@
+import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
 import { boRequest, type ApiFailure } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
+import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
 import { exhibitOrderBody, lessonCreateBody, lessonInfoBody, lessonOrderBody, lessonTextBody, movedIds, readingsBody, timeToSend, triggersBody, understandingImportForm, videoPointsBody, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
 import { useReportFailure } from './feedback';
-import { formatBytes, uploadFileWithProgress, uploadMediaInChunks } from '../../lib/upload';
+import { formatBytes, uploadFileWithProgress } from '../../lib/upload';
 import { useMediaLimits } from '../../lib/mediaLimits';
 import { UploadProgress } from '../../components/UploadProgress';
 import { UnderstandingPanel } from './UnderstandingPanel';
 import { ExhibitDrawer } from './ExhibitDrawer';
+import { LessonVideoList } from './LessonVideoList';
+import type { LessonVideoSegment } from '../../lib/lessonVideoList';
 import { TextEditor } from './TextEditor';
 import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
-import { L, buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDate, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
+import { L, buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
 import { exactLoc, lessonDraftOf, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
@@ -24,19 +28,6 @@ import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
 import { getDraftStoreVersion, readDraft, removeDraft, subscribeDraftStore, writeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
 type UploadResult = { id: string; kind?: string; originalName?: string };
-
-type VideoUploadState = {
-  phase: 'uploading' | 'processing' | 'assigning' | 'done' | 'error' | 'cancelled';
-  fileName: string;
-  size: number;
-  pct: number;
-  loaded: number;
-  startedAt: number;
-  elapsedMs: number;
-  assetId?: string;
-  durationSeconds?: number | null;
-  error?: string;
-};
 
 type ExhibitUploadState = {
   index: number;
@@ -106,60 +97,27 @@ function hasLanguageSpecificDirty(draft: LessonDraft, server: LessonDraft): bool
   );
 }
 
-function beyondVideoLengthHint(
-  locale: string,
-  timeText: string,
-  duration: number | null | undefined,
-): { text: string; neutral: boolean } {
-  if (!duration || duration <= 0) {
-    return {
-      text: L(
-        locale,
-        '视频时长不可用，暂时无法确认允许范围；请重新加载课程详情核对。',
-        'Video duration is unavailable, so the allowed range cannot be confirmed. Reload the course details to verify it.',
-      ),
-      neutral: false,
-    };
-  }
+function beyondVideoLengthHint(locale: string, timeText: string, duration: number | null | undefined): { text: string; neutral: boolean } {
+  if (!duration || duration <= 0) return {
+    text: L(locale, '视频时长不可用，暂时无法确认允许范围；请重新加载课程详情核对。', 'Video duration is unavailable, so the allowed range cannot be confirmed. Reload the course details to verify it.'),
+    neutral: false,
+  };
   const parsed = timeToSend(timeText);
   const enteredSeconds = typeof parsed === 'number' ? parsed : null;
   const maxLabel = fmtTimeInput(duration);
-  if (enteredSeconds !== null && enteredSeconds > duration) {
-    const enteredLabel = fmtTimeInput(enteredSeconds);
-    return {
-      text: L(
-        locale,
-        `填写了 ${enteredLabel}，超出视频时长 ${maxLabel}。`,
-        `Entered ${enteredLabel} exceeds the video length of ${maxLabel}.`,
-      ),
-      neutral: false,
-    };
-  }
-  if (enteredSeconds !== null && enteredSeconds <= duration) {
-    const enteredLabel = fmtTimeInput(enteredSeconds);
-    return {
-      text: L(
-        locale,
-        `已保存的值超出视频时长 ${maxLabel}；当前已改为 ${enteredLabel}，请点击保存重新校验。`,
-        `Saved value exceeds the video length of ${maxLabel}; changed locally to ${enteredLabel}, click Save to re-validate.`,
-      ),
-      neutral: true,
-    };
-  }
-  if (!timeText.trim()) {
-    return {
-      text: L(
-        locale,
-        `已保存的值超出视频时长 ${maxLabel}；请填写 0:00–${maxLabel} 之间的时间并点击保存。`,
-        `Saved value exceeds the video length of ${maxLabel}; enter a time between 0:00 and ${maxLabel} and click Save.`,
-      ),
-      neutral: true,
-    };
-  }
-  return {
-    text: L(locale, '时间请按 mm:ss 填写，例如 3:15。', 'Enter the time as mm:ss, for example 3:15.'),
+  if (enteredSeconds !== null && enteredSeconds > duration) return {
+    text: L(locale, `填写了 ${fmtTimeInput(enteredSeconds)}，超出视频时长 ${maxLabel}。`, `Entered ${fmtTimeInput(enteredSeconds)} exceeds the video length of ${maxLabel}.`),
     neutral: false,
   };
+  if (enteredSeconds !== null) return {
+    text: L(locale, `已保存的值超出视频时长 ${maxLabel}；当前已改为 ${fmtTimeInput(enteredSeconds)}，请点击保存重新校验。`, `Saved value exceeds the video length of ${maxLabel}; changed locally to ${fmtTimeInput(enteredSeconds)}, click Save to re-validate.`),
+    neutral: true,
+  };
+  if (!timeText.trim()) return {
+    text: L(locale, `已保存的值超出视频时长 ${maxLabel}；请填写 0:00–${maxLabel} 之间的时间并点击保存。`, `Saved value exceeds the video length of ${maxLabel}; enter a time between 0:00 and ${maxLabel} and click Save.`),
+    neutral: true,
+  };
+  return { text: L(locale, '时间请按 mm:ss 填写，例如 3:15。', 'Enter the time as mm:ss, for example 3:15.'), neutral: false };
 }
 
 /**
@@ -168,6 +126,12 @@ function beyondVideoLengthHint(
  */
 export function readingsOf(lesson: Lesson) {
   return lesson.readings;
+}
+
+function lessonVideoDuration(localization: ReturnType<typeof exactLoc>): number | null {
+  if (!localization?.videoSegments?.length) return localization?.videoDurationSeconds ?? null;
+  if (localization.videoSegments.some((segment) => segment.durationSeconds == null)) return null;
+  return localization.videoSegments.reduce((sum, segment) => sum + (segment.durationSeconds ?? 0), 0);
 }
 
 /**
@@ -247,13 +211,9 @@ export function CourseContentSection({
     failure?: string;
   } | null>(null);
   const [importBusy, setImportBusy] = useState(false);
-  const [videoUpload, setVideoUpload] = useState<VideoUploadState | null>(null);
   const [exhibitUpload, setExhibitUpload] = useState<ExhibitUploadState>(null);
+  const [videoList, setVideoList] = useState<{ key: string; segments: LessonVideoSegment[] } | null>(null);
   const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState<{ lessonId: string; course: CourseDetail; text: string } | null>(null);
-  const [videoPreviewOpen, setVideoPreviewOpen] = useState(false);
-  const videoAbortRef = useRef<AbortController | null>(null);
-  const videoInputRef = useRef<HTMLInputElement | null>(null);
-  const lastVideoFileRef = useRef<File | null>(null);
   const [preserveRowErrorsOnReload, setPreserveRowErrorsOnReload] = useState(false);
 
   useEffect(() => {
@@ -441,6 +401,7 @@ export function CourseContentSection({
     : null;
   const draftStorageIdentity = canEdit ? draftIdentity : null;
   const [draftRestored, setDraftRestored] = useState(false);
+  const [readingConflict, setReadingConflict] = useState(false);
   const [draftServerChanged, setDraftServerChanged] = useState(false);
   const outgoingDraft: LessonDraft = {
     titleEn: lessonTitleEn,
@@ -471,9 +432,10 @@ export function CourseContentSection({
         draftSource.lessonId === activeLesson?.id &&
         draftSource.language !== contentLanguage,
     );
+    let conflict = false;
     const restored = restoreDraft(draftStorageIdentity, serverDraft, {
       parse: parseLessonDraft,
-      merge: mergeLessonDraft,
+      merge: (current, base, fresh) => mergeLessonDraft(current, base, fresh, () => { conflict = true; }),
       dirty: isDirty,
     });
     const nextValue = sameLessonLanguageSwitch && draftSource
@@ -481,6 +443,7 @@ export function CourseContentSection({
       : restored.value;
     setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course, lesson: activeLesson, snapshot: serverDraft });
     applyDraft(nextValue);
+    setReadingConflict(conflict);
     setDraftRestored(restored.restored);
     setDraftServerChanged(restored.restored && restored.serverChanged);
     if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
@@ -489,7 +452,7 @@ export function CourseContentSection({
     const clearRowErrors = !preserveRowErrorsOnReload;
     if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
     setDraftSource({ ...draftSource, course, lesson: activeLesson, snapshot: serverDraft });
-    applyDraft(mergeLessonDraft(outgoingDraft, draftSource.snapshot, serverDraft), { clearRowErrors });
+    applyDraft(mergeLessonDraft(outgoingDraft, draftSource.snapshot, serverDraft, () => setReadingConflict(true)), { clearRowErrors });
   }
 
   const currentDraft: LessonDraft = {
@@ -557,13 +520,8 @@ export function CourseContentSection({
   const [uploadLessonId, setUploadLessonId] = useState(selectedLessonId);
   if (uploadLessonId !== selectedLessonId) {
     setUploadLessonId(selectedLessonId);
-    setVideoUpload(null);
     setExhibitUpload(null);
-    setVideoPreviewOpen(false);
   }
-  useEffect(() => () => {
-    videoAbortRef.current?.abort();
-  }, [selectedLessonId]);
 
   const asLocale = (value: string): Locale => (value.startsWith('zh') ? 'zh-CN' : 'en-GB');
   /** 服务器的导入行错误是 "Row 3 · ..." 的英文句子：行号只写一次，已知句子写成当前语言。 */
@@ -628,8 +586,8 @@ export function CourseContentSection({
     const sentDescEn = lessonDescEn;
     const sentDescZh = lessonDescZh;
     const sentTextHtml = textHtml;
-    const sentVideoLps = videoLps;
-    const sentTriggerRows = triggerRows;
+    const sentVideoLps = videoLps.map((row) => visibleSegments.length > 1 && !row.videoSegmentId ? { ...row, videoSegmentId: visibleSegments[0].id } : row);
+    const sentTriggerRows = triggerRows.map((row) => visibleSegments.length > 1 && !row.videoSegmentId ? { ...row, videoSegmentId: visibleSegments[0].id } : row);
     const sentReadingRows = readingRows;
     const sentDraft: LessonDraft = {
       titleEn: sentTitleEn,
@@ -830,7 +788,7 @@ export function CourseContentSection({
       savedSnapshotPatch.triggerRows = sentTriggerRows;
       savedLabels.push(L(locale, '展品触发点', 'Exhibit triggers'));
     }
-    const readings = await boRequest<{ readings: Array<{ id: string }> }>(`${base}/readings`, json('PUT', readingsBody(sentReadingRows)));
+    const readings = await boRequest<{ readings: Array<{ id: string }> }>(`${base}/readings`, json('PUT', { ...readingsBody(sentReadingRows), expectedVersion: activeLesson.readingListVersion }));
     if (!readings.success) {
       placeRowError('readings', readings);
       return fail(L(locale, '阅读保存失败', 'Readings could not be saved'), readings);
@@ -900,109 +858,6 @@ export function CourseContentSection({
       });
     }
     if (reloaded) onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
-  }
-
-  function uploadFailureText(code: string, detail?: string) {
-    if (code === 'NETWORK_ERROR') {
-      return L(locale, '上传中断：网络不稳定或连接被关闭，请重试。', 'Upload interrupted: network dropped or the connection closed. Please retry.');
-    }
-    if (code === 'TIMEOUT') {
-      return L(locale, '上传超时：网络过慢或服务无响应，请重试。', 'Upload timed out: slow network or no response from the server. Please retry.');
-    }
-    if (code === 'MEDIA_TOO_LARGE') {
-      return L(locale, `文件超过大小限制：${detail ?? ''}`, `File exceeds the size limit: ${detail ?? ''}`);
-    }
-    if (detail && detail.trim()) return L(locale, `上传失败：${detail}`, `Upload failed: ${detail}`);
-    return L(locale, `上传失败：${code}`, `Upload failed: ${code}`);
-  }
-
-  async function uploadVideo(file: File, startedAt: number) {
-    if (!activeLesson) return;
-    if (mediaLimits && file.size > mediaLimits.videoBytes) {
-      const message = L(
-        locale,
-        `视频超过单文件上限 ${formatBytes(mediaLimits.videoBytes)}（当前 ${formatBytes(file.size)}）。`,
-        `Video exceeds the ${formatBytes(mediaLimits.videoBytes)} per-file limit (this file is ${formatBytes(file.size)}).`,
-      );
-      lastVideoFileRef.current = null;
-      setVideoUpload({
-        phase: 'error',
-        fileName: file.name,
-        size: file.size,
-        pct: 0,
-        loaded: 0,
-        startedAt,
-        elapsedMs: 0,
-        error: message,
-      });
-      onNotice(message);
-      return;
-    }
-    const lessonId = activeLesson.id;
-    lastVideoFileRef.current = file;
-    const controller = new AbortController();
-    videoAbortRef.current = controller;
-    setVideoUpload({ phase: 'uploading', fileName: file.name, size: file.size, pct: 0, loaded: 0, startedAt, elapsedMs: 0 });
-
-    const result = await uploadMediaInChunks<UploadResult>({
-      courseId: course.id,
-      file,
-      callbacks: {
-        signal: controller.signal,
-        onProgress: (progress) => {
-          const elapsedMs = Date.now() - startedAt;
-          setVideoUpload((prev) =>
-            prev && {
-              ...prev,
-              phase: 'uploading',
-              pct: progress.pct,
-              loaded: progress.loaded,
-              elapsedMs,
-            },
-          );
-        },
-        onProcessing: () =>
-          setVideoUpload((prev) => prev && { ...prev, phase: 'processing', pct: 100, loaded: prev.size }),
-      },
-    });
-    videoAbortRef.current = null;
-
-    if (!result.success) {
-      if (result.cancelled) {
-        setVideoUpload((prev) => prev && { ...prev, phase: 'cancelled', pct: 0, loaded: 0 });
-        onNotice(L(locale, '已取消上传。', 'Upload cancelled.'));
-        return;
-      }
-      const message = uploadFailureText(result.error, result.errorMessage);
-      setVideoUpload((prev) => prev && { ...prev, phase: 'error', error: message });
-      onNotice(message);
-      return;
-    }
-
-    setVideoUpload((prev) => prev && { ...prev, phase: 'assigning', assetId: result.data.id });
-    const assigned = await boRequest<{ assetId: string; durationSeconds: number | null }>(
-      `/api/backoffice/courses/${course.id}/lessons/${lessonId}/video`,
-      {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ language: contentLanguage, assetId: result.data.id }),
-      },
-    );
-    if (!assigned.success) {
-      const message = `${L(locale, '视频已上传，但绑定到课时失败', 'Video uploaded, but assigning it to the lesson failed')}: ${courseErrorText(locale, assigned)}`;
-      setVideoUpload((prev) => prev && { ...prev, phase: 'error', error: message });
-      onNotice(message);
-      return;
-    }
-    setVideoUpload((prev) =>
-      prev && { ...prev, phase: 'done', pct: 100, durationSeconds: assigned.data.durationSeconds },
-    );
-    onNotice(L(locale, '视频已上传并绑定到当前课时。', 'Video uploaded and assigned to this lesson.'));
-    await onReload();
-  }
-
-  function cancelVideoUpload() {
-    videoAbortRef.current?.abort();
   }
 
   async function batchUploadExhibits(files: FileList | File[] | null) {
@@ -1192,15 +1047,14 @@ export function CourseContentSection({
 
   const currentVideoLoc = activeLesson ? exactLoc(activeLesson, contentLanguage) : undefined;
   const mediaLimits = useMediaLimits();
+  const videoListKey = `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`;
+  const visibleSegments = videoList?.key === videoListKey ? videoList.segments : [];
+  const currentVideoDuration = visibleSegments.length
+    ? visibleSegments.some((segment) => segment.durationSeconds == null)
+      ? null
+      : visibleSegments.reduce((sum, segment) => sum + (segment.durationSeconds ?? 0), 0)
+    : lessonVideoDuration(currentVideoLoc);
   // PRD 12.5.1：Lesson 时长 = 视频时长；Course 时长 = 全部 Lesson 时长之和。
-  const courseDurationSeconds = sortedLessons.reduce(
-    (sum, lesson) => sum + (exactLoc(lesson, contentLanguage)?.videoDurationSeconds ?? 0),
-    0,
-  );
-  const videoBusy =
-    videoUpload?.phase === 'uploading' ||
-    videoUpload?.phase === 'processing' ||
-    videoUpload?.phase === 'assigning';
 
   const lessonTooltip = (
     completeness: LessonCompleteness | undefined,
@@ -1227,6 +1081,7 @@ export function CourseContentSection({
     setDraftSource((current) => (current ? { ...current, snapshot: serverDraft } : current));
     setDraftRestored(false);
     setDraftServerChanged(false);
+    setReadingConflict(false);
     setSaveStatus(null);
   }
 
@@ -1290,14 +1145,14 @@ export function CourseContentSection({
           const videoCount = lesson.learningPoints.filter((point) => point.language === contentLanguage && point.source === 'VIDEO').length;
           const textCount = lesson.learningPoints.filter((point) => point.language === contentLanguage && point.source === 'TEXT').length;
           const lpMeta = course.learningMode === 'TEXT_ONLY'
-            ? `${textCount} ${L(locale, '文字学习点', 'Text LPs')}`
+            ? courseCount(locale, 'textPoints', textCount)
             : course.learningMode === 'VIDEO_ONLY'
-              ? `${videoCount} ${L(locale, '视频学习点', 'Video LPs')}`
+              ? courseCount(locale, 'videoPoints', videoCount)
               : `${L(locale, '视频点', 'Video LPs')} ${videoCount} · ${L(locale, '文字点', 'Text LPs')} ${textCount}`;
-          const durationMeta = hasVideo ? fmtDuration(lessonLoc?.videoDurationSeconds) : null;
+          const durationMeta = hasVideo ? fmtDuration(lessonVideoDuration(lessonLoc)) : null;
           const meta = part === 'study'
-            ? [durationMeta, lpMeta, `${lesson.exhibits.length} ${L(locale, '个展品', 'exhibits')}`].filter(Boolean).join(' · ')
-            : `${lesson.questions.length} ${L(locale, '题', 'questions')} · ${lesson.applicationTest ? L(locale, '有应用测试', 'App test') : L(locale, '无应用测试', 'no App test')}`;
+            ? [durationMeta, lpMeta, courseCount(locale, 'exhibits', lesson.exhibits.length)].filter(Boolean).join(' · ')
+            : `${courseCount(locale, 'questions', lesson.questions.length)} · ${lesson.applicationTest ? L(locale, '有应用测试', 'App test') : L(locale, '无应用测试', 'no App test')}`;
           return (
             <button key={lesson.id} type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', width: '100%', textAlign: 'left', marginBottom: 6, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
               <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
@@ -1313,6 +1168,13 @@ export function CourseContentSection({
 
       {activeLesson ? (
         <div data-testid="content-detail" data-panel="content-detail" tabIndex={-1} style={{ overflow: 'auto', minWidth: 0, minHeight: 0 }}>
+          {readingConflict && (
+            <div role="alert" style={{ ...card, padding: 10 }}>
+              {L(locale, '同一条阅读在别处也有修改或删除。请核对列表后再保存。', 'A reading was also edited or deleted elsewhere. Review the list before saving.')}
+              <button type="button" style={buttonStyle} onClick={() => setReadingConflict(false)}>{L(locale, '使用当前列表', 'Use current list')}</button>
+              <button type="button" style={buttonStyle} onClick={() => { setReadingRows(serverDraft.readingRows); setReadingConflict(false); }}>{L(locale, '采用服务器阅读列表', 'Use server readings')}</button>
+            </div>
+          )}
           {draftRestored && (
             <div
               data-testid="draft-restored"
@@ -1341,8 +1203,8 @@ export function CourseContentSection({
 
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {hasVideo && <Chip tone={currentVideoLoc?.video ? 'green' : 'grey'}>{L(locale, '视频', 'Video')} {currentVideoLoc?.video ? '✓' : '—'}</Chip>}
-                {hasVideo && <Chip>{fmtDuration(currentVideoLoc?.videoDurationSeconds)}</Chip>}
+                {hasVideo && <Chip tone={currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? 'green' : 'grey'}>{L(locale, '视频', 'Video')} {currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? '✓' : '—'}</Chip>}
+                {hasVideo && <Chip>{fmtDuration(currentVideoDuration)}</Chip>}
                 {hasVideo && <Chip>{L(locale, '视频学习点', 'Video LPs')} {activeVideoLpCount}</Chip>}
                 {hasText && <Chip>{L(locale, '文字学习点', 'Text LPs')} {activeTextLpCount}</Chip>}
                 <Chip>{L(locale, '展品', 'Exhibits')} {activeLesson.exhibits.length}</Chip>
@@ -1542,205 +1404,20 @@ export function CourseContentSection({
                 </div>
 
                 {studyTab === 'video' && hasVideo && (
-              <div data-testid="video-study-panel" data-issue-focus="video" tabIndex={-1} style={{ marginTop: 14 }}>
+                  <div data-testid="video-study-panel" data-issue-focus="video" tabIndex={-1} style={{ marginTop: 14 }}>
                     <IssueText>{lessonLine('video', contentLanguage) ?? lessonLine('video.duration', contentLanguage)}</IssueText>
-                    <input
-                      ref={videoInputRef}
-                      type="file"
-                      accept="video/mp4,video/quicktime,video/webm"
-                      disabled={busy || videoBusy}
-                      style={{ display: 'none' }}
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        event.currentTarget.value = '';
-                        if (!file) return;
-                        if (
-                          currentVideoLoc?.video &&
-                          !window.confirm(
-                            L(
-                              locale,
-                              '替换后该课时学员的播放进度会清零（课程完成状态不变）。确认替换？',
-                              'Replacing resets learners’ playback position for this lesson (course completion is kept). Continue?',
-                            ),
-                          )
-                        ) {
-                          return;
-                        }
-                        void uploadVideo(file, Date.now());
-                      }}
-                    />
-                    {currentVideoLoc?.video ? (
-                      <div style={{ border: '1px solid #C7E8D3', background: '#F4FBF6', borderRadius: 10, padding: '12px 14px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>
-                            <Chip tone="green">✓ {L(locale, '视频已上传', 'Video uploaded')}</Chip>
-                            <strong style={{ fontSize: 14, wordBreak: 'break-all' }}>
-                              {currentVideoLoc.video.originalName?.trim()
-                                ? currentVideoLoc.video.originalName
-                                : `${L(locale, '视频文件', 'Video file')} #${currentVideoLoc.video.id.slice(0, 8)}`}
-                            </strong>
-                          </div>
-                          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                            <button
-                              type="button"
-                              style={{ ...buttonStyle, padding: '4px 10px' }}
-                              onClick={() => setVideoPreviewOpen((value) => !value)}
-                            >
-                              {videoPreviewOpen ? L(locale, '收起预览', 'Hide preview') : L(locale, '预览', 'Preview')}
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="video-upload-trigger"
-                              disabled={busy || videoBusy}
-                              onClick={() => videoInputRef.current?.click()}
-                              style={{ ...buttonStyle, padding: '4px 10px', cursor: busy || videoBusy ? 'not-allowed' : 'pointer', opacity: busy || videoBusy ? 0.6 : 1 }}
-                            >
-                              {videoBusy ? L(locale, '上传中…', 'Uploading…') : L(locale, '替换视频', 'Replace video')}
-                            </button>
-                          </div>
-                        </div>
-                        <div style={{ display: 'flex', gap: '8px 20px', flexWrap: 'wrap', marginTop: 10, fontSize: 12, color: '#3B4A63' }}>
-                          <span>
-                            <span style={{ color: '#5A6577' }}>{L(locale, '时长（自动读取）', 'Duration (auto-read)')}</span>{' '}
-                            <strong>{fmtDuration(currentVideoLoc.videoDurationSeconds)}</strong>
-                          </span>
-                          <span>
-                            <span style={{ color: '#5A6577' }}>{L(locale, '文件大小', 'File size')}</span>{' '}
-                            <strong>{currentVideoLoc.video.size ? formatBytes(currentVideoLoc.video.size) : '—'}</strong>
-                          </span>
-                          <span>
-                            <span style={{ color: '#5A6577' }}>{L(locale, '格式', 'Format')}</span>{' '}
-                            <strong>{(currentVideoLoc.video.extension ?? 'video').toUpperCase()}</strong>
-                          </span>
-                          <span>
-                            <span style={{ color: '#5A6577' }}>{L(locale, '上传时间', 'Uploaded')}</span> {fmtDate(currentVideoLoc.video.createdAt, locale)}
-                          </span>
-                        </div>
-                        <div style={{ marginTop: 6, fontSize: 12, color: '#5A6577' }}>
-                          {L(locale, '本课时长', 'Lesson length')} {fmtDuration(currentVideoLoc.videoDurationSeconds)} · {L(locale, '课程总时长', 'Course length')} {fmtDuration(courseDurationSeconds)}
-                        </div>
-                        <div style={{ marginTop: 2, fontSize: 12, color: '#8A6D00' }}>
-                          {L(
-                            locale,
-                            '替换视频后，该课时学员的播放进度会清零（课程完成状态保持不变）。',
-                            'Replacing the video resets learners’ playback position for this lesson (course completion is kept).',
-                          )}
-                        </div>
-                        {videoPreviewOpen && (
-                          <video
-                            controls
-                            preload="metadata"
-                            src={`/api/backoffice/courses/${course.id}/media/${currentVideoLoc.video.id}`}
-                            style={{ width: '100%', maxHeight: 320, marginTop: 10, borderRadius: 8, background: '#000' }}
-                          />
-                        )}
-                      </div>
-                    ) : (
-                      <div style={{ border: '1px dashed #C9D3E3', borderRadius: 10, padding: '14px', background: '#FAFBFD', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                        <div>
-                          <strong style={{ fontSize: 13 }}>{L(locale, '尚未上传视频', 'No video yet')}</strong>
-                          <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>
-                            {L(
-                              locale,
-                              '上传后系统会自动读取视频时长（无需手填），并作为本课时长与学习点、触发点的时间轴。',
-                              'After upload the duration is read from the file automatically (no manual entry); it becomes the lesson length and the timeline for learning points and triggers.',
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          data-testid="video-upload-trigger"
-                          disabled={busy || videoBusy}
-                          onClick={() => videoInputRef.current?.click()}
-                          style={{ ...buttonStyle, cursor: busy || videoBusy ? 'not-allowed' : 'pointer', opacity: busy || videoBusy ? 0.6 : 1 }}
-                        >
-                          {videoBusy ? L(locale, '上传中…', 'Uploading…') : L(locale, '上传视频', 'Upload video')}
-                        </button>
-                      </div>
-                    )}
-                    <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>
-                      {mediaLimits
-                        ? L(
-                            locale,
-                            `支持 MP4 / MOV / WebM，单文件最大 ${formatBytes(mediaLimits.videoBytes)}。大文件会自动分块上传并显示进度，可随时取消或重试。`,
-                            `MP4 / MOV / WebM, up to ${formatBytes(mediaLimits.videoBytes)} per file. Large files upload in chunks with live progress and can be cancelled or retried.`,
-                          )
-                        : L(
-                            locale,
-                            '支持 MP4 / MOV / WebM。大文件会自动分块上传并显示进度，可随时取消或重试。',
-                            'MP4 / MOV / WebM. Large files upload in chunks with live progress, and can be cancelled or retried.',
-                          )}
-                    </p>
-                    {videoUpload && videoUpload.phase === 'uploading' && (
-                      <UploadProgress
-                        tone="active"
-                        title={L(locale, `正在上传 ${videoUpload.fileName}`, `Uploading ${videoUpload.fileName}`)}
-                        pct={videoUpload.pct}
-                        loaded={videoUpload.loaded}
-                        total={videoUpload.size}
-                        elapsedMs={videoUpload.elapsedMs}
-                        onCancel={cancelVideoUpload}
-                        cancelLabel={L(locale, '取消上传', 'Cancel upload')}
-                      />
-                    )}
-                    {videoUpload && videoUpload.phase === 'processing' && (
-                      <UploadProgress
-                        tone="active"
-                        title={L(locale, '已上传，服务端正在校验并保存视频…', 'Uploaded. The server is validating and saving the video…')}
-                        pct={100}
-                        detail={L(locale, `文件大小 ${formatBytes(videoUpload.size)}`, `Size ${formatBytes(videoUpload.size)}`)}
-                      />
-                    )}
-                    {videoUpload && videoUpload.phase === 'assigning' && (
-                      <UploadProgress
-                        tone="active"
-                        title={L(locale, '正在绑定到当前课时…', 'Assigning the video to this lesson…')}
-                        pct={100}
-                      />
-                    )}
-                    {videoUpload && videoUpload.phase === 'done' && (
-                      <UploadProgress
-                        tone="success"
-                        title={L(locale, `已完成上传：${videoUpload.fileName}`, `Upload complete: ${videoUpload.fileName}`)}
-                        pct={100}
-                        detail={`${formatBytes(videoUpload.size)} · ${L(locale, '时长（自动读取）', 'Duration (auto-read)')} ${fmtDuration(videoUpload.durationSeconds)}`}
-                      />
-                    )}
-                    {videoUpload && videoUpload.phase === 'error' && (
-                      <UploadProgress
-                        tone="error"
-                        title={L(locale, '视频上传失败', 'Video upload failed')}
-                        detail={videoUpload.error}
-                      />
-                    )}
-                    {videoUpload && videoUpload.phase === 'cancelled' && (
-                      <UploadProgress
-                        tone="muted"
-                        title={L(locale, '已取消上传', 'Upload cancelled')}
-                        detail={videoUpload.fileName}
-                      />
-                    )}
-                    {videoUpload && (videoUpload.phase === 'error' || videoUpload.phase === 'cancelled') && (
-                      <div style={{ marginTop: 8 }}>
-                        <button
-                          type="button"
-                          style={primaryBtn}
-                          disabled={busy || videoBusy}
-                          onClick={() => {
-                            const file = lastVideoFileRef.current;
-                            if (file) void uploadVideo(file, Date.now());
-                          }}
-                        >
-                          {L(locale, '重试上传', 'Retry upload')}
-                        </button>
-                      </div>
-                    )}
+                    <LessonVideoList key={videoListKey} courseId={course.id} lessonId={activeLesson.id}
+                      language={contentLanguage} locale={locale} disabled={busy || !canEdit}
+                      maxBytes={mediaLimits?.videoBytes} onReload={async () => { await onReload(); }}
+                      onChange={(segments) => setVideoList({ key: videoListKey, segments })} />
+                    {currentVideoLoc?.video && visibleSegments.length === 0 && <p data-testid="video-legacy-fallback" style={{ fontSize: 12, color: '#5A6577' }}>{currentVideoLoc.video.originalName ?? currentVideoLoc.video.id}</p>}
+                    {!currentVideoLoc?.video && !currentVideoLoc?.videoSegments?.length && visibleSegments.length === 0 && <p>{L(locale, '尚未上传视频。', 'No video yet.')}</p>}
                     <div style={{ marginTop: 14 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <strong data-testid="video-learning-points-title" style={{ fontSize: 14 }}>{L(locale, '视频学习点', 'Video learning points')} · {languageLabel(locale, contentLanguage)}</strong>
                         <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { clientId: newLessonDraftRowId(), title: '', timeText: '' }])}>+ {L(locale, '添加学习点', 'Add learning point')}</button>
                       </div>
-                      <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, `时间格式 mm:ss；范围 0:00–${currentVideoLoc?.videoDurationSeconds ? fmtTimeInput(currentVideoLoc.videoDurationSeconds) : '时长不可用'}`, `Time format mm:ss; allowed range 0:00–${currentVideoLoc?.videoDurationSeconds ? fmtTimeInput(currentVideoLoc.videoDurationSeconds) : 'video duration unavailable'}`)}</div>
+                      <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, `时间格式 mm:ss；范围 0:00–${currentVideoDuration ? fmtTimeInput(currentVideoDuration) : '时长不可用'}`, `Time format mm:ss; allowed range 0:00–${currentVideoDuration ? fmtTimeInput(currentVideoDuration) : 'video duration unavailable'}`)}</div>
                       <IssueText>{lessonLine('videoLearningPoints', contentLanguage)}</IssueText>
                       {videoLps.map((point, index) => {
                         const rowKey = point.code || `#${index + 1}`;
@@ -1748,16 +1425,18 @@ export function CourseContentSection({
                         const timeIssue = lessonLine(`videoLearningPoints[${rowKey}].timeSeconds`, contentLanguage);
                         const rowError = visibleRowErrors.points[index] ?? null;
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `videoLearningPoints[${rowKey}].timeSeconds` && item.language === contentLanguage);
-                        const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH'
-                          ? beyondVideoLengthHint(locale, point.timeText, currentVideoLoc?.videoDurationSeconds)
-                          : null;
+                        const pointDuration = visibleSegments.find((segment) => segment.id === (point.videoSegmentId ?? visibleSegments[0]?.id))?.durationSeconds ?? currentVideoDuration;
+                        const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH' ? beyondVideoLengthHint(locale, point.timeText, pointDuration) : null;
                         const pointIssueBase = `video-point-${rowKey}-${contentLanguage}`.replace(/[^a-zA-Z0-9_-]/g, '-');
                         const timeErrorText = rowError ?? beyondHint?.text ?? timeIssue;
                         const timeTone = !rowError && beyondHint?.neutral ? 'neutral' : 'error';
                         const timeInvalid = Boolean(rowError || (timeIssue && !beyondHint?.neutral));
                         return (
-                          <div key={point.id ?? `new-${index}`} data-testid="point-row" data-issue-row={rowKey} style={{ display: 'grid', gridTemplateColumns: '70px minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
+                          <div key={point.id ?? point.clientId ?? `new-${index}`} data-testid="point-row" data-issue-row={rowKey} style={{ display: 'grid', gridTemplateColumns: '70px minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
                             <span style={{ fontSize: 12, color: '#5A6577' }}>{point.code ?? `${activeLesson.sortOrder}.${index + 1}`}</span>
+                            {visibleSegments.length > 1 && <select aria-label={L(locale, '学习点所属视频', 'Learning point video')} value={point.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
+                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? L(locale, '视频', 'Video')}</option>)}
+                            </select>}
                             <input data-testid="point-title" data-issue-field="title" value={point.title} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, title: event.target.value } : item))} placeholder={L(locale, '学习点标题', 'Learning point title')} aria-invalid={titleIssue ? true : undefined} aria-describedby={titleIssue ? `${pointIssueBase}-title-error` : undefined} style={{ ...inputStyle, ...(titleIssue ? { border: '1px solid #b42318' } : {}) }} />
                             <TypedTimeInput testId="point-time" issueField="timeSeconds" text={point.timeText} onText={(text) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${pointIssueBase}-time-error` : undefined} style={inputStyle} />
                             <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setVideoLps((rows) => rows.filter((_, i) => i !== index))}>×</button>
@@ -1780,9 +1459,7 @@ export function CourseContentSection({
                         const exhibitIssue = lessonLine(`triggers[${index}].exhibitId`, contentLanguage);
                         const timeIssue = lessonLine(`triggers[${index}].timeSeconds`, contentLanguage);
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `triggers[${index}].timeSeconds` && item.language === contentLanguage);
-                        const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH'
-                          ? beyondVideoLengthHint(locale, trigger.timeText, currentVideoLoc?.videoDurationSeconds)
-                          : null;
+                        const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH' ? beyondVideoLengthHint(locale, trigger.timeText, currentVideoDuration) : null;
                         const exhibitErrorText = triggerRowErr?.field === 'exhibitId' ? triggerRowErr.text : exhibitIssue;
                         const timeRowErr = triggerRowErr && triggerRowErr.field !== 'exhibitId' ? triggerRowErr.text : null;
                         const timeErrorText = timeRowErr ?? beyondHint?.text ?? timeIssue;
@@ -1791,16 +1468,16 @@ export function CourseContentSection({
                         const triggerIssueBase = `video-trigger-${index}-${contentLanguage}`.replace(/[^a-zA-Z0-9_-]/g, '-');
                         return (
                         <div key={index} data-testid="trigger-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
-                          <select data-issue-field="exhibitId" aria-invalid={exhibitErrorText ? true : undefined} aria-describedby={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined} value={trigger.exhibitId} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, exhibitId: event.target.value } : item))} style={{ ...inputStyle, ...(exhibitErrorText ? { border: '1px solid #b42318' } : {}) }}>
+                          {visibleSegments.length > 1 && <select aria-label={L(locale, '触发点所属视频', 'Trigger video')} value={trigger.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
+                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? L(locale, '视频', 'Video')}</option>)}
+                            </select>}
+                            <select data-issue-field="exhibitId" aria-invalid={exhibitErrorText ? true : undefined} aria-describedby={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined} value={trigger.exhibitId} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, exhibitId: event.target.value } : item))} style={{ ...inputStyle, ...(exhibitErrorText ? { border: '1px solid #b42318' } : {}) }}>
                             <option value="">{L(locale, '选择展品', 'Choose an exhibit')}</option>
                             {exhibits.map((exhibit) => <option key={exhibit.id} value={exhibit.id}>{exhibit.localized?.[contentLanguage]?.title ?? exhibit.code}</option>)}
                           </select>
                           <TypedTimeInput testId="trigger-time" issueField="timeSeconds" text={trigger.timeText} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} style={inputStyle} />
                           <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setTriggerRows((rows) => rows.filter((_, i) => i !== index))}>×</button>
-                          <div style={{ gridColumn: '1 / -1' }}>
-                            <IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText>
-                            <IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText>
-                          </div>
+                          <div style={{ gridColumn: '1 / -1' }}><IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText><IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText></div>
                         </div>
                         );
                       })}
@@ -1882,7 +1559,7 @@ export function CourseContentSection({
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button type="button" style={primaryBtn} disabled={busy} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
+                <button type="button" style={primaryBtn} disabled={busy || readingConflict} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
                 {shownSaveStatus && (
                   <span
                     role={shownSaveStatus.kind === 'error' ? 'alert' : 'status'}
@@ -1919,7 +1596,8 @@ export function CourseContentSection({
             <UnderstandingPanel
               locale={locale}
               courseId={course.id}
-              lesson={activeLesson}
+              key={`${activeLesson.id}:${contentLanguage}`}
+              lesson={{ ...activeLesson, ...activeLesson.understandingByLanguage?.[contentLanguage] }}
               language={contentLanguage}
               issues={lessonIssues}
               issueFocus={focusReady ? issueFocus : null}
@@ -1970,12 +1648,12 @@ export function CourseContentSection({
           </div>
           {allImportResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
-              <p style={{ fontWeight: 600 }}>{L(locale, '已导入', 'Imported')} {allImportResult.added} {L(locale, '题', 'questions')}</p>
+              <p style={{ fontWeight: 600 }}>{courseCount(locale, 'importedQuestions', allImportResult.added)}</p>
               {allImportResult.byLesson && Object.entries(allImportResult.byLesson).map(([lessonCode, count]) => (
-                <p key={lessonCode}>{lessonCode} · Knowledge Test +{count}</p>
+                <p key={lessonCode}>{lessonCode} · {L(locale, '知识测试', 'Knowledge Test')} +{count}</p>
               ))}
               {allImportResult.errors.map((error, index) => (
-                <p key={index} style={{ color: '#b42318' }}>{L(locale, '第', 'Row')} {error.row} · {serverText(error.message, locale as Locale)}</p>
+                <p key={index} style={{ color: '#b42318' }}>{questionImportError(asLocale(locale), error)}</p>
               ))}
               <button type="button" style={primaryBtn} onClick={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
                 {L(locale, '完成', 'Done')}
@@ -2005,7 +1683,10 @@ export function CourseContentSection({
               ) : (
                 <>
                   <p data-testid="reading-import-summary" style={{ fontWeight: 600 }}>
-                    {t(asLocale(locale), 'course.ui.readingsImportSummary', { rowsRead: String(readingImportResult.rowsRead ?? '-'), added: String(readingImportResult.added) })}
+                    {t(asLocale(locale), 'course.ui.readingsImportSummary', {
+                      rows: courseCount(locale, 'rows', readingImportResult.rowsRead ?? null),
+                      readings: courseCount(locale, 'readings', readingImportResult.added),
+                    })}
                   </p>
                   {readingImportResult.byLesson.map((item) => (
                     <p key={item.lessonCode}>{t(asLocale(locale), 'course.ui.readingsImportLesson', { code: item.lessonCode, added: String(item.added) })}</p>

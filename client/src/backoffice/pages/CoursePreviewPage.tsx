@@ -1,10 +1,12 @@
-﻿import { useEffect, useMemo, useState } from 'react';
+﻿import { courseCount } from '../lib/courseCount';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 
 import type { PortalPreviewLink, PreviewCourse } from '../contracts/course';
 import { providerItems, strings } from '../contracts/course';
 import { boRequest } from '../lib/api';
 import { formatCourseIssue } from '../lib/courseIssues';
+import { courseErrorText } from '../lib/courseErrors';
 import { localizedName } from '../lib/i18n/localized';
 import { languageLabel, learningModeLabel, localizeMissing } from './course-editor/shared-utils';
 
@@ -37,23 +39,35 @@ export function CoursePreviewPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
   const [search] = useSearchParams();
   const versionId = search.get('versionId') ?? '';
+  const contentLanguage = search.get('contentLanguage') ?? '';
+  return <CoursePreview key={JSON.stringify([locale, courseId, versionId, contentLanguage])} locale={locale} courseId={courseId} versionId={versionId} contentLanguage={contentLanguage} />;
+}
+
+function CoursePreview({ locale, courseId, versionId, contentLanguage }: { locale: string; courseId: string; versionId: string; contentLanguage: string }) {
   const [course, setCourse] = useState<PreviewCourse | null>(null);
   const [error, setError] = useState('');
   const [activeLessonId, setActiveLessonId] = useState('');
+  const [previewSegmentId, setPreviewSegmentId] = useState('');
   const [portalOpening, setPortalOpening] = useState(false);
   const [portalError, setPortalError] = useState('');
 
   useEffect(() => {
-    const query = versionId ? `?versionId=${encodeURIComponent(versionId)}` : '';
-    boRequest<PreviewCourse>(`/api/backoffice/courses/${courseId}/preview${query}`).then((result) => {
+    let current = true;
+    const query = new URLSearchParams();
+    if (versionId) query.set('versionId', versionId);
+    if (contentLanguage) query.set('contentLanguage', contentLanguage);
+    const suffix = query.size ? `?${query.toString()}` : '';
+    boRequest<PreviewCourse>(`/api/backoffice/courses/${courseId}/preview${suffix}`).then((result) => {
+      if (!current) return;
       if (result.success) {
         setCourse(result.data);
         setActiveLessonId(result.data.lessons[0]?.id ?? '');
       } else {
-        setError(L(locale, '加载失败：', 'Load failed: ') + result.error);
+        setError(L(locale, '加载失败：', 'Load failed: ') + courseErrorText(locale, result));
       }
     });
-  }, [courseId, locale, versionId]);
+    return () => { current = false; };
+  }, [courseId, locale, versionId, contentLanguage]);
 
   async function openPortalPreview() {
     setPortalOpening(true);
@@ -61,13 +75,14 @@ export function CoursePreviewPage() {
     const popup = window.open('about:blank', '_blank');
     const query = new URLSearchParams({ locale });
     if (versionId) query.set('versionId', versionId);
+    if (contentLanguage) query.set('contentLanguage', contentLanguage);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${courseId}/portal-preview?${query.toString()}`,
     );
     setPortalOpening(false);
     if (!result.success) {
       popup?.close();
-      setPortalError(result.message ?? L(locale, '无法生成 Portal 预览链接。', 'Could not create Portal preview link.'));
+      setPortalError(courseErrorText(locale, result));
       return;
     }
     if (popup) {
@@ -86,6 +101,11 @@ export function CoursePreviewPage() {
     () => (course?.completeness.steps.content.lessons ?? []).filter((lesson) => !lesson.studyComplete),
     [course],
   );
+
+  const previewSegments = activeLesson?.videoSegments ?? [];
+  const previewSegment = previewSegments.find((segment) => segment.id === previewSegmentId) ?? previewSegments[0];
+  const previewAssetId = previewSegment?.assetId ?? activeLesson?.videoAssetId;
+  const nextPreviewSegment = previewSegments[previewSegments.findIndex((segment) => segment.id === previewSegment?.id) + 1];
 
   if (error) return <section className="card cardGrow"><p>{error}</p></section>;
   if (!course) return <section className="card cardGrow"><p>{L(locale, '加载中…', 'Loading…')}</p></section>;
@@ -119,7 +139,7 @@ export function CoursePreviewPage() {
         </p>
       )}
 
-      {course.coverUrl && <img src={course.coverUrl} alt="cover" style={{ width: '100%', maxHeight: 320, objectFit: 'cover', borderRadius: 16 }} />}
+      {course.coverUrl && <img src={course.coverUrl} alt={L(locale, '课程封面', 'Course cover')} style={{ width: '100%', maxHeight: 320, objectFit: 'cover', borderRadius: 16 }} />}
 
       {course.category && (
         <div style={{ marginTop: 20 }}>
@@ -129,7 +149,7 @@ export function CoursePreviewPage() {
       <h1 style={{ margin: '12px 0 8px', fontSize: 30 }}>{course.title}</h1>
       {course.shortDescription && <p style={{ fontSize: 16, opacity: 0.8, margin: 0 }}>{course.shortDescription}</p>}
       <div style={{ marginTop: 10, opacity: 0.7, fontSize: 14 }}>
-        {course.lessonCount} {L(locale, '节课', 'lessons')}
+        {courseCount(locale, 'lessons', course.lessonCount)}
         {course.totalDurationSeconds ? ` · ${fmtTotal(course.totalDurationSeconds, locale)}` : ''} · {learningModeLabel(locale, course.learningMode)} · {course.learningLanguages.map((language) => languageLabel(locale, language)).join(', ')}
         {course.trial.enabled ? ` · ${L(locale, '试看', 'Trial')} ${course.trial.available ? '✓' : L(locale, '未完成', 'incomplete')}` : ` · ${L(locale, '无试看', 'No trial')}`}
       </div>
@@ -151,7 +171,7 @@ export function CoursePreviewPage() {
       <div style={{ marginTop: 28, borderTop: '1px solid #E8EDF5', paddingTop: 20 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
           <h2 style={{ fontSize: 20, margin: 0 }}>{L(locale, '课程大纲', 'Course outline')}</h2>
-          <span style={{ opacity: 0.7, fontSize: 14 }}>{course.lessonCount} {L(locale, '节课', 'lessons')}</span>
+          <span style={{ opacity: 0.7, fontSize: 14 }}>{courseCount(locale, 'lessons', course.lessonCount)}</span>
         </div>
         <div style={{ display: 'grid', gap: 10, marginTop: 14 }}>
           {course.lessons.map((lesson) => {
@@ -250,12 +270,28 @@ export function CoursePreviewPage() {
           <h2 style={{ fontSize: 22 }}>{L(locale, '课时', 'Lesson')} {activeLesson.index}　{activeLesson.title}</h2>
           {activeLesson.trial && (
             <p style={{ fontSize: 13, color: '#2B58C8' }}>
-              {L(locale, '试看范围', 'Trial')}：{activeLesson.trial.videoCutoffSeconds ? `video ${fmtMMSS(activeLesson.trial.videoCutoffSeconds)}` : ''}
-              {activeLesson.trial.textCutoffLearningPointId ? ` · text LP ${activeLesson.trial.textCutoffLearningPointId}` : ''}
+              {L(locale, '试看范围：', 'Trial: ')}
+              {activeLesson.trial.videoCutoffSeconds !== null && <>
+                {L(locale, '视频', 'Video')} {fmtMMSS(activeLesson.trial.videoCutoffSeconds)}
+              </>}
+              {activeLesson.trial.textCutoffLearningPointId && <>
+                {activeLesson.trial.videoCutoffSeconds !== null && ' · '}
+                {L(locale, '文本学习点', 'Text learning point')} {activeLesson.trial.textCutoffLearningPointId}
+              </>}
             </p>
           )}
-          {activeLesson.videoAssetId && (
-            <video controls style={{ width: '100%', maxHeight: 460, background: '#000', borderRadius: 10, marginTop: 12 }} src={mediaUrl(activeLesson.videoAssetId)} />
+          {previewSegments.length > 1 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
+            {previewSegments.map((segment, index) => (
+              <button key={segment.id} type="button" aria-pressed={segment.id === previewSegment?.id}
+                onClick={() => setPreviewSegmentId(segment.id)}>
+                {L(locale, '视频', 'Video')} {index + 1} · {fmtMMSS(segment.durationSeconds)}
+              </button>
+            ))}
+          </div>}
+          {previewAssetId && (
+            <video key={previewAssetId} controls autoPlay={Boolean(previewSegmentId && previewSegmentId === previewSegment?.id)}
+              style={{ width: '100%', maxHeight: 460, background: '#000', borderRadius: 10, marginTop: 12 }}
+              src={mediaUrl(previewAssetId)} onEnded={() => { if (nextPreviewSegment) setPreviewSegmentId(nextPreviewSegment.id); }} />
           )}
           {activeLesson.textHtml && (
             <div style={{ marginTop: 16, lineHeight: 1.8 }} dangerouslySetInnerHTML={{ __html: activeLesson.textHtml }} />
@@ -263,7 +299,7 @@ export function CoursePreviewPage() {
           {activeLesson.learningPoints.length > 0 && (
             <div style={{ marginTop: 20 }}>
               <h3>{L(locale, '学习点', 'Learning points')}</h3>
-              <ul>{activeLesson.learningPoints.map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
+              <ul>{activeLesson.learningPoints.filter((lp) => !lp.videoSegmentId || lp.videoSegmentId === previewSegment?.id).map((lp) => <li key={`${lp.source}-${lp.code}`}>{lp.code} · {lp.title}{lp.timeSeconds != null ? ` · ${fmtMMSS(lp.timeSeconds)}` : ''}</li>)}</ul>
             </div>
           )}
           {activeLesson.exhibits.length > 0 && (

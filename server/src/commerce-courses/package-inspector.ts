@@ -1,3 +1,6 @@
+import { packageVideos } from './contracts/manifest';
+import { extname } from 'node:path';
+import { probeVideoDurationSeconds } from './media-duration';
 import { HttpException } from '@nestjs/common';
 import JSZip from 'jszip';
 import type {
@@ -124,11 +127,9 @@ export class PackageInspector {
     }
     const shape = validateManifestShape(rawManifest);
     if (!shape.manifest || shape.report.errors.length > 0) {
-      throw new PackageError(
-        'PACKAGE_MANIFEST_INVALID',
-        400,
-        firstError(shape.report),
-      );
+      const unsupported = shape.report.errors.find((issue) => issue.code === 'PACKAGE_FORMAT_UNSUPPORTED');
+      if (unsupported) throw new PackageError(unsupported.code, 415, unsupported.message);
+      throw new PackageError('PACKAGE_MANIFEST_INVALID', 400, firstError(shape.report));
     }
 
     // checksums 校验
@@ -136,7 +137,7 @@ export class PackageInspector {
 
     // 媒体校验
     const mediaWarnings: PackageValidationReport['warnings'] = [];
-    for (const [, ref] of collectMediaRefs(shape.manifest.course)) {
+    for (const [role, ref] of collectMediaRefs(shape.manifest.course)) {
       const bytes = files.get(ref);
       if (!bytes) {
         throw new PackageError(
@@ -146,10 +147,13 @@ export class PackageInspector {
         );
       }
       try {
-        validateMediaFile(
+        const media = validateMediaFile(
           { name: ref.split('/').pop() ?? ref, bytes: files.get(ref)! },
           this.config,
         );
+        if (role === 'video' && media.kind !== 'VIDEO') {
+          throw new PackageError('PACKAGE_MEDIA_INVALID', 422, `Not a video file: ${ref}`);
+        }
       } catch (error) {
         if (error instanceof MediaValidationError) {
           throw new PackageError(
@@ -159,6 +163,21 @@ export class PackageInspector {
           );
         }
         throw error;
+      }
+    }
+
+    if (shape.manifest.formatVersion === 2) {
+      for (const lesson of shape.manifest.course.lessons) {
+        for (const localization of Object.values(lesson.localized)) {
+          for (const segment of localization.videoSegments ?? []) {
+            const bytes = files.get(segment.file)!;
+            const actual = probeVideoDurationSeconds(extname(segment.file).slice(1).toLowerCase(), bytes);
+            if (actual === null || (segment.durationSeconds !== undefined && segment.durationSeconds !== actual)) {
+              throw new PackageError('PACKAGE_MEDIA_INVALID', 422, `Video duration does not match the file: ${segment.file}`);
+            }
+            segment.durationSeconds = actual;
+          }
+        }
       }
     }
 
@@ -217,7 +236,7 @@ export function collectMediaRefs(
   if (course.cover) refs.push(['cover', course.cover]);
   for (const lesson of course.lessons ?? []) {
     for (const [, loc] of Object.entries(lesson.localized ?? {})) {
-      if (loc.video?.file) refs.push(['video', loc.video.file]);
+      for (const video of packageVideos(loc)) if (video.file) refs.push(['video', video.file]);
     }
     for (const ex of lesson.exhibits ?? []) {
       if (ex.file) refs.push(['exhibit', ex.file]);

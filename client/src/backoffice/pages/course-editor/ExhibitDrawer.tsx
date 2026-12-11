@@ -272,7 +272,7 @@ export function ExhibitDrawer({
               <img src={`/api/backoffice/courses/${courseId}/media/${media.id}`} alt="" style={{ maxWidth: '100%', maxHeight: 480, objectFit: 'contain' }} />
             ) : (
               <div style={{ color: '#fff', padding: 24, textAlign: 'center' }}>
-                <div style={{ fontSize: 18, fontWeight: 700 }}>{media.originalName ?? '3D model'}</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{media.originalName ?? L(locale, '三维模型', '3D model')}</div>
                 <div style={{ fontSize: 12, opacity: 0.7, marginTop: 8 }}>{L(locale, '3D 预览由前台查看器提供。', 'The learner viewer renders 3D models.')}</div>
               </div>
             )}

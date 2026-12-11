@@ -147,6 +147,11 @@ export function createPortalNotificationsClient(
     } catch {
       if (response.ok) throw unavailable();
     }
+    const emailTest =
+      method === 'POST' &&
+      path.endsWith('/test') &&
+      isRecord(body) &&
+      body.channel === 'email';
     if (!response.ok) {
       const record = isRecord(parsed) ? parsed : {};
       const code = typeof record.code === 'string' ? record.code : '';
@@ -176,11 +181,14 @@ export function createPortalNotificationsClient(
         {
           ...(record.current !== undefined ? { current: record.current } : {}),
           ...(record.issues !== undefined ? { issues: record.issues } : {}),
-          ...(record.logId !== undefined ? { logId: record.logId } : {}),
+          ...(!emailTest && record.logId !== undefined
+            ? { logId: record.logId }
+            : {}),
         },
       );
     }
     if (!isRecord(parsed)) throw unavailable();
+    if (emailTest) delete parsed.logId;
     return parsed;
   }
 

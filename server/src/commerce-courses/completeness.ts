@@ -10,6 +10,7 @@
  * issues 的文字版，给旧页面用。
  */
 
+import { lessonVideoDuration, readLessonVideoSegments, type LessonVideoSegment } from './lesson-video-segments';
 import { parseTextStructure, stripHtml } from './text-structure';
 import { trialCutoffFor } from './trial-cutoffs';
 
@@ -20,6 +21,7 @@ export interface ContentLessonLocalization {
   videoAssetId?: string | null;
   video?: { id: string } | null;
   videoDurationSeconds?: number | null;
+  videoSegments?: LessonVideoSegment[];
   textHtml?: string | null;
 }
 
@@ -29,6 +31,7 @@ export interface ContentLearningPoint {
   code?: string | null;
   title?: string | null;
   timeSeconds?: number | null;
+  videoSegmentId?: string | null;
 }
 
 /** 展品触发点：展品和时间点都可以还没填。 */
@@ -36,6 +39,7 @@ export interface ContentTrigger {
   language: string;
   exhibitCode?: string | null;
   timeSeconds?: number | null;
+  videoSegmentId?: string | null;
 }
 
 /** 展品（PRD 12.4 / §20 #16）。标题和说明按语言放在 localized 里：{ 'en-GB': { title, description } }。 */
@@ -359,41 +363,44 @@ function lessonIssues(
     const loc: ContentLessonLocalization = found ?? { language };
 
     if (MODE_HAS_VIDEO(input.learningMode)) {
-      const currentVideo = videoId(loc);
-      const hasVideo = Boolean(currentVideo);
-      const seconds = loc.videoDurationSeconds ?? 0;
-      const length = hasVideo && seconds > 0 ? seconds : null;
-      if (!hasVideo) {
-        add('STUDY', 'VIDEO_REQUIRED', 'video', 'Video is required', {
-          language,
-        });
-      } else if (currentVideo && input.brokenAssetIds?.has(currentVideo)) {
-        add('STUDY', 'FILE_BROKEN', 'video', FILE_BROKEN, { language });
-      } else if (length === null) {
-        add(
-          'STUDY',
-          'DURATION_UNREADABLE',
-          'video.duration',
-          'The video length could not be read. Upload the video again.',
-          { language },
-        );
+      const segments = readLessonVideoSegments(lesson.id, language, {
+        ...loc,
+        videoAssetId: videoId(loc),
+      });
+      const byId = new Map(segments.map((segment) => [segment.id, segment]));
+      if (!segments.length) {
+        add('STUDY', 'VIDEO_REQUIRED', 'video', 'Video is required', { language });
+      }
+      for (const [index, segment] of segments.entries()) {
+        const field = segments.length === 1 ? 'video' : `videoSegments[${index}]`;
+        if (input.brokenAssetIds?.has(segment.assetId)) {
+          add('STUDY', 'FILE_BROKEN', field, FILE_BROKEN, { language });
+        } else if ((segment.durationSeconds ?? 0) <= 0) {
+          add(
+            'STUDY', 'DURATION_UNREADABLE', `${field}.duration`,
+            'The video length could not be read. Upload the video again.',
+            { language },
+          );
+        }
       }
 
       const timeIssue = (
         field: string,
         time: number | null | undefined,
         rowKey: string,
+        segmentId?: string | null,
       ) => {
+        const segment = segmentId ? byId.get(segmentId) : segments[0];
+        const length = segment?.durationSeconds ?? 0;
+        if (segmentId && !segment) {
+          add('STUDY', 'VIDEO_SEGMENT_NOT_IN_LESSON', field,
+            'Choose a video segment from this lesson and language.', { language, rowKey });
+        }
         if (time === null || time === undefined) {
           add('STUDY', 'REQUIRED', field, REQUIRED, { language, rowKey });
-        } else if (length !== null && time > length) {
-          add(
-            'STUDY',
-            'BEYOND_VIDEO_LENGTH',
-            field,
-            `Beyond video length (${clock(length)})`,
-            { language, rowKey },
-          );
+        } else if (length > 0 && time > length) {
+          add('STUDY', 'BEYOND_VIDEO_LENGTH', field,
+            `Beyond video length (${clock(length)})`, { language, rowKey });
         }
       };
 
@@ -417,7 +424,7 @@ function lessonIssues(
             language,
             rowKey: key,
           });
-        timeIssue(`${base}.timeSeconds`, lp.timeSeconds, key);
+        timeIssue(`${base}.timeSeconds`, lp.timeSeconds, key, lp.videoSegmentId);
       }
 
       const languageTriggers = triggers.filter(
@@ -433,7 +440,7 @@ function lessonIssues(
             'Choose an exhibit',
             { language, rowKey: String(index) },
           );
-        timeIssue(`${base}.timeSeconds`, trigger.timeSeconds, String(index));
+        timeIssue(`${base}.timeSeconds`, trigger.timeSeconds, String(index), trigger.videoSegmentId);
       }
     }
 
@@ -649,7 +656,8 @@ function trialIssues(
       );
     for (const language of languages) {
       const videoCutoff = trialCutoffFor(row.videoCutoffByLanguage, language, defaultLanguage, row.videoCutoffSeconds);
-      const videoDuration = at?.lesson.localizations.find((loc) => loc.language === language)?.videoDurationSeconds;
+      const localization = at?.lesson.localizations.find((loc) => loc.language === language);
+      const videoDuration = lessonVideoDuration(row.lessonId, language, localization);
       if (
         MODE_HAS_VIDEO(input.learningMode) &&
         (videoCutoff === null || !Number.isInteger(videoCutoff) || videoCutoff <= 0 ||

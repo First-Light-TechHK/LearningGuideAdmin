@@ -1,3 +1,4 @@
+import { courseCount } from '../../lib/courseCount';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue } from '../../contracts/course';
@@ -423,8 +424,12 @@ export function CourseInfoSection({
             label={L(locale, '课程封面 *', 'Course cover *')}
             hint={
               mediaLimits
-                ? L(locale, `JPG 或 PNG，自动适配 400 × 185 px，单文件最大 ${formatBytes(mediaLimits.imageBytes)}。`, `JPG or PNG, fitted to 400 × 185 px, up to ${formatBytes(mediaLimits.imageBytes)}.`)
-                : L(locale, 'JPG 或 PNG，自动适配 400 × 185 px。', 'JPG or PNG, fitted to 400 × 185 px.')
+                ? L(
+                    locale,
+                    `上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。原图不得超过 ${formatBytes(mediaLimits.imageBytes)}。`,
+                    `JPG or PNG covers are fitted automatically to 400 × 185 px. Upload an original image up to ${formatBytes(mediaLimits.imageBytes)}.`,
+                  )
+                : L(locale, '上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。', 'JPG or PNG covers are fitted automatically to 400 × 185 px.')
             }
           >
             {(() => {
@@ -508,7 +513,7 @@ export function CourseInfoSection({
             <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '推荐 6 条 · 至少 4 条 · 可排序', '6 recommended · minimum 4 · drag to reorder')}</p>
           </div>
           <Chip tone={listHasIssue('learn') ? 'amber' : 'green'}>
-            {learnRows.length} {L(locale, '条', 'items')} · {learnRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : L(locale, '已足够', 'ready')}
+            {courseCount(locale, 'items', learnRows.length)} · {learnRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : L(locale, '已足够', 'ready')}
           </Chip>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, marginTop: 12, fontSize: 12, fontWeight: 600, color: '#5A6577' }}>

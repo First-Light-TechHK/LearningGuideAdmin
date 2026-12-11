@@ -85,7 +85,7 @@
     "subtitle": {
       "system": "System notifications are sent automatically when something happens. You can change the wording and turn some of them off; triggers and timing are set by the system.",
       "broadcasts": "Broadcasts are messages you write and send yourself, such as maintenance notices or news. They are sent immediately as in-app messages.",
-      "sendLog": "See what was sent to whom and whether it arrived. Emails sent by Stripe are not included."
+      "sendLog": "Only in-app subscription notifications are shown."
     },
     "preview": {
       "title": "Preview",
@@ -97,6 +97,7 @@
       "titlePlaceholder": "Title",
       "messagePlaceholder": "Message",
       "subjectPlaceholder": "Subject",
+      "emailFooter": "You're receiving this email because you have a Learning Guide subscription. Learning Guide Ltd · Privacy policy",
       "emailBodyPlaceholder": "Email body"
     },
     "tabs": {
@@ -241,8 +242,7 @@
     },
     "sendLog": {
       "searchPlaceholder": "Search by recipient email",
-      "allNotifications": "All notifications",
-      "allChannels": "All channels",
+      "allNotifications": "All subscription notifications",
       "allStatuses": "All statuses",
       "from": "From",
       "to": "To",
@@ -254,7 +254,7 @@
       "status": "Status",
       "view": "View",
       "test": "Test",
-      "footer": "In-app: Delivered → Read · Email: Sent → Delivered or Failed · Logs kept for 180 days",
+      "footer": "In-app notification history is kept for 180 days.",
       "detailTitle": "Message detail",
       "detailLabel": "Send log detail",
       "details": "Details",
@@ -271,10 +271,8 @@
       "statusDelivered": "Delivered",
       "statusRead": "Read",
       "statusWithdrawn": "Withdrawn",
-      "statusSent": "Sent",
       "statusFailed": "Failed",
-      "reasonMissingData": "Missing data",
-      "broadcastName": "Broadcast"
+      "reasonMissingData": "Missing data"
     },
     "errors": {
       "REQUEST_FAILED": "Request failed",
@@ -393,6 +391,15 @@
     "versions": "Versions & history",
     "publish": "Publish",
     "deleteDraft": "Delete draft",
+    "importStatus": {
+      "VALIDATING": "Validating",
+      "AWAITING_CONFIRM": "Awaiting confirmation",
+      "IMPORTING": "Importing",
+      "READY": "Ready",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled",
+      "unknown": "Unknown status"
+    },
     "importPackage": "Import package",
     "exportPackage": "Export package",
     "changeStatus": "Change status",
@@ -400,6 +407,8 @@
     "noDraft": "No draft",
     "notPublished": "Not published",
     "errors": {
+      "LESSON_LIST_STALE": "This list changed after you opened it. Reload to review the latest rows alongside your edits, then save again.",
+      "LESSON_EDITOR_OUTDATED": "Refresh this browser tab to load the updated course editor before saving.",
       "COURSE_STALE": "{name} saved this course after you opened it. What you typed is still on screen so you can copy it, but it cannot be saved until you reload, and reloading discards it.",
       "COURSE_STALE_UNKNOWN": "Someone else saved this course after you opened it. What you typed is still on screen so you can copy it, but it cannot be saved until you reload, and reloading discards it.",
       "COURSE_NOT_FOUND": "This course no longer exists.",
@@ -424,6 +433,7 @@
       "READING_TYPE_INVALID": "Row {row}: the type must be Book, Article, Paper or Other.",
       "READING_TYPE_INVALID_NO_ROW": "A reading has a type that is not Book, Article, Paper or Other.",
       "READING_COLUMNS_INVALID": "This file does not match the template (missing: {missing}). Download the template and use its columns.",
+      "COURSE_SLUG_CONFLICT": "The URL “{slug}” for {courseCode} is already in use by online course {conflictingCode} (version {versionLabel}). Ask an administrator to assign separate URLs before retrying.",
       "PUBLISH_BLOCKED": "This course cannot be published yet.",
       "NO_DRAFT": "There is no draft to publish.",
       "EXPORT_REQUIRES_LIVE_VERSION": "Publish the course before exporting it.",
@@ -513,7 +523,22 @@
       "moveUp": "Move up",
       "moveDown": "Move down",
       "readingsTemplate": "Download template",
-      "readingsImportSummary": "Read {rowsRead} rows and added {added} readings.",
+      "quantities": {
+        "lessons": {"one": "{count} lesson", "other": "{count} lessons"},
+        "questions": {"one": "{count} question", "other": "{count} questions"},
+        "savedQuestions": {"one": "{count} saved question", "other": "{count} saved questions"},
+        "importedQuestions": {"one": "Imported {count} question", "other": "Imported {count} questions"},
+        "items": {"one": "{count} item", "other": "{count} items"},
+        "exhibits": {"one": "{count} exhibit", "other": "{count} exhibits"},
+        "rows": {"one": "{count} row", "other": "{count} rows"},
+        "readings": {"one": "{count} reading", "other": "{count} readings"},
+        "textPoints": {"one": "{count} Text LP", "other": "{count} Text LPs"},
+        "videoPoints": {"one": "{count} Video LP", "other": "{count} Video LPs"}
+      },
+      "understandingDraftQuestionCounts": "This draft has {draft}. View the {saved}.",
+      "questionRowLessonRequired": "Lesson ID is required.",
+      "questionRowApplicationExists": "Lesson ID {code} already has an Application Test.",
+      "readingsImportSummary": "Read {rows} and added {readings}.",
       "readingsImportLesson": "Lesson {code}: {added} added",
       "textPointCode": "Learning point {code}",
       "textPointNew": "New (a code is given when you save)",
@@ -918,6 +943,7 @@
   "knowledge": {
     "batchTeaching": {
       "workbookHint": "Use one Excel file for the selected sheets. Use Insert → Equation in Excel and place one equation object in the Formula area for each entry. Older LaTeX text cells are also accepted. Place local pictures inside their cells. Omitting the Similar Questions column keeps existing questions. A blank cell in that column clears them.",
+      "readingListHint": "Keep the recommendation reason in one cell. Leave the course reference number blank to assign one automatically. Give the book a number if another sheet in this workbook refers to it. On update, omit the Source URL column to keep the existing link, or leave its cell blank to clear it.",
       "workbookExample": "Download example",
       "workbookSize": "Up to {size} MB per workbook and {image} MB per picture.",
       "workbookUploading": "Uploading {percent}%",
@@ -953,6 +979,8 @@
         "referenceNumber": "Check the characters in the course reference number and name.",
         "duplicateReferenceNumber": "This reference number occurs more than once in the selected sheets.",
         "referenceConflict": "This number belongs to an incompatible or non-editable reference.",
+        "bookSourceUrl": "Enter a valid HTTP or HTTPS URL.",
+        "singleLine": "Enter this field on one line.",
         "fileSize": "This file exceeds {limit} MB. Split it and try again.",
         "fileMissing": "Choose a file to preview.",
         "fileType": "Use a file in this format: {expected}.",
@@ -1004,7 +1032,8 @@
         "concept": "Search definition names",
         "professor_qa": "Search student questions",
         "image": "Search image references",
-        "latex": "Search formula references"
+        "latex": "Search formula references",
+        "book": "Search book titles"
       },
       "selectCategory": "Select this category",
       "selectMatches": "Select search results",
@@ -1055,6 +1084,7 @@
         "professor_qa": "Professor Q&A",
         "latex": "Formula references",
         "image": "Image references",
+        "book": "Reading List",
         "workbook": "Definitions and Professor Q&A"
       },
       "concept": "Import definitions",
@@ -1170,6 +1200,12 @@
       "referenceName": "Name",
       "referenceSummary": "Explanation",
       "referenceNamePreview": "Name preview",
+      "readingList": "Reading List",
+      "book": "Book",
+      "bookTitle": "Book title",
+      "bookAuthor": "Author",
+      "bookReason": "Recommendation reason",
+      "bookSource": "Source URL",
       "studentQuestion": "Student question",
       "similarQuestions": "Similar Questions",
       "similarQuestionsHint": "One question per line.",
@@ -1265,6 +1301,7 @@
     },
     "common": {
       "cancel": "Cancel",
+      "selectCourse": "Select a course",
       "chooseFile": "Choose file",
       "noFileSelected": "No file selected",
       "close": "Close",
@@ -1280,6 +1317,7 @@
       "syncTarget": "Course catalogue",
       "allCoursesPlaceholder": "All courses",
       "onlineCourses": "Online courses",
+      "offlineCourses": "Offline courses",
       "legacyCourses": "Legacy knowledge courses"
     },
     "search": {
@@ -3397,5 +3435,57 @@
     "detail": "Details: {message}",
     "unknown": "Unknown error",
     "reload": "Reload"
+  },
+  "orders": {
+    "title": "Order Management",
+    "subtitle": "Manage Stripe-synchronised orders and course access",
+    "search": "Search by order ID or student email",
+    "paymentStatus": "Payment Status",
+    "status": {
+      "paid": "Paid",
+      "processing": "Processing",
+      "failed": "Failed",
+      "refunded": "Refunded"
+    },
+    "product": "Product / Category",
+    "categories": "Category",
+    "allCategories": "All categories",
+    "everything": "Everything",
+    "categoriesUnavailable": "Course category filtering is temporarily unavailable.",
+    "uncategorized": "Uncategorized",
+    "dateRange": "Date Range",
+    "from": "Start date",
+    "to": "End date",
+    "apply": "Apply",
+    "clear": "Clear",
+    "invalidRange": "End date must be on or after the start date.",
+    "id": "Order ID",
+    "student": "Student",
+    "paymentDate": "Payment Date",
+    "amount": "Amount",
+    "validPeriod": "Valid Period",
+    "actions": "Actions",
+    "view": "View",
+    "viewNamed": "View order {id}",
+    "empty": "No orders match these filters.",
+    "detail": "Order Detail",
+    "summary": "Order Summary",
+    "paymentInformation": "Payment Information",
+    "invoiceId": "Stripe Invoice ID",
+    "paymentIntentId": "Payment Intent ID",
+    "viewReceipt": "View receipt",
+    "confirmTitle": "Confirm Refund & Revoke Access",
+    "confirmIntro": "Please confirm that the full refund has already been completed in Stripe.",
+    "stripeNotice": "Learning Guide will not issue a refund from this screen.",
+    "confirmImpact": "Confirming marks this order as refunded and immediately revokes the course access it granted.",
+    "refundAmount": "Refund Amount",
+    "confirmAction": "Confirm & Revoke Access",
+    "confirming": "Confirming…",
+    "confirmed": "Refund recorded and course access revoked.",
+    "notConnected": "Order Management is not connected to the Portal.",
+    "notFound": "This order is unavailable.",
+    "notPaid": "This order is no longer eligible for refund confirmation. Reopen the order to check its status.",
+    "accessUnresolved": "The course access granted by this order could not be identified. Ask an administrator to review the order.",
+    "unavailable": "Order Management is temporarily unavailable. Try again."
   }
 }

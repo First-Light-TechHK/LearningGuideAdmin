@@ -87,12 +87,32 @@ function exhibitsInOrder(exhibits: SnapshotLesson['exhibits']) {
 }
 
 function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
+  const segmentIndex = new Map(lesson.localizations.map((loc) => [
+    loc.language,
+    new Map(loc.videoSegments?.map((segment, index) => [segment.id, index])),
+  ]));
+  function pointView<T extends { language: string; videoSegmentId?: string | null }>(
+    { videoSegmentId, ...point }: T,
+  ) {
+    const indices = segmentIndex.get(point.language);
+    return {
+      ...point,
+      ...(indices?.size ? {
+        videoSegmentIndex: videoSegmentId ? indices.get(videoSegmentId) ?? -1 : 0,
+      } : {}),
+    };
+  }
   return {
     code: lesson.code,
     sortOrder: lesson.sortOrder,
     localizations: sorted(lesson.localizations, (l) => l.language).map(
-      (loc) => ({
+      ({ videoSegments, ...loc }) => ({
         ...loc,
+        ...(videoSegments?.length ? {
+          videoSegments: videoSegments.map((segment) => ({
+            asset: asset(segment.assetId), durationSeconds: segment.durationSeconds,
+          })),
+        } : {}),
         videoAssetId: asset(loc.videoAssetId),
         textHtml:
           loc.textHtml === null ? null : stripLearningPointStamps(loc.textHtml),
@@ -111,12 +131,13 @@ function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
       (lp) => lp.language,
       (lp) => lp.sortOrder,
       (lp) => lp.code,
-    ),
+    ).map(pointView),
     triggers: sorted(
-      lesson.triggers,
+      lesson.triggers.map(pointView),
       (t) => t.exhibitCode,
       (t) => t.language,
       (t) => t.timeSeconds,
+      (t) => t.videoSegmentIndex ?? null,
     ),
     readings: sorted(
       lesson.readings,
@@ -130,6 +151,7 @@ function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
       (q) => q.code,
     ),
     applicationTest: lesson.applicationTest,
+    ...(lesson.understandingByLanguage ? { understandingByLanguage: lesson.understandingByLanguage } : {}),
   };
 }
 
@@ -170,7 +192,10 @@ export function snapshotAssetIds(snapshot: VersionSnapshot): string[] {
   };
   add(snapshot.course.coverAssetId);
   for (const lesson of snapshot.course.lessons) {
-    for (const loc of lesson.localizations) add(loc.videoAssetId);
+    for (const loc of lesson.localizations) {
+      add(loc.videoAssetId);
+      for (const segment of loc.videoSegments ?? []) add(segment.assetId);
+    }
     for (const exhibit of lesson.exhibits) {
       add(exhibit.mediaAssetId);
       add(exhibit.thumbnailAssetId);

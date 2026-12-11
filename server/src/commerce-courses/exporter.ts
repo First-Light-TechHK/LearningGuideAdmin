@@ -1,3 +1,4 @@
+import { snapshotAssetIds } from './content-hash';
 import JSZip from 'jszip';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
@@ -8,7 +9,7 @@ import {
 } from './snapshot';
 import {
   PACKAGE_FORMAT,
-  PACKAGE_FORMAT_VERSION,
+  packageFormatVersion,
   type PackageCourse,
   type PackageExhibit,
   type PackageLesson,
@@ -17,10 +18,20 @@ import {
   type PackageReading,
 } from './contracts/manifest';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
-import type { VersionSnapshot } from './version-snapshot';
+import type { SnapshotUnderstanding, VersionSnapshot } from './version-snapshot';
 
 type AggregateLesson = CourseAggregate['lessons'][number];
 /** Present storage failures without exposing object keys or bucket details. */
+function packageUnderstanding(understanding: SnapshotUnderstanding): Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'> {
+  const questions = understanding.questions.filter(question => question.enabled)
+    .map(({ code, question, referenceAnswer }) => ({ code, question, referenceAnswer: referenceAnswer ?? undefined }));
+  const applicationTest = understanding.applicationTest;
+  return {
+    knowledgeTest: { enabled: questions.length > 0, questions },
+    applicationTest: applicationTest ? { ...applicationTest, referenceAnswer: applicationTest.referenceAnswer ?? undefined } : undefined,
+  };
+}
+
 export async function readExportMedia(
   storage: CourseStorageService,
   key: string,
@@ -50,7 +61,7 @@ type DraftAggregate = Omit<CourseAggregate, 'lessons'> & {
   lessons: Array<
     Omit<AggregateLesson, 'applicationTest' | 'questions'> & {
       questions: Array<
-        AggregateLesson['questions'][number] & { language: string }
+        AggregateLesson['questions'][number] & { language: string; enabled: boolean }
       >;
       applicationTests: Array<
         NonNullable<AggregateLesson['applicationTest']> & { language: string }
@@ -82,7 +93,7 @@ export async function buildCoursePackage(
         where: { archivedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: {
-          localizations: { include: { video: true } },
+          localizations: { include: { video: true, videoSegments: { include: { asset: true }, orderBy: { sortOrder: 'asc' } } } },
           exhibits: {
             include: { media: true, thumbnail: true },
             orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
@@ -97,11 +108,20 @@ export async function buildCoursePackage(
     },
   })) as unknown as DraftAggregate | null;
   if (!draft) throw new Error('Course not found');
-  // 测试按语言存；包格式在 B14 之前仍只带默认内容语言的那一份。
+  // Preserve the established default fields and carry other languages as an optional map.
   const agg: CourseAggregate = {
     ...draft,
     lessons: draft.lessons.map((lesson) => ({
       ...lesson,
+      understandingByLanguage: Object.fromEntries(((draft.learningLanguages as string[]) ?? [])
+        .filter(language => language !== draft.defaultContentLanguage).flatMap(language => {
+          const understanding = {
+            questions: defaultLanguageRows(lesson.questions, language),
+            applicationTest: defaultLanguageTest(lesson.applicationTests, language),
+          };
+          return understanding.questions.length || understanding.applicationTest
+            ? [[language, packageUnderstanding(understanding)]] : [];
+        })),
       questions: defaultLanguageRows(
         lesson.questions,
         draft.defaultContentLanguage,
@@ -131,7 +151,7 @@ export async function buildCoursePackage(
 
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
-    formatVersion: PACKAGE_FORMAT_VERSION,
+    formatVersion: packageFormatVersion(course),
     packageId: `pkg_${courseId}_${Date.now().toString(36)}`,
     exportedAt: new Date().toISOString(),
     source: { courseCode: course.code, sourceVersion },
@@ -170,20 +190,9 @@ export async function buildCoursePackageFromSnapshot(
     throw new Error('Live version not found');
 
   const snapshot = version.snapshotData as unknown as VersionSnapshot;
-  const assetIds = new Set<string>();
-  if (snapshot.course.coverAssetId) assetIds.add(snapshot.course.coverAssetId);
-  for (const lesson of snapshot.course.lessons) {
-    for (const loc of lesson.localizations)
-      if (loc.videoAssetId) assetIds.add(loc.videoAssetId);
-    for (const exhibit of lesson.exhibits) {
-      if (exhibit.mediaAssetId) assetIds.add(exhibit.mediaAssetId);
-      if (exhibit.thumbnailAssetId) assetIds.add(exhibit.thumbnailAssetId);
-    }
-  }
-  const assets = assetIds.size
-    ? await prisma.courseMediaAsset.findMany({
-        where: { id: { in: [...assetIds] }, courseId },
-      })
+  const assetIds = snapshotAssetIds(snapshot);
+  const assets = assetIds.length
+    ? await prisma.courseMediaAsset.findMany({ where: { id: { in: assetIds }, courseId } })
     : [];
   const assetById = new Map(assets.map((asset) => [asset.id, asset]));
 
@@ -220,7 +229,8 @@ export async function buildCoursePackageFromSnapshot(
           const lps = lesson.learningPoints
             .filter((lp) => lp.language === loc.language)
             .sort((a, b) => a.sortOrder - b.sortOrder);
-          const video = loc.videoAssetId
+          const firstSegment = loc.videoSegments?.[0];
+          const video = !firstSegment && loc.videoAssetId
             ? {
                 file: (await addMedia(
                   packageMediaPath.video(
@@ -255,6 +265,26 @@ export async function buildCoursePackageFromSnapshot(
             title: loc.title,
             description: loc.description ?? undefined,
             video,
+            ...(firstSegment ? {
+              videoSegments: await Promise.all(loc.videoSegments!.map(async ({ id, assetId, durationSeconds }, index) => ({
+                id,
+                file: (await addMedia(
+                  packageMediaPath.segment(lesson.code, loc.language, index, assetById.get(assetId)?.extension ?? 'bin'),
+                  assetId,
+                ))!,
+                durationSeconds: durationSeconds ?? undefined,
+              }))),
+              videoLearningPoints: lps.filter((point) => point.source === 'VIDEO').map((point) => ({
+                code: point.code, title: point.title, timeSeconds: point.timeSeconds ?? 0,
+                segmentId: point.videoSegmentId ?? firstSegment.id,
+              })),
+              videoExhibitTriggers: lesson.triggers.flatMap((trigger) =>
+                trigger.language === loc.language && trigger.timeSeconds !== null && trigger.exhibitCode ? [{
+                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds,
+                  segmentId: trigger.videoSegmentId ?? firstSegment.id,
+                }] : [],
+              ),
+            } : {}),
             text: loc.textHtml
               ? {
                   html: loc.textHtml,
@@ -281,6 +311,10 @@ export async function buildCoursePackageFromSnapshot(
           localized,
           exhibits,
           recommendedReading: groupReadings(lesson.readings),
+          ...(lesson.understandingByLanguage ? {
+            understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
+              .map(([language, understanding]) => [language, packageUnderstanding(understanding)])),
+          } : {}),
           knowledgeTest: {
             enabled: lesson.questions.length > 0,
             questions: lesson.questions
@@ -315,6 +349,7 @@ export async function buildCoursePackageFromSnapshot(
       if (!pkgExhibit) continue;
       pkgExhibit.file = await addMedia(
         packageMediaPath.exhibit(
+          lesson.code,
           exhibit.code,
           assetById.get(exhibit.mediaAssetId ?? '')?.extension ?? 'bin',
         ),
@@ -322,6 +357,7 @@ export async function buildCoursePackageFromSnapshot(
       );
       pkgExhibit.thumbnail = await addMedia(
         packageMediaPath.exhibitThumb(
+          lesson.code,
           exhibit.code,
           assetById.get(exhibit.thumbnailAssetId ?? '')?.extension ?? 'bin',
         ),
@@ -426,7 +462,7 @@ export async function buildCoursePackageFromSnapshot(
 
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
-    formatVersion: PACKAGE_FORMAT_VERSION,
+    formatVersion: packageFormatVersion(pkgCourse),
     packageId: `pkg_${courseId}_${Date.now().toString(36)}`,
     exportedAt: new Date().toISOString(),
     source: {

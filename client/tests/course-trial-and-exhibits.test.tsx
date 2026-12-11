@@ -20,7 +20,7 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
-function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings): FakeServer {
+function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings, locale = 'en-GB'): FakeServer {
   const server = installFakeServer()
   const id = detail.id
   server.on('GET', `/api/backoffice/courses/${id}`, { data: detail })
@@ -29,7 +29,7 @@ function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings): Fake
   server.on('GET', `/api/backoffice/courses/${id}/history`, { data: { items: [], total: 0, page: 1, pages: 1 } })
   server.on('GET', '/api/backoffice/courses/categories', { data: [] })
   render(
-    <MemoryRouter initialEntries={[`/en-GB/course/${id}`]}>
+    <MemoryRouter initialEntries={[`/${locale}/course/${id}`]}>
       <EmployeeContext.Provider value={employee('ADMIN')}>
         <Routes>
           <Route path="/:locale/course/:courseId" element={<CourseEditorPage />} />
@@ -235,3 +235,25 @@ test('BUG-0400: image exhibit without thumbnail falls back to media preview, and
     server.restore()
   }
 })
+
+for (const locale of ['zh-CN', 'en-GB'] as const) {
+  test(`BUG-0422: ${locale} explains category access without a course price, including while adding a plan`, async (t) => {
+    const server = renderEditorWithTrial({ ...baseDetail, plans: [] }, {
+      enabled: false, learningMode: baseDetail.learningMode, rows: [],
+    }, locale)
+    t.after(server.restore)
+    fireEvent.click(await screen.findByTestId('course-tab-trial'))
+    const panel = await screen.findByTestId('trial-pricing')
+    const empty = locale === 'zh-CN' ? '尚未设置单课价格' : 'No course price set'
+    const coverage = locale === 'zh-CN' ? /没有有效单课价格.*上线.*所属分类套餐/ : /without a valid course price.*category plan.*published/i
+    const entitlement = locale === 'zh-CN' ? /该分类的有效订阅/ : /active subscription to that category/i
+    assert.match(panel.textContent ?? '', coverage)
+    assert.match(panel.textContent ?? '', entitlement)
+    assert.ok(panel.textContent?.includes(empty))
+    fireEvent.click(screen.getByRole('button', { name: locale === 'zh-CN' ? '+ 添加套餐' : '+ Add plan' }))
+    assert.ok(!panel.textContent?.includes(empty))
+    assert.match(panel.textContent ?? '', coverage)
+    assert.match(panel.textContent ?? '', entitlement)
+    assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${baseDetail.id}/plans`).length, 0)
+  })
+}

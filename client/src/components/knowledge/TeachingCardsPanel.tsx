@@ -16,7 +16,7 @@ import { DefinitionEditor } from './DefinitionEditor'
 import { MisunderstandingEditor } from './MisunderstandingEditor'
 import { CourseReferencePicker } from './CourseReferencePicker'
 import { TeachingTransferModal } from './TeachingTransferModal'
-import type { TeachingImportKind } from '../../api/teachingCards'
+import type { TeachingSheetKind } from '../../api/teachingCards'
 
 import { color } from '../../theme/tokens'
 import { CourseIdentityLabel } from './CourseIdentityLabel'
@@ -24,6 +24,8 @@ import { courseLabelText, inactiveCourse } from './courseIdentity'
 import './TeachingCardsPanel.css'
 
 const types = ['concept', 'misunderstanding', 'professor_qa', 'ref_obj']
+const referenceKinds = ['image', 'latex', 'book'] as const
+const referenceLabels = { image: 'image', latex: 'formula', book: 'book' } as const
 const categories = ['*', 'factual_recall', 'concept_framework', 'interpretive_application']
 
 type CreationType = { type: string; kind?: TeachingRef['kind'] }
@@ -44,7 +46,7 @@ function listGroup({ draft }: TeachingEntry) {
   if (draft.type === 'misreading') return 'misunderstanding'
   if (draft.type === 'ref_obj') {
     const kind = draft.approvedPayload.refObjects?.[0]?.kind
-    return kind === 'image' || kind === 'latex' ? kind : 'ref_obj'
+    return kind ?? 'ref_obj'
   }
   return types.includes(draft.type) ? draft.type : 'concept'
 }
@@ -52,7 +54,7 @@ function listGroup({ draft }: TeachingEntry) {
 function entryTitle(draft: TeachingDraft, locale: string) {
   if (draft.type === 'misunderstanding') return draft.approvedPayload.misunderstandingName || draft.conceptId
   if (draft.type === 'concept' && draft.approvedPayload.definitionName) return draft.approvedPayload.definitionName
-  if (draft.type === 'ref_obj') return draft.approvedPayload.refObjects?.[0]?.label ||
+  if (draft.type === 'ref_obj') return draft.approvedPayload.refObjects?.[0]?.title || draft.approvedPayload.refObjects?.[0]?.label ||
     referenceNamePreview(draft.approvedPayload.code ?? '', draft.bilingual.conceptLabel.en || draft.bilingual.conceptLabel.zh)
   if (draft.type === 'professor_qa') {
     const qa = editableDraft(draft)
@@ -85,6 +87,10 @@ function requiredFields(draft: TeachingDraft): Record<string, string> {
     misunderstandingName: data.misunderstandingName ?? '', misunderstandingDescription: data.misunderstandingDescription ?? '',
     correction: data.answerMd, relatedDefinitions: (data.definitionIds ?? []).join(''),
     socraticFollowUps: data.followUps?.length && data.followUps.every(item => item.depth && followUpDepths.includes(item.depth)) ? 'valid' : '',
+  }
+  const ref = data.refObjects?.[0]
+  if (draft.type === 'ref_obj' && ref?.kind === 'book') return {
+    bookTitle: draft.bilingual.conceptLabel.en, bookAuthor: ref.author ?? '', bookReason: ref.value,
   }
   if (draft.type === 'ref_obj') return {
     code: data.code ?? '', referenceName: draft.bilingual.conceptLabel.en,
@@ -134,12 +140,20 @@ export function TeachingCardsPanel() {
   const session = useWorkspace()
   const [params, setParams] = useSearchParams()
   const courses = useKnowledgeStore(state => state.courses)
+  const catalogueId = params.get('catalogueId')
   const requested = params.get('courseId') ?? session.read<string>('teaching.course')
   const activeCourses = courses.filter(course => !inactiveCourse(course))
-  const courseId = activeCourses.find(course => course.id === requested)?.id ?? (params.has('courseId') ? '' : activeCourses[0]?.id ?? '')
-  const changeCourse = (id: string) => {
-    session.write('teaching.course', id)
-    setParams({ tab: 'teaching', courseId: id })
+  const courseId = catalogueId ? '' : activeCourses.find(course => course.id === requested)?.id
+    ?? (params.has('courseId') ? '' : activeCourses[0]?.id ?? '')
+  useEffect(() => {
+    if (courseId && !params.has('courseId') && !catalogueId) {
+      const next = new URLSearchParams(params)
+      next.set('courseId', courseId)
+      setParams(next, { replace: true })
+    }
+  }, [catalogueId, courseId, params, setParams])
+  const changeCourse = (id?: string) => {
+    setParams({ tab: 'teaching', courseId: id ?? '' })
   }
   return <CourseTeachingPanel key={courseId} courseId={courseId} changeCourse={changeCourse} session={session} />
 }
@@ -151,13 +165,14 @@ function hasUnsavedChanges(entry: TeachingEntry | null, copy: WorkingCopy | unde
     JSON.stringify(copy.draft) !== JSON.stringify(editableDraft(entry.draft)))
 }
 function CourseTeachingPanel({ courseId, changeCourse, session }: {
-  courseId: string; changeCourse: (id: string) => void; session: ReturnType<typeof useWorkspace>
+  courseId: string; changeCourse: (id?: string) => void; session: ReturnType<typeof useWorkspace>
 }) {
   const { locale, text } = useKText()
   const label = (key: string) => text(`teaching.${key}`)
   const { message } = App.useApp()
   const access = useWorkspaceAccess()
   const [params, setParams] = useSearchParams()
+  const requestedCourseId = params.get('courseId')
   const courses = useKnowledgeStore((state) => state.courses)
   const scope = 'teaching.' + courseId + '.'
   const owner = useContext(EmployeeContext)?.employeeId
@@ -167,7 +182,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     try {
       if (preferenceKey) pref = JSON.parse(localStorage.getItem(preferenceKey) ?? 'null') ?? pref
     } catch { /* The workspace preference also works without browser storage. */ }
-    return pref && types.includes(pref.type) ? { type: pref.type, kind: pref.kind === 'image' ? 'image' : 'latex' } : { type: 'concept' }
+    return pref && types.includes(pref.type) ? { type: pref.type, kind: pref.kind ?? 'latex' } : { type: 'concept' }
   }
   const savedPrefix = scope + 'saved.'
   const previousSlots = new Map<string, string[]>()
@@ -363,8 +378,10 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     if (draft.type === 'ref_obj') {
       const ref = draft.approvedPayload.refObjects?.[0]
       prepared.approvedPayload = { ...draft.approvedPayload,
-        name: required.referenceName, explanation: required.referenceSummary,
+        name: ref?.kind === 'book' ? required.bookTitle : required.referenceName,
+        explanation: ref?.kind === 'book' ? required.bookReason : required.referenceSummary,
         kind: ref?.kind, value: ref?.value,
+        ...(ref?.kind === 'book' && { code: draft.approvedPayload.code ?? '', author: ref.author, sourceUrl: ref.sourceUrl }),
       }
       delete prepared.approvedPayload.displayName
     }
@@ -390,6 +407,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const [pickerSlot, setPickerSlot] = useState<string | null>(null)
   const payload = draft?.approvedPayload
   const asset = payload?.refObjects?.[0]
+  const book = asset?.kind === 'book'
+  const savedKind = selected?.draft.approvedPayload.refObjects?.[0]?.kind
   const setPayload = (patch: Partial<TeachingDraft['approvedPayload']>) =>
     setDraft((current) => current && ({ ...current, approvedPayload: { ...current.approvedPayload, ...patch } }))
   const setAsset = (patch: Partial<TeachingRef>) => setPayload({ refObjects: [{
@@ -470,6 +489,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const isOpen = (group: string) => searching || !collapsed.includes(group)
   const matching = entries.filter(({ draft: row }) => [
     entryTitle(row, locale), row.bilingual.conceptLabel.zh, row.bilingual.conceptLabel.en, row.approvedPayload.code,
+    row.approvedPayload.refObjects?.[0]?.author,
     ...(row.approvedPayload.aliases ?? []),
   ].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   const groups = new Map<string, TeachingEntry[]>()
@@ -495,7 +515,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       unsaved={unsaved} status={label(unsaved ? 'statusUnsaved' : 'statusSaved')} />
   }
   const currentCourse = courses.find(course => course.id === courseId)
-  const entriesForTransfer = (kind: TeachingImportKind) => entries.filter(({ draft: row }) =>
+  const entriesForTransfer = (kind: TeachingSheetKind) => entries.filter(({ draft: row }) =>
     kind === 'concept' || kind === 'professor_qa'
       ? row.type === kind
       : row.type === 'ref_obj' && row.approvedPayload.refObjects?.[0]?.kind === kind,
@@ -539,12 +559,13 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </Space>
       </div>
       <Select aria-required aria-label={label('course')} value={courseId || undefined}
+        allowClear placeholder={text('common.selectCourse')}
         disabled={busy} showSearch optionFilterProp="label"
         options={courses.filter(course => !inactiveCourse(course)).map(course => ({ value: course.id, label: courseLabelText(course), course }))}
         optionRender={({ data }) => <CourseIdentityLabel course={data.course} focusable={false} />}
         labelRender={({ label }) => currentCourse ? <CourseIdentityLabel course={currentCourse} focusable={false} /> : label}
         onChange={changeCourse} />
-      <Input aria-label={label('searchEntries')} placeholder={label('searchEntries')} value={search} disabled={busy} onChange={(e) => { setChecked([]); session.write(scope + 'search', e.target.value) }} />
+      <Input aria-label={label('searchEntries')} placeholder={label('searchEntries')} value={search} disabled={busy || !courseId} onChange={(e) => { setChecked([]); session.write(scope + 'search', e.target.value) }} />
       {batchMode && access.canDelete && <Space wrap>
         <label><input type="checkbox" disabled={busy || !visibleEntries.length}
           checked={visibleEntries.length > 0 && visibleEntries.every(row => checked.includes(row.id))}
@@ -554,7 +575,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </Button>
       </Space>}
       <div ref={listScroll} aria-busy={loading} className="teaching-list">
-        {loading ? <Spin /> : loadError ? <Alert type="error" showIcon message={loadError}
+        {!courseId ? null : loading ? <Spin /> : loadError ? <Alert type="error" showIcon message={loadError}
           action={<Button size="small" onClick={() => {
             setListResult(null)
             setListRetry((value) => value + 1)
@@ -565,9 +586,10 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             if (type !== 'ref_obj') return renderGroup(type, label('type.' + type), groups.get(type) ?? [])
             const refs = matching.filter(row => row.draft.type === 'ref_obj')
             return renderGroup(type, label('type.ref_obj'), refs, <>
-              {(['image', 'latex'] as const).map(kind => {
+              {referenceKinds.map(kind => {
                 const items = groups.get(kind)
-                return items && renderGroup(kind, label(kind === 'image' ? 'image' : 'formula'), items)
+                return (items || kind === 'book') &&
+                  renderGroup(kind, label(kind === 'book' ? 'readingList' : referenceLabels[kind]), items ?? [])
               })}
               {groups.get('ref_obj')?.map(renderEntry)}
             </>)
@@ -590,7 +612,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         <ul>{selectedRows.map(row => <li key={row.id}>{entryTitle(row.draft, locale)}</li>)}</ul>
       </details>}
       <div ref={editorScroll} className="teaching-editor-body">
-      {!draft && <Empty description={label('selectEntry')} />}
+      {!draft && <Empty description={courseId ? label('selectEntry')
+        : params.get('catalogueId') || requestedCourseId ? text('tree.emptyCourse') : text('common.selectCourse')} />}
       {entryId && !selected && !loading && !loadError && <Alert type="warning" message={label('entryUnavailable')} />}
       {conflict && <Alert type="warning" showIcon message={label('localConflict')} action={<Space wrap>
         <Button onClick={() => setLatestSlot(showLatest ? '' : slot)}>{label(showLatest ? 'viewLocal' : 'viewLatest')}</Button>
@@ -603,6 +626,12 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
           <Select aria-required aria-label={label('kind')} value={draft.type} disabled={!editable || busy || selected?.draft.type === 'ref_obj'}
             labelRender={() => label(`type.${draft.type}`)}
             onChange={(type) => { if (selected) update({ type }); else setDraft(blankDraft({ type, kind: type === 'ref_obj' ? lastCreationType().kind : undefined })) }} options={types.filter(type => type !== 'ref_obj' || !selected || selected.draft.type === type).map((type) => ({ value: type, label: label(`type.${type}`) }))} /></label>
+          {draft.type === 'ref_obj' && <label className="teaching-select-field">{caption('referenceType')}
+            <Select aria-required aria-label={label('referenceType')} disabled={!editable || busy || savedKind === 'book'}
+              value={asset?.kind ?? 'latex'} options={referenceKinds.filter(kind => !savedKind || savedKind === 'book' || kind !== 'book')
+                .map(kind => ({ value: kind, label: label(referenceLabels[kind]) }))}
+              onChange={kind => setAsset({ kind: kind as TeachingRef['kind'], value: '', author: '', sourceUrl: '' })} />
+          </label>}
           {!types.includes(draft.type) && <label style={{ display: 'grid', gap: 4 }}>{caption('useWhen')}
           <Select aria-required status={showMissing && missing.includes('useWhen') ? 'error' : undefined} aria-label={label('useWhen')} mode="multiple" value={draft.useWhen} disabled={!editable || busy}
             onChange={(useWhen) => update({ useWhen })} options={categories.map((value) => ({ value, label: label(`category.${value}`) }))} /></label>}
@@ -618,6 +647,13 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
           {field('professorAnswer', payload?.answerMd ?? '', answerMd => setPayload({ answerMd }), 5)}
           {editable && <Button className="teaching-answer-insert" disabled={busy} onClick={() => setPickerSlot(slot)}>{label('insert')}</Button>}
         </> : draft.type === 'ref_obj' ? <>
+          {book ? <>
+            {field('bookTitle', draft.bilingual.conceptLabel.en, en =>
+              update({ bilingual: { ...draft.bilingual, conceptLabel: { ...draft.bilingual.conceptLabel, en } } }))}
+            {field('bookAuthor', asset.author ?? '', author => setAsset({ author }))}
+            {field('bookReason', asset.value, value => setAsset({ value }), 5)}
+            {field('bookSource', asset.sourceUrl ?? '', sourceUrl => setAsset({ sourceUrl }))}
+          </> : <>
           <div>
             <Typography.Text type="secondary" id="teaching-reference-preview">{label('referenceNamePreview')}</Typography.Text>
             <br />
@@ -628,9 +664,6 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             update({ bilingual: { ...draft.bilingual, conceptLabel: { ...draft.bilingual.conceptLabel, en } } }))}
           {field('referenceSummary', draft.bilingual.summary.en, en =>
             update({ bilingual: { ...draft.bilingual, summary: { ...draft.bilingual.summary, en } } }), 2)}
-          <label className="teaching-select-field">{caption('referenceType')} <Select aria-label={label('referenceType')} disabled={!editable || busy}
-            value={asset?.kind ?? 'latex'} options={['latex','image'].map(kind => ({ value: kind, label: label(kind === 'latex' ? 'formula' : 'image') }))}
-            onChange={kind => setAsset({ kind: kind as TeachingRef['kind'], value: '' })} /></label>
           {asset?.kind === 'image' ? <label>{caption('image')} <input aria-label={label('image')} type="file" disabled={!editable || busy}
             accept="image/png,image/jpeg,image/gif,image/webp" onChange={async event => {
               const file = event.target.files?.[0]
@@ -644,6 +677,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             }} /></label> : field('formula', asset?.value ?? '', value => setAsset({ value }), 3)}
           {asset?.value && <TutorMarkdown courseId={courseId} content={asset.kind === 'latex'
             ? `$$\n${asset.value}\n$$` : `![${asset.label}](/api/files/images/${courseId}/${asset.value})`} />}
+          </>}
         </> : <>
         {field('topic', draft.topic, (topic) => update({ topic }))}
         {field('conceptId', draft.conceptId, (conceptId) => update({ conceptId }))}

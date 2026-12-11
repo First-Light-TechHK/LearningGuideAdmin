@@ -74,6 +74,15 @@ function scrollToHeading(view: EditorView, headingText: string) {
   }
 }
 
+export function EmptyPageEditor({ description }: { description?: string }) {
+  const { text } = useKText()
+  return (
+    <Panel style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <Empty description={description ?? text('editor.empty')} />
+    </Panel>
+  )
+}
+
 export function PageEditor() {
   const draft = useKnowledgeStore((s) => s.draft)
   const courseId = useKnowledgeStore((s) => s.selectedCourseId)
@@ -293,13 +302,7 @@ export function PageEditor() {
 
   if (!draft) {
     // 空状态同样套内容面板（2026-10-19 修正）：确保未选中页面时内容区仍显示白色圆角面板，三区外观统一
-    return (
-      <Panel
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-      >
-        <Empty description={text('editor.empty')} />
-      </Panel>
-    )
+    return <EmptyPageEditor />
   }
 
   const saveStateText: Record<string, { text: string; color: string }> = {

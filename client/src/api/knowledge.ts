@@ -199,7 +199,7 @@ export const knowledgeApi = {
 
   // 同步（§5.1.4 / §3.2.2 外部源接管模型）
   listExternalCourses: () =>
-    http.get<ExternalCourseStatus[]>('/sync/external-courses').then((r) => r.data),
+    http.get<ExternalCourseStatus[]>('/sync/external-courses?includeOffline=true').then((r) => r.data),
   syncCourseTitles: () =>
     http.post<SyncSummary>('/sync/course-titles').then((r) => r.data),
   syncStructure: (externalId: string) =>

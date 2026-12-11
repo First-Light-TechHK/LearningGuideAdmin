@@ -1,4 +1,8 @@
-import { OpenRouterHttpError, OpenRouterProvider } from './openrouter.provider';
+import {
+  OpenRouterHttpError,
+  OpenRouterProvider,
+  OpenRouterTransportError,
+} from './openrouter.provider';
 import { LlmTimeoutError } from './llm-provider.interface';
 
 function responseWith(data: string[]): Response {
@@ -214,6 +218,69 @@ describe('OpenRouterProvider', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('fetch 失败仅保留有限的网络错误码', async () => {
+    const cause = new AggregateError([
+      Object.assign(new Error('private socket address'), {
+        code: 'ECONNRESET',
+      }),
+      Object.assign(new Error('private URL'), { code: 'https://private.test' }),
+      Object.assign(new Error('private socket address'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    ]);
+    globalThis.fetch = jest
+      .fn()
+      .mockRejectedValue(new TypeError('fetch failed', { cause }));
+    const error = new OpenRouterProvider()
+      .stream({
+        model: 'model',
+        messages: [],
+        apiKey: 'test-key',
+        baseUrl: 'https://example.invalid',
+      })
+      .next();
+
+    await expect(error).rejects.toBeInstanceOf(OpenRouterTransportError);
+    await expect(error).rejects.toMatchObject({
+      message: 'LLM 上游连接中断',
+      stage: 'response_headers',
+      codes: ['ECONNRESET', 'UND_ERR_SOCKET'],
+    });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    '识别连接超时，调用方同时取消时优先取消 (%s)',
+    async (cancelled) => {
+      const controller = new AbortController();
+      const cause = Object.assign(new Error('private socket address'), {
+        code: 'UND_ERR_CONNECT_TIMEOUT',
+      });
+      globalThis.fetch = jest.fn(() => {
+        if (cancelled) controller.abort();
+        return Promise.reject(new TypeError('fetch failed', { cause }));
+      });
+      const result = new OpenRouterProvider()
+        .stream({
+          model: 'model',
+          messages: [],
+          apiKey: 'test-key',
+          baseUrl: 'https://example.invalid',
+          signal: controller.signal,
+        })
+        .next();
+      if (cancelled) {
+        await expect(result).rejects.toBe(controller.signal.reason);
+      } else {
+        await expect(result).rejects.toBeInstanceOf(LlmTimeoutError);
+        await expect(result).rejects.toMatchObject({
+          stage: 'response_headers',
+          codes: ['UND_ERR_CONNECT_TIMEOUT'],
+        });
+      }
+    },
+  );
+
   it('Provider deadline 到期时抛出可识别的 timeout 错误', async () => {
     globalThis.fetch = jest.fn(
       (_: RequestInfo | URL, init?: RequestInit) =>
@@ -302,6 +369,76 @@ describe('OpenRouterProvider', () => {
 });
 
 describe('OpenRouter structured completion', () => {
+  const options = {
+    model: 'fixture',
+    apiKey: 'fixture',
+    baseUrl: 'https://fixture.test',
+    messages: [],
+    schema: {},
+  };
+
+  it('classifies a reset before response headers without exposing socket details', async () => {
+    const cause = Object.assign(new Error('private socket address'), {
+      code: 'ECONNRESET',
+    });
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause }));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        name: 'OpenRouterTransportError',
+        message: 'LLM 上游连接中断',
+        stage: 'response_headers',
+        codes: ['ECONNRESET'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('classifies a timeout while reading the response body', async () => {
+    const cause = Object.assign(new Error('private response detail'), {
+      code: 'UND_ERR_BODY_TIMEOUT',
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError('terminated', { cause }));
+      },
+    });
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(stream));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        name: 'LlmTimeoutError',
+        stage: 'stream',
+        codes: ['UND_ERR_BODY_TIMEOUT'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('redacts a malformed provider response body', async () => {
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('private non-JSON response'));
+    try {
+      await expect(
+        new OpenRouterProvider().completeStructured(options),
+      ).rejects.toMatchObject({
+        upstreamStatus: 200,
+        diagnostic: 'invalid_json_response',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('requires schema support and exposes the completion reason', async () => {
     const schema = {
       type: 'object',

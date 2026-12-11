@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { App } from 'supertest/types';
 import type TestAgent from 'supertest/lib/agent';
+import * as XLSX from 'xlsx';
 
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
@@ -26,7 +27,7 @@ interface ImportResult {
 }
 
 const BOM = String.fromCharCode(0xfeff);
-const HEADER =
+const LEGACY_HEADER =
   'Course ID,Lesson ID,Lesson title,Type,Title,Author,Why we recommend it';
 
 /**
@@ -264,7 +265,7 @@ describe('Recommended reading (e2e)', () => {
     it('adds the good rows, says what is wrong with the others, and counts per lesson', async () => {
       const { course: made, lessons } = await course(2);
       const csv = [
-        HEADER,
+        LEGACY_HEADER,
         `${made.code},${lessons[0].code},,Book,Alpha,Ann,Because`,
         `${made.code},${lessons[0].code},,Podcast,Beta,Bob,Because`,
         `${made.code},L010,,Book,Gamma,Cy,Because`,
@@ -303,7 +304,7 @@ describe('Recommended reading (e2e)', () => {
       await saved(made.id, lessons[0].id, [book('Existing')]);
       await imported(
         made.id,
-        `${HEADER}\n${made.code},${lessons[0].code},,Book,Added,Ann,Because\n`,
+        `${LEGACY_HEADER}\n${made.code},${lessons[0].code},,Book,Added,Ann,Because\n`,
       );
       expect((await stored(lessons[0].id)).map((row) => row.title)).toEqual([
         'Existing',
@@ -316,7 +317,7 @@ describe('Recommended reading (e2e)', () => {
       const result = await imported(
         made.id,
         [
-          HEADER,
+          LEGACY_HEADER,
           `${made.code},${lessons[0].code},Lesson one,Book,Alpha,,`,
           `${made.code},${lessons[1].code},Lesson two,,,,`,
         ].join('\n'),
@@ -333,7 +334,7 @@ describe('Recommended reading (e2e)', () => {
       const { course: made, lessons } = await course();
       const result = await imported(
         made.id,
-        `${BOM}${HEADER}\r\n${made.code},${lessons[0].code},,Book,"Models, big and small",Müller 王,Because\r\n`,
+        `${BOM}${LEGACY_HEADER}\r\n${made.code},${lessons[0].code},,Book,"Models, big and small",Müller 王,Because\r\n`,
       );
       expect(result.added).toBe(1);
       expect((await stored(lessons[0].id))[0]).toMatchObject({
@@ -359,7 +360,7 @@ describe('Recommended reading (e2e)', () => {
     it('leaves nothing behind when the database fails part way', async () => {
       const { course: made, lessons } = await course();
       const csv = [
-        HEADER,
+        LEGACY_HEADER,
         `${made.code},${lessons[0].code},,Book,Alpha,Ann,Because`,
         // Postgres cannot store a NUL character in text: this row fails after the first went in
         `${made.code},${lessons[0].code},,Book,Beta,Bo\u0000b,Because`,
@@ -371,15 +372,9 @@ describe('Recommended reading (e2e)', () => {
   });
 
   describe('template', () => {
-    it('starts with a BOM, is prefilled, and has the same width on every row', async () => {
-      const { course: made, lessons } = await course(2);
-      await agent
-        .put(`/api/backoffice/courses/${made.id}/lessons/${lessons[0].id}`)
-        .send({ language: 'en-GB', title: 'Models, and more' })
-        .expect(200);
-
-      const response = await agent
-        .get(`/api/backoffice/courses/${made.id}/readings/template`)
+    async function download(courseId: string) {
+      return agent
+        .get(`/api/backoffice/courses/${courseId}/readings/template`)
         .buffer(true)
         .parse((res, done) => {
           const chunks: Buffer[] = [];
@@ -387,35 +382,72 @@ describe('Recommended reading (e2e)', () => {
           res.on('end', () => done(null, Buffer.concat(chunks)));
         })
         .expect(200);
+    }
 
-      const bytes = response.body as Buffer;
-      expect(response.headers['content-type']).toContain('text/csv');
-      expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
-      const text = bytes.toString('utf8').slice(1);
-      const lines = text.trim().split(/\r?\n/);
-      expect(lines[0]).toBe(HEADER);
-      expect(lines).toHaveLength(3);
-      expect(lines[1]).toBe(
-        `${made.code},${lessons[0].code},"Models, and more",,,,`,
+    it('downloads an Excel template with course and lesson IDs and no reading values', async () => {
+      const { course: made, lessons } = await course(2);
+      await agent
+        .put(`/api/backoffice/courses/${made.id}/lessons/${lessons[0].id}`)
+        .send({ language: 'en-GB', title: 'Models, and more' })
+        .expect(200);
+
+      const template = await download(made.id);
+      expect(template.headers['content-type']).toContain(
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      expect(lines[2]).toMatch(
-        new RegExp(`^${made.code},${lessons[1].code},[^,]*,,,,$`),
-      );
+      expect(template.headers['content-disposition']).toBe('attachment; filename="readings-template.xlsx"');
+      const workbook = XLSX.read(template.body as Buffer);
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      expect(XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' })).toEqual([
+        ['Course ID', 'Lesson ID', 'Type', 'Title', 'Author', 'Why we recommend it'],
+        ...lessons.map((lesson) => [made.code, lesson.code, '', '', '', '']),
+      ]);
+      await agent
+        .post(`/api/backoffice/courses/${made.id}/readings/import`)
+        .attach('file', template.body as Buffer, 'readings-template.xlsx')
+        .expect(201)
+        .expect(({ body }: { body: SuccessResponse<ImportResult> }) => {
+          expect(body.data).toEqual({ rowsRead: 0, added: 0, errors: [], byLesson: [] });
+        });
+      expect(await stored(lessons[0].id)).toHaveLength(0);
     });
 
-    it('can be filled in and imported back', async () => {
+    it('round-trips five readings for a single lesson with IDs on every row', async () => {
       const { course: made, lessons } = await course();
-      const template = await agent
-        .get(`/api/backoffice/courses/${made.id}/readings/template`)
-        .expect(200);
-      const rows = String(template.text).trim().split(/\r?\n/);
-      expect(rows[1]).toMatch(new RegExp(`^${made.code},${lessons[0].code},`));
-      rows[1] = rows[1].replace(/,,,,$/, ',Book,Alpha,Ann,Because');
+      const template = await download(made.id);
+      const workbook = XLSX.read(template.body as Buffer);
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      XLSX.utils.sheet_add_aoa(sheet, [
+        ['Book', 'Modeling Life, pp 16–23', 'Garfinkel, Shevtsov, Guo', 'Because'],
+      ], { origin: 'C2' });
+      XLSX.utils.sheet_add_aoa(sheet, [2, 3, 4, 5].map((n) => [
+        made.code, lessons[0].code, 'Article', `Reading ${n}`, `Author ${n}`, `Reason ${n}`,
+      ]), { origin: 'A3' });
+      const filled = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
       const response: SuccessResponse<ImportResult> = await agent
         .post(`/api/backoffice/courses/${made.id}/readings/import`)
-        .attach('file', Buffer.from(`${rows.join('\r\n')}\r\n`), 'filled.csv');
+        .attach('file', filled, 'filled.xlsx');
       expect(response.status).toBe(201);
-      expect(response.body.data).toMatchObject({ rowsRead: 1, added: 1 });
+      expect(response.body.data).toEqual({
+        rowsRead: 5,
+        added: 5,
+        errors: [],
+        byLesson: [{ lessonCode: lessons[0].code, added: 5 }],
+      });
+      const savedRows = await stored(lessons[0].id);
+      expect(savedRows).toHaveLength(5);
+      expect(savedRows[0]).toMatchObject({
+        type: 'BOOK',
+        title: 'Modeling Life, pp 16–23',
+        author: 'Garfinkel, Shevtsov, Guo',
+        whyRecommended: 'Because',
+      });
+      expect(savedRows[4]).toMatchObject({
+        type: 'ARTICLE',
+        title: 'Reading 5',
+        author: 'Author 5',
+        whyRecommended: 'Reason 5',
+      });
     });
 
     it('is not available for a course that does not exist', async () => {

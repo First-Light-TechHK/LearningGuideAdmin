@@ -16,7 +16,7 @@ const server = join(client, '..', 'server', 'src')
 const HAN = /\p{Script=Han}/u
 
 // 中文界面允许的英文：产品固定用词（AGENTS.md）、技术名词和文件格式。其它英文词要翻译。
-const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'LaTeX', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
+const ZH_ALLOWED_TERMS = new Set(['Learning', 'Guide', 'Ltd', 'BackOffice', 'Portal', 'PORTAL', 'AI', 'Tutor', 'HelpDesk', 'HELPDESK', 'Help', 'Desk', 'Improve', 'FAQ', 'LLM', 'Stripe', 'Google', 'Docs', 'Wikimedia', 'Commons', 'Word', 'Excel', 'LaTeX', 'Markdown', 'OpenRouter', 'Lookup', 'key', 'Key', 'Token', 'Trace', 'ID', 'API', 'URL', 'url', 'http', 'https', 'mailto', 'example', 'com', 'name', 'password', 'ZIP', 'zip', 'lgcourse', 'xlsx', 'csv', 'docx', 'JPG', 'PNG', 'MP', 'MOV', 'WebM', 'MB', 'KB', 'px', 'mm', 'ss', 'USD', 'UTC', 'PC', 'PRD', 'Ctrl', 'Enter', 'Mac', 'English', 'EN', 'recall', 'BASE', 'TOKEN', 'Sync'])
 
 function latinWords(text: string): string[] {
   return (text.replace(/\{[^}]*\}/g, ' ').replace(/`[^`]*`/g, ' ').match(/[A-Za-z]{2,}/g) ?? [])
@@ -166,6 +166,9 @@ test('后端每一句中文报错都有英文译文（新增报错忘了翻译�
 test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('课程不存在', 'en-GB'), 'The course does not exist.')
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
+  assert.equal(serverText('AI 服务暂时不可用，请稍后重试', 'en-GB'), 'The AI service is temporarily unavailable. Try again shortly.')
+  assert.equal(serverText('AI 导师课程标识无效', 'en-GB'), 'The AI Tutor course identifier is invalid.')
+  assert.equal(serverText('旧知识库课程映射不唯一', 'en-GB'), 'More than one knowledge course matches this legacy course reference.')
   assert.equal(serverText('不支持的 LLM 模型：gpt-x', 'en-GB'), 'Unsupported LLM model: gpt-x')
   assert.equal(serverText('The course does not exist.', 'zh-CN'), '课程不存在')
   assert.equal(serverText('DOCX 公式导入不完整（2/3），请检查原文', 'en-GB'), 'The DOCX import read 2/3 equations. Check the source document.')

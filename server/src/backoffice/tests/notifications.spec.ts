@@ -5,7 +5,13 @@ import type { AuditEventInput } from '../repositories/auditRepository';
 import { courseLaunchEventParams } from '../../commerce-courses/publishing.service';
 import { visibleReplyEventFor } from '../modules/helpdesk/helpdeskService';
 import type { EnquiryDetail } from '../modules/helpdesk/contracts';
-import { NOTIFICATIONS_SERVICE } from '../nest/notifications.controller';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import {
+  BackofficeNotificationsController,
+  NOTIFICATIONS_SERVICE,
+} from '../nest/notifications.controller';
 import { routeAccess } from '../nest/route-access';
 import {
   courseLaunchEventKey,
@@ -281,14 +287,167 @@ describe('notification service', () => {
   }
 
   it('keeps Admin send-log list and detail scoped to subscription records', async () => {
-    const { service, fetches } = serviceOverPortal(200, { ok: true });
-    await service.sendLog({ recipient: 'learner@example.test', category: 'support' });
+    const entry = {
+      id: 'log-1',
+      templateId: 'SUB_SUCCESS',
+      channel: 'in_app',
+      status: 'read',
+    };
+    const { service, fetches } = serviceOverPortal(200, {
+      ok: true,
+      items: [entry],
+      entry,
+      timeline: [],
+      total: 1,
+    });
+    await service.sendLog({
+      recipient: 'learner@example.test',
+      category: 'support',
+      channel: 'email',
+    });
     await service.sendLogDetail('log-1');
     const list = new URL(fetches[0]);
     const detail = new URL(fetches[1]);
     assert.equal(list.searchParams.get('category'), 'subscription');
     assert.equal(list.searchParams.get('recipient'), 'learner@example.test');
     assert.equal(detail.searchParams.get('category'), 'subscription');
+    assert.equal(list.searchParams.get('channel'), 'in_app');
+    assert.equal(detail.searchParams.get('channel'), 'in_app');
+  });
+
+  it('prevents non-inbox entries and counts from leaking even from a mixed legacy Portal response', async () => {
+    const inbox = {
+      id: 'one',
+      templateId: 'SUB_SUCCESS',
+      channel: 'in_app',
+      status: 'failed',
+      failureReason: 'missing data',
+    };
+    const hidden = [
+      { ...inbox, id: 'two', channel: 'email' },
+      { ...inbox, id: 'three', category: 'support' },
+      { ...inbox, id: 'four', broadcastId: 'b1', templateId: null },
+    ];
+    const { service } = serviceOverPortal(200, {
+      ok: true,
+      items: [inbox, ...hidden],
+      total: 4,
+      page: 1,
+      pageSize: 20,
+    });
+    const list = await service.sendLog({ status: 'failed' });
+    assert.deepEqual(list.items, [inbox]);
+    assert.equal(list.total, 1);
+    await assert.rejects(service.sendLog({ status: 'sent' }), { status: 400 });
+    for (const entry of hidden) {
+      const old = serviceOverPortal(200, {
+        ok: true,
+        entry,
+        message: { body: 'private' },
+        timeline: [],
+      });
+      await assert.rejects(old.service.sendLogDetail(entry.id), {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+  });
+
+  it('preserves in-app failures but never exposes the email timeline of the same notification', async () => {
+    const failed = {
+      channel: 'in_app',
+      status: 'failed',
+      occurredAt: '2026-12-01',
+      failureReason: 'missing data',
+    };
+    const entry = { ...failed, id: 'log-1', category: 'subscription' };
+    const { service } = serviceOverPortal(200, {
+      ok: true,
+      entry,
+      timeline: [
+        failed,
+        { channel: 'email', status: 'failed', failureReason: 'SMTP' },
+        { status: 'failed', failureReason: 'Unscoped legacy bounce' },
+        { status: 'sent' },
+      ],
+    });
+    assert.deepEqual((await service.sendLogDetail(entry.id)).timeline, [
+      failed,
+    ]);
+  });
+
+  it('keeps the email test result usable without exposing an old email log id', async () => {
+    const payload = { channel: 'email', language: 'en' };
+    const { service } = serviceOverPortal(200, {
+      ok: true,
+      ...payload,
+      sentTo: employee.loginEmail,
+      logId: 'legacy',
+    });
+    const result = await service.testTemplate(employee, template.id, payload);
+    assert.equal(result.sentTo, employee.loginEmail);
+    assert.equal('logId' in result, false);
+    const failed = serviceOverPortal(502, {
+      ok: false,
+      code: 'email_failed',
+      logId: 'legacy',
+    });
+    await assert.rejects(
+      failed.service.testTemplate(employee, template.id, payload),
+      (err: unknown) =>
+        err instanceof NotificationsError &&
+        err.code === 'EMAIL_FAILED' &&
+        err.details?.logId === undefined,
+    );
+  });
+
+  it('blocks historic email IDs through the Nest HTTP endpoint even with an older Portal', async () => {
+    const entry = {
+      id: 'old-mail',
+      templateId: 'SUB_RENEWAL_FAILED',
+      channel: 'email',
+      status: 'failed',
+    };
+    const { service, fetches } = serviceOverPortal(200, {
+      ok: true,
+      items: [entry],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      entry,
+      message: { body: 'private SMTP details' },
+      timeline: [],
+    });
+    const module = await Test.createTestingModule({
+      controllers: [BackofficeNotificationsController],
+      providers: [{ provide: NOTIFICATIONS_SERVICE, useValue: service }],
+    }).compile();
+    const app = module.createNestApplication();
+    try {
+      await app.init();
+      const http = request(app.getHttpServer() as App);
+      const route = '/backoffice/notifications/send-log';
+      const list = await http
+        .get(route + '?channel=email&category=support&id=old-mail')
+        .expect(200);
+      const body = list.body as { items: unknown[]; total: number };
+      assert.deepEqual(body.items, []);
+      assert.equal(body.total, 0);
+      assert.equal(list.text.includes('old-mail'), false);
+      const detail = await http
+        .get(route + '/old-mail?channel=email')
+        .expect(404);
+      assert.equal((detail.body as { code: string }).code, 'NOT_FOUND');
+      assert.equal(detail.text.includes('SMTP'), false);
+      for (const path of fetches) {
+        const params = new URL(path).searchParams;
+        assert.equal(params.get('channel'), 'in_app');
+        assert.equal(params.get('category'), 'subscription');
+        assert.equal(params.has('id'), false);
+      }
+    } finally {
+      await app.close();
+    }
   });
 
   it('passes a Portal validation_failed message through as 400 INVALID_INPUT (NTF-BO-017)', async () => {

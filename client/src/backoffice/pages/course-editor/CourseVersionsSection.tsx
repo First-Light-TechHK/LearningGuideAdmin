@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { CourseDetail, CourseIssue, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
+import { requestPublication } from '../../lib/coursePublication';
 import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities';
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
 import { fadeIn, runPublishMotion } from './versionMotion';
@@ -73,6 +74,7 @@ function versionSourceLabel(version: CourseVersion, locale: string): string {
 export function CourseVersionsSection({
   locale,
   course,
+  selectedContentLanguage,
   versions: versionsProp,
   history,
   historyPage,
@@ -85,6 +87,7 @@ export function CourseVersionsSection({
 }: {
   locale: string;
   course: CourseDetail;
+  selectedContentLanguage?: string | null;
   versions: CourseVersion[];
   history: HistoryPage | null;
   historyPage: number;
@@ -156,12 +159,9 @@ export function CourseVersionsSection({
     // 能不能发布由服务器说了算：点了就发请求，被拒时（PUBLISH_BLOCKED）按服务器给的原因列出来。
     setBusy(true);
     setBlocked(null);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/publish`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ notifyLearners }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/publish`, { notifyLearners }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setPublishOpen(false);
       // 动效只在重载后“线上版本变了”时播放（重载失败 / 被服务端拒绝都不播）
@@ -221,12 +221,9 @@ export function CourseVersionsSection({
       return;
     }
     setBusy(true);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/live-status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: statusTarget, reason: statusReason }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/live-status`, { status: statusTarget, reason: statusReason }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setStatusOpen(false);
       setStatusReason('');
@@ -367,14 +364,16 @@ export function CourseVersionsSection({
   ].filter(Boolean) as string[];
 
   async function openVersionPreview(version: CourseVersion) {
+    const query = new URLSearchParams({ versionId: version.id });
+    if (selectedContentLanguage) query.set('contentLanguage', selectedContentLanguage);
     if (previewEntry !== 'portal') {
-      navigate(`/${locale}/course/${course.id}/preview?versionId=${version.id}`);
+      navigate(`/${locale}/course/${course.id}/preview?${query.toString()}`);
       return;
     }
     // portal 模式：带 versionId 生成短时效预览链接并在新标签打开（与编辑器顶部预览同一套逻辑）。
     setPreviewOpeningId(version.id);
     const popup = window.open('about:blank', '_blank');
-    const query = new URLSearchParams({ locale, versionId: version.id });
+    query.set('locale', locale);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${course.id}/portal-preview?${query.toString()}`,
     );

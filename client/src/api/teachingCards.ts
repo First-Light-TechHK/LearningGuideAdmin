@@ -4,10 +4,10 @@ import { isRetryableUploadError, uploadFileWithProgress } from '../backoffice/li
 
 export type TeachingText = { en: string; zh: string }
 export type TeachingList = { en: string[]; zh: string[] }
-export type TeachingRef = { id: string; kind: 'image' | 'latex'; label: string; value: string; requires: string[]; code?: string }
+export type TeachingRef = { id: string; kind: 'image' | 'latex' | 'book'; label: string; value: string; requires: string[]; code?: string; title?: string; author?: string; sourceUrl?: string }
 export const followUpDepths = ['low', 'medium', 'high'] as const
 export type FollowUp = { cardId: string; depth: typeof followUpDepths[number] | '' }
-type ReferenceContent = { name?: string; explanation?: string; kind?: TeachingRef['kind']; value?: string }
+type ReferenceContent = { name?: string; explanation?: string; kind?: TeachingRef['kind']; value?: string; author?: string; sourceUrl?: string }
 export type TeachingDraft = {
   type: string
   topic: string
@@ -59,9 +59,9 @@ export type ReferenceDraft = {
 
 export type DeleteBlocker = { id: string; source: string; kind: 'draft' | 'approved' | 'changed' | 'wiki' | 'base' }
 type DeleteItem = Pick<TeachingEntry, 'id' | 'revision'>
-export const teachingSheetNames = { concept: 'Definitions', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References' } as const
+export const teachingSheetNames = { concept: 'Definitions', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References', book: 'Reading List' } as const
 export type TeachingSheetKind = keyof typeof teachingSheetNames
-export type TeachingImportKind = TeachingSheetKind | 'image' | 'latex'
+export type TeachingImportKind = Exclude<TeachingSheetKind, 'book'>
 export type TeachingTransferKind = 'workbook' | 'image' | 'latex'
 export type TeachingSheetSelection = { kind: TeachingSheetKind; ids: string[] }
 export type TeachingImportIssue = {

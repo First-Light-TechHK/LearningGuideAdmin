@@ -7,6 +7,7 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockCourse } from './course-write';
 import { trialCutoffFor } from './trial-cutoffs';
+import { lessonVideoDuration, lessonVideoRevision, readLessonVideoSegments } from './lesson-video-segments';
 
 interface TrialRowInput {
   lessonId: string;
@@ -50,6 +51,7 @@ export class TrialService {
                 title: true,
                 videoAssetId: true,
                 videoDurationSeconds: true,
+                videoSegments: { orderBy: { sortOrder: 'asc' }, select: { id: true, assetId: true, durationSeconds: true } },
               },
             },
             learningPoints: {
@@ -92,7 +94,12 @@ export class TrialService {
         : null;
       const status = !row
         ? 'LOCKED'
-        : (videoCutoffSeconds !== null &&
+        : lesson.localizations.some((loc) => {
+            const confirmed = (row.confirmed as Record<string, { videoRevision?: string }> | null)?.[loc.language]?.videoRevision;
+            return confirmed
+              ? confirmed !== lessonVideoRevision(readLessonVideoSegments(lesson.id, loc.language, loc))
+              : Boolean(loc.videoSegments?.length && loc.videoSegments.length > 1);
+          }) || (videoCutoffSeconds !== null &&
             row.confirmedVideoAssetId &&
             defaultLoc?.videoAssetId &&
             row.confirmedVideoAssetId !== defaultLoc.videoAssetId) ||
@@ -135,7 +142,7 @@ export class TrialService {
         code: lesson.code,
         index: index + 1,
         title: defaultLoc?.title ?? lesson.code,
-        videoDurationSeconds: defaultLoc?.videoDurationSeconds ?? null,
+        videoDurationSeconds: lessonVideoDuration(lesson.id, defaultLoc?.language ?? '', defaultLoc),
         inTrial: Boolean(row),
         videoCutoffSeconds,
         textCutoffLearningPointId,
@@ -150,7 +157,10 @@ export class TrialService {
             : (rawTextMap ?? null),
         status,
         learningPoints: lesson.learningPoints,
-        localizations: lesson.localizations,
+        localizations: lesson.localizations.map((loc) => ({
+          ...loc,
+          videoDurationSeconds: lessonVideoDuration(lesson.id, loc.language, loc),
+        })),
       };
     });
 
@@ -190,6 +200,7 @@ export class TrialService {
                   language: true,
                   videoAssetId: true,
                   videoDurationSeconds: true,
+                  videoSegments: { orderBy: { sortOrder: 'asc' }, select: { id: true, assetId: true, durationSeconds: true } },
                 },
               },
               learningPoints: {
@@ -274,10 +285,10 @@ export class TrialService {
             const loc = lesson.localizations.find((entry) => entry.language === language);
             if (
               !languages.includes(language) ||
-              !loc?.videoDurationSeconds ||
+              !lessonVideoDuration(lesson.id, language, loc) ||
               !Number.isInteger(value) ||
               value <= 0 ||
-              value > loc.videoDurationSeconds
+              value > lessonVideoDuration(lesson.id, language, loc)!
             ) {
               throw new ConflictException({
                 code: 'TRIAL_CUTOFF_INVALID',
@@ -313,6 +324,9 @@ export class TrialService {
             textCutoffByLanguage:
               Object.keys(textCutoffs).length > 0 ? textCutoffs : undefined,
             confirmedVideoAssetId: defaultLoc?.videoAssetId ?? null,
+            confirmed: Object.fromEntries(lesson.localizations.map((loc) => [loc.language, {
+              videoRevision: lessonVideoRevision(readLessonVideoSegments(lesson.id, loc.language, loc)),
+            }])),
             confirmedTextCutoffCode: textCutoffLp?.code ?? null,
             status: 'READY',
           },

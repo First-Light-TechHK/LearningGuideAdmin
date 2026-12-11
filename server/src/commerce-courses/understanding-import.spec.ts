@@ -20,6 +20,7 @@ const config: CommerceCourseConfig = {
 
 function makeTxMock(options?: {
   defaultContentLanguage?: string;
+  learningLanguages?: string[];
   lessons?: Array<{
     id: string;
     code: string;
@@ -47,10 +48,15 @@ function makeTxMock(options?: {
       return Promise.resolve([{ id: 'course-1' }]);
     }),
     commerceCourse: {
+      findUniqueOrThrow: jest.fn().mockResolvedValue({
+        defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+        learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
+      }),
       findUnique: jest.fn().mockResolvedValue({
         id: 'course-1',
         code: 'C001',
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+        learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
         liveVersionId: null,
       }),
       update: jest.fn().mockResolvedValue({}),
@@ -145,7 +151,7 @@ function makeTxMock(options?: {
 }
 
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
-  it('downloads a UTF-8 BOM CSV with 6 columns matching the header', async () => {
+  it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
     const service = new CourseAuthoringService(
       prisma as never,
@@ -156,22 +162,64 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     const csv = await service.downloadUnderstandingTemplate('course-1');
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
-    expect(lines[0]).toBe(
-      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
-    );
-    expect(lines[1]).toBe('C001,L001,Workplace Communication,,,');
-    expect(lines[2]).toBe('C001,L002,"Conflict, Notes",,,');
+    expect(lines[0]).toBe('Course ID,Lesson ID,Type,Question,Reference answer');
+    expect(lines[1]).toBe('C001,L001,,,');
+    expect(lines[2]).toBe('C001,L002,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
       'Course ID',
       'Lesson ID',
-      'Lesson title',
       'Type',
       'Question',
       'Reference answer',
     ]);
     expect(table.rows).toHaveLength(2);
+  });
+
+  it('round-trips the downloaded identifiers, 15 knowledge questions and one application without shifting fields', async () => {
+    const { prisma, createdKnowledge, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const template = await service.downloadUnderstandingTemplate('course-1');
+    const [header, row, untouched] = template.trimEnd().split('\r\n');
+    const ids = row.replace(/,,,$/, '');
+    const questions = Array.from(
+      { length: 15 },
+      (_, i) =>
+        `${ids},Knowledge,"Question ${i + 1}, part A","Answer ${i + 1}, part B"`,
+    );
+    const buffer = Buffer.from(
+      [
+        header,
+        ...questions,
+        `${ids},Application,Scenario,Model answer`,
+        untouched,
+      ].join('\r\n'),
+    );
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'understanding-template.csv',
+      buffer,
+    });
+    expect(result).toEqual({ added: 16, byLesson: { L001: 16 }, errors: [] });
+    expect(createdKnowledge).toHaveLength(15);
+    createdKnowledge.forEach((entry, i) => {
+      expect(entry).toMatchObject({
+        lessonId: 'l1',
+        sortOrder: i,
+        question: `Question ${i + 1}, part A`,
+        referenceAnswer: `Answer ${i + 1}, part B`,
+      });
+    });
+    expect(createdApps).toHaveLength(1);
+    expect(createdApps[0]).toMatchObject({
+      lessonId: 'l1',
+      scenario: 'Scenario',
+      referenceAnswer: 'Model answer',
+    });
   });
 
   it('imports filled rows from the template, skips untouched blank rows, and accepts case/Chinese Type aliases', async () => {
@@ -263,6 +311,54 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         },
       },
     ]);
+  });
+
+  it('imports explicit Chinese Knowledge and Application rows without modifying the English application', async () => {
+    const { prisma, createdKnowledge, createdApps, updatedApps, tx } = makeTxMock({
+      lessons: [{
+        id: 'l1', code: 'L001', sortOrder: 1,
+        applicationTests: [{ id: 'app-en', language: 'en-GB', code: 'A-0101', enabled: true }],
+      }],
+    });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const file = {
+      originalname: 'zh.csv',
+      buffer: Buffer.from([
+        'Course ID,Lesson ID,Type,Question,Reference answer',
+        'C001,L001,Knowledge,什么是模型？,简化表示。',
+        'C001,L001,Application,雨量建模,说明原因。',
+        'C001,L001,Application,重复场景,不得覆盖。',
+      ].join('\n')),
+    };
+    const result = await authoring.importUnderstanding('course-1', 'zh-CN', file, 'l1');
+
+    expect(result.added).toBe(2);
+    expect(result.errors).toEqual([{ row: 4, message: 'L001 already has an Application Test' }]);
+    expect(tx.knowledgeQuestion.count).toHaveBeenCalledWith({ where: { lessonId: 'l1', language: 'zh-CN' } });
+    expect(createdKnowledge).toMatchObject([{ language: 'zh-CN', sortOrder: 0 }]);
+    expect(createdApps).toMatchObject([{ language: 'zh-CN', scenario: '雨量建模' }]);
+    expect(updatedApps).toEqual([]);
+  });
+
+  it('uses the course default for a legacy upload without a language', async () => {
+    const { prisma, createdKnowledge } = makeTxMock({ defaultContentLanguage: 'zh-CN' });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await authoring.importUnderstanding('course-1', undefined, {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
+    });
+    expect(result.added).toBe(1);
+    expect(createdKnowledge).toMatchObject([{ language: 'zh-CN' }]);
+  });
+
+  it('refuses to append to an explicit language not enabled for study', async () => {
+    const { prisma, createdKnowledge } = makeTxMock({ learningLanguages: ['en-GB'] });
+    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    await expect(authoring.importUnderstanding('course-1', 'zh-CN', {
+      originalname: 'zh.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
+    })).rejects.toMatchObject({ response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' } });
+    expect(createdKnowledge).toEqual([]);
   });
 
   it('reports invalid Lesson IDs even during single-lesson import while skipping other valid lessons', async () => {

@@ -195,7 +195,7 @@ export function TextEditor({
           onMouseDown={keepEditorSelection}
           onClick={() => command('insertUnorderedList')}
         >
-          • List
+          {L(locale, '• 列表', '• List')}
         </button>
         <button
           type="button"
@@ -204,7 +204,7 @@ export function TextEditor({
           onMouseDown={keepEditorSelection}
           onClick={() => command('insertOrderedList')}
         >
-          1. List
+          {L(locale, '1. 列表', '1. List')}
         </button>
         <button
           type="button"

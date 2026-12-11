@@ -8,7 +8,10 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { AiChatLogger, type AiChatLogEntry } from './ai-chat-logger';
 import { AiConfigService } from './ai-config.service';
 import { ChatStreamDto } from './dto/chat-stream.dto';
@@ -24,6 +27,28 @@ import { AiChatService } from './ai-chat.service';
 const COURSE_ID = '11111111-1111-4111-8111-111111111111';
 const TEST_RELEASE = 'release-test';
 const LIVE_RELEASE = 'release-live';
+const bookReason =
+  'The first paragraph explains the context.\n\nThe second paragraph gives every qualification.';
+const bookPackage = {
+  cards: [
+    {
+      approvedPayload: {
+        refObjects: [
+          {
+            id: 'book-one',
+            kind: 'book',
+            label: 'Modeling for Beginners',
+            title: 'Modeling for Beginners',
+            value: bookReason,
+            author: 'A. Author',
+            sourceUrl: 'https://example.com/catalogue/book',
+            requires: [],
+          },
+        ],
+      },
+    },
+  ],
+};
 
 type StreamFn = (opts: LlmStreamOptions) => AsyncGenerator<string>;
 
@@ -142,6 +167,259 @@ function setup(
   const entryOf = (): AiChatLogEntry => write.mock.calls[0][0];
   return { service, write, entryOf, knowledge, configs, rateLimit };
 }
+
+it('answers reading requests from the selected release without involving the model', async () => {
+  const response = jest.fn(async function* () {
+    yield 'Model-generated content.';
+  });
+  const { service, knowledge } = setup(response);
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    pages: [],
+    ...(id === LIVE_RELEASE && { teachingPackage: bookPackage }),
+  }));
+  const request = { ...dto(), message: 'What books do you recommend?' };
+  const answer = await collect(
+    service.streamLearnerChat({
+      message: request.message,
+      history: [],
+      locale: 'en-GB',
+      mode: 'LECTURE',
+      externalCourseId: 'modeling-life',
+      userId: 'student',
+    }),
+  );
+  expect(answer).toContain('**Modeling for Beginners** · A. Author');
+  expect(
+    answer
+      .split('\n')
+      .filter((line) => line.startsWith('> '))
+      .map((line) => line.slice(2))
+      .join('\n'),
+  ).toBe(bookReason);
+  expect(answer).toContain('https://example.com/catalogue/book');
+  expect(await collect(service.streamChat(request))).toBe(
+    'The course reading list has no matching recommendations.',
+  );
+  expect(response).not.toHaveBeenCalled();
+});
+
+it('continues an approved Socratic exercise on Portal and Backoffice using completed turn metadata', async () => {
+  const statement = 'The curve alone tells me the speed.';
+  const correction = 'The shape **alone** does not tell us the speed.';
+  const lowQuestion = 'What else do we need to record?';
+  const lowAnswer = 'We need the time taken.';
+  const mediumQuestion = 'How would you compare the average speed?';
+  const mediumAnswer = 'Compare distance per unit time.';
+  const practiceQuestion = 'What does the initial condition specify?';
+  const practiceAnswer = 'It specifies the starting state.';
+  const testReply = 'Time taken.';
+  const { service, knowledge, write } = setup(async function* (opts) {
+    if (!opts.messages[0].content.startsWith('You classify a Socratic')) {
+      yield 'Default Socratic reply.';
+      return;
+    }
+    const { message, pending } = JSON.parse(opts.messages[1].content) as {
+      message: string;
+      pending?: { professorAnswer: string; independentPractice?: boolean };
+    };
+    if (pending) {
+      expect(pending.professorAnswer).toBe(
+        message === testReply
+          ? lowAnswer
+          : message === 'Distance per time.'
+            ? mediumAnswer
+            : practiceAnswer,
+      );
+      if (message === 'The starting state.')
+        expect(pending.independentPractice).toBe(true);
+      yield JSON.stringify({ kind: 'correct', evidence: message });
+      return;
+    }
+    yield JSON.stringify(
+      message === statement
+        ? { kind: 'match', cardId: 'speed', depth: 'low', evidence: statement }
+        : { kind: 'none' },
+    );
+  });
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    teachingPackage: bookPackage,
+    pages: [
+      {
+        id: 'p1',
+        title: 'Trajectories',
+        contentMd: 'A trajectory is a curve through state space.',
+      },
+    ],
+    socraticPackage: {
+      version: 1,
+      references: [],
+      misunderstandings: [
+        {
+          id: 'speed',
+          name: 'Speed from shape',
+          description: statement,
+          answerMd: correction,
+          definitions: [],
+          questions: [
+            {
+              id: 'low',
+              depth: 'low',
+              question: lowQuestion,
+              answerMd: lowAnswer,
+            },
+            {
+              id: 'medium',
+              depth: 'medium',
+              question: mediumQuestion,
+              answerMd: mediumAnswer,
+            },
+          ],
+        },
+        {
+          id: 'initial',
+          name: 'Initial condition',
+          description:
+            'A final state is sometimes mistaken for an initial state.',
+          answerMd: 'The initial condition specifies the starting state.',
+          definitions: [
+            {
+              id: 'initial-condition',
+              name: 'Initial condition',
+              sourcePageId: 'p1',
+            },
+          ],
+          questions: [
+            {
+              id: 'initial-low',
+              depth: 'low',
+              question: practiceQuestion,
+              answerMd: practiceAnswer,
+            },
+          ],
+        },
+      ],
+    },
+  }));
+  for (const channel of ['portal', 'backoffice'] as const) {
+    const send = (
+      message: string,
+      history: ChatStreamDto['history'],
+      onComplete?: (runtime: TutorRunMetadata) => void,
+    ) => {
+      const dto = {
+        message,
+        history,
+        conversationId: 'chat-1',
+        mode: 'SOCRATIC' as const,
+        locale: 'en-GB' as const,
+      };
+      return channel === 'portal'
+        ? service.streamLearnerChat(
+            { ...dto, externalCourseId: 'modeling-life', userId: 'student' },
+            undefined,
+            onComplete,
+          )
+        : service.streamChat(
+            { ...dto, courseId: COURSE_ID },
+            undefined,
+            onComplete,
+            'employee',
+          );
+    };
+    let trace: string | undefined;
+    const first = await collect(
+      send(statement, [], (runtime) => {
+        trace = runtime.socraticTrace;
+      }),
+    );
+    expect(first).toBe(`${correction}\n\n${lowQuestion}`);
+    expect(trace).toBeTruthy();
+    const history = [
+      { role: 'user' as const, content: statement },
+      { role: 'assistant' as const, content: first, socraticTrace: trace },
+    ];
+    let readingTrace: string | undefined;
+    const readingQuestion = 'What books do you recommend?';
+    const readingAnswer = await collect(
+      send(readingQuestion, history, (runtime) => {
+        readingTrace = runtime.socraticTrace;
+      }),
+    );
+    expect(readingAnswer).toContain(bookReason.split('\n\n')[1]);
+    expect(readingTrace).toBeTruthy();
+    history.push(
+      { role: 'user' as const, content: readingQuestion },
+      {
+        role: 'assistant' as const,
+        content: readingAnswer,
+        socraticTrace: readingTrace,
+      },
+    );
+    let mediumTrace: string | undefined;
+    const second = await collect(
+      send(testReply, history, (runtime) => {
+        mediumTrace = runtime.socraticTrace;
+      }),
+    );
+    expect(second).toBe(`Correct.\n\n${lowAnswer}\n\n${mediumQuestion}`);
+    const gradedHistory = [
+      ...history,
+      { role: 'user' as const, content: testReply },
+      {
+        role: 'assistant' as const,
+        content: second,
+        socraticTrace: mediumTrace,
+      },
+    ];
+    expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      decision: 'correct',
+      nextDepth: 'medium',
+    });
+    let practiceTrace: string | undefined;
+    const third = await collect(
+      send('Distance per time.', gradedHistory, (runtime) => {
+        practiceTrace = runtime.socraticTrace;
+      }),
+    );
+    expect(third).toBe(`Correct.\n\n${mediumAnswer}\n\n${practiceQuestion}`);
+    expect(practiceTrace).toBeTruthy();
+    const gradedPractice = await collect(
+      send('The starting state.', [
+        ...gradedHistory,
+        { role: 'user', content: 'Distance per time.' },
+        { role: 'assistant', content: third, socraticTrace: practiceTrace },
+      ]),
+    );
+    expect(gradedPractice.startsWith(`Correct.\n\n${practiceAnswer}`)).toBe(
+      true,
+    );
+    expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      decision: 'correct',
+      action: 'practice_answer',
+      practiceSource: 'approved',
+    });
+    expect(
+      await collect(
+        send(testReply, [
+          ...history,
+          { role: 'user', content: 'Lecture question' },
+          { role: 'assistant', content: 'Lecture answer' },
+        ]),
+      ),
+    ).toBe('Default Socratic reply.');
+    const onAbort = jest.fn();
+    const interrupted = send(statement, [], onAbort);
+    await interrupted.next();
+    await interrupted.return(undefined);
+    expect(onAbort).not.toHaveBeenCalled();
+  }
+});
 
 it('filters model-only references in Lecture without a teaching package', async () => {
   const { service } = setup(async function* () {
@@ -2924,6 +3202,27 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     expect(entry.answer).toBe('');
   });
 
+  it('传输错误返回 502，底层错误码只写对话日志', async () => {
+    const { service, entryOf } = setup(async function* () {
+      throw new OpenRouterTransportError('response_headers', ['ECONNRESET']);
+    });
+
+    await expect(collect(service.streamChat(dto()))).rejects.toMatchObject({
+      status: 502,
+      response: {
+        code: 'AI_TUTOR_UPSTREAM_UNAVAILABLE',
+        message: 'AI 服务暂时不可用，请稍后重试',
+      },
+    });
+    expect(entryOf()).toMatchObject({
+      status: 'error',
+      upstreamError: {
+        stage: 'response_headers',
+        codes: ['ECONNRESET'],
+      },
+    });
+  });
+
   it.each([403, 404])(
     '上游 %s 拒绝不重复调用，诊断只写服务端日志',
     async (status) => {
@@ -4264,15 +4563,20 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     const { service, entryOf } = setup(
       async function* (): AsyncGenerator<string> {
         providerCalls += 1;
-        throw new LlmTimeoutError();
+        throw new LlmTimeoutError('first_token');
       },
     );
 
-    await expect(collect(service.streamChat(dto()))).rejects.toBeInstanceOf(
-      LlmTimeoutError,
-    );
+    await expect(collect(service.streamChat(dto()))).rejects.toMatchObject({
+      status: 504,
+      response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+    });
     expect(providerCalls).toBe(1);
     expect(entryOf().status).toBe('error');
+    expect(entryOf().upstreamError).toEqual({
+      stage: 'first_token',
+      codes: [],
+    });
   });
 
   it('个人与 Group Study 共用母版消息结构和 Lecture 参数', async () => {

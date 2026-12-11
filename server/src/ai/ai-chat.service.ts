@@ -3,6 +3,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -10,6 +12,8 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import {
   KNOWLEDGE_CLIENT,
+  findLearnerTutor,
+  parseTutorCourseRef,
   type KnowledgeClient,
 } from '../ks/contract/knowledge-client';
 import {
@@ -21,7 +25,11 @@ import { AiConfigService } from './ai-config.service';
 import { ChatHistoryItemDto, ChatStreamDto } from './dto/chat-stream.dto';
 import { DialogueTestStreamDto } from './dto/dialogue-test-stream.dto';
 import { LearnerChatStreamDto } from './dto/learner-chat-stream.dto';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { ProviderRegistry } from './providers/provider.registry';
 import { compileMotherbaseDialogue } from './tutor/motherbase-dialogue';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
@@ -85,6 +93,18 @@ import {
 } from './tutor/lecture-references';
 import { validateTutorTurn } from './tutor/validator';
 import { classifyLectureTopic } from './tutor/lecture-topic-classifier';
+import { readingListAnswer } from './tutor/reading-list';
+import {
+  runSocraticTurn,
+  socraticPromptHash,
+  type SocraticState,
+} from './tutor/socratic-dialogue';
+import {
+  readSocraticTrace,
+  writeSocraticTrace,
+  type SocraticScope,
+} from './tutor/socratic-trace';
+import { mapTeachingReferenceLinks } from '../ks/contract/teaching-references';
 import {
   buildTutorContext,
   loadTutorRelease,
@@ -126,12 +146,15 @@ export class AiChatService {
     dto: ChatStreamDto,
     signal?: AbortSignal,
     onComplete?: (runtime: TutorRunMetadata) => void,
+    ownerId?: string,
   ): AsyncGenerator<string> {
     yield* this.run({
       courseIdHint: dto.courseId,
       message: dto.message,
       mode: dto.mode,
       history: dto.history,
+      conversationId: dto.conversationId,
+      socraticOwner: ownerId && `admin:${ownerId}`,
       locale: dto.locale ?? null,
       channel: 'admin',
       quota: 'admin-test',
@@ -166,6 +189,7 @@ export class AiChatService {
     signal?: AbortSignal,
     evaluation?: EvaluationExecution,
     onComplete?: (runtime: TutorRunMetadata) => void,
+    ownerId?: string,
   ): AsyncGenerator<string> {
     if (!this.configs.availableModels().includes(dto.model)) {
       throw new BadRequestException('模型不在可用列表中');
@@ -175,6 +199,8 @@ export class AiChatService {
       message: dto.message,
       mode: dto.mode,
       history: dto.history,
+      conversationId: dto.conversationId,
+      socraticOwner: ownerId && `test:${ownerId}`,
       locale: evaluation?.locale ?? dto.locale ?? null,
       channel: 'admin',
       quota: evaluation?.batch ? 'batch-test' : 'admin-test',
@@ -195,8 +221,7 @@ export class AiChatService {
   }
 
   /**
-   * 学员端对话（2026-10-22）：按 Portal course.slug 匹配 Course.externalId，
-   * 强制 aiTutorOnline，且只读 currentReleaseId（绝不读 aiTestReleaseId）。
+   * 学员端对话按课程来源查找，只读上线 Release。
    */
   async *streamLearnerChat(
     dto: LearnerChatStreamDto,
@@ -208,6 +233,8 @@ export class AiChatService {
       message: dto.message,
       mode: dto.channel === 'study-group' ? 'LECTURE' : dto.mode,
       history: dto.history,
+      conversationId: dto.conversationId,
+      socraticOwner: dto.userId && `learner:${dto.userId}`,
       locale: dto.locale,
       channel: 'learner',
       quota: dto.channel ?? 'portal',
@@ -215,8 +242,14 @@ export class AiChatService {
       signal,
       onComplete,
       resolve: async () => {
-        const course = await this.knowledge.getCourseByExternalId(
+        const course = await findLearnerTutor(
+          this.knowledge,
           dto.externalCourseId,
+          parseTutorCourseRef(
+            dto.courseRef?.source,
+            dto.courseRef?.key,
+            dto.courseRef?.knowledgeCourseId,
+          ),
         );
         if (!course) throw new NotFoundException('课程不存在');
         if (!course.aiTutorOnline) {
@@ -247,6 +280,8 @@ export class AiChatService {
     message: string;
     mode: 'LECTURE' | 'SOCRATIC';
     history?: ChatHistoryItemDto[];
+    conversationId?: string;
+    socraticOwner?: string;
     locale: 'en-GB' | 'zh-CN' | null;
     channel: 'admin' | 'learner';
     /** 限流分桶（2026-10-23）：直播间与后台测试各自单独配额，默认按学员个人对话计 */
@@ -279,6 +314,9 @@ export class AiChatService {
     let answer = '';
     let promptHash: string | undefined;
     let teaching: AiChatLogEntry['teaching'];
+    let socratic: AiChatLogEntry['socratic'];
+    let socraticState: SocraticState | undefined;
+    let socraticScope: Omit<SocraticScope, 'question' | 'answer'> | undefined;
     let followUpRouting: AiChatLogEntry['followUpRouting'];
     let evidenceLog: AiChatLogEntry['evidence'];
     const retrieval: NonNullable<AiChatLogEntry['retrieval']> = {
@@ -289,6 +327,7 @@ export class AiChatService {
     let finished = false;
     let status: AiChatStatus = 'ok';
     let errorText: string | undefined;
+    let upstreamError: AiChatLogEntry['upstreamError'];
     let finishReason: string | null | undefined;
     let usage:
       | {
@@ -341,6 +380,130 @@ export class AiChatService {
         : { question: input.message.trim(), includeSource: false };
       const previousUser = history.findLast((item) => item.role === 'user');
       const previousAssistant = history.at(-1);
+      let dialogueRun:
+        ReturnType<AiConfigService['resolveTutorRun']> | undefined;
+      const resolveDialogueRun = () =>
+        (dialogueRun ??= this.configs
+          .resolveTutorRun(courseId, release.id, input.mode)
+          .then((current) =>
+            input.evaluation
+              ? {
+                  ...input.evaluation.snapshot,
+                  runtime: {
+                    ...input.evaluation.snapshot.runtime,
+                    apiKey: current.runtime.apiKey,
+                  },
+                }
+              : current,
+          ));
+      const pack = release.socraticPackage;
+      if (
+        input.mode === 'SOCRATIC' &&
+        input.testRoute?.useKnowledge !== false &&
+        input.conversationId &&
+        input.socraticOwner &&
+        pack?.version === 1 &&
+        pack.misunderstandings.length
+      ) {
+        socraticScope = {
+          owner: input.socraticOwner,
+          conversationId: input.conversationId,
+          courseId,
+          releaseId,
+        };
+      }
+      const previousState =
+        socraticScope && previousUser && previousAssistant?.role === 'assistant'
+          ? readSocraticTrace(previousAssistant.socraticTrace, {
+              ...socraticScope,
+              question: previousUser.content,
+              answer: previousAssistant.content,
+            })
+          : undefined;
+      const reading =
+        input.testRoute?.useKnowledge !== false
+          ? readingListAnswer(
+              release.teachingPackage,
+              question,
+              lectureLanguage(question, previousUser?.content, input.locale),
+            )
+          : undefined;
+      if (reading !== undefined) {
+        input.signal?.throwIfAborted();
+        socraticState = previousState;
+        providerName = 'local';
+        progress('reading_list_direct_answer');
+        answer = reading;
+        yield answer;
+        finished = true;
+        return;
+      }
+      if (socraticScope && pack) {
+        const { runtime } = await resolveDialogueRun();
+        const decisionModel = input.testRoute?.model ?? runtime.model;
+        const turn = await runSocraticTurn({
+          pack,
+          state: previousState,
+          message: question,
+          topic: previousUser?.content ?? '',
+          locale:
+            lectureLanguage(question, previousUser?.content, input.locale) ===
+            'zh-CN'
+              ? 'zh-CN'
+              : 'en-GB',
+          pages: release.pages,
+          practiceSeed: input.conversationId,
+          retrievePracticePassages: async (topic) => {
+            const context = await buildTutorContext(
+              this.knowledge,
+              release,
+              topic,
+            );
+            return context.strategy === 'retrieval'
+              ? (context.passages ?? [])
+              : undefined;
+          },
+          provider: this.registry.get(runtime.provider),
+          runtime: {
+            apiKey: runtime.apiKey,
+            baseUrl: runtime.baseUrl,
+            model: decisionModel,
+          },
+          signal: input.signal,
+        });
+        socratic = turn.log;
+        if (turn.blocks) {
+          model = decisionModel;
+          providerName = runtime.provider;
+          promptHash = socraticPromptHash;
+          socraticState = turn.state;
+          const refs = new Map(pack.references.map((ref) => [ref.id, ref]));
+          const externalId =
+            input.channel === 'learner' ? input.courseIdHint : undefined;
+          answer = mapTeachingReferenceLinks(
+            turn.blocks.join('\n\n'),
+            (link, id) => {
+              const ref = refs.get(id);
+              return ref
+                ? lectureReferenceMarkdown(
+                    ref,
+                    courseId,
+                    externalId,
+                    release.id,
+                  )
+                : link;
+            },
+          );
+          if (externalId)
+            answer = answer.replaceAll(
+              `/api/files/images/${courseId}/`,
+              `/api/user/courses/${encodeURIComponent(externalId)}/images/`,
+            );
+          yield answer;
+          finished = true;
+          return;
+        }
+      }
       const previousEvidence =
         usesLectureKnowledge &&
         previousUser &&
@@ -1835,24 +1998,11 @@ export class AiChatService {
         };
       }
       const [runConfig, context] = await Promise.all([
-        this.configs
-          .resolveTutorRun(courseId, releaseId, input.mode)
-          .then((current) =>
-            input.evaluation
-              ? {
-                  ...input.evaluation.snapshot,
-                  runtime: {
-                    ...input.evaluation.snapshot.runtime,
-                    apiKey: current.runtime.apiKey,
-                  },
-                }
-              : current,
-          )
-          .catch((error: unknown) => {
-            input.signal?.throwIfAborted();
-            if (!approvedPrefix) throw error;
-            return undefined;
-          }),
+        resolveDialogueRun().catch((error: unknown) => {
+          input.signal?.throwIfAborted();
+          if (!approvedPrefix) throw error;
+          return undefined;
+        }),
         !needsCourseContext
           ? ''
           : (followUpContext ??
@@ -2248,6 +2398,23 @@ export class AiChatService {
         status = 'aborted';
       } else {
         status = 'error';
+        if (
+          err instanceof OpenRouterTransportError ||
+          err instanceof LlmTimeoutError
+        ) {
+          const timedOut = err instanceof LlmTimeoutError;
+          errorText = err.message;
+          upstreamError = { stage: err.stage, codes: err.codes };
+          throw new HttpException(
+            {
+              code: timedOut
+                ? 'AI_TUTOR_UPSTREAM_TIMEOUT'
+                : 'AI_TUTOR_UPSTREAM_UNAVAILABLE',
+              message: 'AI 服务暂时不可用，请稍后重试',
+            },
+            timedOut ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY,
+          );
+        }
         errorText =
           err instanceof OpenRouterHttpError && err.diagnostic
             ? `${err.message} (${err.diagnostic})`
@@ -2273,6 +2440,15 @@ export class AiChatService {
           model,
           promptHash,
           ...(lectureTrace ? { lectureTrace } : {}),
+          ...(socraticState && socraticScope
+            ? {
+                socraticTrace: writeSocraticTrace(socraticState, {
+                  ...socraticScope,
+                  question: input.message,
+                  answer,
+                }),
+              }
+            : {}),
         });
       }
       progress(status);
@@ -2292,10 +2468,12 @@ export class AiChatService {
           status,
           promptHash,
           teaching,
+          socratic,
           followUpRouting,
           evidence: evidenceLog,
           ...(retrieval.languages.length ? { retrieval } : {}),
           error: errorText,
+          upstreamError,
           finishReason,
           usage,
           attempts,

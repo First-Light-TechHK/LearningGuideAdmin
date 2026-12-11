@@ -122,6 +122,16 @@ describe('PackageInspector', () => {
     expect(result.report.errors.length).toBe(0);
   });
 
+  it('rejects a missing exhibit identifier with its location before opening media', async () => {
+    const manifest = validManifest();
+    Object.assign(manifest.course.lessons[0], { exhibits: [{ type: 'IMAGE' }] });
+    const zip = await buildZip({ 'manifest.json': JSON.stringify(manifest) });
+    await expect(inspector().inspect(zip)).rejects.toMatchObject({
+      code: 'PACKAGE_MANIFEST_INVALID',
+      message: expect.stringContaining('course.lessons[0].exhibits[0].code'),
+    });
+  });
+
   it('rejects checksum mismatch', async () => {
     const zip = new JSZip();
     zip.file('manifest.json', JSON.stringify(validManifest()));

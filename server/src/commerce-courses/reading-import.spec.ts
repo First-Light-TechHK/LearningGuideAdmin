@@ -1,10 +1,11 @@
 import { BadRequestException } from '@nestjs/common';
 import * as XLSX from 'xlsx';
+import JSZip from 'jszip';
+import { CourseAuthoringService } from './course-authoring.service';
 import {
   checkReadingRows,
   missingReadingColumns,
   parseReadingList,
-  readingTemplateCsv,
 } from './reading-import';
 import { readSheetTable } from './sheet-table';
 
@@ -172,55 +173,66 @@ describe('checkReadingRows', () => {
   });
 });
 
-describe('readingTemplateCsv', () => {
-  const csv = readingTemplateCsv('C012', [
-    { code: 'L001', title: 'Models, and more' },
-    { code: 'L002', title: '=SUM(A1)' },
-  ]);
-
-  it('starts with a BOM', () => {
-    expect(csv.charCodeAt(0)).toBe(0xfeff);
-    expect(Buffer.from(csv, 'utf8').subarray(0, 3)).toEqual(
-      Buffer.from([0xef, 0xbb, 0xbf]),
-    );
-  });
-
-  it('has the same number of columns on every row and one row per lesson', () => {
-    const grid = XLSX.utils.sheet_to_json<string[]>(
-      XLSX.read(csv.slice(1), { type: 'string' }).Sheets.Sheet1,
-      { header: 1, defval: '', raw: false },
-    );
-    expect(grid).toHaveLength(3);
-    expect(new Set(grid.map((line) => line.length))).toEqual(new Set([7]));
-    expect(grid[0]).toEqual([
-      'Course ID',
-      'Lesson ID',
-      'Lesson title',
-      'Type',
-      'Title',
-      'Author',
-      'Why we recommend it',
+describe('reading template workbook', () => {
+  it('exports the four supported Type options as a dropdown over clean import rows', async () => {
+    const service = new CourseAuthoringService({
+      commerceCourse: { findUnique: async () => ({ code: '=C012' }) },
+      lesson: { findMany: async () => [{ code: 'L001' }, { code: 'L002' }] },
+    } as never, undefined as never, undefined as never);
+    const bytes = await service.downloadReadingTemplate('course');
+    const zip = await JSZip.loadAsync(bytes);
+    const worksheet = await zip.file('xl/worksheets/sheet1.xml')?.async('string');
+    expect(worksheet).toMatch(/<dataValidation [^>]*type="list"[^>]*sqref="C2:C1048576"/);
+    expect(worksheet).toMatch(/<formula1>(?:"|&quot;)Book,Article,Paper,Other(?:"|&quot;)<\/formula1>/);
+    const table = readSheetTable(bytes);
+    expect(table.rows).toEqual([
+      { 'Course ID': '=C012', 'Lesson ID': 'L001', 'Type': '', 'Title': '', 'Author': '', 'Why we recommend it': '' },
+      { 'Course ID': '=C012', 'Lesson ID': 'L002', 'Type': '', 'Title': '', 'Author': '', 'Why we recommend it': '' },
     ]);
+    expect(checkReadingRows(table.rows, ['L001', 'L002'])).toEqual({ rowsRead: 0, valid: [], errors: [] });
+    expect(XLSX.read(bytes).Sheets.Readings.A2?.f).toBeUndefined();
   });
+});
 
-  it('is prefilled with the Course ID, the Lesson IDs and the English titles', () => {
-    const table = readSheetTable(Buffer.from(csv, 'utf8'));
-    expect(
-      table.rows.map((line) => [line['Course ID'], line['Lesson ID']]),
-    ).toEqual([
-      ['C012', 'L001'],
-      ['C012', 'L002'],
-    ]);
-    expect(table.rows[0]['Lesson title']).toBe('Models, and more');
-  });
-
-  it('keeps a title from being run as a formula', () => {
-    expect(csv).toContain("'=SUM(A1)");
-  });
-
-  it('imports back with nothing to read when nobody filled it in', () => {
-    const table = readSheetTable(Buffer.from(csv, 'utf8'));
+describe('legacy reading file compatibility', () => {
+  const header = 'Course ID,Lesson ID,Type,Title,Author,Why we recommend it';
+  const lessons = ['L001', 'L002'];
+  const check = (file: Buffer) => {
+    const table = readSheetTable(file);
     expect(missingReadingColumns(table.headers)).toEqual([]);
-    expect(checkReadingRows(table.rows, ['L001', 'L002']).rowsRead).toBe(0);
+    return checkReadingRows(table.rows, lessons);
+  };
+  const csv = (...lines: string[]) => Buffer.from(lines.join('\r\n'));
+
+  it('keeps CSV and XLSX lesson titles in old files separate from reading titles', () => {
+    const old = header.replace('Lesson ID,', 'Lesson ID,Lesson title,');
+    const rows = [
+      ['C014', 'L001', '', 'Book', 'First', 'A, B', 'Why'],
+      ['C014', 'L002', 'Old lesson title', 'Paper', 'Second', 'C', 'Why'],
+    ];
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      book,
+      XLSX.utils.aoa_to_sheet([old.split(','), ...rows]),
+      'Readings',
+    );
+    const files = [
+      csv(
+        old,
+        'C014,L001,,Book,First,"A, B",Why',
+        'C014,L002,Old lesson title,Paper,Second,C,Why',
+      ),
+      XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    ];
+    for (const file of files) {
+      const result = check(file);
+      expect(result.errors).toEqual([]);
+      expect(
+        result.valid.map((item) => [item.lessonCode, item.title, item.author]),
+      ).toEqual([
+        ['L001', 'First', 'A, B'],
+        ['L002', 'Second', 'C'],
+      ]);
+    }
   });
 });

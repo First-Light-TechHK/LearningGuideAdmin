@@ -58,6 +58,7 @@ export interface VideoPointRow {
   code?: string;
   title: string;
   timeSeconds: number | null;
+  videoSegmentId?: string;
 }
 
 export function parseVideoPoints(input: unknown): VideoPointRow[] {
@@ -71,7 +72,9 @@ export function parseVideoPoints(input: unknown): VideoPointRow[] {
         row,
       });
     }
+    const videoSegmentId = keyOf(raw.videoSegmentId, row, `${path}.videoSegmentId`);
     return {
+      ...(videoSegmentId ? { videoSegmentId } : {}),
       id: keyOf(raw.id, row, `${path}.id`),
       code: keyOf(raw.code, row, `${path}.code`),
       title: textOf(raw.title, row, `${path}.title`),
@@ -85,6 +88,7 @@ export interface SavedVideoPoint {
   code: string;
   title: string;
   timeSeconds: number | null;
+  videoSegmentId?: string;
   sortOrder: number;
 }
 
@@ -127,6 +131,7 @@ export async function saveVideoPointsInTx(
     const data = {
       title: row.title,
       timeSeconds: row.timeSeconds,
+      ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}),
       sortOrder: index,
     };
     if (found) {
@@ -157,6 +162,7 @@ export async function saveVideoPointsInTx(
 export interface TriggerRow {
   exhibitId: string | null;
   timeSeconds: number | null;
+  videoSegmentId?: string;
 }
 
 export function parseTriggers(input: unknown): TriggerRow[] {
@@ -170,7 +176,9 @@ export function parseTriggers(input: unknown): TriggerRow[] {
         row,
       });
     }
+    const videoSegmentId = keyOf(raw.videoSegmentId, row, `${path}.videoSegmentId`);
     return {
+      ...(videoSegmentId ? { videoSegmentId } : {}),
       exhibitId: keyOf(raw.exhibitId, row, `${path}.exhibitId`) ?? null,
       timeSeconds: timeOf(raw.timeSeconds, row, `${path}.timeSeconds`),
     };
@@ -198,7 +206,7 @@ export async function saveTriggersInTx(
       );
     }
     if (row.exhibitId && row.timeSeconds !== null) {
-      const key = `${row.exhibitId}@${row.timeSeconds}`;
+      const key = JSON.stringify([row.exhibitId, row.timeSeconds, row.videoSegmentId]);
       if (seen.has(key)) {
         refuse(
           'DUPLICATE_TRIGGER',
@@ -217,6 +225,7 @@ export async function saveTriggersInTx(
         language,
         exhibitId: row.exhibitId,
         timeSeconds: row.timeSeconds,
+        ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}),
         sortOrder: index,
       },
     });

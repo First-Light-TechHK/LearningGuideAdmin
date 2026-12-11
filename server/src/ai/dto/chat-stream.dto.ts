@@ -23,10 +23,20 @@ export class ChatHistoryItemDto {
   @IsString()
   @MaxLength(24044)
   lectureTrace?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4140)
+  socraticTrace?: string;
 }
 
 /** POST /api/ai/chat-stream 请求体（§4.4.1） */
 export class ChatStreamDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  conversationId?: string;
+
   @IsOptional()
   @IsIn(['zh-CN', 'en-GB'])
   locale?: 'zh-CN' | 'en-GB';

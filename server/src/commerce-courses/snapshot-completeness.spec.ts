@@ -225,3 +225,79 @@ describe('snapshotToCompletenessInput', () => {
     ]);
   });
 });
+
+describe('multi-video publish validation', () => {
+  it('checks the selected segment rather than the first clip or the aggregate length', () => {
+    const multi = snapshot((course) => {
+      const lesson = course.lessons[0];
+      Object.assign(lesson.localizations[0], {
+        videoSegments: [
+          { id: 'one', assetId: 'v1', durationSeconds: 600 },
+          { id: 'two', assetId: 'v2', durationSeconds: 20 },
+        ],
+      });
+      Object.assign(lesson.learningPoints[0], { videoSegmentId: 'two', timeSeconds: 25 });
+    });
+    const result = computeCompleteness(snapshotToCompletenessInput(multi, noTrial));
+    expect(result.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'videoLearningPoints[V1].timeSeconds', code: 'BEYOND_VIDEO_LENGTH' }),
+    ]));
+    expect(result.canPublish).toBe(false);
+  });
+
+  it('flags broken media beyond the first segment', () => {
+    const multi = snapshot((course) => {
+      Object.assign(course.lessons[0].localizations[0], {
+        videoSegments: [
+          { id: 'one', assetId: 'v1', durationSeconds: 600 },
+          { id: 'two', assetId: 'v2', durationSeconds: 20 },
+        ],
+      });
+    });
+    const result = computeCompleteness(snapshotToCompletenessInput(multi, noTrial, {
+      brokenAssetIds: new Set(['v2']),
+    }));
+    expect(result.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'videoSegments[1]', code: 'FILE_BROKEN' }),
+    ]));
+  });
+});
+
+describe('published multilingual trial windows', () => {
+  it('validates each cutoff on its own complete timeline, including boundaries between clips', () => {
+    const durations = { 'en-GB': [3, 6], 'zh-CN': [2, 4] };
+    const course = snapshot((entry) => {
+      entry.learningLanguages = Object.keys(durations);
+      for (const local of entry.lessons[0].localizations) {
+        const [first, second] = durations[local.language as keyof typeof durations];
+        Object.assign(local, {
+          videoAssetId: 'first', videoDurationSeconds: first,
+          videoSegments: [
+            { id: 'one', assetId: 'first', durationSeconds: first },
+            { id: 'two', assetId: 'second', durationSeconds: second },
+          ],
+        });
+      }
+    });
+    const cutoffs = (clips: number[]) => {
+      const total = clips.reduce((sum, seconds) => sum + seconds, 0);
+      return [null, 0, 1, clips[0], clips[0] + 1, total, total + 1];
+    };
+    for (const en of cutoffs(durations['en-GB'])) {
+      for (const zh of cutoffs(durations['zh-CN'])) {
+        const byLanguage = { 'en-GB': en, 'zh-CN': zh };
+        const input = snapshotToCompletenessInput(course, {
+          trialEnabled: true,
+          trialRows: [{ lessonId: 'l1', videoCutoffByLanguage: byLanguage }],
+        });
+        const issues = computeCompleteness(input).issues.filter(issue => issue.code === 'TRIAL_VIDEO_CUTOFF');
+        for (const lang of Object.keys(durations) as (keyof typeof durations)[]) {
+          const cutoff = byLanguage[lang];
+          const end = durations[lang].reduce((sum, seconds) => sum + seconds, 0);
+          expect({ lang, cutoff, blocked: issues.some(issue => issue.language === lang) })
+            .toEqual({ lang, cutoff, blocked: cutoff === null || cutoff <= 0 || cutoff > end });
+        }
+      }
+    }
+  });
+});

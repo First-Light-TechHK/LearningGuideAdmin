@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import { FilesService } from '../files/files.service';
 import { Test } from '@nestjs/testing';
@@ -239,6 +240,197 @@ it('writes English headers and only the requested sheets from the teaching works
       expect(book.SheetNames).not.toContain('_TeachingReferences');
     }
   }
+});
+
+it('round-trips book rows, assigns distinct IDs, and updates sources by column presence', async () => {
+  type Card = {
+    id: string;
+    revision: number;
+    draft: Prisma.JsonObject;
+    approved: Prisma.JsonObject;
+    reviewerId: string;
+    deletedAt: null;
+  };
+  const cards: Card[] = [];
+  const course = {
+    title: 'Models',
+    updatedAt: new Date('2026-12-01T00:00:00Z'),
+  };
+  const tx = {
+    $executeRaw: jest.fn(),
+    course: {
+      findUnique: () => Promise.resolve(course),
+      findUniqueOrThrow: () => Promise.resolve(course),
+    },
+    tutorTeachingCard: {
+      findMany: ({
+        where,
+      }: {
+        where: { id?: { in: string[] }; deletedAt?: { not: null } };
+      }) =>
+        Promise.resolve(
+          where.deletedAt?.not === null
+            ? []
+            : cards.filter(({ id }) => !where.id || where.id.in.includes(id)),
+        ),
+      findFirst: ({ where }: { where: { id: string } }) =>
+        Promise.resolve(cards.find(({ id }) => id === where.id)),
+      create: ({ data }: { data: Card }) => {
+        const card = { ...data, revision: 1, deletedAt: null };
+        cards.push(card);
+        return Promise.resolve(card);
+      },
+      update: ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: Pick<Card, 'draft' | 'approved'>;
+      }) => {
+        const card = cards.find(({ id }) => id === where.id)!;
+        return Promise.resolve(
+          Object.assign(card, data, { revision: card.revision + 1 }),
+        );
+      },
+    },
+  };
+  const service = new TeachingCardsService({
+    $transaction: (run: (db: typeof tx) => unknown) => run(tx),
+  } as unknown as PrismaService);
+  const reason = 'First paragraph.\n\nFull second paragraph.';
+  const link = 'https://example.com/books/modeling';
+  const parse = async (rows: string[][]) => {
+    const input = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      input,
+      XLSX.utils.aoa_to_sheet(rows),
+      'Reading List',
+    );
+    return (
+      await readTeachingWorkbookSheets(
+        XLSX.write(input, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+        ['book'],
+      )
+    ).sheets;
+  };
+  const { sheets } = await readTeachingWorkbookSheets(
+    teachingWorkbookSheets([
+      {
+        kind: 'book',
+        rows: [
+          ['', 'Modeling [Part I]', 'A. Author', reason, link],
+          ['', 'Modeling Methods', 'B. Author', reason, ''],
+          ['BK-INVALID', 'Invalid source', 'A. Author', reason, 'file:///book'],
+          ['BK-MISSING', 'Missing author', ' ', reason, ''],
+        ],
+      },
+    ]),
+  );
+  const preview = await service.previewTeachingWorkbook('course', sheets);
+  const [first, second, invalidSource, missingAuthor] = preview.sheets[0].rows;
+  expect([first.status, second.status]).toEqual(['new', 'new']);
+  expect(first.values[0]).toMatch(/^BK-/);
+  expect(first.values[0]).not.toBe(second.values[0]);
+  expect(invalidSource.issues).toContainEqual({
+    column: 4,
+    code: 'bookSourceUrl',
+    cell: 'E4',
+  });
+  expect(missingAuthor.issues).toContainEqual({
+    column: 2,
+    code: 'required',
+    cell: 'C5',
+  });
+  await expect(
+    service.applyTransferWorkbook(
+      'course',
+      sheets,
+      [
+        { kind: 'book', row: first.row },
+        { kind: 'book', row: second.row },
+      ],
+      false,
+      'editor',
+      preview.stamp,
+    ),
+  ).resolves.toMatchObject({ saved: 2 });
+  const [original] = cards;
+  const code = first.values[0];
+  const exported = await service.downloadTeachingWorkbook('course', [
+    { kind: 'book', ids: [original.id] },
+  ]);
+  const book = readWorkbook(exported.buffer);
+  const [headings, row] = XLSX.utils.sheet_to_json<string[]>(
+    book.Sheets['Reading List'],
+    { header: 1 },
+  );
+  expect(headings).toEqual([
+    'Course reference number',
+    'Book title',
+    'Author',
+    'Recommendation reason',
+    'Source URL',
+  ]);
+  expect(row).toEqual([code, 'Modeling [Part I]', 'A. Author', reason, link]);
+  expect(original.id).toBe(code.slice(3));
+
+  const revised = await parse([
+    headings.slice(0, 4),
+    [code, row[1], row[2], reason + '\n\nAdded detail.'],
+  ]);
+  const reviewed = await service.previewTeachingWorkbook('course', revised);
+  expect(reviewed.sheets[0].rows[0]).toMatchObject({
+    status: 'update',
+    targetId: original.id,
+  });
+  expect(reviewed.sheets[0].rows[0].values[4]).toBe(link);
+  const update = {
+    kind: 'book' as const,
+    row: 2,
+    id: original.id,
+    revision: 1,
+  };
+  await service.applyTransferWorkbook(
+    'course',
+    revised,
+    [update],
+    true,
+    'editor',
+    reviewed.stamp,
+  );
+  expect(original.approved).toMatchObject({
+    approvedPayload: { sourceUrl: link, value: reason + '\n\nAdded detail.' },
+  });
+
+  const cleared = await parse([
+    headings,
+    [code, row[1], row[2], reason + '\n\nAdded detail.', ''],
+  ]);
+  const clearReview = await service.previewTeachingWorkbook('course', cleared);
+  expect(clearReview.sheets[0].rows[0]).toMatchObject({
+    status: 'update',
+    targetId: original.id,
+  });
+  await expect(
+    service.applyTransferWorkbook(
+      'course',
+      cleared,
+      [update],
+      true,
+      'editor',
+      clearReview.stamp,
+    ),
+  ).rejects.toThrow('TEACHING_SHEET_CHANGED');
+  await service.applyTransferWorkbook(
+    'course',
+    cleared,
+    [{ ...update, revision: 2 }],
+    true,
+    'editor',
+    clearReview.stamp,
+  );
+  expect(original.approved.approvedPayload).not.toHaveProperty('sourceUrl');
+  expect(cards).toHaveLength(2);
 });
 
 it('uses sheet names independently of position and reads the old single-sheet format', async () => {

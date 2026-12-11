@@ -1,3 +1,4 @@
+import { NotificationPreview } from "../src/backoffice/pages/notification/NotificationPreview";
 import './support/dom'
 
 import assert from 'node:assert/strict'
@@ -351,7 +352,7 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
           templateId: 'SUB_RENEWAL_REMINDER',
           broadcastId: null,
           notificationName: 'Renewal reminder (D-5)',
-          channel: 'email',
+          channel: 'in_app',
           status: 'delivered',
           failureReason: null,
           isTest: false,
@@ -366,21 +367,34 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
           templateId: 'SUB_RENEWAL_FAILED',
           broadcastId: null,
           notificationName: 'Renewal payment failed',
-          channel: 'email',
+          channel: 'in_app',
           status: 'failed',
-          failureReason: 'Bounced: mailbox not found',
+          failureReason: 'Missing subscription data',
           isTest: true,
           related: 'subscription:s1',
         },
+        {
+          id: 'old-email',
+          channel: 'email',
+          status: 'failed',
+          templateId: 'SUB_RENEWAL_FAILED',
+          notificationName: 'Legacy email',
+          occurredAt: '2026-11-02T01:41:00.000Z',
+          recipientEmail: 'hidden@example.test',
+          failureReason: 'SMTP rejected message',
+        },
       ],
-      total: 2,
+      total: 3,
       page: 1,
       pageSize: 20,
     })
   }) as typeof fetch
   render(
     <MemoryRouter>
-      <SendLogTab templates={[template()]} broadcasts={[broadcast()]} />
+      <SendLogTab
+        templates={[template(), template({ id: 'EMAIL_ONLY', channels: ['email'] })]}
+        broadcasts={[broadcast()]}
+      />
     </MemoryRouter>,
   )
 
@@ -391,7 +405,7 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
   assert.ok(delivered.className.includes('notificationStatusDelivered'))
   assert.ok(!delivered.className.includes('notificationStatusOk'))
   assert.ok(screen.getAllByText('Failed').length > 0)
-  assert.ok(screen.getByText('Bounced: mailbox not found'))
+  assert.ok(screen.getByText('Missing subscription data'))
   assert.ok(screen.getByText('Test'))
   // name and template ID are separate elements (NTF-LOG-002); the Test tag sits on the name line
   const nameLine = screen.getByText('Renewal reminder (D-5)').parentElement as HTMLElement
@@ -401,10 +415,17 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
   assert.equal(within(testLine).getByText('Test').closest('div'), testLine)
   assert.match(requested, /send-log\?/)
   assert.match(requested, /category=subscription/)
+  assert.match(requested, /channel=in_app/)
+  assert.ok(!screen.queryByTestId('send-log-row-old-email'))
+  assert.equal(screen.queryByText(/SMTP rejected message/), null)
+  assert.equal(screen.queryByRole('combobox', { name: 'Channel' }), null)
+  assert.equal(screen.queryByRole('option', { name: 'Sent' }), null)
+  assert.ok(screen.getByRole('option', { name: 'Failed' }))
   assert.match(requested, /from=\d{4}-\d{2}-\d{2}/)
   assert.match(requested, /to=\d{4}-\d{2}-\d{2}/)
   const filter = screen.getByLabelText('Notification') as HTMLSelectElement
   assert.equal(filter.querySelector('option[value="broadcast:b1"]'), null)
+  assert.ok(!filter.querySelector('option[value="template:EMAIL_ONLY"]'))
   assert.ok(filter.querySelector('option[value="template:SUB_RENEWAL_REMINDER"]'))
 })
 
@@ -428,7 +449,7 @@ test('editor heading and breadcrumb keep the fixed name when the English title c
   assert.ok(heading.closest('[data-testid="notification-editor"]')?.querySelector('.notificationBreadcrumb')?.textContent?.includes('Renewal reminder (D-5)'))
 })
 
-test('send log drawer is translated and separates its details with a dot in Chinese (A-03)', async () => {
+test('send log drawer translates the subscription category and separates details in both languages (A-03/R-01)', async () => {
   const entry = {
     id: 'log-1',
     occurredAt: '2026-11-02T02:00:00.000Z',
@@ -461,25 +482,37 @@ test('send log drawer is translated and separates its details with a dot in Chin
             readAt: '2026-11-02T03:00:00.000Z',
             withdrawnAt: null,
           },
-          timeline: [],
+          timeline: [
+            { channel: 'in_app', status: 'failed', failureReason: 'Missing subscription data', occurredAt: entry.occurredAt },
+            { channel: 'email', status: 'failed', failureReason: 'SMTP failure', occurredAt: entry.occurredAt },
+          ],
           isTest: false,
         })
       : ok({ ok: true, items: [entry], total: 1, page: 1, pageSize: 20 })) as typeof fetch
-  render(
-    <MemoryRouter initialEntries={['/zh-CN/log']}>
-      <Routes>
-        <Route path="/:locale/log" element={<SendLogTab templates={[template()]} broadcasts={[]} />} />
-      </Routes>
-    </MemoryRouter>,
-  )
-  fireEvent.click(await screen.findByText('查看'))
-  const drawer = await screen.findByRole('dialog', { name: '发送日志详情' })
-  assert.ok(within(drawer).getByText('详情'))
-  assert.ok(within(drawer).getByText(/^语言: English · 订阅 · 已读于 /))
-  assert.equal(within(drawer).queryByText('Details'), null)
+  for (const [locale, view, panel, section, language] of [
+    ['zh-CN', '查看', '发送日志详情', '详情', /^语言: English · 订阅 · 已读于 /],
+    ['en-GB', 'View', 'Send log detail', 'Details', /^Language: English · Subscription · Read /],
+  ] as const) {
+    render(
+      <MemoryRouter initialEntries={[`/${locale}/log`]}>
+        <Routes>
+          <Route path="/:locale/log" element={<SendLogTab templates={[template()]} broadcasts={[]} />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    fireEvent.click(await screen.findByText(view))
+    const drawer = await screen.findByRole('dialog', { name: panel })
+    assert.ok(within(drawer).getByText(section))
+    assert.ok(within(drawer).getByText('Missing subscription data'))
+    assert.ok(!within(drawer).queryByText('SMTP failure'))
+    assert.ok(within(drawer).getByText(language))
+    assert.equal(within(drawer).queryByText(locale === 'zh-CN' ? 'Details' : '详情'), null)
+    assert.equal(within(drawer).queryByText(/notification\.categories/), null)
+    cleanup()
+  }
 })
 
-test('send log drawer of a broadcast row shows the translated category, not a message key (R-01)', async () => {
+test('send log refuses broadcast or email details even when the list was in-app (R-01)', async () => {
   const entry = {
     id: 'log-b1',
     occurredAt: '2026-11-02T02:00:00.000Z',
@@ -495,31 +528,32 @@ test('send log drawer of a broadcast row shows the translated category, not a me
     isTest: false,
     related: null,
   }
-  globalThis.fetch = ((url: string) =>
-    String(url).includes('send-log/log-b1')
-      ? ok({
-          ok: true,
-          entry,
-          message: {
-            notificationId: 'n2',
-            title: 'Scheduled maintenance',
-            body: 'Tonight',
-            buttonText: null,
-            buttonLink: null,
-            language: 'en',
-            category: 'announcement',
-            createdAt: '2026-11-02T02:00:00.000Z',
-            readAt: null,
-            withdrawnAt: null,
-          },
-          timeline: [],
-          isTest: false,
-        })
-      : ok({ ok: true, items: [entry], total: 1, page: 1, pageSize: 20 })) as typeof fetch
-  for (const [locale, view, panel, text] of [
-    ['en-GB', 'View', 'Send log detail', 'Language: English · Announcement'],
-    ['zh-CN', '查看', '发送日志详情', '语言: English · 公告'],
+  const inbox = { ...entry, templateId: 'SUB_SUCCESS', broadcastId: null, notificationName: 'Subscription' }
+  for (const [locale, view, expectedError] of [
+    ['en-GB', 'View', 'Not found.'],
+    ['zh-CN', '查看', '未找到。'],
   ] as const) {
+    globalThis.fetch = ((url: string) =>
+      String(url).includes('send-log/log-b1')
+        ? ok({
+            ok: true,
+            entry: locale === 'zh-CN' ? { ...inbox, channel: 'email' } : entry,
+            message: {
+              notificationId: 'n2',
+              title: 'Scheduled maintenance',
+              body: 'Tonight',
+              buttonText: null,
+              buttonLink: null,
+              language: 'en',
+              category: locale === 'zh-CN' ? 'subscription' : 'announcement',
+              createdAt: '2026-11-02T02:00:00.000Z',
+              readAt: null,
+              withdrawnAt: null,
+            },
+            timeline: [],
+            isTest: false,
+          })
+        : ok({ ok: true, items: [inbox], total: 1, page: 1, pageSize: 20 })) as typeof fetch
     render(
       <MemoryRouter initialEntries={[`/${locale}/log`]}>
         <Routes>
@@ -528,14 +562,15 @@ test('send log drawer of a broadcast row shows the translated category, not a me
       </MemoryRouter>,
     )
     fireEvent.click(await screen.findByText(view))
-    const drawer = await screen.findByRole('dialog', { name: panel })
-    assert.ok(within(drawer).getByText(text))
-    assert.equal(within(drawer).queryByText(/notification\.categories/), null)
+    const alert = await screen.findByRole('alert')
+    assert.ok(alert.textContent?.includes(expectedError))
+    assert.ok(!screen.queryByRole('dialog'))
+    assert.ok(!screen.queryByText('Tonight'))
     cleanup()
   }
 })
 
-test('send log shows the translated name for a row with neither template nor broadcast id (R2-05)', async () => {
+test('send log localizes uncatalogued subscription rows and hides unidentified broadcasts (R2-05)', async () => {
   const entry = {
     id: 'log-t1',
     occurredAt: '2026-11-02T02:00:00.000Z',
@@ -551,10 +586,10 @@ test('send log shows the translated name for a row with neither template nor bro
     isTest: true,
     related: null,
   }
-  globalThis.fetch = (() => ok({ ok: true, items: [entry], total: 1, page: 1, pageSize: 20 })) as typeof fetch
+  globalThis.fetch = (() => ok({ ok: true, items: [{ ...entry, category: 'subscription' }, { ...entry, id: 'hidden-broadcast' }], total: 2, page: 1, pageSize: 20 })) as typeof fetch
   for (const [locale, name] of [
-    ['en-GB', 'Broadcast'],
-    ['zh-CN', '广播'],
+    ['en-GB', 'Subscription'],
+    ['zh-CN', '订阅'],
   ] as const) {
     render(
       <MemoryRouter initialEntries={[`/${locale}/log`]}>
@@ -565,7 +600,8 @@ test('send log shows the translated name for a row with neither template nor bro
     )
     const row = await screen.findByTestId('send-log-row-log-t1')
     assert.ok(within(row).getByText(name))
-    assert.equal(within(row).queryByText(locale === 'zh-CN' ? 'Broadcast' : '广播'), null)
+    assert.ok(!within(row).queryByText(/Broadcast|广播/))
+    assert.ok(!screen.queryByTestId('send-log-row-hidden-broadcast'))
     cleanup()
   }
 })
@@ -755,4 +791,13 @@ test('"Send test to me" does not send invalid content (NTF-BC-014)', async () =>
   fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }))
   assert.ok(await screen.findByRole('alert'))
   assert.equal(requests.filter((r) => r.method !== 'GET').length, 0)
+})
+
+
+test('notification email preview localises the footer in the message language', () => {
+  const view = render(<NotificationPreview copy={{ emailBody: '中文邮件内容' }} channel="email" locale="en-GB" messageLocale="zh-CN" />)
+  assert.ok(screen.getByText(/因为你订阅了 Learning Guide/))
+  assert.match(view.container.textContent ?? '', /隐私政策/)
+  view.rerender(<NotificationPreview copy={{ emailBody: 'English message body' }} channel="email" locale="zh-CN" messageLocale="en-GB" />)
+  assert.ok(screen.getByText(/have a Learning Guide subscription/))
 })

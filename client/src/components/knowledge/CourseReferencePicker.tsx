@@ -26,7 +26,7 @@ export function CourseReferencePicker({ courseId, onCancel, onInsert }: {
   }, [courseId, attempt])
 
   const matches = (item: TeachingRef, value: string) =>
-    [item.label, item.code].some(part => part?.toLowerCase().includes(value.trim().toLowerCase()))
+    [item.title, item.label, item.code, item.author].some(part => part?.toLowerCase().includes(value.trim().toLowerCase()))
   const visible = items?.filter(item => matches(item, query)) ?? []
   const selected = visible.find(item => item.id === selectedId)
   const changeQuery = (value: string) => {
@@ -49,9 +49,10 @@ export function CourseReferencePicker({ courseId, onCancel, onInsert }: {
         {visible.map(item => <label key={item.id} className="course-reference-row">
           <input type="radio" name="course-reference" value={item.id} checked={item.id === selectedId}
             onChange={() => setSelectedId(item.id)} />
-          <OverflowText className="course-reference-name">{item.label}</OverflowText>
-          {item.code && !item.label.includes(item.code) && <small>{item.code}</small>}
-          <Tag>{text(item.kind === 'image' ? 'teaching.image' : 'teaching.formula')}</Tag>
+          <OverflowText className="course-reference-name">{item.title ?? item.label}</OverflowText>
+          {item.kind === 'book' ? <small>{item.author}</small>
+            : item.code && !item.label.includes(item.code) && <small>{item.code}</small>}
+          <Tag>{text(item.kind === 'image' ? 'teaching.image' : item.kind === 'book' ? 'teaching.book' : 'teaching.formula')}</Tag>
         </label>)}
       </div>}</div>
     {selected && <section className="course-reference-preview" data-color-mode="light" aria-label={text('editor.preview')}>

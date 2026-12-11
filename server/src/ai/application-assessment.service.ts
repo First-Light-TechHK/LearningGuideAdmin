@@ -10,8 +10,11 @@ import {
 } from '@nestjs/common';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  findLearnerTutor,
+  isApplicationAssessmentPage,
   KNOWLEDGE_CLIENT,
   type KnowledgeClient,
+  type TutorCourseRef,
 } from '../ks/contract/knowledge-client';
 import {
   APPLICATION_FEEDBACK_SCHEMA,
@@ -21,7 +24,11 @@ import {
   type ApplicationAssessmentResult,
 } from '../contracts/application-assessment';
 import { AiConfigService } from './ai-config.service';
-import { OpenRouterHttpError } from './providers/openrouter.provider';
+import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  OpenRouterHttpError,
+  OpenRouterTransportError,
+} from './providers/openrouter.provider';
 import { ProviderRegistry } from './providers/provider.registry';
 import { RateLimitService } from './rate-limit.service';
 import { buildTutorContext, loadTutorRelease } from './tutor/course-context';
@@ -30,6 +37,20 @@ import { readPromptFile } from './prompt-files';
 
 const prompt = readPromptFile('application-assessment.md');
 const DEADLINE_MS = 60_000;
+
+function providerFailureDetails(error: unknown) {
+  if (
+    error instanceof OpenRouterTransportError ||
+    error instanceof LlmTimeoutError
+  )
+    return { upstreamStage: error.stage, upstreamCodes: error.codes };
+  if (error instanceof OpenRouterHttpError)
+    return {
+      upstreamStatus: error.upstreamStatus,
+      upstreamDiagnostic: error.diagnostic || undefined,
+    };
+  return {};
+}
 
 function assessmentRequestId(requestId: string | undefined) {
   return requestId && /^[0-9a-f-]{36}$/i.test(requestId)
@@ -66,17 +87,28 @@ export class ApplicationAssessmentService {
     private readonly limits: RateLimitService,
   ) {}
 
-  private async availableCourse(externalCourseId: string) {
-    const course = await this.knowledge.getCourseByExternalId(externalCourseId);
+  private async availableCourse(
+    externalCourseId: string,
+    courseRef?: TutorCourseRef,
+  ) {
+    const course = await findLearnerTutor(
+      this.knowledge,
+      externalCourseId,
+      courseRef,
+    );
     if (!course) throw new NotFoundException('COURSE_NOT_FOUND');
     if (!course.aiTutorOnline) throw new ForbiddenException('AI_TUTOR_OFFLINE');
     return course;
   }
 
-  async currentRelease(externalCourseId: string, requestId?: string) {
+  async currentRelease(
+    externalCourseId: string,
+    requestId?: string,
+    courseRef?: TutorCourseRef,
+  ) {
     const startedAt = Date.now();
     try {
-      const course = await this.availableCourse(externalCourseId);
+      const course = await this.availableCourse(externalCourseId, courseRef);
       if (!course.currentReleaseId)
         throw new ConflictException('NO_LIVE_RELEASE');
       this.logger.log(
@@ -105,6 +137,7 @@ export class ApplicationAssessmentService {
   async evaluate(
     input: ApplicationAssessmentRequest,
     requestId?: string,
+    courseRef?: TutorCourseRef,
   ): Promise<ApplicationAssessmentResult> {
     const startedAt = Date.now();
     const signal = AbortSignal.timeout(DEADLINE_MS);
@@ -119,9 +152,10 @@ export class ApplicationAssessmentService {
     let finishReason: string | null = null;
     let retrievalMs: number | undefined;
     let generationMs: number | undefined;
+    let modelAttempts = 0;
     try {
       const course = await beforeTimeout(
-        this.availableCourse(input.externalCourseId),
+        this.availableCourse(input.externalCourseId, courseRef),
         signal,
       );
       if (!course.currentReleaseId)
@@ -129,7 +163,7 @@ export class ApplicationAssessmentService {
       releaseId ??= course.currentReleaseId;
       stage = 'release';
       const release = await beforeTimeout(
-        loadTutorRelease(this.knowledge, course.id, releaseId),
+        loadTutorRelease(this.knowledge, course.id, releaseId, true),
         signal,
       );
       stage = 'quota';
@@ -137,7 +171,10 @@ export class ApplicationAssessmentService {
         this.limits.assertAllowed(course.id, 'portal', input.userId),
         signal,
       );
-      const referenceAnswer = applicationReference(release, input.question);
+      const { assessmentCriteria, ...referenceAnswer } = applicationReference(
+        release,
+        input.question,
+      );
       stage = 'runtime';
       const runtime = await beforeTimeout(
         this.configs.resolveRuntime(course.id, release.id, 'ASSESSMENT'),
@@ -147,16 +184,25 @@ export class ApplicationAssessmentService {
       model = runtime.model;
       stage = 'retrieval';
       const retrievalStartedAt = Date.now();
-      const context = await beforeTimeout(
-        buildTutorContext(this.knowledge, release, input.question),
+      const coursePages = release.pages.filter(
+        (page) => !isApplicationAssessmentPage(page.title),
+      );
+      const courseKnowledge = await beforeTimeout(
+        coursePages.length === 0 && release.pages.length > 0
+          ? Promise.resolve('')
+          : buildTutorContext(
+              this.knowledge,
+              { ...release, pages: coursePages },
+              input.question,
+            ).then(({ text }) => text ?? ''),
         signal,
       ).finally(() => {
         retrievalMs = Date.now() - retrievalStartedAt;
       });
       stage = 'provider';
       const provider = this.providers.get(runtime.provider);
-      if (!provider.completeStructured)
-        throw new Error('STRUCTURED_OUTPUT_UNAVAILABLE');
+      const completeStructured = provider.completeStructured?.bind(provider);
+      if (!completeStructured) throw new Error('STRUCTURED_OUTPUT_UNAVAILABLE');
       const options = {
         ...runtime,
         messages: [
@@ -167,8 +213,9 @@ export class ApplicationAssessmentService {
               locale: input.locale,
               question: input.question,
               studentAnswer: input.answer,
-              courseKnowledge: context.text ?? '',
+              courseKnowledge,
               referenceAnswer: referenceAnswer.contentMarkdown,
+              ...(assessmentCriteria ? { assessmentCriteria } : {}),
             }),
           },
         ],
@@ -177,16 +224,43 @@ export class ApplicationAssessmentService {
         signal,
       };
       const generationStartedAt = Date.now();
-      let completion;
-      try {
-        completion = await beforeTimeout(
-          provider.completeStructured(options),
+      const generateFeedback = async () => {
+        signal.throwIfAborted();
+        stage = 'provider';
+        finishReason = null;
+        modelAttempts++;
+        const completion = await beforeTimeout(
+          completeStructured(options),
           signal,
         );
-      } catch (error) {
+        finishReason = completion.finishReason;
+        stage = 'completion';
         if (
-          !(error instanceof OpenRouterHttpError) ||
-          ![500, 502, 503, 504].includes(error.upstreamStatus) ||
+          finishReason !== 'stop' ||
+          !completion.content ||
+          completion.content.length > 24000
+        )
+          throw new Error('INVALID_APPLICATION_COMPLETION');
+        stage = 'json';
+        const value: unknown = JSON.parse(completion.content);
+        stage = 'schema';
+        return parseApplicationFeedback(value);
+      };
+      let feedback;
+      try {
+        feedback = await generateFeedback();
+      } catch (error) {
+        const retryable =
+          error instanceof OpenRouterTransportError ||
+          error instanceof LlmTimeoutError ||
+          (error instanceof OpenRouterHttpError &&
+            [500, 502, 503, 504].includes(error.upstreamStatus)) ||
+          ((['completion', 'json', 'schema'].includes(stage) ||
+            (error instanceof OpenRouterHttpError &&
+              error.diagnostic === 'invalid_json_response')) &&
+            [null, 'stop', 'length'].includes(finishReason));
+        if (
+          !retryable ||
           signal.aborted ||
           Date.now() - startedAt > DEADLINE_MS - 5000
         )
@@ -199,30 +273,16 @@ export class ApplicationAssessmentService {
             model,
             event: 'retrying',
             stage,
-            upstreamStatus: error.upstreamStatus,
+            finishReason,
+            ...providerFailureDetails(error),
             elapsedMs: Date.now() - startedAt,
           }),
         );
         await wait(250, undefined, { signal });
-        completion = await beforeTimeout(
-          provider.completeStructured(options),
-          signal,
-        );
+        feedback = await generateFeedback();
       } finally {
         generationMs = Date.now() - generationStartedAt;
       }
-      finishReason = completion.finishReason;
-      stage = 'completion';
-      if (
-        finishReason !== 'stop' ||
-        !completion.content ||
-        completion.content.length > 24000
-      )
-        throw new Error('INVALID_APPLICATION_COMPLETION');
-      stage = 'json';
-      const value: unknown = JSON.parse(completion.content);
-      stage = 'schema';
-      const feedback = parseApplicationFeedback(value);
       const status = feedback.needsReview ? 'needs_review' : 'evaluated';
       this.logger.log(
         JSON.stringify({
@@ -233,6 +293,7 @@ export class ApplicationAssessmentService {
           event: 'evaluated',
           status,
           finishReason,
+          modelAttempts,
           retrievalMs,
           generationMs,
           elapsedMs: Date.now() - startedAt,
@@ -258,15 +319,13 @@ export class ApplicationAssessmentService {
           reason: signal.aborted ? 'timeout' : undefined,
           status:
             error instanceof HttpException ? error.getStatus() : undefined,
-          upstreamStatus:
-            error instanceof OpenRouterHttpError
-              ? error.upstreamStatus
-              : undefined,
+          ...providerFailureDetails(error),
           field:
             error instanceof InvalidApplicationFeedbackError
               ? error.field
               : undefined,
           finishReason,
+          modelAttempts,
           retrievalMs,
           generationMs,
           elapsedMs: Date.now() - startedAt,

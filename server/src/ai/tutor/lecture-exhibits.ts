@@ -8,12 +8,14 @@ export function lectureExhibits(cards: ReviewedTeachingCard[]) {
     .filter((card) => card.type === 'ref_obj')
     .flatMap((card) => {
       const meta = card.approvedPayload as Record<string, unknown>;
-      return readLectureReferences(meta).map((ref) => ({
-        ref,
-        cardId: card.cardId,
-        names: Object.values(card.bilingual.conceptLabel).filter(Boolean),
-        summary: card.bilingual.summary,
-      }));
+      return readLectureReferences(meta)
+        .filter((ref) => ref.kind !== 'book')
+        .map((ref) => ({
+          ref,
+          cardId: card.cardId,
+          names: Object.values(card.bilingual.conceptLabel).filter(Boolean),
+          summary: card.bilingual.summary,
+        }));
     });
 }
 

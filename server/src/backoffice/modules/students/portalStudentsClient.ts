@@ -54,8 +54,21 @@ const PROBLEM_MAP: Record<
   { status: number; code: string; useDetail: boolean }
 > = {
   validation_failed: { status: 400, code: 'INVALID_INPUT', useDetail: true },
-  analytics_unavailable: { status: 503, code: 'ANALYTICS_UNAVAILABLE', useDetail: false },
-  students_unavailable: { status: 503, code: 'STUDENTS_UNAVAILABLE', useDetail: false },
+  orders_unavailable: {
+    status: 503,
+    code: 'ORDERS_UNAVAILABLE',
+    useDetail: false,
+  },
+  analytics_unavailable: {
+    status: 503,
+    code: 'ANALYTICS_UNAVAILABLE',
+    useDetail: false,
+  },
+  students_unavailable: {
+    status: 503,
+    code: 'STUDENTS_UNAVAILABLE',
+    useDetail: false,
+  },
   not_found: { status: 404, code: 'STUDENT_NOT_FOUND', useDetail: false },
   version_conflict: { status: 409, code: 'VERSION_CONFLICT', useDetail: true },
   email_taken: { status: 409, code: 'EMAIL_TAKEN', useDetail: true },

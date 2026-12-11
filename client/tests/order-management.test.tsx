@@ -1,0 +1,92 @@
+import './support/dom'
+
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+
+import { EmployeeContext } from '../src/backoffice/employeeSession'
+import type { OrderRow } from '../src/backoffice/lib/ordersApi'
+import { OrderManagementPage } from '../src/backoffice/pages/OrderManagementPage'
+import { employee, installFakeServer } from './support/helpdesk-fake'
+
+const categories = ['Science', 'Chinese Humanities', 'European Humanities', 'Society']
+  .map(name => ({ id: `category:${name}`, name }))
+
+const order: OrderRow = {
+  id: 'order-science', studentEmail: 'student@example.test', product: 'Science · PC · 6 months', productScope: 'Science',
+  purchaseScope: { kind: 'category', name: 'Science' }, paymentDate: null, validFrom: null, validTo: null,
+  amountMinor: 3900, currency: 'usd', status: 'paid',
+}
+const everything: OrderRow = { ...order, id: 'all', purchaseScope: { kind: 'everything' } }
+
+function renderOrders(locale: 'zh-CN' | 'en-GB') {
+  render(
+    <MemoryRouter initialEntries={[`/${locale}/order`]}>
+      <EmployeeContext.Provider value={employee('COURSE_CREATOR')}>
+        <Routes><Route path="/:locale/order" element={<OrderManagementPage />} /></Routes>
+      </EmployeeContext.Provider>
+    </MemoryRouter>,
+  )
+}
+
+test('orders show the catalogue categories, combine filters and reset pagination in the Chinese UI', async () => {
+  const server = installFakeServer()
+  try {
+    server.on('GET', '/api/orders', ({ query }) => {
+      const product = query.get('product')
+      const items = product === 'category:Society' ? [] : product === 'scope:everything' ? [everything] : [order]
+      return { data: { items, categories, total: product ? items.length : 25,
+        page: Number(query.get('page')), pageSize: 10 } }
+    })
+    renderOrders('zh-CN')
+    const cell = await screen.findByRole('cell', { name: '科学 Learning Guide' })
+    assert.equal(cell.querySelector('small')?.textContent, 'Learning Guide')
+    assert.equal(screen.queryByText(order.product), null)
+    const dropdown = screen.getByRole<HTMLSelectElement>('combobox', { name: '分类' })
+    assert.deepEqual(Array.from(dropdown.options, option => option.textContent), ['全部分类', '科学', '中国人文', '欧洲人文', '社会', '全部课程'])
+    fireEvent.change(screen.getByRole('combobox', { name: '支付状态' }), { target: { value: 'paid' } })
+    await screen.findByRole('cell', { name: '科学 Learning Guide' })
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await screen.findByRole('cell', { name: '科学 Learning Guide' })
+    assert.equal(server.calls.at(-1)?.query.get('page'), '2')
+    fireEvent.change(dropdown, { target: { value: 'category:Society' } })
+    await screen.findByText('没有符合筛选条件的订单。')
+    const filtered = server.calls.at(-1)?.query
+    assert.equal(filtered?.get('product'), 'category:Society')
+    assert.equal(filtered?.get('status'), 'paid')
+    assert.equal(filtered?.get('page'), '1')
+    fireEvent.click(screen.getByRole('button', { name: '清除' }))
+    await screen.findByRole('cell', { name: '科学 Learning Guide' })
+    assert.equal(dropdown.value, '')
+    fireEvent.change(dropdown, { target: { value: 'scope:everything' } })
+    await screen.findByRole('cell', { name: '全部课程 Learning Guide' })
+    assert.equal(server.calls.at(-1)?.query.get('product'), 'scope:everything')
+    assert.equal(screen.queryByRole('cell', { name: '科学 Learning Guide' }), null)
+  } finally {
+    cleanup()
+    server.restore()
+  }
+})
+
+test('the English list and Everything filter remain available when the catalogue is unavailable', async () => {
+  const server = installFakeServer()
+  try {
+    const unknown = { ...order, id: 'uncategorized', purchaseScope: null }
+    server.on('GET', '/api/orders', { data: { items: [everything, unknown], categories: null, total: 2, page: 1, pageSize: 10 } })
+    renderOrders('en-GB')
+    await screen.findByRole('cell', { name: 'Everything Learning Guide' })
+    assert.ok(screen.getByRole('cell', { name: 'Uncategorized Learning Guide' }))
+    assert.ok(screen.getByText('Course category filtering is temporarily unavailable.'))
+    const dropdown = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Category' })
+    assert.equal(dropdown.disabled, false)
+    assert.deepEqual(Array.from(dropdown.options, option => option.textContent), ['All categories', 'Everything'])
+    server.on('GET', '/api/orders', { data: { items: [], categories, total: 0, page: 1, pageSize: 10 } })
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await within(dropdown).findByRole('option', { name: 'Chinese Humanities' })
+    assert.deepEqual(Array.from(dropdown.options, option => option.textContent), ['All categories', ...categories.map(category => category.name), 'Everything'])
+  } finally {
+    cleanup()
+    server.restore()
+  }
+})

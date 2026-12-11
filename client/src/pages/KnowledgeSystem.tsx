@@ -2,11 +2,12 @@ import { useSearchParams } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { Alert, Button, Spin } from '../components/ui'
 import { useKText } from '../components/knowledge/i18n'
-import { PageEditor } from '../components/knowledge/PageEditor'
+import { EmptyPageEditor, PageEditor } from '../components/knowledge/PageEditor'
 import { PublishPanel } from '../components/knowledge/PublishPanel'
 import { TeachingCardsPanel } from '../components/knowledge/TeachingCardsPanel'
 import type { KnowledgeTabKey } from '../components/knowledge/KnowledgeTabBar'
 import { useKnowledgeStore } from '../stores/knowledgeStore'
+import { useWorkspace } from '../stores/workspaceSession'
 
 /**
  * 知识库主页内容区（§3.1；2026-10-19 改）。
@@ -28,15 +29,24 @@ export function KnowledgeSystem({ tab }: { tab: KnowledgeTabKey }) {
 }
 
 function PageWorkspace() {
+  const workspace = useWorkspace()
   const [params, setParams] = useSearchParams()
   const courseId = params.get('courseId')
+  const catalogueId = params.get('catalogueId')
   const pageId = params.get('pageId')
   const courses = useKnowledgeStore(s => s.courses)
   const loadingCourses = useKnowledgeStore(s => s.loading)
+  const currentCourse = useKnowledgeStore(s => s.selectedCourseId)
   const currentPage = useKnowledgeStore(s => s.draft?.pageId)
   const [failedPage, setFailedPage] = useState<string | null>(null)
   const [retry, setRetry] = useState(0)
   const { text } = useKText()
+  useEffect(() => {
+    if (courseId && pageId && currentCourse === courseId && currentPage === pageId) {
+      workspace.write('pages.last.' + courseId, pageId)
+    }
+  }, [workspace, courseId, pageId, currentCourse, currentPage])
+
   useEffect(() => {
     if (!pageId || !courseId || !courses.some(course => course.id === courseId)) return
     let active = true
@@ -55,11 +65,16 @@ function PageWorkspace() {
 
   useEffect(() => useKnowledgeStore.subscribe((state, previous) => {
     if (state.selectedPageId === previous.selectedPageId && state.selectedCourseId === previous.selectedCourseId) return
-    if (state.selectedCourseId === courseId && state.selectedPageId === pageId) return
-    setParams(state.selectedCourseId && state.selectedPageId
-      ? { courseId: state.selectedCourseId, pageId: state.selectedPageId } : {})
+    if (state.selectedExternalId !== previous.selectedExternalId) return
+    if (state.selectedPageId && state.selectedCourseId) {
+      if (state.selectedCourseId !== courseId || state.selectedPageId !== pageId) {
+        setParams({ courseId: state.selectedCourseId, pageId: state.selectedPageId })
+      }
+    } else if (pageId) {
+      setParams(courseId ? { courseId } : {})
+    }
   }), [courseId, pageId, setParams])
-  if (pageId && currentPage !== pageId) {
+  if (pageId && (currentCourse !== courseId || currentPage !== pageId)) {
     if (failedPage === pageId || (!loadingCourses && !courses.some(course => course.id === courseId))) {
       return <Alert type="warning" message={text('editor.pageUnavailable')} action={<Button onClick={() => {
         setFailedPage(null)
@@ -68,5 +83,8 @@ function PageWorkspace() {
     }
     return <Spin />
   }
+  if (catalogueId) return <EmptyPageEditor description={text('tree.emptyCourse')} />
+  if (courseId === '') return <EmptyPageEditor description={text('common.selectCourse')} />
+  if (courseId && currentCourse !== courseId) return <EmptyPageEditor />
   return <PageEditor />
 }

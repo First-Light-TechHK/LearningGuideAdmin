@@ -1,3 +1,4 @@
+import { packageVideos } from './contracts/manifest';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -1207,8 +1208,9 @@ export class PackageJobsService {
     };
     if (manifest.course.cover) collect(manifest.course.cover);
     for (const lesson of manifest.course.lessons ?? []) {
-      for (const loc of Object.values(lesson.localized ?? {}))
-        collect(loc.video?.file);
+      for (const loc of Object.values(lesson.localized ?? {})) {
+        for (const video of packageVideos(loc)) collect(video.file);
+      }
       for (const ex of lesson.exhibits ?? []) {
         collect(ex.file);
         collect(ex.thumbnail);

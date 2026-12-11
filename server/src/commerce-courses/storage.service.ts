@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import {
   S3Client,
   PutObjectCommand,
@@ -19,6 +20,14 @@ import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
  * 生产用 S3 私有桶（COURSE_MEDIA_BUCKET / COURSE_PACKAGE_BUCKET），
  * 未配置桶时回退到本地文件系统（开发）。接口保持不变（见设计文档 §5.7/§19.5）。
  */
+type MediaRange = { start: number; end: number };
+
+interface StoredMedia {
+  size: number;
+  open(range: MediaRange | null): Promise<Readable>;
+  close?(): Promise<void>;
+}
+
 export interface StorageDriver {
   put(key: string, bytes: Buffer): Promise<void>;
   get(key: string): Promise<Buffer>;
@@ -26,6 +35,7 @@ export interface StorageDriver {
   getRange(key: string, start: number, length: number): Promise<Buffer>;
   /** 对象字节数；不存在返回 null。 */
   size(key: string): Promise<number | null>;
+  mediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null>;
   /** 对象是否存在；只有“确实不存在”才返回 false，基础设施故障必须抛出。 */
   has(key: string): Promise<boolean>;
   remove(key: string): Promise<void>;
@@ -111,6 +121,36 @@ class LocalDriver implements StorageDriver {
       return info.size;
     } catch {
       return null;
+    }
+  }
+
+  async mediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null> {
+    signal.throwIfAborted();
+    const file = await fs.open(this.resolve(key), 'r').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!file) return null;
+    try {
+      const info = await file.stat();
+      signal.throwIfAborted();
+      if (!info.isFile()) {
+        await file.close();
+        return null;
+      }
+      return {
+        size: info.size,
+        open: async (range) => {
+          signal.throwIfAborted();
+          return info.size === 0
+            ? Readable.from([], { objectMode: false })
+            : file.createReadStream(range ?? { start: 0, end: info.size - 1 });
+        },
+        close: () => file.close(),
+      };
+    } catch (error) {
+      await file.close();
+      throw error;
     }
   }
 
@@ -220,23 +260,61 @@ class S3Driver implements StorageDriver {
     }
   }
 
-  async has(key: string): Promise<boolean> {
+  private async head(key: string, signal?: AbortSignal) {
     try {
-      await this.client.send(
+      return await this.client.send(
         new HeadObjectCommand({ Bucket: this.bucket, Key: this.k(key) }),
+        { abortSignal: signal },
       );
-      return true;
     } catch (error) {
-      // NoSuchBucket/AccessDenied/凭证/网络错误不能被当成“对象不存在”
-      if (isObjectNotFoundError(error)) return false;
-      // HeadObject's generic 404 may mean either a missing key or a missing bucket.
-      // Only treat it as a missing key after the bucket itself is confirmed reachable.
-      if (typeof error === 'object' && error !== null && (error as { name?: string }).name === 'NotFound') {
-        await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
-        return false;
+      if (isObjectNotFoundError(error)) return null;
+      // HeadObject's generic 404 can also mean a missing bucket.
+      if (error instanceof Error && error.name === 'NotFound') {
+        await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }), { abortSignal: signal });
+        return null;
       }
       throw error;
     }
+  }
+
+  async has(key: string): Promise<boolean> {
+    return (await this.head(key)) !== null;
+  }
+
+  async mediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null> {
+    signal.throwIfAborted();
+    const metadata = await this.head(key, signal);
+    if (!metadata) return null;
+    const size = metadata.ContentLength;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+      throw new Error('Invalid stored media length');
+    }
+    return {
+      size,
+      open: async (range) => {
+        signal.throwIfAborted();
+        const requestRange = range ? `bytes=${range.start}-${range.end}` : undefined;
+        const expectedLength = range ? range.end - range.start + 1 : size;
+        const expectedRange = range ? `bytes ${range.start}-${range.end}/${size}` : undefined;
+        const out = await this.client.send(
+          new GetObjectCommand({
+            Bucket: this.bucket,
+            Key: this.k(key),
+            Range: requestRange,
+            IfMatch: metadata.ETag,
+          }),
+          { abortSignal: signal },
+        );
+        const body = out.Body;
+        if (!(body instanceof Readable)) throw new Error('Missing S3 media stream');
+        if (signal.aborted || out.ContentLength !== expectedLength || out.ContentRange !== expectedRange) {
+          body.destroy();
+          signal.throwIfAborted();
+          throw new Error('S3 media response does not match the requested bytes');
+        }
+        return body;
+      },
+    };
   }
 
   async remove(key: string): Promise<void> {
@@ -329,6 +407,10 @@ export class CourseStorageService {
 
   mediaSize(key: string): Promise<number | null> {
     return this.media.size(key);
+  }
+
+  openMediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null> {
+    return this.media.mediaObject(key, signal);
   }
 
   hasMedia(key: string): Promise<boolean> {

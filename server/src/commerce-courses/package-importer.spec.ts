@@ -153,6 +153,17 @@ describe('probeVideoDurationSeconds（导入时按真实文件探测）', () => 
     expect(probeVideoDurationSeconds('webm', mp4(3))).toBeNull();
     expect(probeVideoDurationSeconds('mp4', Buffer.alloc(0))).toBeNull();
   });
+
+  it('reads WebM Segment Info duration and rejects truncated EBML', () => {
+    const duration = Buffer.alloc(8);
+    duration.writeDoubleBE(4200);
+    const webm = Buffer.concat([
+      Buffer.from('1a45dfa38018538067901549a9668b448988', 'hex'),
+      duration,
+    ]);
+    expect(probeVideoDurationSeconds('webm', webm)).toBe(4);
+    expect(probeVideoDurationSeconds('webm', webm.subarray(0, -2))).toBeNull();
+  });
 });
 
 describe('PackageImporter — 竞态下的冲突策略错误码', () => {

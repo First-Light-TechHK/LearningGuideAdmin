@@ -14,10 +14,12 @@ import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, test } from 'node:test'
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 
 import type { CourseDetail, CourseIssue } from '../src/backoffice/contracts/course'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
+import { LocaleSwitch } from '../src/backoffice/components/LocaleSwitch'
+import { t } from '../src/backoffice/lib/i18n/messages'
 import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
 import { employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
@@ -459,4 +461,57 @@ test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保�
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   await screen.findByTestId('study-lang-dirty-en-GB')
   await screen.findByTestId('content-other-draft-note')
+})
+
+
+function CurrentLocation() {
+  const { pathname, search, hash } = useLocation()
+  return <output data-testid="locale-location">{pathname + search + hash}</output>
+}
+
+test('the header switches UI language without leaving the chosen lesson or losing its unsaved draft', async () => {
+  const detail = fixture()
+  const coursePath = `/course/${detail.id}`
+  const target = `?tab=content&lessonId=${detail.lessons[0].id}&section=study%20notes&tag=a&tag=b#lesson-outline`
+  server = installEditorServer(detail)
+  server.fake.on('POST', '/api/preferences/locale', { data: {} })
+  render(
+    <MemoryRouter initialEntries={[`/en-GB${coursePath}${target}`]}>
+      <EmployeeContext.Provider value={employee('ADMIN')}>
+        <Routes>
+          <Route path="/:locale/course/:courseId" element={<><LocaleSwitch persist /><CurrentLocation /><CourseEditorPage /></>} />
+        </Routes>
+      </EmployeeContext.Provider>
+    </MemoryRouter>,
+  )
+  await screen.findByTestId('content-root')
+  typeStudyText('Unsubmitted chapter')
+  for (const [from, to] of [['en-GB', 'zh-CN'], ['zh-CN', 'en-GB']] as const) {
+    fireEvent.click(screen.getByRole('button', { name: t(from, 'shell.switchLanguage') }))
+    await waitFor(() => assert.equal(screen.getByTestId('locale-location').textContent, `/${to}${coursePath}${target}`))
+    await screen.findByTestId('content-root')
+    assert.match(textEditor().innerHTML, /Unsubmitted chapter/)
+  }
+  assert.deepEqual(server.fake.callsTo('POST', '/api/preferences/locale').map(call => call.body), [
+    { locale: 'zh-CN' }, { locale: 'en-GB' },
+  ])
+  assert.equal(server.fake.calls.filter(call => call.path.startsWith('/api/backoffice/courses') && call.method !== 'GET').length, 0)
+})
+
+test('the sign-in header switches locale without adding URL parameters or writing preferences', async () => {
+  const fake = installFakeServer()
+  try {
+    render(
+      <MemoryRouter initialEntries={['/zh-CN/sign-in']}>
+        <Routes>
+          <Route path="/:locale/sign-in" element={<><LocaleSwitch persist={false} /><CurrentLocation /></>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: t('zh-CN', 'shell.switchLanguage') }))
+    await waitFor(() => assert.equal(screen.getByTestId('locale-location').textContent, '/en-GB/sign-in'))
+    assert.equal(fake.callsTo('POST', '/api/preferences/locale').length, 0)
+  } finally {
+    fake.restore()
+  }
 })

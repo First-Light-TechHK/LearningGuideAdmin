@@ -21,6 +21,8 @@ import {
 import {
   applyVersionSnapshotInTx,
   captureVersionSnapshot,
+  isVersionSnapshot,
+  snapshotCategoryId,
   completenessTrial,
   loadBrokenAssetIds,
   snapshotToCompletenessInput,
@@ -30,6 +32,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
+import { checkPublishedIdentity } from './published-title';
 import { lockCourse } from './course-write';
 
 export interface VersionLabelResult {
@@ -116,6 +119,8 @@ export const HISTORY_ACTIONS = {
   EXPORT_PACKAGE: 'EXPORT_PACKAGE',
   IMPORT_PACKAGE: 'IMPORT_PACKAGE',
   CHANGE_STATUS: 'CHANGE_STATUS',
+  ARCHIVE: 'ARCHIVE',
+  UNARCHIVE: 'UNARCHIVE',
   OPERATIONS_PUBLISH: 'OPERATIONS_PUBLISH',
   CREATE_COURSE: 'CREATE_COURSE',
   ADD_LEARNING_LANGUAGE: 'ADD_LEARNING_LANGUAGE',
@@ -189,7 +194,7 @@ export class PublishingService {
   async publish(
     courseId: string,
     actorEmployeeId: string | null,
-    options?: { notifyLearners?: boolean },
+    options?: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
   ) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
@@ -285,6 +290,9 @@ export class PublishingService {
             issues: lockedCompleteness.issues,
           });
         }
+        snapshot.visibleStudyLessonIds = lockedCompleteness.steps.content.lessons
+          .filter((lesson) => lesson.studyComplete)
+          .map((lesson) => lesson.lessonId);
         const source = this.resolveSource(locked);
         const contentHash = await snapshotContentHash(tx, snapshot);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
@@ -303,6 +311,9 @@ export class PublishingService {
             },
           });
           return null;
+        }
+        if (locked.liveStatus === 'ONLINE' && locked.liveVersionId) {
+          await checkPublishedIdentity(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
         }
         const last = await tx.courseVersion.findFirst({
           where: { courseId },
@@ -386,24 +397,37 @@ export class PublishingService {
     courseId: string,
     versionId: string,
   ): Promise<void> {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
+    // The editable course may already contain the next draft. Read the exact
+    // version that reached ONLINE, even if another publish has happened since.
+    const version = await this.prisma.courseVersion.findFirst({
+      where: { id: versionId, courseId },
       select: {
-        code: true,
-        slug: true,
-        defaultContentLanguage: true,
-        localizations: { select: { language: true, title: true } },
-        category: { select: { name: true, localized: true } },
+        snapshotData: true,
+        course: { select: { categoryId: true, slug: true } },
       },
     });
-    if (!course) return;
-    const params = courseLaunchEventParams(course);
+    if (!version || !isVersionSnapshot(version.snapshotData)) {
+      throw new Error('The listed course version is missing or invalid.');
+    }
+    const snapshot = version.snapshotData;
+    const categoryId = snapshotCategoryId(snapshot, version.course.categoryId);
+    const category = categoryId
+      ? await this.prisma.courseCatalogueEntry.findUnique({
+          where: { id: categoryId },
+          select: { name: true, localized: true },
+        })
+      : null;
+    const params = courseLaunchEventParams({
+      ...snapshot.course,
+      slug: snapshot.course.slug ?? version.course.slug,
+      category,
+    });
     await notifyCourseNewLaunch({
       courseId,
       versionId,
       courseTitle: params.courseTitle,
       categoryName: params.categoryName,
-      courseLink: params.courseLink,
+      courseLink: params.courseLink + '?adminCourseId=' + encodeURIComponent(courseId),
     });
   }
 
@@ -565,16 +589,22 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const { from, liveVersionId, firstOnlineTransition } = await this.prisma.$transaction(async (tx) => {
+    const transition = await this.prisma.$transaction(async (tx) => {
       await lockCourse(tx, courseId);
       const course = await tx.commerceCourse.findUnique({
         where: { id: courseId },
-        select: { liveVersionId: true, liveStatus: true },
+        select: { liveVersionId: true, liveStatus: true, archivedAt: true },
       });
       if (!course) {
         throw new NotFoundException({
           code: 'COURSE_NOT_FOUND',
           message: 'Course not found',
+        });
+      }
+      if (course.archivedAt) {
+        throw new ConflictException({
+          code: 'COURSE_ARCHIVED',
+          message: 'Unarchive the course before changing its status.',
         });
       }
       if (!course.liveVersionId) {
@@ -584,6 +614,13 @@ export class PublishingService {
         });
       }
       const from = course.liveStatus;
+      if (status === 'ONLINE' && from !== 'ONLINE') {
+        await checkPublishedIdentity(
+          tx,
+          courseId,
+          (body as Record<string, unknown>).confirmDuplicateTitle,
+        );
+      }
       const priorOnlineCount =
         status === 'ONLINE' && from !== 'ONLINE'
           ? await tx.courseAuthoringActivity.count({
@@ -614,6 +651,7 @@ export class PublishingService {
           status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
       };
     });
+    const { from, liveVersionId, firstOnlineTransition } = transition;
     if (firstOnlineTransition) {
       void this.emitCourseNewLaunch(courseId, liveVersionId).catch((error) => {
         this.logger.warn(

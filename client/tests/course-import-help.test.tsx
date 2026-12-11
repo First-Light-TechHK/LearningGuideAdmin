@@ -17,9 +17,19 @@ for (const kind of ['questions', 'readings'] as const) {
       assert.match(toggle.textContent!, locale === 'zh-CN' ? /怎么填/ : /How do I/)
       fireEvent.click(toggle)
       assert.equal(details.open, true)
-      assert.deepEqual(Array.from(details.querySelectorAll('code'), el => el.textContent),
+      assert.deepEqual(Array.from(details.querySelectorAll('ul code'), el => el.textContent),
         kind === 'questions' ? ['Knowledge', 'Application'] : ['Book', 'Article', 'Paper', 'Other'])
+      for (const token of details.querySelectorAll('code')) {
+        assert.equal(token.getAttribute('lang'), 'en')
+        assert.equal(token.getAttribute('translate'), 'no')
+      }
       assert.ok(details.querySelector('dd')?.textContent)
+      if (kind === 'readings') {
+        assert.match(details.textContent!, locale === 'zh-CN' ? /介绍状态空间的入门读物/ : /An introduction to state spaces/)
+      }
+      assert.match(details.textContent!, /Course ID.*Lesson ID/)
+      assert.match(details.textContent!, locale === 'zh-CN' ? /第 3 列 Type/ : /Type in column C/)
+      assert.doesNotMatch(details.textContent!, /Lesson title/i)
       fireEvent.click(toggle)
       assert.equal(details.open, false)
     })

@@ -623,7 +623,7 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
     await chooseTeachingType(page, '条目类型', '引用对象')
     await page.getByRole('textbox', { name: '课程内编号' }).fill('L1-F01')
     await page.getByRole('textbox', { name: '名称', exact: true }).fill('Addition')
-    await page.getByRole('textbox', { name: '摘要', exact: true }).fill('Add the components.')
+    await page.getByRole('textbox', { name: '解释', exact: true }).fill('Add the components.')
     const formula = page.getByRole('textbox', { name: '公式', exact: true })
     const hint = page.getByText('只填公式正文。系统会自动在首尾添加 $$，粘贴公式时请去掉这两处标记。', { exact: true })
     await hint.waitFor()
@@ -687,6 +687,86 @@ for (const [locale, tab, add, expectedTypes] of [
     } finally { await context.close() }
   })
 }
+
+test('knowledge pages and teaching entries share the selected course until it is cleared', async () => {
+  const epicureanism = { ...course, id: 'k2', title: 'Epicureanism' }
+  const epicureanPage = { id: 'p2', title: 'Epicureanism 页面', contentMd: 'Epicureanism 正文', sectionTags: {}, sortOrder: 0, syncState: 'SYNCED' }
+  const teachingRequests = []
+  const result = data => ({ json: { success: true, data } })
+  const { context, page, errors } = await open(undefined, [], 'zh-CN', async page => {
+    await page.route('**/api/courses', route => route.fulfill(result([course, epicureanism])))
+    await page.route('**/api/courses/k2', route => route.fulfill(result({ ...epicureanism, pages: [epicureanPage] })))
+    await page.route('**/api/pages/p2', route => route.fulfill(result(epicureanPage)))
+    await page.route(/\/api\/sync\/external-courses\?/, route => route.fulfill(result([
+      { externalId: 'unlinked-course', title: '未同步的课程', localCourseId: null, status: 'not_synced' },
+    ])))
+    await page.route(/\/api\/courses\/k[12]\/teaching-cards$/, route => {
+      teachingRequests.push(new URL(route.request().url()).pathname)
+      return route.fulfill(result([]))
+    })
+  })
+  const tab = name => page.getByRole('tab', { name, exact: true })
+  const picker = name => page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name, exact: true }) })
+  const clear = async name => {
+    await picker(name).hover()
+    await picker(name).locator('.ant-select-clear').click()
+  }
+  const expectCourse = async (id, itemId) => {
+    await page.waitForURL(url => url.searchParams.get('courseId') === id &&
+      (!itemId || url.searchParams.get('pageId') === itemId))
+  }
+  try {
+    await chooseTeachingType(page, '课程目录', 'Epicureanism')
+    await expectCourse('k2')
+    await page.getByText(epicureanPage.title, { exact: true }).click()
+    await expectCourse('k2', 'p2')
+    await tab('教学条目').click()
+    await expectCourse('k2')
+    await picker('课程').getByText('Epicureanism', { exact: true }).waitFor()
+    await page.getByText('本课程暂无教学条目。').waitFor()
+    assert.deepEqual([...new Set(teachingRequests)], ['/api/courses/k2/teaching-cards'])
+
+    await chooseTeachingType(page, '课程', course.title)
+    await tab('知识页面').click()
+    await expectCourse('k1', 'p1')
+    await picker('课程目录').getByText(course.title, { exact: true }).waitFor()
+    await page.locator('.cm-editor').getByText('测试正文').waitFor()
+    assert.equal(await page.getByText(epicureanPage.title, { exact: true }).count(), 0)
+
+    await clear('课程目录')
+    await expectCourse('')
+    await page.locator('.cm-editor').waitFor({ state: 'detached' })
+    await page.getByRole('tree').getByText(epicureanPage.title, { exact: true }).waitFor()
+    const callsBeforeClear = teachingRequests.length
+    await tab('教学条目').click()
+    await expectCourse('')
+    await picker('课程').getByText('请选择课程', { exact: true }).waitFor()
+    await page.reload()
+    await picker('课程').getByText('请选择课程', { exact: true }).waitFor()
+    assert.equal(teachingRequests.length, callsBeforeClear)
+
+    await chooseTeachingType(page, '课程', 'Epicureanism')
+    await tab('知识页面').click()
+    await expectCourse('k2', 'p2')
+    await page.locator('.cm-editor').getByText(epicureanPage.contentMd).waitFor()
+    await tab('教学条目').click()
+    await clear('课程')
+    await tab('知识页面').click()
+    await page.waitForURL(url => !url.searchParams.has('tab') && url.searchParams.get('courseId') === '')
+    await page.getByRole('tab', { name: '知识页面', exact: true, selected: true }).waitFor()
+    await page.locator('.cm-editor').waitFor({ state: 'detached' })
+    await page.locator('.ant-empty-description').getByText('请选择课程', { exact: true }).waitFor()
+
+    const callsBeforeUnlinked = teachingRequests.length
+    await chooseTeachingType(page, '课程目录', '未同步的课程')
+    await tab('教学条目').click()
+    await page.waitForURL(url => url.searchParams.get('tab') === 'teaching' &&
+      url.searchParams.get('catalogueId') === 'unlinked-course')
+    await page.locator('.teaching-editor').getByText('此课程暂无知识库内容。', { exact: true }).waitFor()
+    assert.equal(teachingRequests.length, callsBeforeUnlinked)
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
 
 test('incomplete teaching drafts survive tab, workspace, history, course and reload changes', async () => {
   const { context, page, errors } = await open()

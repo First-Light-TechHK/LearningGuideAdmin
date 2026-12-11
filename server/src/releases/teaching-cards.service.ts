@@ -12,7 +12,10 @@ import type { Prisma } from '@prisma/client';
 import { lockCourseRow } from '../prisma/course-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  bookReferenceLabel,
+  isBookSource,
   readLectureReferences,
+  referenceContentIdentity,
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
 } from '../ks/contract/teaching-references';
@@ -75,7 +78,7 @@ type TransferPick = {
 };
 type ReferenceTransferRow = {
   row: SheetRow;
-  kind: ReferenceKind;
+  kind: Exclude<WorkbookKind, SheetKind>;
   status: 'new' | 'update' | 'same' | 'invalid' | 'duplicate' | 'recreate';
   target?: Awaited<ReturnType<TeachingCardsService['list']>>[number];
   issues: NonNullable<SheetRow['issues']>;
@@ -119,6 +122,16 @@ function optionalText(value: unknown, limit: number) {
   if (typeof value !== 'string' || value.length > limit)
     throw new BadRequestException('INVALID_TEACHING_CARD');
   return value.trim();
+}
+
+function bookWorkbookValues(ref: LectureReference): string[] {
+  return [
+    ref.code ?? '',
+    ref.title ?? ref.label,
+    ref.author ?? '',
+    ref.value,
+    ref.sourceUrl ?? '',
+  ];
 }
 
 function strings(value: unknown, max: number, limit = 400) {
@@ -218,20 +231,34 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
     const primarySummary = summary.en || summary.zh;
     if (!primarySummary)
       throw new BadRequestException('REFERENCE_SUMMARY_REQUIRED');
-    const code = string(inputPayload.code, 80).normalize('NFKC');
     const customLabel = optionalText(inputPayload.displayName, 350);
     const source = object(
       Array.isArray(inputPayload.refObjects)
         ? inputPayload.refObjects[0]
         : null,
     );
+    const book = source.kind === 'book';
+    const code = string(
+      book && !inputPayload.code ? 'BK-' + id : inputPayload.code,
+      80,
+    ).normalize('NFKC');
+    const sourceUrl = book ? optionalText(source.sourceUrl, 2048) : '';
     const reference = {
       id,
       kind: source.kind,
       value: source.value,
       requires: [],
       code,
-      label: customLabel || [code, primaryName].join(' · '),
+      label:
+        customLabel ||
+        (book
+          ? bookReferenceLabel(primaryName, code)
+          : [code, primaryName].join(' · ')),
+      ...(book && {
+        title: primaryName,
+        author: string(source.author, 200),
+        ...(sourceUrl && { sourceUrl }),
+      }),
     };
     try {
       readLectureReferences({ refObjects: [reference] });
@@ -613,6 +640,10 @@ export class TeachingCardsService {
         const [ref] = readLectureReferences(payload);
         if (card.type !== 'ref_obj' || ref?.kind !== kind)
           throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+        if (kind === 'book') {
+          rows.push(bookWorkbookValues(ref));
+          continue;
+        }
         const bilingual = object(card.bilingual);
         const names = object(bilingual.conceptLabel),
           summaries = object(bilingual.summary);
@@ -965,21 +996,27 @@ export class TeachingCardsService {
       isTextSheet(kind) || invalid ? [] : rows.map((row) => ({ kind, row })),
     );
     const counts = new Map<string, number>();
-    for (const { row } of candidates) {
+    for (const { kind, row } of candidates) {
       const key = cellKey(row.values[0]);
+      if (kind === 'book' && !key) continue;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     const editable = new Map(entries.map((entry) => [entry.id, entry]));
     const retired = new Set(deleted.map(cellKey));
     const result: ReferenceTransferRow[] = [];
     for (const { kind, row } of candidates) {
-      const [number, name, explanation, value] = row.values;
+      const [number, name, description, value, sourceCell = ''] = row.values;
+      const book = kind === 'book';
       const key = cellKey(number);
       const owners = refs.codes.get(key);
       const targetId =
         owners?.size === 1 ? owners.values().next().value : undefined;
       const target = targetId ? editable.get(targetId) : undefined;
       const previous = targetId ? refs.ids.get(targetId) : undefined;
+      const sourceUrl =
+        row.cells?.[4] === null || row.values.length < 5
+          ? (previous?.sourceUrl ?? '')
+          : sourceCell.trim();
       const issues: ReferenceTransferRow['issues'] = [...(row.issues ?? [])];
       const issue = (column: number, code: string) =>
         issues.push({ column, code, cell: row.cells?.[column] ?? undefined });
@@ -992,18 +1029,26 @@ export class TeachingCardsService {
       }
       const fields =
         kind === 'image'
-          ? [number, name, explanation]
-          : [number, name, explanation, value];
+          ? [number, name, description]
+          : [number, name, description, value];
+      const limits = book ? [80, 100, 200, 2000] : [80, 100, 2000, 2000];
       fields.forEach((value, column) => {
         if (issues.some((item) => item.column === column)) return;
-        if (!value.trim()) issue(column, 'required');
-        else if (
-          value.length > [80, 100, 2000, 2000][column] ||
-          /\0/.test(value)
-        )
+        if (!value.trim() && !(book && column === 0)) issue(column, 'required');
+        else if (value.length > limits[column] || /\0/.test(value))
           issue(column, 'length');
       });
-      if (/[[\]\\\r\n]/.test(number + name)) issue(0, 'referenceNumber');
+      if (/[[\]\\\r\n]/.test(number + (book ? '' : name)))
+        issue(0, 'referenceNumber');
+      if (book) {
+        if (/[\r\n]/.test(name.trim())) issue(1, 'singleLine');
+        if (/[\r\n]/.test(description.trim())) issue(2, 'singleLine');
+        if (!issues.some((item) => item.column === 4)) {
+          if (sourceCell.length > 2048) issue(4, 'length');
+          else if (sourceUrl && !isBookSource(sourceUrl))
+            issue(4, 'bookSourceUrl');
+        }
+      }
       if (
         kind === 'latex' &&
         !issues.some((item) => item.column === 3) &&
@@ -1028,7 +1073,9 @@ export class TeachingCardsService {
       }
       row.reservedId ??= randomUUID();
       const id = target?.id ?? row.reservedId;
-      const canonical = previous?.code ?? number.trim().normalize('NFKC');
+      const canonical =
+        previous?.code ??
+        (book && !key ? 'BK-' + id : number.trim().normalize('NFKC'));
       let asset = value;
       if (kind === 'image' && row.image) {
         row.image.asset ??= randomUUID() + '.' + row.image.extension;
@@ -1045,22 +1092,31 @@ export class TeachingCardsService {
         kind,
         value: asset,
         code: canonical,
-        label: [canonical, name.trim()].join(' · '),
+        label: book
+          ? bookReferenceLabel(name.trim(), canonical)
+          : [canonical, name.trim()].join(' · '),
         requires: [],
+        ...(book && {
+          title: name.trim(),
+          author: description.trim(),
+          ...(sourceUrl && { sourceUrl }),
+        }),
       };
       const lookup = target?.draft
         ? object(object(target.draft).bilingual)
         : undefined;
       const nativeFingerprint =
         target && object(target.draft).wordMathFingerprint;
-      const same =
-        previous?.value === ref.value &&
-        (!row.wordMath ||
-          (row.nativeSourceMatches && !nativeFingerprint) ||
-          nativeFingerprint === transferHash(row.wordMath)) &&
-        lookup &&
-        object(lookup.conceptLabel).en === name.trim() &&
-        object(lookup.summary).en === explanation.trim();
+      const same = book
+        ? previous &&
+          referenceContentIdentity(previous) === referenceContentIdentity(ref)
+        : previous?.value === ref.value &&
+          (!row.wordMath ||
+            (row.nativeSourceMatches && !nativeFingerprint) ||
+            nativeFingerprint === transferHash(row.wordMath)) &&
+          lookup &&
+          object(lookup.conceptLabel).en === name.trim() &&
+          object(lookup.summary).en === description.trim();
       result.push({
         row,
         kind,
@@ -1083,37 +1139,47 @@ export class TeachingCardsService {
       if (!ref || status === 'same') continue;
       changes.set(ref.id, entry);
       refs.ids.set(ref.id, ref);
-      refs.codes.set(cellKey(row.values[0]), new Set([ref.id]));
+      if (row.values[0].trim())
+        refs.codes.set(cellKey(row.values[0]), new Set([ref.id]));
       if (ref.code) refs.codes.set(cellKey(ref.code), new Set([ref.id]));
       hashes.set(
         ref.id,
-        kind === 'image' ? row.image!.hash : transferHash(ref.value),
+        kind === 'image'
+          ? row.image!.hash
+          : transferHash(referenceContentIdentity(ref)),
       );
     }
     return { rows: result, refs, changes, hashes };
   }
 
   private referenceSheetReview(
-    kind: ReferenceKind,
+    kind: ReferenceTransferRow['kind'],
     rows: readonly ReferenceTransferRow[],
   ) {
     const candidates = rows.filter((row) => row.kind === kind);
     return {
-      targets: candidates.flatMap(({ target, row }) =>
-        target
-          ? [
-              {
-                id: target.id,
-                revision: target.revision,
-                title: row.values[0],
-                values: row.values,
-              },
-            ]
-          : [],
-      ),
-      rows: candidates.map(({ row, status, target, issues }) => ({
+      targets: candidates.flatMap(({ target, row }) => {
+        if (!target) return [];
+        const values =
+          kind === 'book'
+            ? bookWorkbookValues(
+                readLectureReferences(
+                  object(object(target.draft).approvedPayload),
+                )[0],
+              )
+            : row.values;
+        return [
+          {
+            id: target.id,
+            revision: target.revision,
+            title: values[0],
+            values,
+          },
+        ];
+      }),
+      rows: candidates.map(({ row, status, target, issues, ref }) => ({
         row: row.row,
-        values: row.values,
+        values: kind === 'book' && ref ? bookWorkbookValues(ref) : row.values,
         status,
         issues,
         targetId: target?.id ?? null,
@@ -1313,9 +1379,13 @@ export class TeachingCardsService {
               approvedPayload: {
                 code: ref.code,
                 name: row.values[1],
-                explanation: row.values[2],
+                explanation: kind === 'book' ? ref.value : row.values[2],
                 kind,
                 value: ref.value,
+                ...(kind === 'book' && {
+                  author: ref.author,
+                  sourceUrl: ref.sourceUrl,
+                }),
               },
             };
             await this.saveEntry(
@@ -1712,6 +1782,12 @@ export class TeachingCardsService {
             undefined,
             {
               ...draft,
+              ...(Array.isArray(draft.evidence) && {
+                evidence: (draft.evidence as unknown[]).filter(
+                  (excerpt) =>
+                    typeof excerpt !== 'string' || excerpt.trim() !== '',
+                ),
+              }),
               approvedPayload: {
                 ...content,
                 ...(draft.type === 'professor_qa' && { socraticOnly: true }),
@@ -2096,8 +2172,13 @@ export class TeachingCardsService {
       Object.assign(payload, { sourcePageId: page.id });
     }
     // New saves satisfy the existing Release contract in the same write.
+    const refObjects = object(draft.approvedPayload).refObjects;
+    const book =
+      draft.type === 'ref_obj' &&
+      Array.isArray(refObjects) &&
+      object(refObjects[0]).kind === 'book';
     const stored =
-      hasReferenceContent(value) || wordMath
+      hasReferenceContent(value) || book || wordMath
         ? storeReferenceContent(draft, wordMath)
         : draft;
     const saved = { draft: stored, approved: stored, reviewerId: employeeId };

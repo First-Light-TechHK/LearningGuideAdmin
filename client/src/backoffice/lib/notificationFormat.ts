@@ -252,7 +252,7 @@ export function validateTemplateDraft(
   }
   const required = requiredCopyFields(template.channels, template.en)
   for (const field of required) {
-    if ((en[field] ?? '').trim() === '')
+    if (template.enabled && (en[field] ?? '').trim() === '')
       fields.push({ field: `en.${field}`, message: t(locale, 'notification.editor.englishRequired') })
   }
   const anyChinese = NOTIFICATION_COPY_FIELDS.some((field) => (zh[field] ?? '').trim() !== '')
@@ -409,5 +409,5 @@ export function sendLogName(
 ): string {
   return entry.templateId || entry.broadcastId
     ? entry.notificationName
-    : t(locale, 'notification.sendLog.broadcastName')
+    : t(locale, 'notification.categories.subscription')
 }

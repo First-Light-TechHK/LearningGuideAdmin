@@ -57,7 +57,7 @@ describe('Commerce course workflow (e2e)', () => {
   const code = `E2E-WF-${Date.now()}`;
   // Course codes are handed out by the server now, so each course made here is
   // remembered by the id the create call returned (and removed again afterwards).
-  const ownIds: Partial<Record<'P' | 'H' | 'R' | 'L' | 'O' | 'S', string>> = {};
+  const ownIds: Partial<Record<'P' | 'H' | 'R' | 'L' | 'O' | 'S' | 'I', string>> = {};
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -375,6 +375,65 @@ describe('Commerce course workflow (e2e)', () => {
     expect(
       await prisma.courseAuthoringActivity.count({ where: { id: event.id } }),
     ).toBe(1);
+  });
+
+  it('keeps imports made in another session when an old lesson form replaces a list', async () => {
+    const editor = await signInAs(app);
+    const importer = await signInAs(app);
+    const created: SuccessResponse<{ id: string; code: string }> = await editor
+      .post('/api/backoffice/courses')
+      .send({ title: `${code} concurrent import`, language: 'en-GB' })
+      .expect(201);
+    const course = created.body.data;
+    ownIds.I = course.id;
+    const courseUrl = `/api/backoffice/courses/${course.id}`;
+    type LessonLists = {
+      id: string;
+      code: string;
+      knowledgeListVersion: string;
+      readingListVersion: string;
+      readings: { title: string }[];
+      questions: { question: string }[];
+    };
+    await editor.post(`${courseUrl}/lessons`).send({ title: 'One' }).expect(201);
+    async function open() {
+      const response: SuccessResponse<{ lessons: LessonLists[] }> =
+        await editor.get(courseUrl).expect(200);
+      return { lesson: response.body.data.lessons[0], etag: response.headers.etag as string };
+    }
+    for (const kind of ['questions', 'readings'] as const) {
+      const original = await open();
+      const questions = kind === 'questions';
+      const version = questions ? 'knowledgeListVersion' : 'readingListVersion';
+      const url = `${courseUrl}/lessons/${original.lesson.id}/${questions ? 'knowledge-test' : 'readings'}`;
+      const emptyList = questions ? { enabled: true, questions: [] } : { readings: [] };
+      const csv = questions
+        ? `Course ID,Lesson ID,Lesson title,Type,Question,Reference answer\n${course.code},${original.lesson.code},One,Knowledge,New question,Answer`
+        : `Course ID,Lesson ID,Lesson title,Type,Title,Author,Why we recommend it\n${course.code},${original.lesson.code},One,Book,New book,Writer,Reason`;
+      const append = () => importer.post(`${courseUrl}/${questions ? 'understanding' : 'readings'}/import`)
+        .field('language', 'en-GB').attach('file', Buffer.from(csv), 'lesson.csv').expect(201);
+
+      await append();
+      const current = await open();
+      expect(current.lesson[kind]).toHaveLength(1);
+      // The whole-course revision may already be fresh after another step of the same form.
+      const conflict: ErrorResponse = await editor.put(url).set('If-Match', current.etag)
+        .send({ ...emptyList, expectedVersion: original.lesson[version] }).expect(409);
+      expect(conflict.body.error.code).toBe('LESSON_LIST_STALE');
+      expect((await open()).lesson[kind]).toEqual(current.lesson[kind]);
+
+      const oldClient: ErrorResponse = await editor.put(url).set('If-Match', current.etag)
+        .send(emptyList).expect(409);
+      expect(oldClient.body.error.code).toBe('LESSON_EDITOR_OUTDATED');
+      expect((await open()).lesson[kind]).toEqual(current.lesson[kind]);
+
+      // A deliberate deletion based on the displayed list is valid. A later import appends again.
+      await editor.put(url).set('If-Match', current.etag)
+        .send({ ...emptyList, expectedVersion: current.lesson[version] }).expect(200);
+      expect((await open()).lesson[kind]).toEqual([]);
+      await append();
+      expect((await open()).lesson[kind]).toHaveLength(1);
+    }
   });
 
   it('refuses a draft write from a page opened before someone else saved (PRD 23)', async () => {

@@ -124,7 +124,8 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
       <div className="teaching-transfer-inset">
         <p>{t('fileFormat')} · {t('excelFormat')}</p>
         <p>{t('workbookHint')}</p>
-        <p>{t('referenceHint', { example: '{{ref:L3-F01}}' })}</p>
+        {kinds.includes('book') && <p>{t('readingListHint')}</p>}
+        <p>{t('referenceHint', { example: kinds.includes('book') ? '{{ref:BK-01}}' : '{{ref:L3-F01}}' })}</p>
         <p>{t('workbookSize', { size: 100, image: 8 })}</p>
       </div>
     </TeachingTransferSection>
@@ -158,14 +159,16 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
       </fieldset>
     </TeachingTransferSection>
     {sheets.map(({ kind, name, invalid, issues, rows, targets: choices }) => {
-      const reference = kind === 'image' || kind === 'latex'
-      const columns = reference ? ['code', 'referenceName', 'referenceSummary', kind === 'image' ? 'image' : 'formula'] : kind === 'concept'
-        ? ['definitionName', '', 'definitionBody'] : ['studentQuestion', 'similarQuestions', 'professorAnswer']
-      const displayColumns = reference ? [0, 1, 2, 3] : kind === 'concept' ? [0, 2] : [0, 2, 1]
+      const reference = kind !== 'concept' && kind !== 'professor_qa'
+      const columns = kind === 'book' ? ['code', 'bookTitle', 'bookAuthor', 'bookReason', 'bookSource']
+        : reference ? ['code', 'referenceName', 'referenceSummary', kind === 'image' ? 'image' : 'formula']
+          : kind === 'concept' ? ['definitionName', '', 'definitionBody'] : ['studentQuestion', 'similarQuestions', 'professorAnswer']
+      const displayColumns = reference ? columns.map((_, column) => column) : kind === 'concept' ? [0, 2] : [0, 2, 1]
       const fieldLabel = (column: number) => {
         if (kind === 'concept' && column === 2) return t('definitionColumn')
         const field = text('teaching.' + columns[column])
-        return kind === 'professor_qa' && column === 1 ? t('optionalField', { field }) : field
+        const optional = (kind === 'professor_qa' && column === 1) || (kind === 'book' && (column === 0 || column === 4))
+        return optional ? t('optionalField', { field }) : field
       }
       const selected = picks.filter(pick => pick.kind === kind)
       const add = selected.filter(pick => !pick.id).length
@@ -194,7 +197,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
               <label className="teaching-transfer-choice"><input type="checkbox" checked={selectedKeys.has(key)} disabled={!selectable || (!target && !canAdd)} onChange={event => {
                 const selected = event.target.checked
                 setChecked(current => selected ? [...current, key] : current.filter(value => value !== key))
-              }} /><span>{t('row', { row: row.row })} · {row.values[0]}</span><Tag color={statusColor}>{t(status)}</Tag></label>
+                }} /><span>{t('row', { row: row.row })} · {kind === 'book' ? row.values[1] || row.values[0] : row.values[0]}</span><Tag color={statusColor}>{t(status)}</Tag></label>
               {row.issues.map((issue, index) => <div key={index} role="alert">
                 {[issue.cell, fieldLabel(issue.column), t(reference && !['required', 'length', 'textOnly'].includes(issue.code) ? 'issues.' + issue.code : issue.code, { detail: issue.detail ?? '', actual: issue.detail ?? '', limit: Number(issue.detail ?? 8) })].filter(Boolean).join(' · ')}
               </div>)}

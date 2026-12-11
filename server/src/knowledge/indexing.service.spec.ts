@@ -35,6 +35,32 @@ describe('IndexingService', () => {
     return { indexing, prisma, tx, embedding };
   }
 
+  it('does not embed dedicated assessment pages', async () => {
+    const { indexing, prisma, embedding } = setup();
+    prisma.release.findUnique.mockResolvedValue({
+      id: 'r1',
+      snapshotData: {
+        pages: [
+          { id: 'lesson', title: 'Lesson', contentMd: 'Lesson content.' },
+          {
+            id: 'assessment',
+            title: 'APPLICATION ASSESSMENT',
+            contentMd: 'C1: rubric',
+          },
+        ],
+      },
+    });
+    embedding.embedTexts.mockResolvedValue([[1]]);
+
+    await indexing.indexRelease('r1');
+
+    expect(embedding.embedTexts).toHaveBeenCalledTimes(1);
+    expect(embedding.embedTexts).toHaveBeenCalledWith(
+      ['Lesson content.'],
+      'r1',
+    );
+  });
+
   it('deduplicates builds and allows retry after an embedding failure without deleting existing chunks', async () => {
     const error = jest
       .spyOn(Logger.prototype, 'error')

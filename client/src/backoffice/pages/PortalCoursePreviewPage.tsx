@@ -1,3 +1,4 @@
+import { courseCount } from '../lib/courseCount';
 import type { CSSProperties } from 'react'
 import { useEffect, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
@@ -5,7 +6,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom'
 import type { PortalPreviewDetail } from '../contracts/course'
 import { boRequest } from '../lib/api'
 import { categoryLabel } from '../lib/categoryLabel'
-import { L } from './course-editor/shared-utils';
+import { L, languageLabel } from './course-editor/shared-utils';
 
 /**
  * 自建「Portal 风格」课程预览页（2026-11-01）。
@@ -101,6 +102,7 @@ export function PortalCoursePreviewPage() {
   const { locale = 'en-GB', courseId = '' } = useParams()
   const [searchParams] = useSearchParams()
   const token = searchParams.get('token') ?? ''
+  const requestedLanguage = searchParams.get('contentLanguage') ?? locale
   const [detail, setDetail] = useState<PortalPreviewDetail | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -153,9 +155,19 @@ export function PortalCoursePreviewPage() {
 
   if (loading || error || !detail) return noticeBody
 
+  const learningLanguage = detail.learningLanguages.includes(requestedLanguage)
+    ? requestedLanguage
+    : detail.defaultContentLanguage || detail.learningLanguages[0] || locale
+  const localized = detail.detailByLanguage?.[requestedLanguage]
+  const title = detail.titlesByLanguage?.[requestedLanguage] || detail.title
+  const titleLanguage = detail.titlesByLanguage?.[requestedLanguage] ? requestedLanguage : detail.defaultContentLanguage || locale
+  const detailLanguage = localized ? requestedLanguage : detail.defaultContentLanguage || locale
+  const outcomes = textEntries(localized ? localized.whatYouLearn : detail.whatYouLearn)
+  const provides = provideEntries(localized ? localized.provides : detail.provides)
   const lessons = detail.sections.flatMap((section) => section.lessons)
-  const outcomes = textEntries(detail.whatYouLearn)
-  const provides = provideEntries(detail.provides)
+  const duration = learningLanguage === detail.defaultContentLanguage
+    ? detail.totalDurationSeconds
+    : lessons.reduce((total, lesson) => total + (lesson.mediaByLanguage?.[learningLanguage]?.durationSeconds ?? 0), 0)
   const bannerText =
     detail.preview.source === 'version'
       ? `${L(locale, '版本预览', 'Version preview')} ${detail.preview.versionLabel ?? ''}`
@@ -202,7 +214,7 @@ export function PortalCoursePreviewPage() {
         <Link to={`/${locale}/course`} style={{ color: 'inherit' }}>{L(locale, '课程列表', 'Courses')}</Link>
         <span>›</span>
         {detail.category && <><span>{categoryLabel(locale, detail.category)}</span><span>›</span></>}
-        <span style={{ color: '#0A0A0A' }}>{detail.title}</span>
+        <span style={{ color: '#0A0A0A' }} lang={titleLanguage}>{title}</span>
       </nav>
 
       <section style={{ position: 'relative', minHeight: 420, background: HERO_BG, color: '#fff', overflow: 'hidden' }}>
@@ -216,11 +228,11 @@ export function PortalCoursePreviewPage() {
           {detail.category && (
             <span style={{ display: 'inline-flex', alignItems: 'center', minHeight: 30, padding: '4px 12px', background: '#246BFD', borderRadius: 6, fontSize: 14 }}>{categoryLabel(locale, detail.category)}</span>
           )}
-          <h1 style={{ margin: '26px 0 20px', fontSize: 46, fontWeight: 600, lineHeight: 1.2 }}>{detail.title}</h1>
-          <p style={{ maxWidth: 811, margin: 0, fontSize: 16, lineHeight: 1.4, color: 'rgba(255,255,255,0.72)' }}>{detail.shortDescription ?? ''}</p>
+          <h1 style={{ margin: '26px 0 20px', fontSize: 46, fontWeight: 600, lineHeight: 1.2 }} lang={titleLanguage}>{title}</h1>
+          <p style={{ maxWidth: 811, margin: 0, fontSize: 16, lineHeight: 1.4, color: 'rgba(255,255,255,0.72)' }} lang={detailLanguage}>{(localized ? localized.shortDescription : detail.shortDescription) ?? ''}</p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, marginTop: 44, color: '#D1D5DC', fontSize: 15 }}>
-            <span>{detail.lessonCount} {L(locale, '节课', 'lessons')}</span>
-            <span style={{ borderLeft: '1px solid rgba(209,213,220,0.5)', paddingLeft: 20 }}>{formatDuration(detail.totalDurationSeconds, locale)}</span>
+            <span>{courseCount(locale, 'lessons', detail.lessonCount)}</span>
+            <span style={{ borderLeft: '1px solid rgba(209,213,220,0.5)', paddingLeft: 20 }}>{formatDuration(duration, locale)}</span>
           </div>
         </div>
       </section>
@@ -229,13 +241,13 @@ export function PortalCoursePreviewPage() {
         <div style={{ display: 'grid', gap: 20 }}>
           <section style={CARD}>
             <h2 style={{ margin: 0, fontSize: 22 }}>{L(locale, '课程概览', 'Overview')}</h2>
-            <p style={{ margin: '12px 0 0', fontSize: 14, lineHeight: 1.6, color: 'rgba(0,0,0,0.6)', whiteSpace: 'pre-line' }}>{detail.description ?? ''}</p>
+            <p style={{ margin: '12px 0 0', fontSize: 14, lineHeight: 1.6, color: 'rgba(0,0,0,0.6)', whiteSpace: 'pre-line' }} lang={detailLanguage}>{(localized ? localized.overview : detail.description) ?? ''}</p>
             {outcomes.length > 0 && (
               <div style={{ marginTop: 24 }}>
                 <h3 style={{ margin: '0 0 8px', fontSize: 17, color: '#155DFC' }}>{L(locale, '你将学到什么', "What you'll learn")}</h3>
                 <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: '8px 24px', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', color: '#3C4B66', fontSize: 13 }}>
                   {outcomes.map((outcome) => (
-                    <li key={outcome}>✓ {outcome}</li>
+                    <li key={outcome} lang={detailLanguage}>✓ {outcome}</li>
                   ))}
                 </ul>
               </div>
@@ -244,20 +256,30 @@ export function PortalCoursePreviewPage() {
 
           <section style={CARD}>
             <h2 style={{ margin: 0, fontSize: 22 }}>{L(locale, '课程大纲', 'Curriculum')}</h2>
+            {learningLanguage !== requestedLanguage && (
+              <p style={{ fontSize: 13 }}>{L(locale, '学习语言', 'Learning language')} · {languageLabel(locale, learningLanguage)}</p>
+            )}
             <div style={{ display: 'flex', gap: 24, margin: '10px 0 16px', color: '#99A1AF', fontSize: 14 }}>
-              <span>{detail.lessonCount} {L(locale, '节课', 'lessons')}</span>
-              <span>{formatDuration(detail.totalDurationSeconds, locale)}</span>
+              <span>{courseCount(locale, 'lessons', detail.lessonCount)}</span>
+              <span>{formatDuration(duration, locale)}</span>
             </div>
             {lessons.length === 0 ? (
               <p style={{ color: '#5A6577', fontSize: 13 }}>{L(locale, '该课程还没有课时。', 'This course has no lessons yet.')}</p>
             ) : (
               <div style={{ display: 'grid', gap: 12 }}>
                 {lessons.map((lesson, index) => {
-                  const badges = contentBadges(lesson.contents, locale)
-                  const videoContents = lesson.contents.filter((content) => content.type === 'video')
+                  const localizedMedia = lesson.mediaByLanguage?.[learningLanguage]
+                  const useLegacyMedia = !lesson.mediaByLanguage || learningLanguage === detail.defaultContentLanguage
+                  const contents = localizedMedia?.contents ?? (useLegacyMedia ? lesson.contents : [])
+                  const lessonTitle = lesson.titlesByLanguage?.[learningLanguage] || lesson.title
+                  const lessonDuration = localizedMedia ? localizedMedia.durationSeconds : useLegacyMedia ? lesson.durationSeconds : null
+                  const lessonSummary = localizedMedia ? localizedMedia.summary : useLegacyMedia ? lesson.summary : null
+                  const trialCutoff = localizedMedia ? localizedMedia.videoCutoffSeconds : useLegacyMedia ? lesson.trial?.videoCutoffSeconds : null
+                  const badges = contentBadges(contents, locale)
+                  const videoContents = contents.filter((content) => content.type === 'video')
                   const videoSource = videoContents.find((content) => content.url)
                   const videoPoints = videoContents.filter((content) => content.startSeconds != null || Boolean(content.title?.trim()))
-                  const textContents = lesson.contents.filter((content) => content.type === 'text' && content.html)
+                  const textContents = contents.filter((content) => content.type === 'text' && content.html)
                   const videoNodes = Array.from(
                     new Map(
                       videoContents
@@ -274,14 +296,14 @@ export function PortalCoursePreviewPage() {
                         <div style={{ minWidth: 0 }}>
                           <h3 style={{ display: 'flex', gap: 14, alignItems: 'baseline', margin: '0 0 8px', fontSize: 16, fontWeight: 500, color: '#596478' }}>
                             <span>{L(locale, '课时', 'Lesson')} {index + 1}</span>
-                            <span>{lesson.title}</span>
+                            <span lang={lesson.titlesByLanguage?.[learningLanguage] ? learningLanguage : detail.defaultContentLanguage || locale}>{lessonTitle}</span>
                             {lesson.isPublic && <span style={{ fontSize: 11, color: '#155DFC' }}>{L(locale, '试看', 'Trial')}</span>}
                           </h3>
                           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16, color: '#99A1AF', fontSize: 13 }}>
                             <time style={{ flex: '0 0 64px', borderRight: '1px solid rgba(0,0,0,0.1)', minHeight: 30 }}>
-                              {lesson.durationSeconds ? formatDuration(lesson.durationSeconds, locale) : '—'}
+                              {lessonDuration ? formatDuration(lessonDuration, locale) : '—'}
                             </time>
-                            <span style={{ overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' } as CSSProperties}>{lesson.summary ?? ''}</span>
+                            <span style={{ overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' } as CSSProperties} lang={learningLanguage}>{lessonSummary ?? ''}</span>
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -290,13 +312,14 @@ export function PortalCoursePreviewPage() {
                           ))}
                         </div>
                       </div>
-                      {lesson.trial?.videoCutoffSeconds ? (
+                      {trialCutoff ? (
                         <p style={{ margin: 0, fontSize: 12, color: '#155DFC' }}>
-                          {L(locale, '试看范围', 'Trial')}：{formatDuration(lesson.trial.videoCutoffSeconds, locale)}
+                          {L(locale, '试看范围', 'Trial')}：{formatDuration(trialCutoff, locale)}
                         </p>
                       ) : null}
                       {videoSource?.url && (
                         <video
+                          lang={learningLanguage}
                           controls
                           preload="metadata"
                           style={{ width: '100%', maxHeight: 420, background: '#000', borderRadius: 8 }}
@@ -307,7 +330,7 @@ export function PortalCoursePreviewPage() {
                         <ul style={{ margin: 0, paddingLeft: 18, color: '#3C4B66', fontSize: 13 }}>
                           {videoPoints.map((point) => (
                             <li key={point.id}>
-                              {point.title || lesson.title}
+                              {point.title || lessonTitle}
                               {point.startSeconds != null ? ` · ${formatTimestamp(point.startSeconds)}` : ''}
                             </li>
                           ))}
@@ -316,6 +339,7 @@ export function PortalCoursePreviewPage() {
                       {textContents.map((content) => (
                         <div
                           key={content.id}
+                          lang={learningLanguage}
                           style={{ lineHeight: 1.7, fontSize: 14 }}
                           dangerouslySetInnerHTML={{ __html: content.html ?? '' }}
                         />

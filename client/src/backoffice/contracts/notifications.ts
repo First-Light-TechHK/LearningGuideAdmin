@@ -98,7 +98,8 @@ export type BroadcastDetailResponse = {
 
 export type AudienceResponse = { ok: true; all: number; paid: number }
 
-export type NotificationLogStatus = 'delivered' | 'read' | 'withdrawn' | 'sent' | 'failed'
+export const IN_APP_LOG_STATUSES = ['delivered', 'read', 'withdrawn', 'failed'] as const
+export type NotificationLogStatus = (typeof IN_APP_LOG_STATUSES)[number]
 
 export type SendLogItem = {
   id: string
@@ -109,7 +110,8 @@ export type SendLogItem = {
   templateId: string | null
   broadcastId: string | null
   notificationName: string
-  channel: NotificationChannel
+  channel: 'in_app'
+  category?: 'subscription'
   status: NotificationLogStatus
   failureReason: string | null
   isTest: boolean
@@ -139,7 +141,7 @@ export type SendLogDetailResponse = {
     readAt: string | null
     withdrawnAt: string | null
   } | null
-  timeline: Array<{ status: NotificationLogStatus; occurredAt: string; failureReason: string | null }>
+  timeline: Array<{ channel: 'in_app'; status: NotificationLogStatus; occurredAt: string; failureReason: string | null }>
   isTest: boolean
 }
 

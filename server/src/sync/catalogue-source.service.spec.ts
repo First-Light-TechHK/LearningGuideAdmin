@@ -6,7 +6,7 @@ describe('CatalogueSourceService', () => {
   const db = { commerceCourse: { findMany } } as unknown as PrismaService;
   const service = new CatalogueSourceService(db);
 
-  it('excludes offline, hidden and archived courses from the catalogue', async () => {
+  it('shows offline courses only when requested by the directory', async () => {
     const candidates = [
       { id: 'online', code: 'C001', liveStatus: 'ONLINE', archivedAt: null },
       { id: 'offline', code: 'C002', liveStatus: 'OFFLINE', archivedAt: null },
@@ -18,13 +18,24 @@ describe('CatalogueSourceService', () => {
         archivedAt: new Date(),
       },
     ];
-    findMany.mockImplementationOnce(
-      ({ where }: { where: { archivedAt: Date | null; liveStatus: string } }) =>
-        Promise.resolve(
+    findMany.mockImplementation(
+      ({
+        where,
+      }: {
+        where: {
+          archivedAt: Date | null;
+          liveStatus: string | { in: string[] };
+        };
+      }) => {
+        const statuses =
+          typeof where.liveStatus === 'string'
+            ? [where.liveStatus]
+            : where.liveStatus.in;
+        return Promise.resolve(
           candidates
             .filter(
               (course) =>
-                course.liveStatus === where.liveStatus &&
+                statuses.includes(course.liveStatus) &&
                 course.archivedAt === where.archivedAt,
             )
             .map((course) => ({
@@ -34,11 +45,17 @@ describe('CatalogueSourceService', () => {
               localizations: [],
               ksCourse: null,
             })),
-        ),
+        );
+      },
     );
     expect(
       (await service.listCourses()).map((course) => course.externalId),
     ).toEqual(['online']);
+    expect(await service.listCourses(undefined, true)).toMatchObject([
+      { externalId: 'online', courseStatus: 'active' },
+      { externalId: 'offline', courseStatus: 'offline', localCourseId: null },
+    ]);
+    await expect(service.getCourse('offline')).resolves.toBeNull();
   });
 
   it('uses immutable identities, preserves equal names and reads current titles', async () => {

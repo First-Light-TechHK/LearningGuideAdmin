@@ -52,6 +52,7 @@ export class PortalPreviewService {
     courseId: string,
     versionId?: string,
     locale?: string,
+    contentLanguage?: string,
   ): Promise<PortalPreviewLink> {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
@@ -110,8 +111,17 @@ export class PortalPreviewService {
       .replace('{slug}', encodeURIComponent(slug))
       .replace('{token}', encodeURIComponent(token));
 
+    let url = base ? `${base}${path.startsWith('/') ? '' : '/'}${path}` : path;
+    if (contentLanguage === 'en-GB' || contentLanguage === 'zh-CN') {
+      const fragmentIndex = url.indexOf('#');
+      const href = fragmentIndex === -1 ? url : url.slice(0, fragmentIndex);
+      const fragment = fragmentIndex === -1 ? '' : url.slice(fragmentIndex);
+      const query = new URLSearchParams({ contentLanguage });
+      url = `${href}${href.includes('?') ? '&' : '?'}${query}${fragment}`;
+    }
+
     return {
-      url: base ? `${base}${path.startsWith('/') ? '' : '/'}${path}` : path,
+      url,
       token,
       expiresAt: expiresAt.toISOString(),
       source: versionId ? 'version' : 'draft',

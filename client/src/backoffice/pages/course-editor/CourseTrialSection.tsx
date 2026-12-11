@@ -396,6 +396,9 @@ export function CourseTrialSection({
           <h2 className="course-ui-blockTitle">{L(locale, '价格（订阅 · USD）', 'Pricing (subscription · USD)')}</h2>
           {canManage && <button type="button" style={buttonStyle} disabled={busy} onClick={addPlan}>{L(locale, '+ 添加套餐', '+ Add plan')}</button>}
         </div>
+        <p style={{ margin: '10px 0 0', lineHeight: 1.5 }}>
+          {L(locale, '没有有效单课价格时，课程上线后仍纳入所属分类套餐。通过该套餐学习需持有该分类的有效订阅。', 'A course without a valid course price is included in its category plan once published. Access through this plan requires an active subscription to that category.')}
+        </p>
         <div data-testid="trial-plans" data-panel="trial-plans" style={narrow ? { marginTop: 12 } : { overflow: 'auto', minHeight: 0, flex: '1 1 auto', marginTop: 12 }}>
           <table className="table" style={{ width: '100%' }}>
             <thead>
@@ -439,7 +442,7 @@ export function CourseTrialSection({
                   </td>
                 </tr>
               ))}
-              {localPlans.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{L(locale, '暂无套餐。', 'No plans yet.')}</td></tr>}
+              {localPlans.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{L(locale, '尚未设置单课价格', 'No course price set')}</td></tr>}
             </tbody>
           </table>
         </div>
