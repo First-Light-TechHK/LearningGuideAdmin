@@ -90,6 +90,52 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
   } finally { server.restore() }
 })
 
+test('undated order history distinguishes unknown periods from dated subtotals in both locales', async () => {
+  for (const copy of [
+    { locale: 'en-GB', tab: 'Orders', period: 'Period', empty: 'No activity in this period', unknown: 'Data source unavailable',
+      subtotal: 'Paid order records (dated subtotal)', pointUnknown: 'Data unavailable' },
+    { locale: 'zh-CN', tab: '订单', period: '统计周期', empty: '所选期间暂无活动', unknown: '此数据源暂不可用',
+      subtotal: '已付款订单记录（有付款时间的小计）', pointUnknown: '数据暂不可用' },
+  ]) {
+    const server = installFakeServer()
+    const dates = { startDate: '2026-12-04', endDate: '2026-12-10', timeZone: 'Asia/Hong_Kong' }
+    server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+      uniqueVisitors: 5, newRegistrations: 10, totalRegisteredStudents: 10, newPayingStudents: null, daily: [] } })
+    server.on('GET', '/api/reporting/orders', call => {
+      const period = call.query.get('period')
+      const recordedOrders = period === '30' ? 2 : 0
+      return { data: { ...dates, scope: 'order_records', currency: 'USD', recordedOrders, recordedAmountMinor: recordedOrders * 6900,
+        paidOrders: null, netCollectedMinor: null, undatedOrders: period === '1' ? 0 : 18,
+        daily: [{ date: '2026-12-08', recordedOrders }, { date: '2026-12-09', recordedOrders: 0 }] } }
+    })
+    const values = () => Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent)
+    const usd = (n: number) => new Intl.NumberFormat(copy.locale, { style: 'currency', currency: 'USD' }).format(n)
+    try {
+      render(<MemoryRouter initialEntries={['/' + copy.locale + '/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      // Wait for the capability-bearing Students response before opening Orders.
+      await waitFor(() => assert.equal(values()[0], '5'))
+      fireEvent.click(screen.getByRole('button', { name: copy.tab }))
+      await screen.findByText(/ · 18$/)
+      assert.deepEqual(values(), ['—', '—', '—'])
+      assert.ok(screen.getByText(copy.unknown))
+      assert.equal(screen.queryByText(copy.empty), null)
+      fireEvent.change(screen.getByLabelText(copy.period), { target: { value: '30' } })
+      await screen.findByText(usd(138))
+      assert.deepEqual(values(), ['2', usd(138), '—'])
+      assert.ok(screen.getByRole('group', { name: copy.subtotal }))
+      assert.ok(screen.getByRole('button', { name: '2026-12-09 · ' + copy.subtotal + ' ' + copy.pointUnknown }))
+      fireEvent.change(screen.getByLabelText(copy.period), { target: { value: '1' } })
+      await screen.findByText(usd(0))
+      assert.deepEqual(values(), ['0', usd(0), '—'])
+      assert.ok(screen.getByText(copy.empty))
+      assert.equal(screen.queryByText(/ · 18$/), null)
+    } finally {
+      server.restore()
+      cleanup()
+    }
+  }
+})
+
 test('course emptiness distinguishes verified periods, observed zero with gaps and unavailable days in both locales', async () => {
   for (const copy of [
     { locale:'en-GB', tab:'Course Views', ranking:'Course ranking', period:'Period', partial:'No course views on verified dates. Other dates have not been verified.', complete:'No courses viewed in this period', unavailable:'Data unavailable', retry:'Retry', chart:'Total views' },

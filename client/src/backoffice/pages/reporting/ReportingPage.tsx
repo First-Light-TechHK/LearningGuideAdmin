@@ -157,22 +157,26 @@ export function ReportingPage() {
   }
   if (report?.tab === 'orders') {
     const d = report.data
-    const count = L('已付款订单记录', 'Paid order records')
+    const hasUndatedOrders = d.undatedOrders > 0
+    const canShowSubtotal = !hasUndatedOrders || d.recordedOrders > 0
+    const subtotalLabel = hasUndatedOrders ? L('（有付款时间的小计）', ' (dated subtotal)') : ''
+    const count = L('已付款订单记录', 'Paid order records') + subtotalLabel
+    const amount = L('已付款订单总额', 'Paid order total') + subtotalLabel
     const amountMinor = d.recordedAmountMinor
-    const orderAmount = d.currency === 'USD' && amountMinor != null && Number.isSafeInteger(amountMinor) && amountMinor >= 0
+    const orderAmount = canShowSubtotal && d.currency === 'USD' && amountMinor != null && Number.isSafeInteger(amountMinor) && amountMinor >= 0
       ? new Intl.NumberFormat(locale, { style: 'currency', currency: d.currency }).format(amountMinor / 100)
       : unavailable
     content = <>
       <p className="reportNotice">{L('测试环境 · 数据来自订单管理，可能含测试交易。按付款日统计，后续退款不扣减原订单笔数或金额。', 'Test environment · Order Management may include test transactions. Counts and amounts reflect the original payment date, even if refunded later.')}</p>
       <dl className="reportKpis">
-        {kpi(count + ' · ' + d.currency, format(d.recordedOrders))}
-        {kpi(L('已付款订单总额', 'Paid order total') + ' · ' + d.currency, orderAmount)}
+        {kpi(count + ' · ' + d.currency, valueText(canShowSubtotal ? d.recordedOrders : null))}
+        {kpi(amount + ' · ' + d.currency, orderAmount)}
         {kpi(L('净收款', 'Net collected') + ' · ' + d.currency, unavailable)}
       </dl>
       <p className="reportHint">{L('缺少正式交易标识和逐笔退款成功时间，暂无法核算净收款。', 'Net collected requires live transaction identifiers and the successful refund date for each refund.')}</p>
-      {d.undatedOrders > 0 && <p className="reportHint">{L('全部历史中缺少付款时间的记录未计入本期', 'Historical records excluded because the payment date is missing')} · {format(d.undatedOrders)}</p>}
+      {hasUndatedOrders && <p className="reportNotice" role="status">{L('部分历史记录缺少付款时间，无法判断是否属于本期。只显示有付款时间的小计，图中空缺不代表零。全部历史缺少付款时间的记录', 'Some historical records lack a payment date and cannot be assigned to this period. Only dated subtotals are shown, and gaps do not mean zero. Undated records across all history')} · {format(d.undatedOrders)}</p>}
       <section><h2>{L('每日已付款订单', 'Daily paid orders')}</h2>
-        <ReportingChart dates={d.daily.map(p => p.date)} line={{ label: count, values: d.daily.map(p => p.recordedOrders), format }} title={count} locale={locale}/>
+        <ReportingChart dates={d.daily.map(p => p.date)} line={{ label: count, values: d.daily.map(p => hasUndatedOrders && p.recordedOrders === 0 ? null : p.recordedOrders), format }} title={count} locale={locale} allowEmptyPeriod={!hasUndatedOrders}/>
       </section>
     </>
   }
