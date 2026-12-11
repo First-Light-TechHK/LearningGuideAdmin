@@ -4,6 +4,9 @@ import { L } from './shared-utils';
 const KNOWLEDGE_TYPE = 'Knowledge';
 const BOOK_TYPE = 'Book';
 const EXAMPLE_BOOK_TITLE = 'Modeling Life';
+const COURSE_ID_HEADER = 'Course ID';
+const LESSON_ID_HEADER = 'Lesson ID';
+const TYPE_HEADER = 'Type';
 
 function TemplateToken({ children }: { children: string }) {
   return <code lang="en" translate="no">{children}</code>;
@@ -16,12 +19,12 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
     : [[BOOK_TYPE, L(locale, '图书', 'book')], ['Article', L(locale, '文章', 'article')], ['Paper', L(locale, '论文', 'paper')], ['Other', L(locale, '其他', 'other')]];
   const example = questions
     ? [
-        ['Type', <TemplateToken>{KNOWLEDGE_TYPE}</TemplateToken>],
+        [TYPE_HEADER, <TemplateToken>{KNOWLEDGE_TYPE}</TemplateToken>],
         ['Question', L(locale, '谁主持编纂了《资治通鉴》？', 'Who led the compilation of the Zizhi Tongjian?')],
         ['Reference answer', L(locale, '司马光。', 'Sima Guang.')],
       ] as const
     : [
-        ['Type', <TemplateToken>{BOOK_TYPE}</TemplateToken>],
+        [TYPE_HEADER, <TemplateToken>{BOOK_TYPE}</TemplateToken>],
         ['Title', <cite lang="en">{EXAMPLE_BOOK_TITLE}</cite>],
         ['Author', 'Garfinkel, Shevtsov, Guo'],
         ['Why we recommend it', L(locale, '介绍状态空间的入门读物。', 'An introduction to state spaces.')],
@@ -38,9 +41,9 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
           {types.map(([value, label]) => <li key={value}><TemplateToken>{value}</TemplateToken> · {label}</li>)}
         </ul>
         <p>
-          {L(locale, '每行都保留课程和课时编号（', 'Keep ')}<TemplateToken>Course ID</TemplateToken>
-          {L(locale, ' 和 ', ' and ')}<TemplateToken>Lesson ID</TemplateToken>
-          {L(locale, '），从第 3 列 ', ' on every row. Start with ')}<TemplateToken>Type</TemplateToken>
+          {L(locale, '每行都保留课程和课时编号（', 'Keep ')}<TemplateToken>{COURSE_ID_HEADER}</TemplateToken>
+          {L(locale, ' 和 ', ' and ')}<TemplateToken>{LESSON_ID_HEADER}</TemplateToken>
+          {L(locale, '），从第 3 列 ', ' on every row. Start with ')}<TemplateToken>{TYPE_HEADER}</TemplateToken>
           {L(locale, '（类型）开始填写。', ' in column C. ')}
           {questions
             ? L(locale, '同一课时有多道题时，复制该课时的行，每行填一题。每个课时最多一道应用题。', 'Copy the lesson row for each additional question. Each lesson can have at most one Application question.')
