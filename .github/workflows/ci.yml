@@ -113,3 +113,6 @@ jobs:
         run: npm run audit:i18n -- --base "$I18N_BASE"
       - run: npm run build
       - run: npm test
+      - name: Install Chromium for course layout tests
+        run: npx --no-install playwright install --with-deps chromium
+      - run: npm run test:e2e:course-layout

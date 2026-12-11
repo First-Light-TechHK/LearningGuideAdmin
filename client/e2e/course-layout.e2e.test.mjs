@@ -2,7 +2,7 @@
 // 锁住：页面本体不滚动（KPI：document / .content / 页面卡片三层都不滚）、吸顶页签、
 // 面板内部滚动（版本列表、历史记录、课程列表表格）、无横向溢出、
 // 版本页 Current / Versions / History 分段不纵向堆叠、1672×941 与 1280×800 两种视口。
-// 运行：cd client && node --test e2e/course-layout.e2e.test.mjs（本地跑，CI 不装浏览器）。
+// 运行：cd client && npm run test:e2e:course-layout（CI 与本地使用同一个脚本）。
 // 截图：仅在设置了 UIUX_SHOTS 时保存（与其它 e2e 的 E2E_SHOTS 约定一致）。
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
