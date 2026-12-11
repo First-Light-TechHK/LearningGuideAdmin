@@ -62,10 +62,13 @@ describe('KS 混合检索', () => {
     expect(embedQuery).toHaveBeenCalledWith('什么是积分？');
     expect(query).toHaveBeenNthCalledWith(
       1,
-      expect.stringContaining('WHERE "releaseId" = $1'),
+      expect.stringContaining(
+        'WHERE "releaseId" = $1\n          AND lower(btrim("pageTitle")) <> $4',
+      ),
       'live-release',
       ['积分'],
       6,
+      'application assessment',
     );
   });
 
@@ -94,10 +97,13 @@ describe('KS 混合检索', () => {
     ).toEqual([relevant]);
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('WHERE "releaseId" = $2'),
+      expect.stringContaining(
+        'WHERE "releaseId" = $2\n           AND lower(btrim("pageTitle")) <> $4',
+      ),
       '[1,0]',
       'another-release',
       1,
+      'application assessment',
     );
   });
 

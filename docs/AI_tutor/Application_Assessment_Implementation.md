@@ -2,7 +2,25 @@
 
 ## Approved scope
 
-The screenshot defines layout and fields only. Its sample answer is not a grading benchmark. Reuse the existing Course mapping and current published Release. Do not change knowledge content, create a Release, or add question-to-knowledge mappings. Assessment instructions remain English; feedback follows locale. No per-question rubric is required.
+Use the existing course binding and current published Release to resolve the authored reference. The screenshot defines the layout and fields. Assessment instructions remain in English and feedback follows the learner locale. Per-question criteria are optional.
+
+## Authoring an Application Assessment page
+
+In the course knowledge base, use the page title `Application Assessment` for material reserved for grading. Add each question with its reference answer and optional criteria under the same number.
+
+```markdown
+Q1: Explain what a stable equilibrium means in this model.
+
+A1: Small deviations from a stable equilibrium tend to decrease over time.
+
+C1:
+- Identify the equilibrium.
+- Explain what happens after a small deviation.
+```
+
+Copy the full published question into `Q1`. Keep each question in one place within the Release, including when moving an existing `Q/A` block to the dedicated page. Use `Q2/A2/C2` for the next question. `C1` can contain multiple Markdown lines and can be omitted or left blank. When no criteria are present, Assessment uses its existing grading instructions.
+
+Publish the page as part of the correct bound course's Live Release. Assessment sends the criteria for the matched question to the grading model. The response carries the reference answer as before. Ordinary Tutor context and retrieval exclude the dedicated page.
 
 ## Phase 1: contract and prompt
 

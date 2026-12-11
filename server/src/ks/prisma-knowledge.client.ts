@@ -8,15 +8,16 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchProfessorQa } from './professor-qa-search';
 import { mergeRetrievedChunks, retrievalTerms } from './keyword-retrieval';
-import type {
-  KnowledgeClient,
-  KnowledgeCourse,
-  KnowledgeRelease,
-  KnowledgeReleaseMeta,
-  KnowledgeReleasePage,
-  LearnerTutorMatch,
-  RetrievedChunk,
-  TutorCourseRef,
+import {
+  APPLICATION_ASSESSMENT_PAGE_TITLE,
+  type KnowledgeClient,
+  type KnowledgeCourse,
+  type KnowledgeRelease,
+  type KnowledgeReleaseMeta,
+  type KnowledgeReleasePage,
+  type LearnerTutorMatch,
+  type RetrievedChunk,
+  type TutorCourseRef,
 } from './contract/knowledge-client';
 
 /** RAG 检索参数（对齐系统设计 §9.4） */
@@ -278,10 +279,12 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         `SELECT "pageTitle", "heading", "content",
              1 - (embedding <=> $1::vector(1536)) AS score, "tokenCount"
          FROM "KnowledgeChunk" WHERE "releaseId" = $2
+           AND lower(btrim("pageTitle")) <> $4
          ORDER BY embedding <=> $1::vector(1536) LIMIT $3`,
         JSON.stringify(vector),
         releaseId,
         topK,
+        APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
     };
     const terms = retrievalTerms(query);
@@ -293,6 +296,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
                "tokenCount"
         FROM "KnowledgeChunk"
         WHERE "releaseId" = $1
+          AND lower(btrim("pageTitle")) <> $4
           AND EXISTS (
             SELECT 1 FROM unnest($2::text[]) AS term
             WHERE strpos(lower("content"), term) > 0
@@ -311,6 +315,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         releaseId,
         terms,
         topK,
+        APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
     const lexicalLookup = async () => {
       if (!terms.length) return [];

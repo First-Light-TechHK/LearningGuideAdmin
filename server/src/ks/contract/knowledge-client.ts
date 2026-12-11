@@ -4,6 +4,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 
+export const APPLICATION_ASSESSMENT_PAGE_TITLE = 'application assessment';
+
+export function isApplicationAssessmentPage(title: string): boolean {
+  return title.trim().toLowerCase() === APPLICATION_ASSESSMENT_PAGE_TITLE;
+}
+
 /**
  * KS Engine 对 Agent Engine 的契约（v1）。
  *

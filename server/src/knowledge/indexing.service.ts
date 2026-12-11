@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmbeddingService } from '../ai/embedding/embedding.service';
+import { isApplicationAssessmentPage } from '../ks/contract/knowledge-client';
 import { ChunkingService } from './chunking.service';
 
 /** Release 快照中的 Page 结构 */
@@ -90,6 +91,7 @@ export class IndexingService {
 
       let order = 0;
       for (const page of pages) {
+        if (isApplicationAssessmentPage(page.title)) continue;
         const content = page.contentMd?.trim();
         if (!content) continue;
         const chunks = this.chunking.chunkPage(page.title, content, order);

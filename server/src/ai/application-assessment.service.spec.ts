@@ -5,7 +5,11 @@ import { Test } from '@nestjs/testing';
 import type { Server } from 'node:http';
 import request from 'supertest';
 import { APPLICATION_FEEDBACK_SCHEMA } from '../contracts/application-assessment';
-import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  LlmTimeoutError,
+  type LlmStructuredOptions,
+  type LlmStructuredResult,
+} from './providers/llm-provider.interface';
 import {
   OpenRouterHttpError,
   OpenRouterTransportError,
@@ -20,6 +24,7 @@ import type {
 import type { AiConfigService } from './ai-config.service';
 import type { ProviderRegistry } from './providers/provider.registry';
 import type { RateLimitService } from './rate-limit.service';
+import { loadTutorRelease } from './tutor/course-context';
 
 const question = 'What is the mixed equilibrium?';
 const release: KnowledgeRelease = {
@@ -63,7 +68,7 @@ function setup(output = JSON.stringify(feedback)) {
     }),
   };
   const completeStructured = jest
-    .fn()
+    .fn<Promise<LlmStructuredResult>, [LlmStructuredOptions]>()
     .mockResolvedValue({ content: output, finishReason: 'stop' });
   const providers = { get: jest.fn().mockReturnValue({ completeStructured }) };
   const limits = { assertAllowed: jest.fn().mockResolvedValue(undefined) };
@@ -95,6 +100,57 @@ describe('application reference selection', () => {
       'unavailable',
     );
   });
+  it('keeps the matching criteria separate from the reference and preserves fenced Markdown', () => {
+    const answer = [
+      'Original answer.',
+      '```text',
+      'C1: code sample',
+      '```',
+    ].join('\n');
+    const contentMd = [
+      `Q1: ${question}`,
+      `A1: ${answer}`,
+      'C1:',
+      '- Explain stability.',
+      'Q2: Another question?',
+      'A2: Another answer.',
+      'C2: Other criteria.',
+    ].join('\r\n');
+    expect(
+      applicationReference(
+        { ...release, pages: [{ ...release.pages[0], contentMd }] },
+        question,
+      ),
+    ).toEqual({
+      status: 'available',
+      contentMarkdown: answer,
+      sourceTitle: release.pages[0].title,
+      assessmentCriteria: '- Explain stability.',
+    });
+  });
+
+  it.each(['C2: Wrong number.', 'C1: First.\nC1: Duplicate.'])(
+    'fails closed for malformed criteria (%s)',
+    (criteria) => {
+      const page = {
+        ...release.pages[0],
+        contentMd: `${release.pages[0].contentMd}\n${criteria}`,
+      };
+      expect(
+        applicationReference({ ...release, pages: [page] }, question).status,
+      ).toBe('unavailable');
+    },
+  );
+
+  it('uses the legacy reference shape when the criteria field is empty', () => {
+    const page = {
+      ...release.pages[0],
+      contentMd: `${release.pages[0].contentMd}\nC1:   \n`,
+    };
+    expect(
+      applicationReference({ ...release, pages: [page] }, question),
+    ).toEqual(applicationReference(release, question));
+  });
   it('rejects ambiguous matches and keeps neighbouring answers separate', () => {
     expect(
       applicationReference(
@@ -115,6 +171,67 @@ describe('application reference selection', () => {
   });
 });
 describe('application assessment orchestration', () => {
+  it('excludes assessment pages from ordinary tutor context', async () => {
+    const { knowledge } = setup();
+    const snapshot = {
+      ...release,
+      pages: [
+        ...release.pages,
+        { title: ' Application Assessment ', contentMd: 'C1: rubric' },
+      ],
+    };
+    knowledge.getRelease.mockResolvedValue(snapshot);
+
+    const tutorRelease = await loadTutorRelease(
+      knowledge as unknown as KnowledgeClient,
+      release.courseId,
+      release.id,
+    );
+
+    expect(tutorRelease.pages).toEqual(release.pages);
+    expect(snapshot.pages).toHaveLength(2);
+  });
+
+  it.each([
+    ['assessment page only', []],
+    [
+      'with other course pages',
+      [{ title: 'Course notes', contentMd: 'Background concepts.' }],
+    ],
+  ])(
+    'grades with only the matched criteria and returns only the authored reference (%s)',
+    async (_label, pages) => {
+      const { service, knowledge, completeStructured } = setup();
+      const assessmentPage = {
+        title: 'Application Assessment',
+        contentMd: `Q1: ${question}\nA1: One reference.\nC1: Check stability.\nQ2: Other question.\nA2: Other answer.\nC2: Other criteria.`,
+      };
+      knowledge.getRelease.mockResolvedValue({
+        ...release,
+        pages: [assessmentPage, ...pages],
+      });
+      const result = await service.evaluate(input);
+      const message = completeStructured.mock.calls[0][0].messages[1].content;
+      expect(JSON.parse(message)).toEqual({
+        locale: input.locale,
+        question: input.question,
+        studentAnswer: input.answer,
+        courseKnowledge: pages.length
+          ? (expect.stringContaining('Background concepts.') as unknown)
+          : '',
+        assessmentCriteria: 'Check stability.',
+        referenceAnswer: 'One reference.',
+      });
+      expect(message).not.toContain('Other criteria.');
+      expect(result.referenceAnswer).toEqual({
+        status: 'available',
+        contentMarkdown: 'One reference.',
+        sourceTitle: assessmentPage.title,
+      });
+      expect(JSON.stringify(result)).not.toContain('Check stability.');
+    },
+  );
+
   it('uses the scoped learner course for both Release lookup and evaluation', async () => {
     const { service, knowledge, completeStructured } = setup();
     knowledge.getCourseByExternalId.mockResolvedValue(null);
@@ -201,6 +318,9 @@ describe('application assessment orchestration', () => {
       'user',
     ]);
     expect(completeStructured).toHaveBeenCalledTimes(1);
+    expect(
+      JSON.parse(completeStructured.mock.calls[0][0].messages[1].content),
+    ).not.toHaveProperty('assessmentCriteria');
     expect(result).toMatchObject({
       status: 'evaluated',
       yourAnswer: input.answer,
@@ -217,14 +337,67 @@ describe('application assessment orchestration', () => {
     ).toBe('unavailable');
   });
   it.each([
+    { content: '', finishReason: null },
+    { content: '{"schemaVersion":', finishReason: 'length' },
+    { content: 'not JSON', finishReason: 'stop' },
+    {
+      content: JSON.stringify({ ...feedback, overallBand: 'invalid' }),
+      finishReason: 'stop',
+    },
+  ])('recovers from one unusable model response (%j)', async (completion) => {
+    const { service, completeStructured, limits } = setup();
+    completeStructured.mockResolvedValueOnce(completion);
+
+    await expect(service.evaluate(input)).resolves.toMatchObject({
+      status: 'evaluated',
+      feedback,
+      releaseId: 'live',
+    });
+    expect(completeStructured).toHaveBeenCalledTimes(2);
+    expect(limits.assertAllowed).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses one retry budget across transport and feedback failures', async () => {
+    const { service, completeStructured } = setup();
+    completeStructured
+      .mockRejectedValueOnce(
+        new OpenRouterTransportError('response_headers', ['ECONNRESET']),
+      )
+      .mockResolvedValueOnce({ content: 'not JSON', finishReason: 'stop' });
+
+    await expect(service.evaluate(input)).rejects.toThrow(
+      'APPLICATION_EVALUATION_FAILED',
+    );
+    expect(completeStructured).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a filtered completion', async () => {
+    const { service, completeStructured } = setup();
+    completeStructured.mockResolvedValueOnce({
+      content: '',
+      finishReason: 'content_filter',
+    });
+
+    await expect(service.evaluate(input)).rejects.toThrow(
+      'APPLICATION_EVALUATION_FAILED',
+    );
+    expect(completeStructured).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
     'not JSON',
     JSON.stringify({ ...feedback, referenceAnswer: 'invented' }),
     '{"schemaVersion":',
-  ])('rejects invalid or truncated model output', async (output) => {
-    await expect(setup(output).service.evaluate(input)).rejects.toThrow(
-      'APPLICATION_EVALUATION_FAILED',
-    );
-  });
+  ])(
+    'rejects invalid or truncated model output after one retry',
+    async (output) => {
+      const { service, completeStructured } = setup(output);
+      await expect(service.evaluate(input)).rejects.toThrow(
+        'APPLICATION_EVALUATION_FAILED',
+      );
+      expect(completeStructured).toHaveBeenCalledTimes(2);
+    },
+  );
   it('rejects missing, offline and unpublished courses before a model call', async () => {
     for (const course of [
       null,
@@ -267,7 +440,7 @@ describe('application assessment orchestration', () => {
           schema: APPLICATION_FEEDBACK_SCHEMA,
         }),
       );
-      completeStructured.mockResolvedValueOnce({
+      completeStructured.mockResolvedValue({
         content: JSON.stringify({
           ...feedback,
           overallBand: 'needs_review',
