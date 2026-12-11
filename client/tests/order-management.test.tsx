@@ -90,3 +90,39 @@ test('the English list and Everything filter remain available when the catalogue
     server.restore()
   }
 })
+
+test('the attempt-date filter and failed Checkout details are usable from the order list', async () => {
+  const server = installFakeServer()
+  const failed: OrderRow = { ...order, id: 'declined-order', status: 'failed', paymentAttemptAt: '2026-12-11T10:08:00Z' }
+  const dialog = window.HTMLDialogElement.prototype
+  const needsDialogShim = typeof dialog.showModal !== 'function'
+  if (needsDialogShim) {
+    dialog.showModal = function () { this.open = true }
+    dialog.close = function () { this.open = false }
+  }
+  try {
+    server.on('GET', '/api/orders', { data: { items: [failed], categories, total: 1, page: 1, pageSize: 10 } })
+    server.on('GET', '/api/orders/declined-order', { data: { ...failed, receiptAvailable: false,
+      paymentAttempt: { reason: 'insufficient_funds', canRetry: true, processingStage: null } } })
+    renderOrders('en-GB')
+    await screen.findByRole('cell', { name: 'Failed' })
+    const mode = screen.getByLabelText('Filter dates by')
+    fireEvent.change(mode, { target: { value: 'attempt' } })
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-12-11' } })
+    fireEvent.submit(mode.closest('form')!)
+    await screen.findByRole('columnheader', { name: 'Latest payment attempt (UTC)' })
+    fireEvent.click(await screen.findByRole('button', { name: 'View order declined-order' }))
+    const drawer = within(await screen.findByRole('dialog', { name: 'Order Detail' }))
+    assert.ok(await drawer.findByText('Insufficient funds'))
+    assert.ok(drawer.getByText('Student can retry with a different payment method'))
+    assert.ok(!drawer.queryByRole('link', { name: 'View receipt' }))
+    assert.ok(server.callsTo('GET', '/api/orders').some(call => call.query.get('dateBasis') === 'attempt' && call.query.get('from') === '2026-12-11'))
+  } finally {
+    cleanup()
+    server.restore()
+    if (needsDialogShim) {
+      Reflect.deleteProperty(dialog, 'showModal')
+      Reflect.deleteProperty(dialog, 'close')
+    }
+  }
+})

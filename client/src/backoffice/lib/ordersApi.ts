@@ -10,6 +10,7 @@ export type OrderRow = {
   productScope: string | null
   purchaseScope?: { kind: 'category'; name: string } | { kind: 'everything' } | null
   paymentDate: string | null
+  paymentAttemptAt?: string | null
   amountMinor: number
   currency: string
   status: OrderStatus
@@ -21,6 +22,11 @@ export type OrderDetail = OrderRow & {
   stripeInvoiceId: string | null
   stripePaymentIntentId: string | null
   receiptAvailable: boolean
+  paymentAttempt?: {
+    reason: 'insufficient_funds' | 'card_declined' | 'payment_failed' | null
+    canRetry: boolean | null
+    processingStage: 'provider' | 'synchronising' | null
+  }
 }
 
 export type OrdersPage = {

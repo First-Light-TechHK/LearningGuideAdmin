@@ -53,6 +53,7 @@ export class BackofficeOrdersController {
       'product',
       'from',
       'to',
+      'dateBasis',
       'page',
       'pageSize',
     ]) {
