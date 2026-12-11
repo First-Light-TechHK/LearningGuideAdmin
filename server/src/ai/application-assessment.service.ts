@@ -52,6 +52,39 @@ function providerFailureDetails(error: unknown) {
   return {};
 }
 
+function evaluationFailureCode(
+  stage: string,
+  error: unknown,
+  timedOut: boolean,
+) {
+  if (timedOut || error instanceof LlmTimeoutError)
+    return 'ASSESSMENT_MODEL_TIMEOUT';
+  switch (stage) {
+    case 'release':
+      return 'ASSESSMENT_RELEASE_UNAVAILABLE';
+    case 'retrieval':
+      return 'ASSESSMENT_KNOWLEDGE_UNAVAILABLE';
+    case 'completion':
+    case 'json':
+    case 'schema':
+      return 'ASSESSMENT_FEEDBACK_INVALID';
+    case 'provider':
+      if (error instanceof OpenRouterTransportError)
+        return 'ASSESSMENT_MODEL_CONNECTION_FAILED';
+      if (error instanceof OpenRouterHttpError) {
+        if (error.diagnostic === 'invalid_json_response')
+          return 'ASSESSMENT_FEEDBACK_INVALID';
+        if (error.upstreamStatus === 429)
+          return 'ASSESSMENT_MODEL_RATE_LIMITED';
+      }
+      return 'ASSESSMENT_MODEL_UNAVAILABLE';
+    case 'runtime':
+      return 'ASSESSMENT_MODEL_UNAVAILABLE';
+    default:
+      return undefined;
+  }
+}
+
 function assessmentRequestId(requestId: string | undefined) {
   return requestId && /^[0-9a-f-]{36}$/i.test(requestId)
     ? requestId
@@ -255,9 +288,8 @@ export class ApplicationAssessmentService {
           error instanceof LlmTimeoutError ||
           (error instanceof OpenRouterHttpError &&
             [500, 502, 503, 504].includes(error.upstreamStatus)) ||
-          ((['completion', 'json', 'schema'].includes(stage) ||
-            (error instanceof OpenRouterHttpError &&
-              error.diagnostic === 'invalid_json_response')) &&
+          (evaluationFailureCode(stage, error, false) ===
+            'ASSESSMENT_FEEDBACK_INVALID' &&
             [null, 'stop', 'length'].includes(finishReason));
         if (
           !retryable ||
@@ -331,8 +363,12 @@ export class ApplicationAssessmentService {
           elapsedMs: Date.now() - startedAt,
         }),
       );
-      if (error instanceof HttpException && stage !== 'provider') throw error;
-      throw new BadGatewayException('APPLICATION_EVALUATION_FAILED');
+      const code = evaluationFailureCode(stage, error, signal.aborted);
+      if (!code && error instanceof HttpException) throw error;
+      throw new BadGatewayException({
+        code: code ?? 'APPLICATION_EVALUATION_FAILED',
+        message: 'APPLICATION_EVALUATION_FAILED',
+      });
     }
   }
 }

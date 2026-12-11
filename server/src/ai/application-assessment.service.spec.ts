@@ -4,6 +4,7 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Server } from 'node:http';
 import request from 'supertest';
+import { AllExceptionsFilter } from '../common/filters/all-exceptions.filter';
 import { APPLICATION_FEEDBACK_SCHEMA } from '../contracts/application-assessment';
 import {
   LlmTimeoutError,
@@ -100,6 +101,7 @@ describe('application reference selection', () => {
       'unavailable',
     );
   });
+
   it('keeps the matching criteria separate from the reference and preserves fenced Markdown', () => {
     const answer = [
       'Original answer.',
@@ -241,6 +243,7 @@ describe('application assessment orchestration', () => {
     }).compile();
     const app = moduleRef.createNestApplication({ logger: false });
     app.setGlobalPrefix('api');
+    app.useGlobalFilters(new AllExceptionsFilter());
     app.useGlobalPipes(
       new ValidationPipe({
         whitelist: true,
@@ -275,11 +278,29 @@ describe('application assessment orchestration', () => {
       ]);
       expect(knowledge.getCourseByExternalId).not.toHaveBeenCalled();
 
+      completeStructured.mockRejectedValueOnce(
+        new OpenRouterHttpError(429, 'private provider detail'),
+      );
+      const throttled = await client
+        .post(path)
+        .query(scope)
+        .send(body)
+        .expect(502);
+      expect(throttled.body).toMatchObject({
+        error: {
+          code: 'ASSESSMENT_MODEL_RATE_LIMITED',
+          message: 'APPLICATION_EVALUATION_FAILED',
+        },
+      });
+      expect(JSON.stringify(throttled.body)).not.toContain(
+        'private provider detail',
+      );
+
       knowledge.resolveLearnerTutor.mockResolvedValue(null);
       await client.get(lookup).query(scope).expect(404);
       await client.post(path).query(scope).send(body).expect(404);
       expect(knowledge.getCourseByExternalId).not.toHaveBeenCalled();
-      expect(completeStructured).toHaveBeenCalledTimes(1);
+      expect(completeStructured).toHaveBeenCalledTimes(2);
     } finally {
       await app.close();
     }
@@ -365,9 +386,9 @@ describe('application assessment orchestration', () => {
       )
       .mockResolvedValueOnce({ content: 'not JSON', finishReason: 'stop' });
 
-    await expect(service.evaluate(input)).rejects.toThrow(
-      'APPLICATION_EVALUATION_FAILED',
-    );
+    await expect(service.evaluate(input)).rejects.toMatchObject({
+      response: { code: 'ASSESSMENT_FEEDBACK_INVALID' },
+    });
     expect(completeStructured).toHaveBeenCalledTimes(2);
   });
 
@@ -378,9 +399,9 @@ describe('application assessment orchestration', () => {
       finishReason: 'content_filter',
     });
 
-    await expect(service.evaluate(input)).rejects.toThrow(
-      'APPLICATION_EVALUATION_FAILED',
-    );
+    await expect(service.evaluate(input)).rejects.toMatchObject({
+      response: { code: 'ASSESSMENT_FEEDBACK_INVALID' },
+    });
     expect(completeStructured).toHaveBeenCalledTimes(1);
   });
 
@@ -392,9 +413,9 @@ describe('application assessment orchestration', () => {
     'rejects invalid or truncated model output after one retry',
     async (output) => {
       const { service, completeStructured } = setup(output);
-      await expect(service.evaluate(input)).rejects.toThrow(
-        'APPLICATION_EVALUATION_FAILED',
-      );
+      await expect(service.evaluate(input)).rejects.toMatchObject({
+        response: { code: 'ASSESSMENT_FEEDBACK_INVALID' },
+      });
       expect(completeStructured).toHaveBeenCalledTimes(2);
     },
   );
@@ -413,9 +434,9 @@ describe('application assessment orchestration', () => {
   it('propagates provider failure without returning feedback', async () => {
     const { service, completeStructured } = setup();
     completeStructured.mockRejectedValue(new Error('provider down'));
-    await expect(service.evaluate(input)).rejects.toThrow(
-      'APPLICATION_EVALUATION_FAILED',
-    );
+    await expect(service.evaluate(input)).rejects.toMatchObject({
+      response: { code: 'ASSESSMENT_MODEL_UNAVAILABLE' },
+    });
   });
   it('grades one sentence and logs schema errors without logging the submitted answer', async () => {
     const answer = 'Two-thirds are hawks, and one-third are doves.';
@@ -547,7 +568,9 @@ describe('application assessment orchestration', () => {
     try {
       const result = service.evaluate(input);
       controller.abort();
-      await expect(result).rejects.toThrow('APPLICATION_EVALUATION_FAILED');
+      await expect(result).rejects.toMatchObject({
+        response: { code: 'ASSESSMENT_MODEL_TIMEOUT' },
+      });
       expect(completeStructured).not.toHaveBeenCalled();
     } finally {
       timeout.mockRestore();
