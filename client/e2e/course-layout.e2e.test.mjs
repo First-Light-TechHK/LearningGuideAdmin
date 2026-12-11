@@ -103,6 +103,9 @@ async function open(viewport, locale = 'en-GB') {
     if (path === '/api/backoffice/courses/c1') return route.fulfill(ok(DETAIL))
     if (path === '/api/backoffice/courses/c1/trial') return route.fulfill(ok(TRIAL))
     if (path === '/api/backoffice/courses/c1/versions') return route.fulfill(ok(VERSIONS))
+    if (/^\/api\/backoffice\/courses\/c1\/lessons\/l\d+\/video-segments$/.test(path)) {
+      return route.fulfill(ok({ videoRevision: '1', segments: [{ id: 'segment-1', assetId: 'a1', durationSeconds: 60, originalName: 'x.mp4' }] }))
+    }
     if (path === '/api/backoffice/courses/c1/history') return route.fulfill(ok(HISTORY))
     return route.fulfill(fail(404, 'NOT_FOUND', '请求的资源不存在'))
   })
@@ -229,6 +232,7 @@ async function editorTabState(page, viewportName, tabId) {
   await page.getByTestId(`course-tab-${tabId}`).click()
   await page.waitForTimeout(200)
   const label = `${viewportName} 课程编辑/${tabId}`
+  if (tabId === 'content') await page.getByTestId('lesson-video-row').waitFor({ state: 'attached' })
   await assertPageDoesNotScroll(page, 'course-editor-page', label)
   await assertTabsStickyAndPanelBounded(page, label)
   await shot(page, `editor-${tabId}-${viewportName}`)

@@ -180,6 +180,8 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
   }
 
   const locked = disabled || working || !state;
+  // Keep visually hidden inputs inside the lesson's scroll panel.
+  const fileLabelStyle = { ...buttonStyle, position: 'relative' as const, opacity: locked ? 0.6 : 1 };
   const segments = state?.segments ?? [];
   return (
     <section data-testid="lesson-video-list" aria-label={L(locale, '课时视频', 'Lesson videos')}>
@@ -190,7 +192,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
             event.preventDefault();
             event.currentTarget.querySelector<HTMLInputElement>('input')?.click();
           }
-        }} style={{ ...buttonStyle, opacity: locked ? 0.6 : 1 }}>
+        }} style={fileLabelStyle}>
           {L(locale, '添加视频', 'Add videos')}
           <input data-testid="add-lesson-videos" aria-label={L(locale, '添加视频', 'Add videos')} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} type="file" accept={accept} multiple disabled={locked} onChange={(event) => { add(event.currentTarget.files); event.currentTarget.value = ''; }} />
         </label>
@@ -205,7 +207,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
               <button type="button" style={buttonStyle} onClick={() => setPreview((value) => value === segment.id ? null : segment.id)}>{preview === segment.id ? L(locale, '收起预览', 'Hide preview') : L(locale, '预览', 'Preview')}</button>
               <button type="button" style={buttonStyle} disabled={locked || index === 0} onClick={() => move(index, index - 1)}>{L(locale, '上移', 'Move up')}</button>
               <button type="button" style={buttonStyle} disabled={locked || index === segments.length - 1} onClick={() => move(index, index + 1)}>{L(locale, '下移', 'Move down')}</button>
-              <label style={{ ...buttonStyle, opacity: locked ? 0.6 : 1 }}>{L(locale, '替换', 'Replace')}<input aria-label={L(locale, '替换视频', 'Replace video')} type="file" accept={accept} disabled={locked} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} onChange={(event) => { add(event.currentTarget.files, segment.id); event.currentTarget.value = ''; }} /></label>
+              <label style={fileLabelStyle}>{L(locale, '替换', 'Replace')}<input aria-label={L(locale, '替换视频', 'Replace video')} type="file" accept={accept} disabled={locked} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} onChange={(event) => { add(event.currentTarget.files, segment.id); event.currentTarget.value = ''; }} /></label>
               <button type="button" style={dangerBtn} disabled={locked} onClick={() => void modify(segments.filter((entry) => entry.id !== segment.id))}>{L(locale, '删除', 'Remove')}</button>
             </div>
           </div>
