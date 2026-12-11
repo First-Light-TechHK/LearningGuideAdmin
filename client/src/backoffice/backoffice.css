@@ -1913,7 +1913,12 @@ body.tableColResizing {
 }
 
 .course-ui-lang select {
-  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px;
+  border: 1px solid #d9e0ea;
+  border-radius: 8px;
+  font-size: 14px;
 }
 
 /* ---- 页签内容面板：给各 section 一个确定高度，滚动在 section 内部 ---- */
@@ -3127,5 +3132,66 @@ button.course-ui-linkBtn:hover {
 
   .course-ui-fade {
     animation: course-ui-fade 150ms linear both !important;
+  }
+}
+
+/* Keep the course controls reachable when the desktop navigation no longer fits beside them. */
+@media (max-width: 650px) {
+  .appSurface:has(.course-ui-page) .header {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+
+  .appSurface:has(.course-ui-page) .headerBrand {
+    white-space: normal;
+    font-size: 16px;
+  }
+
+  .appSurface:has(.course-ui-page) .headerRight {
+    gap: 8px;
+  }
+
+  .appSurface:has(.course-ui-page) .employeeMeta {
+    display: none;
+  }
+
+  .shellBody:has(.course-ui-page) {
+    flex-direction: column;
+  }
+
+  .shellBody:has(.course-ui-page) .sidebar {
+    flex: 0 0 auto;
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    padding: 4px 8px;
+  }
+
+  .shellBody:has(.course-ui-page) .sidebarToggle {
+    position: static;
+    flex: 0 0 24px;
+    margin: 0;
+  }
+
+  .shellBody:has(.course-ui-page) .navItem {
+    flex: 0 0 auto;
+    width: auto;
+    height: 36px;
+    padding-inline: 8px;
+  }
+
+  .course-ui-page {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .course-ui-page .course-ui-tab {
+    margin-right: 8px;
+    font-size: 14px;
+  }
+
+  .course-ui-page .course-ui-lang {
+    flex: 1 0 100%;
   }
 }

@@ -27,7 +27,7 @@ import { CourseInfoSection } from './course-editor/CourseInfoSection';
 import { CourseContentSection } from './course-editor/CourseContentSection';
 import { CourseTrialSection } from './course-editor/CourseTrialSection';
 import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
-import { L, buttonStyle, fmtDate, inputStyle, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
+import { L, buttonStyle, fmtDate, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
 
 type Tab = 'info' | 'content' | 'trial' | 'versions';
 
@@ -405,8 +405,8 @@ export function CourseEditorPage() {
         )}
         {tab !== 'versions' && course.learningLanguages.length > 1 && (
           <div className="course-ui-lang">
-            <span>{L(locale, '内容语言', 'Content language')}</span>
-            <select aria-label={L(locale, '内容语言', 'Content language')} value={contentLanguage} onChange={(event) => setContentLanguage(event.target.value)} style={inputStyle}>
+            <label htmlFor="course-content-language">{L(locale, '内容语言', 'Content language')}</label>
+            <select id="course-content-language" value={contentLanguage} onChange={(event) => setContentLanguage(event.target.value)}>
               {course.learningLanguages.map((language) => <option key={language} value={language}>{languageLabel(locale, language)}</option>)}
             </select>
           </div>
@@ -434,7 +434,7 @@ export function CourseEditorPage() {
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
-          {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} onContentLanguageChange={setContentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
           {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>

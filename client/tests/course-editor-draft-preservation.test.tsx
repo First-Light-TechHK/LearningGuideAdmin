@@ -295,9 +295,9 @@ test('切换内容语言仍是身份变化：草稿从服务器整份重新取�
   const marker = 'PROBE-TEXT-EN-ONLY-20261123'
   typeStudyText(marker)
 
-  const zhPill = screen.getByTestId('study-lang-zh-CN')
-  assert.ok(zhPill, 'content language pill should be rendered for a bilingual course')
-  fireEvent.click(zhPill)
+  const language = screen.getByRole('combobox', { name: 'Content language' })
+  assert.ok(language, 'top content language selector should be rendered for a bilingual course')
+  fireEvent.change(language, { target: { value: 'zh-CN' } })
 
   await waitFor(() => {
     assert.match(textEditor().innerHTML, /贝塔标题/, 'Chinese draft should come from the server snapshot')
@@ -325,7 +325,7 @@ test('保存中文学习与探索后保留尚未保存的英文正文草稿', as
   typeStudyText(englishMarker)
   await new Promise((resolve) => setTimeout(resolve, 600))
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   const chineseMarker = 'SAVED-CHINESE-BODY-20261201'
   typeStudyText(chineseMarker)
@@ -337,7 +337,7 @@ test('保存中文学习与探索后保留尚未保存的英文正文草稿', as
   const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
   assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { textHtml?: string }).textHtml?.includes(chineseMarker)))
 
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, new RegExp(englishMarker)))
   assert.doesNotMatch(textEditor().innerHTML, new RegExp(chineseMarker))
   fireEvent.click(screen.getByRole('button', { name: 'Video' }))
@@ -395,7 +395,7 @@ test('Bug 6: 切换语言保留未保存的共享字段（标题/简介/阅读�
   fireEvent.change(screen.getByTestId('lesson-desc-zh'), { target: { value: 'SHARED-DESC-ZH' } })
   fireEvent.change(screen.getByTestId('reading-title'), { target: { value: 'SHARED-BOOK-TITLE' } })
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
 
   await waitFor(() => {
     assert.match(textEditor().innerHTML, /贝塔标题/)
@@ -414,7 +414,7 @@ test('Bug 6: 在 zh-CN 保存后同步共享字段到 en-GB 草稿；若 en-GB �
 
   // Scenario A: only shared field edited in en-GB, then switched to zh-CN and saved -> en-GB draft removed
   fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-ONLY-TITLE' } })
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.ok(window.sessionStorage.getItem(enKey)))
 
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -422,12 +422,12 @@ test('Bug 6: 在 zh-CN 保存后同步共享字段到 en-GB 草稿；若 en-GB �
   await waitFor(() => assert.equal(window.sessionStorage.getItem(enKey), null, 'clean other-language draft should be removed after shared save'))
 
   // Scenario B: shared + language-specific edited in en-GB, switched to zh-CN and saved -> en-GB keeps textHtml and syncs shared base/draft
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
   typeStudyText('UNSAVED-EN-ONLY')
   fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-AND-LOCAL-TITLE' } })
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => assert.ok(server!.detailGets() >= 3))
@@ -444,7 +444,7 @@ test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保�
   await openContentTab()
 
   fireEvent.change(screen.getByTestId('lesson-title-zh'), { target: { value: 'SHARED-ONLY-TITLE-ZH' } })
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   assert.equal((screen.getByTestId('lesson-title-zh') as HTMLInputElement).value, 'SHARED-ONLY-TITLE-ZH')
 
@@ -453,11 +453,11 @@ test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保�
   assert.equal(Boolean(screen.queryByTestId('study-lang-dirty-en-GB')), false)
   assert.equal(Boolean(screen.queryByTestId('content-other-draft-note')), false)
 
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
   typeStudyText('EN-SPECIFIC-BODY')
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   await screen.findByTestId('study-lang-dirty-en-GB')
   await screen.findByTestId('content-other-draft-note')

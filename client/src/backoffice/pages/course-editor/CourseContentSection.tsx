@@ -151,7 +151,6 @@ export function CourseContentSection({
   activeLessonId,
   setActiveLessonId,
   contentLanguage,
-  onContentLanguageChange,
   issueFocus,
   onIssueFocused,
   busy,
@@ -165,7 +164,6 @@ export function CourseContentSection({
   activeLessonId: string;
   setActiveLessonId: (value: string) => void;
   contentLanguage: string;
-  onContentLanguageChange?: (language: string) => void;
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
   busy: boolean;
@@ -1362,15 +1360,13 @@ export function CourseContentSection({
                         const langHasIssue = lessonIssues.some((issue) => issue.language === lang && isStudyPartIssue(issue));
                         const otherDirty = !active && otherDirtyLanguages.includes(lang);
                         return (
-                          <button
+                          <span
                             key={lang}
-                            type="button"
                             data-testid={`study-lang-${lang}`}
-                            aria-pressed={active}
+                            aria-current={active ? 'true' : undefined}
                             data-dirty={otherDirty ? 'true' : undefined}
-                            onClick={() => onContentLanguageChange?.(lang)}
                             style={{
-                              ...buttonStyle,
+                              border: '1px solid',
                               padding: '4px 10px',
                               fontSize: 12,
                               borderRadius: 999,
@@ -1381,7 +1377,7 @@ export function CourseContentSection({
                             }}
                           >
                             {languageLabel(locale, lang)}{' '}
-                            <span style={{ color: langHasIssue ? '#b42318' : '#1E7A3C' }}>
+                            <span role="img" aria-label={langHasIssue ? L(locale, '有未完成项', 'Needs attention') : L(locale, '已完成', 'Complete')} style={{ color: langHasIssue ? '#b42318' : '#1E7A3C' }}>
                               {langHasIssue ? '!' : '✓'}
                             </span>
                             {otherDirty && (
@@ -1394,7 +1390,7 @@ export function CourseContentSection({
                                 •
                               </span>
                             )}
-                          </button>
+                          </span>
                         );
                       })}
                     </div>

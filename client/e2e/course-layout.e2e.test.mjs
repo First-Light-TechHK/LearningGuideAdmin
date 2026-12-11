@@ -378,3 +378,39 @@ test('880×800（<900）：页面本体不滚动、无横向溢出（壳层 card
     await context.close()
   }
 })
+
+test('the top course language selector is reachable on narrow screens and preserves the study draft', async () => {
+  DETAIL.lessons[0].learningPoints.push({ id: 'point-en-video', language: 'en-GB', code: 'V1', title: 'Old video point', source: 'VIDEO', timeSeconds: 22, sortOrder: 0 })
+  for (const locale of ['en-GB', 'zh-CN']) {
+    for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }, { width: 880, height: 800 }]) {
+      const { context, page } = await open(viewport, locale)
+      try {
+        await page.goto(`${base}/${locale}/course/c1`)
+        await page.getByTestId('course-tab-content').click()
+        const language = page.getByRole('combobox', { name: locale === 'en-GB' ? 'Content language' : '内容语言', exact: true })
+        await language.waitFor()
+        const reachable = await language.evaluate(element => {
+          const { x, y, width, height } = element.getBoundingClientRect()
+          return x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight &&
+            document.elementFromPoint(x + width / 2, y + height / 2) === element
+        })
+        assert.ok(reachable, `${locale}, ${viewport.width}px: top course language is visible and hit-testable`)
+        assert.equal(await language.count(), 1)
+        const switchLocale = page.getByRole('button', { name: /切换到|Switch to/i })
+        await switchLocale.click({ trial: true })
+        const point = page.getByTestId('point-title').last()
+        await point.fill('Uncommitted editable point')
+        await page.getByTestId('course-tab-versions').focus()
+        await page.keyboard.press('Tab')
+        assert.equal(await language.evaluate(element => document.activeElement === element), true)
+        await language.selectOption('zh-CN')
+        await page.getByTestId('study-lang-dirty-en-GB').waitFor()
+        assert.equal(await page.getByTestId('study-lang-zh-CN').getAttribute('aria-current'), 'true')
+        await language.selectOption('en-GB')
+        assert.equal(await point.inputValue(), 'Uncommitted editable point')
+      } finally {
+        await context.close()
+      }
+    }
+  }
+})
