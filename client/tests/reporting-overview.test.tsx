@@ -223,3 +223,47 @@ test('only a strict legacy report with complete consecutive verified dates can s
     assert.deepEqual(Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent), ['—','—','—'])
   } finally { server.restore() }
 })
+
+test('today’s registrations are separate from completed Hong Kong days in both locales', async () => {
+  for (const copy of [
+    { locale: 'en-GB', label: 'New registrations today', hint: 'Hong Kong time, as of this query', registrations: 'Registrations', average: 'Average per day', unavailable: 'Data unavailable' },
+    { locale: 'zh-CN', label: '今日新增注册', hint: '香港时间，截至本次查询', registrations: '注册', average: '每日平均', unavailable: '数据暂不可用' },
+  ]) {
+    const server = installFakeServer()
+    const history = {
+      startDate: '2026-12-04', endDate: '2026-12-10', timeZone: 'Asia/Hong_Kong',
+      uniqueVisitors: 0, newRegistrations: 14, totalRegisteredStudents: 31, newPayingStudents: 0,
+      daily: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-${String(4 + index).padStart(2, '0')}`, visitors: 0, registrations: 2, paying: 0 })),
+    }
+    let today = {}
+    server.on('GET', '/api/reporting/students', () => ({ data: { ...history, ...today } }))
+    const renderReport = () => render(<MemoryRouter initialEntries={[`/${copy.locale}/reporting`]}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    try {
+      for (const [fields, expected, date] of [
+        [{}, copy.unavailable, null],
+        [{ todayDate: '2026-12-11', todayRegistrations: 0 }, '0', '2026-12-11'],
+        [{ todayDate: '2026-12-11', todayRegistrations: 9 }, '9', '2026-12-11'],
+        [{ todayDate: '2026-12-11', todayRegistrations: null }, copy.unavailable, '2026-12-11'],
+        [{ todayDate: '2026-12-11', todayRegistrations: -1 }, copy.unavailable, '2026-12-11'],
+        [{ todayDate: '2026-12-11', todayRegistrations: '3' }, copy.unavailable, '2026-12-11'],
+        [{ todayDate: '2026-02-30', todayRegistrations: 9 }, copy.unavailable, null],
+        [{ todayDate: history.endDate, todayRegistrations: 9 }, copy.unavailable, null],
+        [{ todayDate: '2026-12-12', todayRegistrations: 9 }, copy.unavailable, null],
+      ] as const) {
+        today = fields
+        const view = renderReport()
+        const line = await screen.findByText((_, el) => el?.tagName === 'P' && el.textContent.startsWith(copy.label))
+        assert.equal(line.querySelector('strong')?.textContent, expected)
+        assert.equal(line.querySelector('time')?.dateTime ?? null, date)
+        assert.equal(line.textContent.includes(copy.hint), date !== null)
+        assert.ok(screen.getByText('2026-12-04 – 2026-12-10 ·'))
+        assert.ok(screen.getByText('14'))
+        fireEvent.click(screen.getByRole('button', { name: copy.registrations }))
+        assert.equal(screen.getByText(copy.average).querySelector('strong')?.textContent, '2')
+        assert.ok(screen.getByRole('button', { name: `2026-12-10 · ${copy.registrations} 2` }))
+        assert.equal(screen.queryByRole('button', { name: /^2026-12-11/ }), null)
+        view.unmount()
+      }
+    } finally { server.restore() }
+  }
+})

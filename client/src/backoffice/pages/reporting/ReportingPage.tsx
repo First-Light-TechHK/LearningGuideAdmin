@@ -18,6 +18,7 @@ type OrderReport = Period & {
 }
 type StudentReport = Period & {
   uniqueVisitors: Metric; newRegistrations: Metric; newPayingStudents: Metric; totalRegisteredStudents: Metric
+  todayRegistrations?: Metric; todayDate?: string
   daily: { date: string; visitors: Metric; registrations: Metric; paying: Metric }[]
 }
 type CourseReport = Period & {
@@ -45,7 +46,7 @@ async function fetchReport(tab: Tab, period: number, signal: AbortSignal): Promi
 }
 
 function epochDay(date: string | null | undefined) {
-  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
   const instant = Date.parse(date + 'T00:00:00Z')
   return Number.isFinite(instant) && new Date(instant).toISOString().slice(0, 10) === date ? instant / 86_400_000 : null
 }
@@ -119,7 +120,15 @@ export function ReportingPage() {
   let content
   if (report?.tab === 'students') {
     const d = report.data
+    const endDay = epochDay(d.endDate)
+    const todayDate = endDay !== null && epochDay(d.todayDate) === endDay + 1 ? d.todayDate : undefined
+    const todayRegistrations = todayDate && typeof d.todayRegistrations === 'number' && Number.isSafeInteger(d.todayRegistrations) && d.todayRegistrations >= 0
+      ? d.todayRegistrations
+      : null
     content = <>
+      <p>{L('今日新增注册', 'New registrations today')} · <strong>{valueText(todayRegistrations)}</strong>
+        {todayDate && <> · <time dateTime={todayDate}>{todayDate}</time> {L('香港时间，截至本次查询', 'Hong Kong time, as of this query')}</>}
+      </p>
       <dl className="reportKpis">{kpi(observedLabel(L('独立访客', 'Unique visitors')), valueText(d.uniqueVisitors))}{kpi(L('新增注册', 'New registrations'), valueText(d.newRegistrations))}{kpi(L('新增付费学员', 'New paying students'), valueText(d.newPayingStudents))}</dl>
       {d.newPayingStudents == null && <details className="reportNote"><summary>{L('数据说明', 'Data notes')}</summary><p>{L('缺少可核实的历史付款记录，暂无法统计首次付费。', 'First-time payer counts require verified payment history.')}</p></details>}
       <p>{L('截至期末注册学员总数', 'Total registered students at period end')} · {valueText(d.totalRegisteredStudents)}</p>
@@ -187,6 +196,7 @@ export function ReportingPage() {
     <label>{L('统计周期','Period')} <select value={period} onChange={e=>{setPeriod(Number(e.target.value));setExpanded(false)}}>{[[1,L('昨天','Yesterday')],[7,L('最近 7 天','Last 7 days')],[30,L('最近 30 天','Last 30 days')]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
     </div>
     <p className="reportPeriod">
+      {tab === 'students' && L('历史统计 · ', 'Historical period · ')}
       {periodInfo && <strong>{periodInfo.startDate} – {periodInfo.endDate} · </strong>}
       {L('香港时间，截至昨天，不含今天', 'Hong Kong time, through yesterday. Today is excluded.')}
     </p>
