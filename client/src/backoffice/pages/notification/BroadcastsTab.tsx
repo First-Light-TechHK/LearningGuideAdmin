@@ -15,6 +15,8 @@ import { t } from '../../lib/i18n/messages'
 import { useLocale } from '../../lib/navigation'
 import { notificationsApi } from '../../lib/notificationsApi'
 import {
+  BROADCAST_BODY_MAX_LENGTH,
+  BROADCAST_TITLE_MAX_LENGTH,
   broadcastLanguageLabel,
   countLabel,
   formatHktDateTime,
@@ -666,14 +668,14 @@ export function BroadcastEditor({
           <label className="field notificationField">
             <span className="notificationFieldHead">
               <span className="fieldLabel">{t(locale, 'notification.broadcasts.title')}</span>
-              <span className={visibleTitle.length > 60 ? 'notificationCounter notificationCounterOver' : 'notificationCounter'}>
-                {visibleTitle.length} / 60
+              <span className={visibleTitle.length > BROADCAST_TITLE_MAX_LENGTH ? 'notificationCounter notificationCounterOver' : 'notificationCounter'}>
+                {visibleTitle.length} / {BROADCAST_TITLE_MAX_LENGTH}
               </span>
             </span>
             <input
               className={fieldsByField.has(language === 'en' ? 'titleEn' : 'titleZh') ? 'fieldInput notificationFieldInvalid' : 'fieldInput'}
               value={visibleTitle}
-              maxLength={120}
+              maxLength={BROADCAST_TITLE_MAX_LENGTH}
               onChange={(event) => setVisibleTitle(event.target.value)}
             />
             {fieldsByField.has(language === 'en' ? 'titleEn' : 'titleZh') ? (
@@ -684,14 +686,14 @@ export function BroadcastEditor({
           <label className="field notificationField">
             <span className="notificationFieldHead">
               <span className="fieldLabel">{t(locale, 'notification.broadcasts.message')}</span>
-              <span className={visibleBody.length > 300 ? 'notificationCounter notificationCounterOver' : 'notificationCounter'}>
-                {visibleBody.length} / 300
+              <span className={visibleBody.length > BROADCAST_BODY_MAX_LENGTH ? 'notificationCounter notificationCounterOver' : 'notificationCounter'}>
+                {visibleBody.length} / {BROADCAST_BODY_MAX_LENGTH}
               </span>
             </span>
             <textarea
               className={fieldsByField.has(language === 'en' ? 'bodyEn' : 'bodyZh') ? 'fieldInput notificationTextarea notificationFieldInvalid' : 'fieldInput notificationTextarea'}
               value={visibleBody}
-              maxLength={600}
+              maxLength={BROADCAST_BODY_MAX_LENGTH}
               onChange={(event) => setVisibleBody(event.target.value)}
             />
             {fieldsByField.has(language === 'en' ? 'bodyEn' : 'bodyZh') ? (

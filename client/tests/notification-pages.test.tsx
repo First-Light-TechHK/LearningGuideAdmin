@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type {
@@ -666,6 +667,45 @@ function json(status: number, body: unknown) {
 }
 
 const okBody = (data: unknown) => json(200, { success: true, data, error: null, message: 'OK' })
+
+test('broadcast fields cap pasted text in both languages before saving', async () => {
+  const requests = recordFetch((request) =>
+    request.method === 'GET' ? okBody({ all: 1, paid: 1 }) : okBody({ ok: true, broadcast: { id: 'b1' } }),
+  )
+  const user = userEvent.setup()
+  render(
+    <MemoryRouter>
+      <BroadcastEditorAsAdmin onBack={() => {}} onSaved={() => {}} />
+    </MemoryRouter>,
+  )
+
+  const title = screen.getByRole<HTMLInputElement>('textbox', { name: /^Title/ })
+  const message = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /^Message/ })
+  for (const [language, titleCharacter, bodyCharacter] of [
+    [/^English/, 'A', 'B'],
+    [/^中文/, '通', '告'],
+  ] as const) {
+    await user.click(screen.getByRole('button', { name: language }))
+    await user.click(title)
+    await user.paste(titleCharacter.repeat(61))
+    await user.click(message)
+    await user.paste(bodyCharacter.repeat(301))
+    assert.equal(title.value, titleCharacter.repeat(60))
+    assert.equal(message.value, bodyCharacter.repeat(300))
+  }
+
+  await user.click(screen.getByRole('button', { name: 'Save draft' }))
+  const request = requests.find(({ method }) => method === 'POST')
+  assert.deepEqual(request?.body, {
+    titleEn: 'A'.repeat(60),
+    bodyEn: 'B'.repeat(300),
+    titleZh: '通'.repeat(60),
+    bodyZh: '告'.repeat(300),
+    buttonText: null,
+    buttonLink: null,
+    audience: 'all',
+  })
+})
 
 async function sendEditedDraft() {
   render(
