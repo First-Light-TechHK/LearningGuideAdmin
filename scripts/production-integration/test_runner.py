@@ -1,4 +1,5 @@
 """Local guard tests, including failure paths that must never become 'skipped'."""
+import copy
 import datetime
 import os
 from pathlib import Path
@@ -37,6 +38,53 @@ class RunnerTest(unittest.TestCase):
                     good.replace('skipped 0', 'skipped 1'), good.replace('todo 0', 'todo 1')]:
             with self.assertRaises(RuntimeError):
                 run.count_passing_tests(bad)
+
+    def test_course_e2e_requires_all_original_suites_and_only_passing_assertions(self):
+        server = Path('/temporary/server')
+        suites = [
+            'test/commerce-courses-workflow.e2e-spec.ts', 'test/course-write.e2e-spec.ts',
+            'test/publishing-lifecycle-races.e2e-spec.ts', 'test/course-readings.e2e-spec.ts',
+        ]
+        self.assertEqual(list(run.COURSE_E2E), suites)
+        report = {
+            'success': True, 'wasInterrupted': False, 'numTotalTestSuites': 4, 'numPassedTestSuites': 4,
+            'numTotalTests': 4, 'numPassedTests': 4, 'numFailedTests': 0, 'numFailedTestSuites': 0,
+            'numPendingTestSuites': 0, 'numPendingTests': 0, 'numTodoTests': 0, 'numRuntimeErrorTestSuites': 0,
+            'testResults': [{'name': str(server / path), 'status': 'passed',
+                             'assertionResults': [{'status': 'passed'}]} for path in suites],
+        }
+        self.assertEqual(run.count_course_e2e(report, server), 4)
+        for key, value in [('success', False), ('wasInterrupted', True), ('numTotalTestSuites', 3),
+                           ('numPassedTests', 0), ('numTodoTests', 1), ('numPendingTests', 1),
+                           ('numFailedTests', 1), ('numFailedTestSuites', 1), ('numRuntimeErrorTestSuites', 1),
+                           ('testResults', []), ('testResults', report['testResults'][:-1])]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                run.count_course_e2e({**report, key: value}, server)
+        for mutation in [{'name': str(server / suites[1])}, {'name': '/elsewhere/' + suites[0]},
+                         {'status': 'failed'}, {'assertionResults': []},
+                         *[{'assertionResults': [{'status': value}]} for value in ('pending', 'failed', 'todo', 'skipped')]]:
+            bad = copy.deepcopy(report)
+            bad['testResults'][0].update(mutation)
+            with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
+                run.count_course_e2e(bad, server)
+
+    def test_course_e2e_uses_its_own_roots_and_does_not_accept_a_missing_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = root / 'admin/server'
+            def invoke(command, extra, cwd, timeout):
+                self.assertEqual(cwd, server)
+                self.assertEqual(command[:7], ['npm', 'run', 'test:e2e', '--', '--runInBand', '--ci', '--runTestsByPath'])
+                self.assertEqual(command[7:11], list(run.COURSE_E2E))
+                self.assertIn('--json', command)
+                self.assertEqual(extra['DATABASE_URL'], 'isolated')
+                self.assertEqual(extra['HELPDESK_TEST_DATABASE_URL'], 'isolated')
+                for key in ('COURSE_MEDIA_ROOT', 'COURSE_PACKAGE_ROOT'):
+                    path = Path(extra[key])
+                    self.assertTrue(path.is_relative_to(root) and path.is_dir() and not list(path.iterdir()))
+                self.assertNotEqual(extra['COURSE_MEDIA_ROOT'], extra['COURSE_PACKAGE_ROOT'])
+            with self.assertRaises(RuntimeError):
+                run.run_course_e2e(invoke, 'npm', server, root, 'isolated')
 
     def test_original_migrations_are_bound_by_name_and_content(self):
         with tempfile.TemporaryDirectory() as tmp:

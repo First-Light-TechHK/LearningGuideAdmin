@@ -21,6 +21,12 @@ import urllib.request
 HERE = pathlib.Path(__file__).resolve().parent
 UTC8 = dt.timezone(dt.timedelta(hours=8))
 SHA = re.compile(r'[0-9a-f]{40}')
+COURSE_E2E = (
+    'test/commerce-courses-workflow.e2e-spec.ts',
+    'test/course-write.e2e-spec.ts',
+    'test/publishing-lifecycle-races.e2e-spec.ts',
+    'test/course-readings.e2e-spec.ts',
+)
 # Same source scopes as each repository's reviewed build identity writer.
 PORTAL_INPUTS = (
     'package.json package-lock.json next.config.ts tsconfig.json middleware.ts instrumentation.ts apprunner.yaml '
@@ -107,6 +113,46 @@ def count_passing_tests(tap):
     return counts['pass']
 
 
+def count_course_e2e(report, server):
+    """Require the exact files and reconcile Jest totals with individual assertions."""
+    reason = 'missing, failed or incomplete course E2E tests'
+    check(isinstance(report, dict) and report.get('success') is True
+          and report.get('wasInterrupted') is False, reason)
+    suites = report.get('testResults')
+    expected = {str(server / path) for path in COURSE_E2E}
+    check(isinstance(suites, list) and len(suites) == len(expected), reason)
+    passed = 0
+    for suite in suites:
+        check(isinstance(suite, dict) and suite.get('name') in expected
+              and suite.get('status') == 'passed', reason)
+        expected.remove(suite['name'])
+        assertions = suite.get('assertionResults')
+        check(isinstance(assertions, list) and assertions
+              and all(isinstance(test, dict) and test.get('status') == 'passed' for test in assertions), reason)
+        passed += len(assertions)
+    counts = {
+        'numTotalTestSuites': len(COURSE_E2E), 'numPassedTestSuites': len(COURSE_E2E),
+        'numTotalTests': passed, 'numPassedTests': passed, 'numFailedTests': 0,
+        'numFailedTestSuites': 0, 'numPendingTests': 0, 'numPendingTestSuites': 0,
+        'numRuntimeErrorTestSuites': 0, 'numTodoTests': 0,
+    }
+    check(passed > 0 and all(type(report.get(key)) is int and report[key] == n for key, n in counts.items()), reason)
+    return passed
+
+
+def run_course_e2e(run, npm, server, root, database):
+    media, packages = root / 'e2e-media', root / 'e2e-packages'
+    for directory in (media, packages):
+        directory.mkdir(mode=0o700)
+    report = root / 'course-e2e.json'
+    run([npm, 'run', 'test:e2e', '--', '--runInBand', '--ci', '--runTestsByPath', *COURSE_E2E,
+         '--json', '--outputFile', report],
+        {'NODE_ENV': 'test', 'CI': 'true', 'DATABASE_URL': database, 'HELPDESK_TEST_DATABASE_URL': database,
+         'COURSE_MEDIA_ROOT': str(media), 'COURSE_PACKAGE_ROOT': str(packages)}, server, timeout=900)
+    check(report.is_file() and not report.is_symlink(), 'missing course E2E report')
+    return count_course_e2e(load(report), server)
+
+
 def migration_manifest(admin):
     paths = (admin / 'server/prisma/migrations').glob('*/migration.sql')
     rows = sorted(f'{p.parent.name}|{hashlib.sha256(p.read_bytes()).hexdigest()}' for p in paths)
@@ -178,6 +224,7 @@ def main():
         pg_test = admin / 'server/test/study-save.pg.test.cjs'
         probes = [scripts / name for name in ('probe.cjs', 'course.cjs', 'tls-proxy.cjs', 'loopback.cjs')]
         probes.append(pg_test)
+        probes.extend(admin / 'server' / path for path in (*COURSE_E2E, 'test/jest-e2e.json'))
         if paired:
             probes.append(contract)
         check(all(p.is_file() and not p.is_symlink() for p in probes), 'missing versioned test or contract')
@@ -231,7 +278,7 @@ def main():
         check((pathlib.Path(share) / 'postgres.bki').is_file(), 'invalid pg_config sharedir')
         stage = 'initialize-private-cluster'
         owner = 'qa_' + secrets.token_hex(12)
-        pdbname, adbname = owner + '_p', owner + '_a'
+        pdbname, adbname, e2ename = owner + '_p', owner + '_a', owner + '_e'
         password = secrets.token_hex(32)
         token = secrets.token_hex(32)
         pgport, portalport, adminport, tlsport = [port() for _ in range(4)]
@@ -273,11 +320,12 @@ def main():
         else:
             raise RuntimeError('private PostgreSQL did not start')
         check(value == f'{pgdata}|{owner}', 'unexpected PostgreSQL cluster')
-        for db in ((pdbname, adbname) if paired else (adbname,)):
+        for db in ((pdbname, adbname, e2ename) if paired else (adbname, e2ename)):
             run([*psql, '-d', 'postgres', '-c', f'CREATE DATABASE {db};'], pgcred)
         check(run([*psql, '-d', adbname, '-c', "select default_version from pg_available_extensions where name='vector'"], pgcred).strip() == '0.8.7', 'pgvector 0.8.7 unavailable')
         pdb = f'postgresql://{owner}:{password}@127.0.0.1:{pgport}/{pdbname}?sslmode=disable'
         adb = f'postgresql://{owner}:{password}@127.0.0.1:{pgport}/{adbname}?sslmode=disable'
+        e2edb = f'postgresql://{owner}:{password}@127.0.0.1:{pgport}/{e2ename}?sslmode=disable'
         purl = f'http://127.0.0.1:{portalport}'
         adminurl = f'https://127.0.0.1:{tlsport}'
         stage = 'schema-and-migrations'
@@ -288,11 +336,17 @@ def main():
                 'REPORTING_ANALYTICS_VERIFIED_THROUGH': str(today-dt.timedelta(days=1))}
         if paired:
             run([node, '--import', 'tsx', '--require', './scripts/register-tsconfig-paths.cjs', '-e', SEED], penv, portal)
-        run([node, 'node_modules/prisma/build/index.js', 'migrate', 'deploy'], {'DATABASE_URL': adb}, admin / 'server')
-        applied = run([*psql, '-d', adbname, '-c',
-                       'SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL'], pgcred)
-        check(sorted(applied.splitlines()) == migrations, 'Prisma migration names or checksums differ from the Git archive')
-        check(run([*psql, '-d', adbname, '-c', "select extversion || '|' || '[1,2,3]'::vector from pg_extension where extname='vector'"], pgcred).strip() == '0.8.7|[1,2,3]', 'vector extension load failed')
+        # E2E fixtures provision employees and mutate media. Keep those writes
+        # out of the database used by the study tests and browser bootstrap.
+        for name, url in ((adbname, adb), (e2ename, e2edb)):
+            run([node, 'node_modules/prisma/build/index.js', 'migrate', 'deploy'], {'DATABASE_URL': url}, admin / 'server')
+            applied = run([*psql, '-d', name, '-c',
+                           'SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL'], pgcred)
+            check(sorted(applied.splitlines()) == migrations, 'Prisma migration names or checksums differ from the Git archive')
+            check(run([*psql, '-d', name, '-c', "select extversion || '|' || '[1,2,3]'::vector from pg_extension where extname='vector'"], pgcred).strip() == '0.8.7|[1,2,3]', 'vector extension load failed')
+        stage = 'course-e2e-tests'
+        e2e_passed = run_course_e2e(run, npm, admin / 'server', root, e2edb)
+        print(f'course-e2e-tests: {len(COURSE_E2E)} suites, {e2e_passed} passed, no skipped tests', file=sys.stderr)
         stage = 'course-database-tests'
         tap = run([node, '--test', '--test-reporter=tap', 'test/study-save.pg.test.cjs'],
                   {'STUDY_TEST_DATABASE_URL': adb}, admin / 'server')
@@ -366,6 +420,7 @@ def main():
         print(json.dumps({'schemaVersion': 2, 'mode': mode, 'adminSha': args.admin_sha, 'adminDigest': adigest,
                           'pgVersion': version, 'pgvectorVersion': '0.8.7', 'migrations': len(migrations),
                           'nodeVersion': node_version, 'courseDatabaseTests': passed, 'course': results['course'],
+                          'courseE2eSuites': len(COURSE_E2E), 'courseE2eTests': e2e_passed,
                           **({'portalSha': args.portal_sha, 'portalDigest': pdigest, 'summary': results['summary']} if paired else {})},
                          ensure_ascii=False, indent=2))
         return 0

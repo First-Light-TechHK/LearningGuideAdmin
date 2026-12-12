@@ -25,12 +25,31 @@ The runner verifies each full SHA against HEAD and uses Git archives, including
 the probes and database tests, even with shallow checkouts. Uncommitted files
 are excluded. The launcher itself must match its archived copy. Each app runs
 npm ci and a production build. Build commits and source digests must match
-the pristine archives. Admin generates Prisma, applies the original migrations
-to a new database and compares all successful migration names and checksums
-against Git. The vector extension is exercised with a live query.
+the pristine archives. Admin generates Prisma and applies all original migrations
+independently to two empty databases. For each database the runner compares
+successful migration names and checksums against Git and exercises the vector
+extension with a live query.
+
+Both modes first run four existing Nest E2E suites in the dedicated test
+database with private media and package directories. These fixtures provision
+employees and must stay separate from the browser's first-login setup.
+The command in the archived server directory is
+
+```sh
+npm run test:e2e -- --runInBand --ci --runTestsByPath \
+  test/commerce-courses-workflow.e2e-spec.ts test/course-write.e2e-spec.ts \
+  test/publishing-lifecycle-races.e2e-spec.ts test/course-readings.e2e-spec.ts \
+  --json --outputFile "$PRIVATE_REPORT"
+```
+
+The runner requires a successful process, exactly these four report paths,
+nonempty passing assertions in every suite and matching Jest totals. Missing,
+duplicate, interrupted, failed, pending, skipped and todo results fail the run.
+The temporary report stays private. The summary includes only the additional
+counts `courseE2eSuites` and `courseE2eTests`.
 
 The course suite runs `server/test/study-save.pg.test.cjs` against the
-migrated database and rejects missing, skipped and failed tests. It starts
+other migrated Admin database and rejects missing, skipped and failed tests. It starts
 Nest and the built Vite client over temporary local TLS. Two Chromium pages
 share one signed-in employee. The first save commits, then the browser loses
 the response. A retry must reuse the same operation and leave a single receipt.
