@@ -30,9 +30,10 @@ Nest, Next, PostgreSQL, access control and two-tab saves.
   catalogue. Keep those expectations independent of the page implementation.
   `fixture.*` denotes a known data value. Negative controls mutate a real sign-in
   heading to the wrong string in the same language and then to an unresolved variable.
-- Rows contain only the language, route template, state, counts, status and successful
-  control locations / keys. The optional report omits raw DOM, API payloads and user
-  input. A failed assertion still fails the command. A missing scenario is `blocked`,
+- Rows list the language, route template, state, counts, status and successful
+  control locations / keys. Their `expected` and `actual` text appears only after a
+  fixed-value match. Input values and email examples are redacted. Raw DOM and API
+  payloads are never exported. A missing scenario is `blocked`,
   an unexpected redirect is `failed`. Only the settings index has an expected
   `redirect`. Its employee-account destination is checked separately.
 

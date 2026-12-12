@@ -60,8 +60,14 @@ export async function verify(page, locale, route, state, controls, options = {})
     await element.waitFor({ state: 'visible', timeout: 10000 })
     const actual = attr === 'text' ? await element.innerText()
       : attr === 'inputValue' ? await element.inputValue() : await element.getAttribute(attr)
-    compare(actual, literal ?? expected(locale, key, vars), id)
-    row.controls.push({ selector, attr, key })
+    const configured = literal ?? expected(locale, key, vars)
+    compare(actual, configured, id)
+    // Export only text already proven equal to our fixed fixtures or catalogue.
+    // Inputs, email examples and any unexpected text never enter the artifact.
+    const values = attr === 'inputValue' || configured.includes('@')
+      ? { redacted: true }
+      : { expected: configured.trim(), actual: actual.trim() }
+    row.controls.push({ selector, attr, key, ...values })
     row.checks++
   }
   row.reason = 'unexpected redirect after render'
