@@ -1,14 +1,15 @@
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { draftRevision } from './draft-revision';
 import { draftContentHash, versionContentHash } from './content-hash';
 
 /**
  * 内容写入的唯一入口（一个用户动作 = 一个事务）。
  *
- * runCourseWrite 做四件事：开事务 → 锁住课程行（FOR UPDATE）→ 执行本次写入 → markDraftChanged。
+ * runCourseWrite 在一个事务内锁住课程行、校验并推进修订、写入正文和更新草稿状态。
  * 写入失败整个事务回滚，页面上已输入的内容由页面保留、可以重试；同一门课的两次写入排队执行，
- * 不会互相覆盖，也不会拿到同一个序号。
+ * 持有条件版本的旧请求会检查是否冲突，无条件旧写仍可覆盖正文。
  */
 
 export type CourseTx = Prisma.TransactionClient;
@@ -76,27 +77,35 @@ export async function markDraftChanged(
   });
 }
 
+export type LegacyLessonEdit = {
+  lessonId: string;
+  language?: string;
+  fields: ('title' | 'description' | 'textHtml')[];
+};
+
 export type LegacyRevision = (
   tx: CourseTx,
   courseId: string,
+  intent?: LegacyLessonEdit | 'check-only',
 ) => Promise<() => void>;
 
 export async function runCourseWrite<T>(
   prisma: PrismaService,
   courseId: string,
   write: (tx: CourseTx) => Promise<T>,
-  legacyRevision?: LegacyRevision,
+  legacyRevision: LegacyRevision = draftRevision(null, null),
+  edit?: LegacyLessonEdit,
 ): Promise<T> {
   const { result, onCommit } = await prisma.$transaction(
     async (tx) => {
-      await lockCourse(tx, courseId);
-      const onCommit = await legacyRevision?.(tx, courseId);
+      // The revision check takes the course row lock before any write.
+      const onCommit = await legacyRevision(tx, courseId, edit);
       const result = await write(tx);
       await markDraftChanged(tx, courseId);
       return { result, onCommit };
     },
     { timeout: 60_000 },
   );
-  onCommit?.();
+  onCommit();
   return result;
 }

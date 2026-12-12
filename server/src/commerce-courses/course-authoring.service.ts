@@ -185,6 +185,7 @@ export class CourseAuthoringService {
     courseId: string,
     file:
       { originalname: string; mimetype?: string; buffer: Buffer } | undefined,
+    revision?: LegacyRevision,
   ) {
     const asset = await this.uploadMedia(courseId, file, 'COVER');
     try {
@@ -193,7 +194,7 @@ export class CourseAuthoringService {
           where: { id: courseId },
           data: { coverAssetId: asset.id },
         });
-      });
+      }, revision);
     } catch (error) {
       // 封面没绑上：刚传的文件和资产行不留下孤儿。
       await this.discardUploadedAsset(courseId, asset);
@@ -214,13 +215,13 @@ export class CourseAuthoringService {
       .catch(() => undefined);
   }
 
-  async deleteCover(courseId: string) {
+  async deleteCover(courseId: string, revision?: LegacyRevision) {
     await runCourseWrite(this.prisma, courseId, async (tx) => {
       await tx.commerceCourse.update({
         where: { id: courseId },
         data: { coverAssetId: null },
       });
-    });
+    }, revision);
     return { deleted: true };
   }
 
@@ -248,6 +249,7 @@ export class CourseAuthoringService {
     courseId: string,
     lessonId: string,
     input: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+    revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(input.language, 'language');
     const requests = parseVideoSegmentRequests(input.segments);
@@ -319,7 +321,7 @@ export class CourseAuthoringService {
         });
       }
       return segments;
-    });
+    }, revision);
     return this.lessonVideoList(courseId, saved);
   }
 
@@ -341,6 +343,7 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     assetId: string,
+    revision?: LegacyRevision,
   ) {
     // 下载、解析时长都放在事务外：事务里只做写入，不拿着课程锁等存储。
     await this.requireLesson(courseId, lessonId);
@@ -370,7 +373,7 @@ export class CourseAuthoringService {
         },
         update: { videoAssetId: assetId, videoDurationSeconds: duration },
       });
-    });
+    }, revision);
     return { assetId, durationSeconds: duration };
   }
 
@@ -425,6 +428,7 @@ export class CourseAuthoringService {
       sourceText?: string | null;
       localized?: unknown;
     },
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
@@ -459,7 +463,7 @@ export class CourseAuthoringService {
           localized: parseLocalized(body.localized, EXHIBIT_FIELDS),
         },
       });
-    });
+    }, revision);
   }
 
   async updateExhibit(
@@ -473,6 +477,7 @@ export class CourseAuthoringService {
       sourceText?: string | null;
       localized?: unknown;
     },
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
@@ -515,10 +520,10 @@ export class CourseAuthoringService {
             : {}),
         },
       });
-    });
+    }, revision);
   }
 
-  async deleteExhibit(courseId: string, lessonId: string, exhibitId: string) {
+  async deleteExhibit(courseId: string, lessonId: string, exhibitId: string, revision?: LegacyRevision) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
       const exhibit = lesson.exhibits.find((row) => row.id === exhibitId);
@@ -547,14 +552,14 @@ export class CourseAuthoringService {
       }
       await tx.exhibit.delete({ where: { id: exhibitId } });
       return { deleted: true };
-    });
+    }, revision);
   }
 
   /**
    * 展品排序：要给出本课时全部展品的新顺序，缺一个或多一个都不写（400）；
    * 不是本课时的展品 id 整批拒绝（404）。位置重新编成 1..N。
    */
-  async reorderExhibits(courseId: string, lessonId: string, input: unknown) {
+  async reorderExhibits(courseId: string, lessonId: string, input: unknown, revision?: LegacyRevision) {
     const ids = requireArray(input, 'exhibitIds', {
       code: 'EXHIBIT_ORDER_INVALID',
     });
@@ -601,7 +606,7 @@ export class CourseAuthoringService {
           sortOrder: index + 1,
         })),
       };
-    });
+    }, revision);
   }
 
   /**
@@ -633,6 +638,7 @@ export class CourseAuthoringService {
     rows: Array<{ code?: string; question: string; referenceAnswer: string }>,
     expectedVersion?: string | null,
     requestedLanguage?: string,
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
@@ -681,13 +687,14 @@ export class CourseAuthoringService {
         }
       }
       return { count: enabled ? rows.length : 0 };
-    });
+    }, revision);
   }
 
   async saveApplicationTest(
     courseId: string,
     lessonId: string,
     body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
@@ -723,7 +730,7 @@ export class CourseAuthoringService {
         }
       }
       return { enabled: body.enabled };
-    });
+    }, revision);
   }
 
   async parseDocx(
@@ -776,6 +783,7 @@ export class CourseAuthoringService {
   async importReadings(
     courseId: string,
     file: { originalname: string; buffer: Buffer } | undefined,
+    revision?: LegacyRevision,
   ) {
     const table = this.readTable(file);
     const missing = missingReadingColumns(table.headers);
@@ -837,7 +845,7 @@ export class CourseAuthoringService {
           })),
         errors: check.errors,
       };
-    });
+    }, revision);
   }
 
   /** Both templates use the same ordered, active lesson IDs, independent of display language. */
@@ -870,6 +878,7 @@ export class CourseAuthoringService {
     language: string | undefined,
     file: { originalname: string; buffer: Buffer } | undefined,
     singleLessonId?: string,
+    revision?: LegacyRevision,
   ) {
     const table = this.readTable(file);
     const requiredColumns = [
@@ -1003,7 +1012,7 @@ export class CourseAuthoringService {
         added++;
       }
       return { added, byLesson, errors };
-    });
+    }, revision);
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {

@@ -1155,7 +1155,16 @@ model LessonStudyReceipt {
   @@id([lessonId, actorId, requestId])
 }
 
+model LessonLegacyWrite {
+  lessonId String   @id
+  lesson   Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  revision Int
+  language String
+  fields   String[]
+}
+
 model Lesson {
+  legacyWrite        LessonLegacyWrite?
   studyReceipts      LessonStudyReceipt[]
   id                 String         @id @default(uuid())
   courseId           String

@@ -382,6 +382,30 @@ test('a study commit between publish preflight and the row lock prevents an obso
       rows.find((x) => x.language === 'zh-CN').description,
       'changed',
     );
+    await withEditor(async (agent, app) => {
+      const path = '/api/backoffice/courses/' + id;
+      await agent
+        .post(path + '/publish')
+        .set('If-Match', '"r7"')
+        .send({})
+        .expect(409);
+      const { observed, response } = await duringWrite(
+        app,
+        { id },
+        agent
+          .post(path + '/publish')
+          .set('If-Match', '"r8"')
+          .send({}),
+        false,
+      );
+      assert.deepEqual(observed, [8, 'changed']);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.etag, '"r9"');
+      const published = await read({ id });
+      assert.equal(published.revision, 9);
+      assert.equal(published.liveVersionId, response.body.data.versionId);
+      assert.equal(published.hasDraft, false);
+    });
   } finally {
     await db.commerceCourse.update({
       where: { id },
@@ -389,4 +413,301 @@ test('a study commit between publish preflight and the row lock prevents an obso
     });
     await db.courseCatalogueEntry.delete({ where: { id: categoryId } });
   }
+});
+
+// Real Nest guards, session, parameter decorators, response headers, detail,
+// snapshot application and Study command. The only instrumentation pauses a
+// transaction after its actual writes and before PostgreSQL sees COMMIT.
+async function withEditor(check) {
+  assert.ok(
+    !require('node:fs').existsSync('.env'),
+    'Run from a clean test checkout',
+  );
+  Object.assign(process.env, {
+    DATABASE_URL: url,
+    APP_ENV: 'LOCAL',
+    NODE_ENV: 'test',
+    ADMIN_CAPABILITIES: 'accounts,course',
+    SESSION_SECRET: randomUUID(),
+  });
+  const { NestFactory } = require('@nestjs/core');
+  const { createAppModule } = require('../dist/app.module');
+  const { configureApp } = require('../dist/common/app-setup');
+  const {
+    hashPassword,
+  } = require('../dist/backoffice/modules/user-authentication/services/password');
+  const request = require('supertest');
+  const app = await NestFactory.create(createAppModule(['admin']), {
+    logger: false,
+    abortOnError: false,
+  });
+  const email = randomUUID() + '@example.invalid';
+  const password = 'Test!' + randomUUID();
+  try {
+    configureApp(app);
+    await app.listen(0, '127.0.0.1');
+    await db.$executeRaw`
+      INSERT INTO employees (login_email, role, account_status, email_verification, email_verified_at, password_hash)
+      VALUES (${email}, 'ADMIN', 'ACTIVE', 'VERIFIED', now(), ${await hashPassword(password)})`;
+    const agent = request.agent(app.getHttpServer());
+    await agent.post('/api/auth/sign-in').send({ email, password }).expect(200);
+    await check(agent, app);
+  } finally {
+    await app.close();
+    await db.$executeRaw`DELETE FROM employees WHERE login_email = ${email}`;
+  }
+}
+
+async function snapshotFixture() {
+  const {
+    captureVersionSnapshot,
+  } = require('../dist/commerce-courses/version-snapshot');
+  const c = await fixture();
+  const snapshotData = await captureVersionSnapshot(db, c.id);
+  snapshotData.course.lessons[0].localizations[0].title = 'restored';
+  const version = await db.courseVersion.create({
+    data: { courseId: c.id, versionNo: 1, versionLabel: 'V1', snapshotData },
+  });
+  await db.commerceCourse.update({
+    where: { id: c.id },
+    data: { liveVersionId: version.id, hasDraft: true },
+  });
+  return { ...c, versionId: version.id };
+}
+
+function pair(detail) {
+  const title = detail.lessons[0].localizations.find(
+    (row) => row.language === 'en-GB',
+  ).title;
+  return [detail.revision, title];
+}
+
+async function duringWrite(app, c, request, fail) {
+  const {
+    CommerceCoursesService,
+  } = require('../dist/commerce-courses/commerce-courses.service');
+  const {
+    PublishingService,
+  } = require('../dist/commerce-courses/publishing.service');
+  const { TrialService } = require('../dist/commerce-courses/trial.service');
+  const reader = new CommerceCoursesService(
+    other,
+    null,
+    new PublishingService(other, new TrialService(other), {}),
+  );
+  const writer = app.get(PrismaService);
+  const transaction = writer.$transaction;
+  let observed;
+  writer.$transaction = (write, options) =>
+    transaction.call(
+      writer,
+      async (tx) => {
+        const result = await write(tx);
+        observed = pair(await reader.detail(c.id));
+        if (fail) throw new Error('rollback before commit');
+        return result;
+      },
+      options,
+    );
+  try {
+    const response = await request;
+    assert.ok(observed, 'the real write transaction must run');
+    return { observed, response };
+  } finally {
+    writer.$transaction = transaction;
+  }
+}
+
+test('a detail read during restore cannot authorize stale Study content against the restored version', async () => {
+  await withEditor(async (agent, app) => {
+    const c = await snapshotFixture();
+    const path = '/api/backoffice/courses/' + c.id;
+    const before = await agent.get(path).expect(200);
+    assert.deepEqual(pair(before.body.data), [7, 'old']);
+    assert.equal(before.headers.etag, '"r7"');
+    const { observed, response } = await duringWrite(
+      app,
+      c,
+      agent
+        .post(path + '/restore')
+        .set('If-Match', before.headers.etag)
+        .send({ versionId: c.versionId }),
+      false,
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.etag, '"r8"');
+    assert.deepEqual(pair((await agent.get(path).expect(200)).body.data), [
+      8,
+      'restored',
+    ]);
+    const stale = await agent
+      .put(path + '/lessons/' + c.lessonId + '/study')
+      .set('If-Match', '"r' + observed[0] + '"')
+      .send(command({ titleEn: 'from old draft' }));
+    const saved = await read(c);
+    assert.deepEqual(
+      { observed, status: stale.status, final: pair(saved) },
+      {
+        observed: [7, 'old'],
+        status: 412,
+        final: [8, 'restored'],
+      },
+    );
+    assert.equal(saved.lessons[0].studyReceipts.length, 0);
+    await agent
+      .put(path + '/lessons/' + c.lessonId)
+      .set('If-Match', '"r7"')
+      .send({ description: 'stale after restore' })
+      .expect(409);
+    await agent
+      .post(path + '/restore')
+      .set('If-Match', '"r7"')
+      .send({ versionId: c.versionId })
+      .expect(409);
+    await agent
+      .post(path + '/delete-draft')
+      .set('If-Match', '"r7"')
+      .send({})
+      .expect(409);
+    assert.deepEqual(pair(await read(c)), [8, 'restored']);
+  });
+});
+
+test('failed restore and delete-draft expose no provisional ETag, content, revision or history', async () => {
+  await withEditor(async (agent, app) => {
+    for (const action of ['restore', 'delete-draft']) {
+      const c = await snapshotFixture();
+      const path = '/api/backoffice/courses/' + c.id;
+      const { observed, response } = await duringWrite(
+        app,
+        c,
+        agent
+          .post(path + '/' + action)
+          .set('If-Match', '"r7"')
+          .send({ versionId: c.versionId }),
+        true,
+      );
+      assert.equal(response.status, 500);
+      assert.deepEqual(observed, [7, 'old']);
+      assert.notEqual(response.headers.etag, '"r8"');
+      const saved = await read(c);
+      assert.deepEqual(pair(saved), [7, 'old']);
+      assert.equal(saved.revisionBy, null);
+      assert.equal(saved.hasDraft, true);
+      assert.equal(
+        await db.courseAuthoringActivity.count({ where: { courseId: c.id } }),
+        0,
+      );
+      const retry = await agent
+        .post(path + '/' + action)
+        .send({ versionId: c.versionId })
+        .expect(200);
+      assert.equal(retry.headers.etag, '"r8"');
+      assert.deepEqual(pair(await read(c)), [8, 'restored']);
+    }
+  });
+});
+
+test('detail sees one snapshot if Study commits between the course and completeness reads', async () => {
+  const {
+    CommerceCoursesService,
+  } = require('../dist/commerce-courses/commerce-courses.service');
+  const {
+    PublishingService,
+  } = require('../dist/commerce-courses/publishing.service');
+  const { TrialService } = require('../dist/commerce-courses/trial.service');
+  const c = await fixture();
+  const publisher = new PublishingService(db, new TrialService(db), {});
+  const complete = publisher.completenessForDraft.bind(publisher);
+  const service = new CommerceCoursesService(db, null, publisher);
+  let secondRead;
+  publisher.completenessForDraft = async (id, tx = db) => {
+    await run(other, c, command({ titleEn: 'new' }));
+    secondRead = pair(
+      await tx.commerceCourse.findUniqueOrThrow({
+        where: { id },
+        include: { lessons: { include: { localizations: true } } },
+      }),
+    );
+    return complete(id, tx);
+  };
+  const result = await service.detail(c.id);
+  assert.deepEqual(pair(result), [7, 'old']);
+  assert.deepEqual(secondRead, [7, 'old']);
+  assert.deepEqual(pair(await read(c)), [8, 'new']);
+});
+
+test('only proven disjoint legacy fields may share the immediately preceding ETag', async () => {
+  await withEditor(async (agent) => {
+    const c = await fixture();
+    const path = '/api/backoffice/courses/' + c.id;
+    const lesson = path + '/lessons/' + c.lessonId;
+    const save = (base, body) =>
+      agent
+        .put(lesson)
+        .set('If-Match', '"r' + base + '"')
+        .send(body);
+    const results = await Promise.all([
+      save(7, { title: 'first' }),
+      save(7, { description: 'second' }),
+    ]);
+    for (const response of results) {
+      assert.equal(response.status, 200);
+      assert.equal(
+        response.headers.etag,
+        '"r' + response.body.data.revision + '"',
+      );
+      assert.ok(!('legacyWrite' in response.body.data.lessons[0]));
+    }
+    const current = await read(c);
+    assert.deepEqual(pair(current), [9, 'first']);
+    assert.equal(current.lessons[0].localizations[0].description, 'second');
+    const marker = await db.lessonLegacyWrite.findUniqueOrThrow({
+      where: { lessonId: c.lessonId },
+    });
+    assert.equal(marker.revision, 9);
+    assert.equal(marker.fields.length, 1);
+    await save(8, { [marker.fields[0]]: 'overlap' }).expect(409);
+    await save(7, { textHtml: null }).expect(409);
+    await save(8, { language: 'zh-CN', textHtml: null }).expect(409);
+    await save(8, {}).expect(409);
+    await save(10, { textHtml: null }).expect(409);
+    await db.lessonLegacyWrite.delete({ where: { lessonId: c.lessonId } });
+    await save(8, { textHtml: null }).expect(409);
+    await save(9, { title: 'legacy' }).expect(200);
+    await agent
+      .put(lesson + '/study')
+      .set('If-Match', '"r10"')
+      .send(command({ titleEn: 'study' }))
+      .expect(200);
+    await save(10, { description: 'stale after study' }).expect(409);
+    const final = await read(c);
+    assert.deepEqual(pair(final), [11, 'study']);
+    assert.equal(final.lessons[0].localizations[0].description, 'second');
+  });
+});
+
+test('legacy imports commit one ETag with the rows and reject stale re-imports', async () => {
+  await withEditor(async (agent, app) => {
+    const c = await fixture();
+    const path = '/api/backoffice/courses/' + c.id;
+    const payload = Buffer.from(
+      'Lesson ID,Type,Title,Author,Why\nL001,Book,One,Author,Why',
+    );
+    const send = () =>
+      agent
+        .post(path + '/readings/import')
+        .set('If-Match', '"r7"')
+        .attach('file', payload, 'readings.csv');
+    const { observed, response } = await duringWrite(app, c, send(), false);
+    assert.deepEqual(observed, [7, 'old']);
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.etag, '"r8"');
+    assert.equal(response.body.data.added, 1);
+    await send().expect(409);
+    const final = await agent.get(path).expect(200);
+    assert.equal(final.headers.etag, '"r8"');
+    assert.equal(final.body.data.lessons[0].readings.length, 1);
+    assert.equal(final.body.data.lessons[0].readings[0].title, 'One');
+  });
 });

@@ -68,7 +68,7 @@ describe('Course write path (e2e)', () => {
     // Completeness is not what these tests are about.
     const spy = jest
       .spyOn(app.get(PublishingService), 'completenessForDraft')
-      .mockResolvedValue({ canPublish: true, publishBlockers: [] } as never);
+      .mockResolvedValue({ canPublish: true, publishBlockers: [], steps: { content: { lessons: [] } } } as never);
     try {
       await agent
         .post(`/api/backoffice/courses/${course.id}/publish`)

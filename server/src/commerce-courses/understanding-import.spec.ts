@@ -45,8 +45,14 @@ function makeTxMock(options?: {
       if (sql.includes('CourseCodeCounter')) {
         return Promise.resolve([{ n: exhibitSeq++ }]);
       }
-      return Promise.resolve([{ id: 'course-1' }]);
+      return Promise.resolve([{
+        id: 'course-1',
+        revision: 1,
+        revisionBy: null,
+        defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+      }]);
     }),
+    $executeRaw: jest.fn().mockResolvedValue(1),
     commerceCourse: {
       findUniqueOrThrow: jest.fn().mockResolvedValue({
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
