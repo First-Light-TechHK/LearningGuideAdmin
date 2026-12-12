@@ -1,0 +1,79 @@
+name: Production integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      portal_sha:
+        description: Reviewed full commit SHA from LearningGuidePortal
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Paired production regression' || 'Course save production regression' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Require a trusted Admin ref and an immutable Portal commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TRUSTED_REF: refs/heads/${{ github.event.repository.default_branch }}
+          PORTAL_SHA: ${{ inputs.portal_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != "$TRUSTED_REF" || ! "$PORTAL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Run this dispatch on the Admin default branch with a reviewed, full lowercase Portal commit SHA.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: admin
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check that private Portal checkout is authorized
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          AUTHORIZED: ${{ secrets.LG_PORTAL_CONTENTS_READ != '' }}
+        run: |
+          if [[ "$AUTHORIZED" != true ]]; then
+            echo '::error::Paired integration requires LG_PORTAL_CONTENTS_READ with read-only Portal contents access. Run locally with two trusted checkouts until configured.'
+            exit 1
+          fi
+      - name: Check out reviewed Portal commit
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          repository: First-Light-TechHK/LearningGuidePortal
+          path: portal
+          ref: ${{ inputs.portal_sha }}
+          token: ${{ secrets.LG_PORTAL_CONTENTS_READ }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            admin/client/package-lock.json
+            admin/server/package-lock.json
+      - name: Install PostgreSQL 16 and checksum-pinned pgvector
+        run: bash admin/scripts/production-integration/install-pgvector-ci.sh
+      - name: Check runner isolation and test accounting
+        run: python3 -B admin/scripts/production-integration/test_runner.py
+      - name: Build and run migrations, transaction tests and real browser assertions
+        env:
+          PORTAL_SHA: ${{ inputs.portal_sha }}
+        run: |
+          args=(--admin-only)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args=(--portal portal --portal-sha "$PORTAL_SHA")
+          fi
+          python3 -B admin/scripts/production-integration/run.py \
+            --admin admin --admin-sha "$GITHUB_SHA" --pg-bin /usr/lib/postgresql/16/bin \
+            --install-browser-deps "${args[@]}"
