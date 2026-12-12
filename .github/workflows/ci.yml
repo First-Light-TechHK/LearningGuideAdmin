@@ -41,7 +41,7 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npm run build
-      - run: npm test -- --runInBand --passWithNoTests
+      - run: npm test -- --runInBand
         env:
           HELPDESK_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/helpdesk_test
       - run: npm run test:scripts
@@ -107,9 +107,34 @@ jobs:
       - run: npm ci
       - run: npm run lint
 
+      - name: Resolve i18n comparison commit
+        id: i18n_base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push)
+              base="$PUSH_BEFORE_SHA"
+              if [[ "$base" =~ ^0{40}$ ]]; then
+                # Full checkout includes origin/dev. Check every commit on the new branch.
+                base="$(git merge-base refs/remotes/origin/dev HEAD)"
+              fi
+              ;;
+            *) echo "Unsupported i18n comparison event" >&2; exit 1 ;;
+          esac
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0{40}$ || "$base" == "$(git rev-parse HEAD)" ]]; then
+            echo "No distinct i18n comparison commit" >&2
+            exit 1
+          fi
+          git rev-parse --verify "$base^{commit}" >/dev/null
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Audit i18n catalogues and source regressions
         env:
-          I18N_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+          I18N_BASE: ${{ steps.i18n_base.outputs.sha }}
         run: npm run audit:i18n -- --base "$I18N_BASE"
       - run: npm run build
       - run: npm test
