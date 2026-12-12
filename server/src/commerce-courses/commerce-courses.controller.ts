@@ -44,7 +44,9 @@ import { PortalPreviewService } from './portal-preview.service';
 import { PortalProjectionService } from './portal-projection.service';
 import { sendMedia } from './media-stream';
 import { CourseStorageService } from './storage.service';
-import { DraftRevisionInterceptor } from './draft-revision';
+import type { LegacyRevision } from './course-write';
+import { StudySaveService } from './study-save.service';
+import { DraftRevisionInterceptor, LegacyStudyRevision, etagFor } from './draft-revision';
 import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
 import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
@@ -80,6 +82,7 @@ export class CommerceCoursesController {
     private readonly pricing: PricingService,
     private readonly preview: PreviewService,
     private readonly authoring: CourseAuthoringService,
+    private readonly study: StudySaveService,
     private readonly mediaUploads: MediaUploadService,
     private readonly portalPreview: PortalPreviewService,
     private readonly portalProjection: PortalProjectionService,
@@ -351,15 +354,30 @@ export class CommerceCoursesController {
     return this.courses.reorderLessons(id, body.lessonIds);
   }
 
+  @Put(':id/lessons/:lessonId/study')
+  @HttpCode(200)
+  async saveStudy(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Req() request: BackofficeRequest,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const result = await this.study.save(id, lessonId, actor(request), ifMatch, body);
+    response.setHeader('ETag', etagFor(result.revision));
+    return result;
+  }
+
   @Put(':id/lessons/:lessonId')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   updateLesson(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body() body: LessonUpdateBody,
+    @LegacyStudyRevision() revision: LegacyRevision,
   ) {
-    return this.courses.updateLesson(id, lessonId, body);
+    return this.courses.updateLesson(id, lessonId, body, revision);
   }
 
   @Delete(':id/lessons/:lessonId')
@@ -490,7 +508,6 @@ export class CommerceCoursesController {
   }
 
   @Put(':id/lessons/:lessonId/learning-points')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveLearningPoints(
     @Param('id') id: string,
@@ -501,17 +518,18 @@ export class CommerceCoursesController {
       /** 每行：id、code（认已有的行）、title、timeSeconds（可以空）。 */
       points?: unknown;
     },
+    @LegacyStudyRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveVideoLearningPoints(
       id,
       lessonId,
       body.language,
       body.points ?? [],
+      revision,
     );
   }
 
   @Put(':id/lessons/:lessonId/triggers')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveTriggers(
     @Param('id') id: string,
@@ -522,12 +540,14 @@ export class CommerceCoursesController {
       /** 每行：exhibitId（可以还没选）、timeSeconds（可以空）。 */
       triggers?: unknown;
     },
+    @LegacyStudyRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveTriggers(
       id,
       lessonId,
       body.language,
       body.triggers ?? [],
+      revision,
     );
   }
 
@@ -598,7 +618,6 @@ export class CommerceCoursesController {
   }
 
   @Put(':id/lessons/:lessonId/readings')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveReadings(
     @Param('id') id: string,
@@ -612,6 +631,7 @@ export class CommerceCoursesController {
       /** 每行：id（已有的行）、type（Book / Article / Paper / Other）、title、author、whyRecommended。 */
       readings?: unknown;
     },
+    @LegacyStudyRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveReadings(
       id,
@@ -619,6 +639,7 @@ export class CommerceCoursesController {
       body.language,
       body.readings ?? [],
       body.expectedVersion ?? (ifMatch ? null : undefined),
+      revision,
     );
   }
 

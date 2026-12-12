@@ -76,18 +76,27 @@ export async function markDraftChanged(
   });
 }
 
+export type LegacyRevision = (
+  tx: CourseTx,
+  courseId: string,
+) => Promise<() => void>;
+
 export async function runCourseWrite<T>(
   prisma: PrismaService,
   courseId: string,
   write: (tx: CourseTx) => Promise<T>,
+  legacyRevision?: LegacyRevision,
 ): Promise<T> {
-  return prisma.$transaction(
+  const { result, onCommit } = await prisma.$transaction(
     async (tx) => {
       await lockCourse(tx, courseId);
+      const onCommit = await legacyRevision?.(tx, courseId);
       const result = await write(tx);
       await markDraftChanged(tx, courseId);
-      return result;
+      return { result, onCommit };
     },
     { timeout: 60_000 },
   );
+  onCommit?.();
+  return result;
 }

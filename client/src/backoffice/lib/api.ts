@@ -63,7 +63,9 @@ export function withCourseRevision(url: string, init?: RequestInit): RequestInit
 
 export function rememberCourseRevision(url: string, etag: string | null): void {
   const courseId = url.match(COURSE_URL)?.[1]
-  if (courseId && etag && COURSE_ETAG.test(etag)) courseRevisions.set(courseId, etag)
+  if (!courseId || !etag || !COURSE_ETAG.test(etag)) return
+  const previous = courseRevisions.get(courseId)
+  if (!previous || Number(etag.slice(2, -1)) >= Number(previous.slice(2, -1))) courseRevisions.set(courseId, etag)
 }
 
 export async function boRequest<T>(url: string, init?: RequestInit): Promise<ApiResult<T>> {
@@ -72,8 +74,17 @@ export async function boRequest<T>(url: string, init?: RequestInit): Promise<Api
     // Never reuse a cached course detail body based on that partial revision.
     const courseDetail = /^\/api\/backoffice\/courses\/[0-9a-f-]{36}(?:\?.*)?$/i.test(url)
     const request = withCourseRevision(url, init)
+    const id = courseDetail ? url.match(COURSE_URL)?.[1] : undefined
+    const before = id && courseRevisions.get(id)
     const response = await fetch(url, { credentials: 'same-origin', ...request, ...(courseDetail && (!request?.method || request.method.toUpperCase() === 'GET') ? { cache: 'no-store' } : {}) })
-    if (response.ok) rememberCourseRevision(url, response.headers.get('etag'))
+    if (response.ok) {
+      const etag = response.headers.get('etag')
+      // An authoritative refresh may follow a rolled-back legacy claim. Never
+      // regress a revision learned after this GET began, or on a replayed PUT.
+      if (id && (!request?.method || request.method.toUpperCase() === 'GET') &&
+          courseRevisions.get(id) === before && etag && COURSE_ETAG.test(etag)) courseRevisions.set(id, etag)
+      else rememberCourseRevision(url, etag)
+    }
     // 401 / 403 可能是会话失效或角色刚被改：让外壳重读 /api/session 刷新菜单。
     // /api/session 自己就是外壳读取会话的请求，排除掉以免循环。
     if ((response.status === 401 || response.status === 403) && !url.startsWith('/api/session')) {

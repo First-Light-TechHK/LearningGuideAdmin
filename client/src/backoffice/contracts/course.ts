@@ -182,6 +182,7 @@ export type CourseCategory = {
 };
 
 export type CourseDetail = {
+  revision?: number;
   id: string;
   code: string;
   slug: string;

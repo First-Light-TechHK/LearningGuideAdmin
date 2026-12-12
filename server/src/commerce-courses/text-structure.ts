@@ -78,7 +78,9 @@ export function previewTextThroughPoint(
   let cutoff = stamped[0];
   if (!cutoff) {
     const point = points.find((row) => row.code === code);
-    const named = headings.filter((heading) => !heading.code && heading.title === point?.title);
+    const named = headings.filter(
+      (heading) => !heading.code && heading.title === point?.title,
+    );
     if (named.length !== 1) return '';
     cutoff = named[0];
   }
@@ -102,8 +104,14 @@ export function exhibitCardPositions(
   html: string | null | undefined,
   exhibit: { id: string; code: string },
 ): number[] {
+  return exhibitCards(html)
+    .filter((card) => card.id === exhibit.id || card.code === exhibit.code)
+    .map((card) => card.position);
+}
+
+export function exhibitCards(html: string | null | undefined) {
   if (!html) return [];
-  const positions: number[] = [];
+  const cards: Array<{ id: string; code: string; position: number }> = [];
   let headings = 0;
   for (const match of html.matchAll(HEADING_OR_EXHIBIT_REF)) {
     const tag = match[0];
@@ -115,11 +123,9 @@ export function exhibitCardPositions(
     const code = EXHIBIT_CODE_ATTRIBUTE.exec(tag);
     const cardId = (id?.[1] ?? id?.[2] ?? '').trim();
     const cardCode = (code?.[1] ?? code?.[2] ?? '').trim();
-    if (cardId === exhibit.id || cardCode === exhibit.code) {
-      positions.push(headings);
-    }
+    cards.push({ id: cardId, code: cardCode, position: headings });
   }
-  return positions;
+  return cards;
 }
 
 /**

@@ -115,7 +115,8 @@ export function CourseEditorPage() {
       }
       setLoadFailure(null);
       setFailure(null);
-      setCourse(detail.data);
+      setCourse(current => current?.id === detail.data.id && (current.revision ?? 0) > (detail.data.revision ?? 0)
+        ? current : detail.data);
       // 保存后会重新载入：正在编辑的内容语言保持不变，只有它已不在学习语言里才回到默认语言。
       const firstLoad = languageInitFor.current !== detail.data.id;
       languageInitFor.current = detail.data.id;

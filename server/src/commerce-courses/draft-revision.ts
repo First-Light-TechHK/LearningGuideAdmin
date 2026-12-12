@@ -1,5 +1,6 @@
 import {
   CallHandler,
+  createParamDecorator,
   ConflictException,
   ExecutionContext,
   Injectable,
@@ -12,6 +13,7 @@ import { catchError, mergeMap, tap } from 'rxjs/operators';
 
 import { PrismaService } from '../prisma/prisma.service';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
+import type { CourseTx, LegacyRevision } from './course-write';
 import { employeeNames } from './employee-names';
 
 /**
@@ -73,10 +75,12 @@ export class DraftRevisionInterceptor implements NestInterceptor {
     }
 
     const actor = request.employee?.employeeId ?? null;
-    const claim = await this.claim(
+    const claim = await claimRevision(
+      this.prisma,
       courseId,
       actor,
       parseIfMatch(request.headers['if-match']),
+      true,
     );
     if (!claim) return next.handle(); // 课程不存在：交给处理函数返回 404
     response.setHeader('ETag', etagFor(claim.revision));
@@ -91,12 +95,22 @@ export class DraftRevisionInterceptor implements NestInterceptor {
       );
   }
 
-  private async claim(
-    courseId: string,
-    actor: string | null,
-    expected: number | null,
-  ): Promise<Claim | null> {
-    const [claimed] = await this.prisma.$queryRaw<Claim[]>`
+  private async release(courseId: string, claim: Claim): Promise<void> {
+    await this.prisma.$executeRaw`
+      UPDATE "CommerceCourse"
+      SET revision = revision - 1, "revisionBy" = ${claim.previousBy}::uuid
+      WHERE id = ${courseId} AND revision = ${claim.revision}`;
+  }
+}
+
+export async function claimRevision(
+  prisma: CourseTx,
+  courseId: string,
+  actor: string | null,
+  expected: number | null,
+  allowParallelByActor = false,
+): Promise<Claim | null> {
+  const [claimed] = await prisma.$queryRaw<Claim[]>`
       WITH old AS (
         SELECT revision, "revisionBy" FROM "CommerceCourse"
         WHERE id = ${courseId} AND "archivedAt" IS NULL FOR UPDATE
@@ -107,40 +121,54 @@ export class DraftRevisionInterceptor implements NestInterceptor {
       WHERE course.id = ${courseId}
         AND (${expected}::int IS NULL
           OR old.revision = ${expected}::int
-          OR old."revisionBy" IS NOT DISTINCT FROM ${actor}::uuid)
+          OR (${allowParallelByActor} AND old."revisionBy" IS NOT DISTINCT FROM ${actor}::uuid))
       RETURNING course.revision, old."revisionBy" AS "previousBy"`;
-    if (claimed) return claimed;
+  if (claimed) return claimed;
 
-    const current = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { revision: true, revisionBy: true, archivedAt: true },
-    });
-    if (!current) return null;
-    if (current.archivedAt) {
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
-      });
-    }
-    const names = await employeeNames(this.prisma, [current.revisionBy]);
-    const updatedByName = current.revisionBy
-      ? (names.get(current.revisionBy) ?? null)
-      : null;
-    throw new ConflictException({
-      code: 'COURSE_STALE',
-      message: courseStaleMessage(updatedByName),
-      details: {
-        revision: current.revision,
-        updatedBy: current.revisionBy,
-        updatedByName,
-      },
+  const current = await prisma.commerceCourse.findUnique({
+    where: { id: courseId },
+    select: { revision: true, revisionBy: true, archivedAt: true },
+  });
+  if (!current) return null;
+  if (current.archivedAt) {
+    throw new NotFoundException({
+      code: 'COURSE_NOT_FOUND',
+      message: 'Course not found',
     });
   }
-
-  private async release(courseId: string, claim: Claim): Promise<void> {
-    await this.prisma.$executeRaw`
-      UPDATE "CommerceCourse"
-      SET revision = revision - 1, "revisionBy" = ${claim.previousBy}::uuid
-      WHERE id = ${courseId} AND revision = ${claim.revision}`;
-  }
+  const names = await employeeNames(prisma, [current.revisionBy]);
+  const updatedByName = current.revisionBy
+    ? (names.get(current.revisionBy) ?? null)
+    : null;
+  throw new ConflictException({
+    code: 'COURSE_STALE',
+    message: courseStaleMessage(updatedByName),
+    details: {
+      revision: current.revision,
+      updatedBy: current.revisionBy,
+      updatedByName,
+    },
+  });
 }
+
+// Study uses ordered requests. Even the same actor must match If-Match. Its
+// claim runs under the same course lock as the write, with no compensating
+// decrement or separately visible, uncommitted revision.
+export const LegacyStudyRevision = createParamDecorator(
+  (_: unknown, context: ExecutionContext): LegacyRevision => {
+    const http = context.switchToHttp();
+    const req = http.getRequest<BackofficeRequest>();
+    const response = http.getResponse<Response>();
+    return async (tx, courseId) => {
+      const claim = await claimRevision(
+        tx,
+        courseId,
+        req.employee?.employeeId ?? null,
+        parseIfMatch(req.headers['if-match']),
+      );
+      return () => {
+        if (claim) response.setHeader('ETag', etagFor(claim.revision));
+      };
+    };
+  },
+);

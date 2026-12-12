@@ -9,7 +9,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
 import { pickSummaryLocalization, summaryTitle } from './course-summary';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
-import { syncTextPointsInTx } from './text-points';
+import { writeLessonFields } from './study-write';
+import type { LegacyRevision } from './course-write';
 import { lockCourse, runCourseWrite, type CourseTx } from './course-write';
 import {
   assertCategoryBinding,
@@ -901,7 +902,7 @@ export class CommerceCoursesService {
    * 改课时：Lesson ID 和位置不能通过编辑改（改位置用 reorder），发来的 `sortOrder` 忽略；
    * 发来的 `code` 与现有的不同就整个请求 400，什么都不写。课时名清空就保持为空。
    */
-  async updateLesson(id: string, lessonId: string, body: LessonUpdateBody) {
+  async updateLesson(id: string, lessonId: string, body: LessonUpdateBody, revision?: LegacyRevision) {
     const code = optionalString(body.code, 'code');
     const title = optionalString(body.title, 'title');
     const description = nullableText(body.description, 'description');
@@ -935,34 +936,8 @@ export class CommerceCoursesService {
           select: { defaultContentLanguage: true },
         });
         const language = requestedLanguage ?? course.defaultContentLanguage;
-        if (
-          title !== undefined ||
-          description !== undefined ||
-          textHtml !== undefined
-        ) {
-          // 只写本次提交的字段：先读后整行写回会在并发保存（例如标题与正文
-          // 同时提交）时用旧值互相覆盖，把正文 textHtml 清空并连带删除文本学习点。
-          await tx.lessonLocalization.upsert({
-            where: { lessonId_language: { lessonId, language } },
-            create: {
-              lessonId,
-              language,
-              title: title ?? '',
-              description: description ?? null,
-              textHtml: textHtml ?? null,
-            },
-            update: {
-              ...(title !== undefined ? { title } : {}),
-              ...(description !== undefined ? { description } : {}),
-              ...(textHtml !== undefined ? { textHtml } : {}),
-            },
-          });
-          if (textHtml !== undefined) {
-            // 盖章后的正文在同一事务里存好；detail() 读回的就是盖过章的那份
-            await syncTextPointsInTx(tx, lessonId, language, textHtml);
-          }
-        }
-      });
+        await writeLessonFields(tx, lessonId, language, { title, description, textHtml });
+      }, revision);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

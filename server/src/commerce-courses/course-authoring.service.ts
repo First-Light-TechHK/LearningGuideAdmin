@@ -18,7 +18,8 @@ import {
 } from './code-allocator';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { parseLanguage, parseLearningLanguages, parseOptionalLanguage } from './course-info';
-import { runCourseWrite, type CourseTx } from './course-write';
+import { writeStudyReadings } from './study-write';
+import { runCourseWrite, type LegacyRevision, type CourseTx } from './course-write';
 import {
   parseTriggers,
   parseVideoPoints,
@@ -378,6 +379,7 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     input: unknown,
+    revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseVideoPoints(input);
@@ -386,7 +388,7 @@ export class CourseAuthoringService {
       const segments = readLessonVideoSegments(lessonId, lang, lesson.localizations.find((loc) => loc.language === lang));
       for (const row of rows) validateVideoReference(segments, row);
       return { points: await saveVideoPointsInTx(tx, lessonId, lang, rows) };
-    });
+    }, revision);
   }
 
   async saveTriggers(
@@ -394,6 +396,7 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     input: unknown,
+    revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseTriggers(input);
@@ -403,7 +406,7 @@ export class CourseAuthoringService {
       for (const row of rows) validateVideoReference(segments, row);
       const exhibitIds = new Set(lesson.exhibits.map((exhibit) => exhibit.id));
       return saveTriggersInTx(tx, lessonId, lang, rows, exhibitIds);
-    });
+    }, revision);
   }
 
   /**
@@ -613,67 +616,14 @@ export class CourseAuthoringService {
     language: unknown,
     input: unknown,
     expectedVersion?: string | null,
+    revision?: LegacyRevision,
   ) {
     void language;
     const rows = parseReadingList(input);
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
-      const existing = await tx.recommendedReading.findMany({
-        where: { lessonId },
-      });
-      if (expectedVersion !== undefined) {
-        checkLessonListVersion(expectedVersion, lessonListVersion(lessonId, existing));
-      }
-      const existingIds = new Set(existing.map((row) => row.id));
-      const taken = new Set<string>();
-      const found = rows.map((row) => {
-        if (!row.id || !existingIds.has(row.id) || taken.has(row.id)) {
-          return null;
-        }
-        taken.add(row.id);
-        return row.id;
-      });
-      const stale = existing
-        .filter((row) => !taken.has(row.id))
-        .map((row) => row.id);
-      if (stale.length > 0) {
-        await tx.recommendedReading.deleteMany({
-          where: { id: { in: stale } },
-        });
-      }
-
-      const readings: Array<{
-        id: string;
-        type: string;
-        title: string;
-        author: string;
-        whyRecommended: string;
-        sortOrder: number;
-      }> = [];
-      for (const [index, row] of rows.entries()) {
-        const data = {
-          language: READING_LANGUAGE,
-          type: row.type as ReadingType,
-          title: row.title,
-          author: row.author,
-          whyRecommended: row.whyRecommended,
-          sortOrder: index,
-        };
-        const id = found[index];
-        const saved = id
-          ? await tx.recommendedReading.update({ where: { id }, data })
-          : await tx.recommendedReading.create({ data: { lessonId, ...data } });
-        readings.push({
-          id: saved.id,
-          type: row.type,
-          title: row.title,
-          author: row.author,
-          whyRecommended: row.whyRecommended,
-          sortOrder: index,
-        });
-      }
-      return { count: readings.length, readings };
-    });
+      return writeStudyReadings(tx, lessonId, rows, expectedVersion);
+    }, revision);
   }
 
   async saveKnowledgeTest(
