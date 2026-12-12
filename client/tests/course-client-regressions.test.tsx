@@ -397,3 +397,22 @@ test('readback permits r9 while the r8 response is held; the late response does 
   assert.equal(calls[2].body.patch.titleEn,'C')
   assert.match(calls[2].body.patch.textHtml,/Later edit/)
 })
+
+test('remote reading choice explains the whole list replacement and keeps other unsaved fields',async()=>{
+  const course=reviewFixture()
+  const base=renderEditor(course)
+  await openContent()
+  fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value:'Other unsaved edit'}})
+  fireEvent.click(within(screen.getByTestId('reading-row')).getByRole('button',{name:'×'}))
+  course.lessons[0].readings[0].title='Other editor'
+  course.revision++
+  fireEvent.click(screen.getByRole('button',{name:'Reload'}))
+  const remote=await screen.findByTestId('use-remote-readingRows')
+  assert.match(remote.textContent,/entire server reading list and discard all local edits/)
+  assert.equal(screen.getByTestId('save-study').disabled,true)
+  fireEvent.click(remote)
+  assert.equal(screen.getByTestId('reading-title').value,'Other editor')
+  assert.equal(screen.getByTestId('lesson-title-en').value,'Other unsaved edit')
+  assert.equal(screen.getByTestId('save-study').disabled,false)
+  assert.equal(server.callsTo('PUT',base+'/lessons/'+course.lessons[0].id+'/study').length,0)
+})

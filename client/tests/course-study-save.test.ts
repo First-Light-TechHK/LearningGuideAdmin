@@ -131,3 +131,44 @@ test('a pending deletion remains a choice when a remote editor changes that read
   assert.deepEqual(resolveStudy(state, 8, 8, 'readingRows', 'local')!.draft.readingRows, [])
   assert.deepEqual(resolveStudy(state, 8, 8, 'readingRows', 'remote')!.draft.readingRows, remote.readingRows)
 })
+
+for (const deletion of ['local', 'remote'] as const) {
+  for (const choice of ['local', 'remote'] as const) {
+    test(`${deletion} deletion vs edit: ${choice} choice preserves concurrent remote rows and independent unsaved fields`, () => {
+      const row = (id: string, title: string) => ({ id, type: 'BOOK', title, author: '', whyRecommended: '' })
+      const original = row('one', 'original')
+      const other = row('two', 'original')
+      const edited = row('one', 'edited')
+      const updated = row('two', 'changed by another editor')
+      const added = row('three', 'added by another editor')
+      const localRows = deletion === 'local' ? [other] : [edited, other]
+      const remoteRows = deletion === 'remote' ? [updated, added] : [edited, updated, added]
+      const initial = { ...base, readingRows: [original, other] }
+      const local = { ...draft, readingRows: localRows }
+      const remote = { ...base, readingRows: remoteRows }
+      const first = refreshStudy({ base: initial, draft: local }, remote)
+      const latest = refreshStudy({ ...first, base: remote }, remote)
+      assert.deepEqual(latest.conflicts, ['readingRows'])
+      const result = resolveStudy({ ...latest, base: remote }, 8, 8, 'readingRows', choice)!
+      assert.deepEqual(result.conflicts, [])
+      assert.equal(result.draft.titleEn, 'mine')
+      assert.equal(result.draft.textHtml, 'editing')
+      const retained = deletion === choice ? [] : [deletion === 'remote' ? { ...edited, id: undefined } : edited]
+      assert.deepEqual(result.draft.readingRows, [...retained, updated, added])
+      const save = startStudySave(
+        { ...target, revision: 8, readingVersion: 'r8-list' },
+        { base: remote, draft: result.draft },
+        'B',
+      )
+      if (choice === 'remote') {
+        assert.equal(save.body.patch.readings, undefined)
+      } else {
+        assert.equal(save.body.expectedVersion, 'r8-list')
+        assert.deepEqual(
+          save.body.patch.readings?.map((row) => row.id),
+          [...retained.map((row) => row.id), 'two', 'three'],
+        )
+      }
+    })
+  }
+}

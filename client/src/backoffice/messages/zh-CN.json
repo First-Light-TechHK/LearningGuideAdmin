@@ -552,6 +552,7 @@
       "failedWithReason": "失败：{reason}",
       "studyConflict": "请核对版本 {revision} 中的修改",
       "keepStudyLocal": "保留我的修改",
+      "useServerReadingList": "采用服务器整份阅读列表，放弃本地对该列表的所有修改",
       "useStudyRemote": "采用服务器值",
       "studyFieldTitleEn": "英文标题",
       "studyFieldTitleZh": "中文标题",

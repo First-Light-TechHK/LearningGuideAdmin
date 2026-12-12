@@ -1021,7 +1021,9 @@ export function CourseContentSection({
               <div style={{maxHeight:120,overflow:'auto'}}>{t(asLocale(locale),'course.ui.studyLocal')} · {typeof currentDraft[field] === 'string' ? String(currentDraft[field]) : JSON.stringify(currentDraft[field])}</div>
               <div style={{maxHeight:120,overflow:'auto'}}>{t(asLocale(locale),'course.ui.studyRemote')} · {typeof draftBase[field] === 'string' ? String(draftBase[field]) : JSON.stringify(draftBase[field])}</div>
               <button type="button" data-testid={`keep-local-${field}`} style={buttonStyle} onClick={() => chooseValue(field,'local',revision)}>{t(asLocale(locale),'course.ui.keepStudyLocal')}</button>
-              <button type="button" data-testid={`use-remote-${field}`} style={buttonStyle} onClick={() => chooseValue(field,'remote',revision)}>{t(asLocale(locale),'course.ui.useStudyRemote')}</button>
+              <button type="button" data-testid={`use-remote-${field}`} style={buttonStyle} onClick={() => chooseValue(field,'remote',revision)}>{field === 'readingRows'
+                ? t(asLocale(locale),'course.ui.useServerReadingList')
+                : t(asLocale(locale),'course.ui.useStudyRemote')}</button>
             </div>
           ))}
           {draftRestored && (

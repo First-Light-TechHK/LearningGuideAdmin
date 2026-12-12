@@ -552,6 +552,7 @@
       "failedWithReason": "Failed: {reason}",
       "studyConflict": "Review changes at revision {revision}",
       "keepStudyLocal": "Keep my changes",
+      "useServerReadingList": "Use the entire server reading list and discard all local edits to this list",
       "useStudyRemote": "Use server value",
       "studyFieldTitleEn": "English title",
       "studyFieldTitleZh": "Chinese title",
