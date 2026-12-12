@@ -120,3 +120,14 @@ test('three subsequent revisions do not authorize an old conflict decision', () 
   assert.equal(state.draft.titleEn, 'mine')
   assert.equal(resolveStudy(state, 11, 11, 'titleEn', 'remote')!.draft.titleEn, 'remote 11')
 })
+
+test('a pending deletion remains a choice when a remote editor changes that reading', () => {
+  const row = { id: 'a', type: 'BOOK', title: 'old', author: '', whyRecommended: '' }
+  const initial = { ...base, readingRows: [row] }
+  const remote = { ...base, readingRows: [{ ...row, title: 'new' }] }
+  const first = refreshStudy({ base: initial, draft: base }, remote)
+  const state = { ...refreshStudy({ ...first, base: remote }, remote), base: remote }
+  assert.deepEqual(state.conflicts, ['readingRows'])
+  assert.deepEqual(resolveStudy(state, 8, 8, 'readingRows', 'local')!.draft.readingRows, [])
+  assert.deepEqual(resolveStudy(state, 8, 8, 'readingRows', 'remote')!.draft.readingRows, remote.readingRows)
+})

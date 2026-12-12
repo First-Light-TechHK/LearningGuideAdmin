@@ -156,6 +156,7 @@ describe('route access classification', () => {
       ['PUT', '/api/backoffice/courses/c1/lessons/l1', 'EDIT_EXISTING'],
       ['DELETE', '/api/backoffice/courses/c1/lessons/l1', 'EDIT_EXISTING'],
       ['PUT', '/api/backoffice/courses/c1/lessons/l1/video', 'EDIT_EXISTING'],
+      ['PUT', '/api/backoffice/courses/c1/lessons/l1/study', 'EDIT_EXISTING'],
       [
         'POST',
         '/api/backoffice/courses/c1/lessons/l1/exhibits',

@@ -14,6 +14,14 @@ export function refreshStudy(state: StudySnapshot, remote: LessonDraft) {
   const draft = mergeLessonDraft(state.draft, state.base, remote, () => {
     readingOverlap = true;
   });
+  // The general list merger shows remote edits to locally deleted rows. Here
+  // the remote list is already shown separately in the conflict UI. Preserve
+  // the deletion on the local side until the author explicitly picks a side.
+  if (readingOverlap) {
+    const removed = new Set(state.base.readingRows.map((row) => row.id).filter(Boolean));
+    for (const row of state.draft.readingRows) removed.delete(row.id);
+    draft.readingRows = draft.readingRows.filter((row) => !removed.has(row.id));
+  }
   const conflicts = (dirtyFields(draft, remote) as StudyField[]).filter(
     (key) =>
       state.conflicts?.includes(key) ||
