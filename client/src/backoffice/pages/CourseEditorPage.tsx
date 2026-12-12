@@ -1,4 +1,5 @@
 ﻿import { courseCount } from '../lib/courseCount';
+import { courseText } from '../lib/i18n/courseText';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
@@ -29,7 +30,7 @@ import type { StudyResult, StudySave } from './course-editor/drafts/studySave';
 import { CourseContentSection } from './course-editor/CourseContentSection';
 import { CourseTrialSection } from './course-editor/CourseTrialSection';
 import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
-import { L, buttonStyle, fmtDate, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
+import { buttonStyle, fmtDate, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
 
 type Tab = 'info' | 'content' | 'trial' | 'versions';
 
@@ -136,7 +137,7 @@ export function CourseEditorPage() {
       if (recheck && recheck.requestId !== latestStudyRequest.current) return null;
       setLoading(false);
       if (!detail.success) {
-        const action = L(locale, '课程加载失败', 'Could not load course');
+        const action = courseText(locale, 'course.editor.couldNotLoadCourse');
         if (languageInitFor.current === courseId) reportFailure(action, detail);
         else setLoadFailure(courseFailureNotice(locale, action, detail));
         return null;
@@ -218,7 +219,7 @@ export function CourseEditorPage() {
     if (!result.success) {
       popup?.close();
       setNotice(
-        `${L(locale, '无法生成 Portal 预览链接。', 'Could not create Portal preview link.')} ${result.message ?? result.error}`,
+        `${courseText(locale, 'course.editor.couldNotCreatePortalPreview')} ${result.message ?? result.error}`,
       );
       return;
     }
@@ -253,7 +254,7 @@ export function CourseEditorPage() {
     el?.scrollIntoView?.({ block: 'start' });
     el?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true });
   };
-  const stepLabel = (complete: boolean) => L(locale, complete ? '已完成' : '未完成', complete ? 'Complete' : 'Incomplete');
+  const stepLabel = (complete: boolean) => (complete ? courseText(locale, 'course.editor.stepComplete') : courseText(locale, 'course.editor.stepIncomplete'));
   const navigateToIssue = (issue: CourseIssue) => {
     setIssueFocus(issue);
     setTab(issue.step === 'COURSE_INFORMATION' ? 'info' : issue.step === 'TRIAL' ? 'trial' : 'content');
@@ -308,11 +309,11 @@ export function CourseEditorPage() {
     return [...new Set(lines)];
   };
   const steps = [
-    { id: 'info' as Tab, index: 1, label: L(locale, '课程信息', 'Course Information'), complete: course.completeness.steps.courseInformation.complete, missing: stepIssues('COURSE_INFORMATION') },
-    { id: 'content' as Tab, index: 2, label: L(locale, '课程内容', 'Course Content'), complete: course.completeness.steps.content.complete, missing: stepIssues('COURSE_CONTENT') },
-    { id: 'trial' as Tab, index: 3, label: L(locale, '试看设置', 'Trial'), complete: course.completeness.steps.trial.complete, missing: stepIssues('TRIAL') },
+    { id: 'info' as Tab, index: 1, label: courseText(locale, 'course.editor.courseInformation'), complete: course.completeness.steps.courseInformation.complete, missing: stepIssues('COURSE_INFORMATION') },
+    { id: 'content' as Tab, index: 2, label: courseText(locale, 'course.editor.courseContent'), complete: course.completeness.steps.content.complete, missing: stepIssues('COURSE_CONTENT') },
+    { id: 'trial' as Tab, index: 3, label: courseText(locale, 'course.editor.trial'), complete: course.completeness.steps.trial.complete, missing: stepIssues('TRIAL') },
     // No mark on Versions: it is a place, not a step, so a tick there would only suggest that publishing is done.
-    { id: 'versions' as Tab, index: null, label: L(locale, '版本与发布', 'Versions & publishing'), complete: false, missing: [] as string[] },
+    { id: 'versions' as Tab, index: null, label: courseText(locale, 'course.editor.versionsPublishing'), complete: false, missing: [] as string[] },
   ];
   const courseTitle = course.localizations.find((item) => item.language === 'en-GB')?.title?.trim() || course.localizations.find((item) => item.title.trim())?.title || course.code;
   const liveDotClass = course.liveStatus === 'ONLINE' ? 'isOnline' : course.liveStatus === 'HIDDEN' ? 'isHidden' : course.liveStatus === 'OFFLINE' ? 'isOffline' : '';
@@ -323,7 +324,7 @@ export function CourseEditorPage() {
       <header className="course-ui-head">
         <div className="course-ui-headMain">
           <nav className="course-ui-crumb" aria-label={t(locale as Locale, 'course.ui.header.breadcrumb')}>
-            <button type="button" className="course-ui-crumbLink" onClick={() => navigate(`/${locale}/course`)}>‹ {L(locale, '课程列表', 'Course Overview')}</button>
+            <button type="button" className="course-ui-crumbLink" onClick={() => navigate(`/${locale}/course`)}>‹ {courseText(locale, 'course.editor.courseOverview')}</button>
             <span aria-hidden="true">/</span>
             <span aria-current="page" className="course-ui-crumbHere">{courseTitle}</span>
           </nav>
@@ -340,7 +341,7 @@ export function CourseEditorPage() {
               </span>
               <span role="status" className="visuallyHidden">{copied ? t(locale as Locale, 'course.ui.header.copied') : ''}</span>
               {' · '}
-              {course.category ? categoryLabel(locale, course.category.name) : L(locale, '未分类', 'Uncategorized')}
+              {course.category ? categoryLabel(locale, course.category.name) : courseText(locale, 'course.editor.uncategorized')}
               {' · '}
               {learningModeLabel(locale, course.learningMode)}
               {' · '}
@@ -351,37 +352,37 @@ export function CourseEditorPage() {
           </div>
         </div>
         <div className="course-ui-headActions">
-          <button type="button" style={buttonStyle} onClick={() => void load()}>{L(locale, '重新加载', 'Reload')}</button>
+          <button type="button" style={buttonStyle} onClick={() => void load()}>{courseText(locale, 'course.editor.reload')}</button>
           <button type="button" style={buttonStyle} disabled={previewOpening} onClick={() => void openPreview()}>
             {previewOpening
-              ? L(locale, '生成预览链接…', 'Creating preview link…')
+              ? courseText(locale, 'course.editor.creatingPreviewLink')
               : previewEntry === 'portal'
-                ? L(locale, '在 Portal 中预览', 'Preview in Portal')
-                : L(locale, '以用户视角预览', 'Preview as learner')}
+                ? courseText(locale, 'course.editor.previewInPortal')
+                : courseText(locale, 'course.editor.previewAsLearner')}
           </button>
         </div>
       </header>
 
       <div className="course-ui-summary" data-testid="course-status-summary">
         <span className="course-ui-summaryGroup course-ui-summaryDraft" data-testid="course-summary-draft">
-          <span className="course-ui-summaryLabel">{L(locale, '草稿', 'DRAFT')}</span>
-          <span className="course-ui-summaryStrong">{course.hasDraft ? L(locale, '未发布', 'Not published') : L(locale, '无草稿', 'No draft')}</span>
+          <span className="course-ui-summaryLabel">{courseText(locale, 'course.editor.draft')}</span>
+          <span className="course-ui-summaryStrong">{course.hasDraft ? courseText(locale, 'course.editor.notPublished') : courseText(locale, 'course.editor.noDraft')}</span>
           {course.hasDraft && (
             <>
               {course.draftSourceType === 'IMPORT' && (
                 <>
                   <span className="course-ui-summarySep">·</span>
-                  <span data-testid="course-summary-imported">{L(locale, '从课程包导入', 'Imported')}</span>
+                  <span data-testid="course-summary-imported">{courseText(locale, 'course.editor.imported')}</span>
                 </>
               )}
               <span className="course-ui-summarySep">·</span>
-              <span>{L(locale, `已完成 ${course.completeness.completedSteps}/3 步`, `${course.completeness.completedSteps} of 3 steps complete`)}</span>
+              <span>{courseText(locale, 'course.editor.stepProgress', { completedSteps: String(course.completeness.completedSteps) })}</span>
             </>
           )}
-          {tab !== 'versions' && <button type="button" className="course-ui-summaryLink" onClick={() => { setTab('versions'); window.setTimeout(runEchoMotion, 60); }}>{L(locale, '前往版本 →', 'Go to Versions →')}</button>}
+          {tab !== 'versions' && <button type="button" className="course-ui-summaryLink" onClick={() => { setTab('versions'); window.setTimeout(runEchoMotion, 60); }}>{courseText(locale, 'course.editor.goVersions')}</button>}
         </span>
         <span className="course-ui-summaryGroup course-ui-summaryLive" data-testid="course-summary-live">
-          <span className="course-ui-summaryLabel">{L(locale, '线上', 'LIVE')}</span>
+          <span className="course-ui-summaryLabel">{courseText(locale, 'course.editor.live')}</span>
           {liveVersion ? (
             <>
               <span className={`course-ui-statusDot ${liveDotClass}`} aria-hidden="true" />
@@ -391,7 +392,7 @@ export function CourseEditorPage() {
               <span>{fmtDate(liveVersion.wentLiveAt ?? liveVersion.createdAt, locale)}</span>
             </>
           ) : (
-            <span>{L(locale, '从未发布', 'Not published')}</span>
+            <span>{courseText(locale, 'course.editor.neverPublished')}</span>
           )}
         </span>
       </div>
@@ -412,7 +413,7 @@ export function CourseEditorPage() {
             {item.index !== null && <span className="course-ui-tabIndex">{item.index}</span>}
             <span>{item.label}</span>
             {item.missing.length > 0 && (
-              <span className="course-ui-tabMissing" data-testid={`course-tab-missing-${item.id}`} aria-label={L(locale, `缺 ${item.missing.length} 项`, `${item.missing.length} missing`)}>
+              <span className="course-ui-tabMissing" data-testid={`course-tab-missing-${item.id}`} aria-label={courseText(locale, 'course.editor.missingItemCount', { count: String(item.missing.length) })}>
                 {item.missing.length}
               </span>
             )}
@@ -438,7 +439,7 @@ export function CourseEditorPage() {
         )}
         {tab !== 'versions' && course.learningLanguages.length > 1 && (
           <div className="course-ui-lang">
-            <label htmlFor="course-content-language">{L(locale, '内容语言', 'Content language')}</label>
+            <label htmlFor="course-content-language">{courseText(locale, 'course.editor.contentLanguage')}</label>
             <select id="course-content-language" value={contentLanguage} onChange={(event) => setContentLanguage(event.target.value)}>
               {course.learningLanguages.map((language) => <option key={language} value={language}>{languageLabel(locale, language)}</option>)}
             </select>
@@ -461,7 +462,7 @@ export function CourseEditorPage() {
 
       {(tab !== 'versions' && (tab === 'trial' ? !canManageCommerce : !canEdit)) && (
         <p role="status" className="course-ui-alert" data-testid="course-readonly" style={{ background: '#F3F7FF', marginTop: 10 }}>
-          {L(locale, '只读：你的账号没有修改此内容的权限。', 'Read-only: your account is not allowed to change this content.')}
+          {courseText(locale, 'course.editor.readOnlyAccountNotAllowed')}
         </p>
       )}
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
@@ -479,7 +480,7 @@ export function CourseEditorPage() {
           data-testid="course-toast"
         >
           <span>{toast.text}</span>
-          <button type="button" aria-label={L(locale, '关闭', 'Dismiss')} onClick={() => setToast(null)}>×</button>
+          <button type="button" aria-label={courseText(locale, 'course.editor.dismiss')} onClick={() => setToast(null)}>×</button>
         </div>
       )}
     </section>

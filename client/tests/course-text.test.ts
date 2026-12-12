@@ -24,3 +24,11 @@ test('course copy preserves significant spaces, punctuation, zero and opaque val
   assert.equal(courseText('en-GB', 'course.list.packageExported', { courseCode: '{count}' }),
     'Exported {count}. Downloading the package.');
 });
+
+test('a repeated video duration stays visible at both locations', () => {
+  const vars = { videoDuration: '1:07' };
+  assert.equal(courseText('en-GB', 'course.content.savedTimeOutOfRange', vars),
+    'Saved value exceeds the video length of 1:07; enter a time between 0:00 and 1:07 and click Save.');
+  assert.equal(courseText('zh-CN', 'course.content.savedTimeOutOfRange', vars),
+    '已保存的值超出视频时长 1:07；请填写 0:00–1:07 之间的时间并点击保存。');
+});
