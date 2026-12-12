@@ -24,7 +24,7 @@ import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
 import { exactLoc, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
 import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, settleStudy, startStudySave, type StudySave, type StudyField, type StudyResult } from './drafts/studySave';
-import { needsRowIds, readStudy, type StudyHead } from './drafts/studyReadback';
+import { mayAdvanceStudy, needsRowIds, readStudy, type RevisionRecheck, type StudyHead } from './drafts/studyReadback';
 import { submitStudy, syncStudyDrafts, syncSharedChoice } from './studyRequest';
 import { isDirty, sameValue } from './drafts/merge';
 import { useDraftAutosave } from './useDraftPersistence';
@@ -157,6 +157,7 @@ export function CourseContentSection({
   issueFocus,
   onIssueFocused,
   studyHead,
+  beginStudySave,
   onStudySaved,
   busy: pageBusy,
   setBusy,
@@ -172,10 +173,11 @@ export function CourseContentSection({
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
   studyHead: StudyHead | null;
+  beginStudySave: (requestId: string) => () => boolean;
   onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
-  onReload: () => Promise<CourseDetail | null | void>;
+  onReload: (recheck?: RevisionRecheck) => Promise<CourseDetail | null | void>;
   onNotice: (message: string) => void;
   canEdit: boolean;
 }) {
@@ -421,7 +423,7 @@ export function CourseContentSection({
   const pending = awaitingReceipt?.course.id === course.id ? awaitingReceipt : null;
   const pendingRows = pending && needsRowIds(pending.command) ? pending : null;
   const deferRead = pending && (draftSource?.revision ?? 0) <= pending.command.revision &&
-    (pendingRows || !sameValue(outgoingDraft, pending.command.sent));
+    !mayAdvanceStudy(pending.command, outgoingDraft, course, activeLesson, contentLanguage);
   const studyCourse = deferRead && pending ? pending.course : course;
   const retryRows = pendingRows?.identity === currentDraftIdentity ? pendingRows.command : null;
   const studyLesson = studyCourse.lessons.find(lesson => lesson.id === activeLesson?.id);
@@ -435,7 +437,6 @@ export function CourseContentSection({
   const [conflicts, setConflicts] = useState<StudyField[]>([]);
   const [refreshRequired, setRefreshRequired] = useState<number | null>(null);
   const retry = useRef(new Map<string, StudySave>());
-  const latestSave = useRef<string | null>(null);
   const [savingRevision, setSavingRevision] = useState<number | null>(null);
   // A readback may confirm r8 while its response is still travelling.
   // Keep the same base single-flight, but allow a new edit based on r8.
@@ -480,7 +481,8 @@ export function CourseContentSection({
     setConflicts([...nextConflicts]);
     setDraftRestored(Boolean(stored && isDirty(nextValue, serverDraft)));
     setDraftServerChanged(Boolean(stored && !sameValue(stored.base, serverDraft)));
-  } else if ((draftSource.course !== studyCourse || draftSource.lesson !== studyLesson || revision > draftSource.revision) && revision >= draftSource.revision) {
+  } else if (draftSource.course !== studyCourse || draftSource.lesson !== studyLesson || revision > draftSource.revision) {
+    // The page admits a lower revision only after a matching 412 and fresh GET.
     const refreshed = refreshStudy({draft:outgoingDraft,base:draftSource.snapshot,conflicts},serverDraft);
     setDraftSource({ ...draftSource, course: studyCourse, lesson: studyLesson, snapshot: serverDraft, revision, readingVersion });
     applyDraft(refreshed.draft);
@@ -630,7 +632,7 @@ export function CourseContentSection({
     // An ambiguous insertion must be identified before sending any later edits.
     const command = retryRows ?? (unchanged ? previous : candidate);
     const requestId = command.body.requestId;
-    latestSave.current = requestId;
+    const isCurrent = beginStudySave(requestId);
     retry.current.set(targetIdentity,command);
     setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
     setSavingRevision(revision);
@@ -641,7 +643,7 @@ export function CourseContentSection({
     const live = liveDraftRef.current;
     const active = live.identity === targetIdentity;
     const local = asLocale(locale);
-    if (latestSave.current !== requestId) {
+    if (!isCurrent()) {
       if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
       return;
     }
@@ -651,11 +653,14 @@ export function CourseContentSection({
       if (!uncertain || !needsRowIds(command)) setAwaitingReceipt(null);
       if (!uncertain) retry.current.delete(targetIdentity);
       if (stale) {
-        const latest = Number(result.details?.revision);
-        if (settleStudy(command,live.revision,{stale:latest}) === 'refresh') {
-          setRefreshRequired(previous => Math.max(previous ?? 0,latest));
-          setSaveStatus({kind:'error',text:t(local,'course.ui.studyStale',{revision:latest}),identity:targetIdentity});
-          await onReload();
+        const latest = result.details?.revision;
+        const decision = typeof latest === 'number' ? settleStudy(command, live.revision, { stale: latest }) : 'ignore';
+        if (typeof latest === 'number' && (decision === 'refresh' || decision === 'recheck')) {
+          if (decision === 'refresh') setRefreshRequired(previous => Math.max(previous ?? 0, latest));
+          setSaveStatus({ kind: 'error', text: t(local, 'course.ui.studyStale', { revision: latest }), identity: targetIdentity });
+          await onReload(decision === 'recheck'
+            ? { requestId, courseId: command.courseId, attempted: command.revision, reported: latest }
+            : undefined);
         } else setSaveStatus(null);
       } else {
         const field = result.details?.studyField;
@@ -667,12 +672,13 @@ export function CourseContentSection({
         setSaveStatus({kind:'error',text,identity:targetIdentity});
         if (active) reportFailure(action,result);
       }
-      if (latestSave.current === requestId) setSavingRevision(null);
+      if (isCurrent()) setSavingRevision(null);
       return;
     }
     const settled = settleStudy(command,live.revision,result.data);
     if (settled !== 'invalid' || !needsRowIds(command)) setAwaitingReceipt(null);
     if (settled !== 'invalid') retry.current.delete(targetIdentity);
+    if (settled === 'confirm') onStudySaved(command, result.data);
     if (settled !== 'apply') {
       setSaveStatus(settled === 'invalid' ? {kind:'error',text:t(local,'course.ui.studyUnconfirmed'),identity:targetIdentity} : null);
       setSavingRevision(null);
@@ -690,7 +696,7 @@ export function CourseContentSection({
         : current);
     }
     const reloaded = await onReload();
-    if (latestSave.current !== requestId) return;
+    if (!isCurrent()) return;
     setSavingRevision(null);
     const time = new Date().toLocaleTimeString(locale.startsWith('zh') ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
     const langName = languageLabel(locale, targetLanguage);

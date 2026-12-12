@@ -24,7 +24,8 @@ import { versionName } from './course-editor/versionNumbering';
 import { runEchoMotion } from './course-editor/versionMotion';
 
 import { CourseInfoSection } from './course-editor/CourseInfoSection';
-import { recordStudyReceipt, type StudyHead } from './course-editor/drafts/studyReadback';
+import { acceptCourseDetail, recordStudyReceipt, type EditorView, type RevisionRecheck } from './course-editor/drafts/studyReadback';
+import type { StudyResult, StudySave } from './course-editor/drafts/studySave';
 import { CourseContentSection } from './course-editor/CourseContentSection';
 import { CourseTrialSection } from './course-editor/CourseTrialSection';
 import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
@@ -42,8 +43,15 @@ export function CourseEditorPage() {
   const permissions = useCoursePermissions();
   const canEdit = permissions.edit;
   const canManageCommerce = permissions.create;
-  const [studyHead, setStudyHead] = useState<StudyHead | null>(null);
-  const [course, setCourse] = useState<CourseDetail | null>(null);
+  const [view, setView] = useState<EditorView>({ course: null, studyHead: null });
+  const { course, studyHead } = view;
+  // Compare overlapping load/receipt callbacks against the last accepted view,
+  // including updates React has batched but not rendered yet.
+  const latestView = useRef(view);
+  const commitView = useCallback((next: EditorView) => {
+    latestView.current = next;
+    setView(next);
+  }, []);
   const [trial, setTrial] = useState<TrialSettings | null>(null);
   const [versions, setVersions] = useState<CourseVersion[]>([]);
   const [history, setHistory] = useState<HistoryPage | null>(null);
@@ -96,7 +104,24 @@ export function CourseEditorPage() {
   const [previewOpening, setPreviewOpening] = useState(false);
 
   const latestLoad = useRef(0);
-  const fetchLoad = useCallback((): Promise<CourseDetail | null> => {
+  const activeCourse = useRef(courseId);
+  // The content tab may remount while an older PUT is still in flight.
+  const latestStudyRequest = useRef<string | null>(null);
+  useEffect(() => {
+    activeCourse.current = courseId;
+    latestStudyRequest.current = null;
+  }, [courseId]);
+  const beginStudySave = (requestId: string) => {
+    latestStudyRequest.current = requestId;
+    return () => latestStudyRequest.current === requestId;
+  };
+  const confirmStudy = (command: StudySave, result: StudyResult) => {
+    const current = latestView.current;
+    if (current.course?.id !== command.courseId) return;
+    commitView({ ...current, studyHead: recordStudyReceipt(current.studyHead, command, result) });
+  };
+  const fetchLoad = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null> => {
+    if (courseId !== activeCourse.current) return Promise.resolve(null);
     const loadId = ++latestLoad.current;
     return Promise.all([
       boRequest<CourseDetail>(`/api/backoffice/courses/${courseId}`),
@@ -107,7 +132,8 @@ export function CourseEditorPage() {
       ),
       boRequest<Array<{ id: string; name: string }>>(`/api/backoffice/courses/categories`),
     ]).then(([detail, trialResult, versionsResult, historyResult, categoriesResult]) => {
-      if (loadId !== latestLoad.current) return null;
+      if (loadId !== latestLoad.current || courseId !== activeCourse.current) return null;
+      if (recheck && recheck.requestId !== latestStudyRequest.current) return null;
       setLoading(false);
       if (!detail.success) {
         const action = L(locale, '课程加载失败', 'Could not load course');
@@ -115,10 +141,12 @@ export function CourseEditorPage() {
         else setLoadFailure(courseFailureNotice(locale, action, detail));
         return null;
       }
+      if (detail.data.id !== courseId) return null;
+      const next = acceptCourseDetail(latestView.current, detail.data, recheck);
+      if (next === latestView.current) return null;
+      commitView(next);
       setLoadFailure(null);
       setFailure(null);
-      setCourse(current => current?.id === detail.data.id && (current.revision ?? 0) > (detail.data.revision ?? 0)
-        ? current : detail.data);
       // 保存后会重新载入：正在编辑的内容语言保持不变，只有它已不在学习语言里才回到默认语言。
       const firstLoad = languageInitFor.current !== detail.data.id;
       languageInitFor.current = detail.data.id;
@@ -136,7 +164,7 @@ export function CourseEditorPage() {
       if (categoriesResult.success) setCategories(categoriesResult.data);
       return detail.data;
     });
-  }, [courseId, historyPage, locale, reportFailure]);
+  }, [courseId, historyPage, locale, reportFailure, commitView]);
 
   const [loadSource, setLoadSource] = useState(() => ({ courseId, historyPage, locale }));
   if (
@@ -148,12 +176,12 @@ export function CourseEditorPage() {
     setLoading(true);
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
-  const load = useCallback((): Promise<CourseDetail | null> => {
+  const load = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null> => {
     if (course?.id !== courseId) {
       setLoadFailure(null);
       setLoading(true);
     }
-    return fetchLoad();
+    return fetchLoad(recheck);
   }, [course, courseId, fetchLoad]);
   const loadVoid = useCallback(async () => {
     await load();
@@ -437,7 +465,7 @@ export function CourseEditorPage() {
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
-          {tab === 'content' && <CourseContentSection studyHead={studyHead} onStudySaved={(command, result) => setStudyHead(head => recordStudyReceipt(head, command, result))} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          {tab === 'content' && <CourseContentSection beginStudySave={beginStudySave} studyHead={studyHead} onStudySaved={confirmStudy} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
           {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>

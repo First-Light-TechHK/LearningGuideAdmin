@@ -1,4 +1,6 @@
 import { test } from 'node:test'
+import type { CourseDetail } from '../src/backoffice/contracts/course'
+import { acceptCourseDetail } from '../src/backoffice/pages/course-editor/drafts/studyReadback'
 import assert from 'node:assert/strict'
 import { emptyLessonDraft } from '../src/backoffice/pages/course-editor/drafts/lessonDraft'
 import {
@@ -172,3 +174,27 @@ for (const deletion of ['local', 'remote'] as const) {
     })
   }
 }
+
+test('only the live rejected command may request a lower revision check', () => {
+  const sent = startStudySave(target, {base, draft}, 'A')
+  assert.equal(settleStudy(sent, 7, {stale: 6}), 'recheck')
+  for (const stale of [-1, 4.5, NaN, Infinity]) assert.equal(settleStudy(sent, 7, {stale}), 'ignore')
+  assert.equal(settleStudy(sent, 8, {stale: 6}), 'ignore')
+  assert.equal(settleStudy(sent, 8, {revision: 8, requestId: 'A', accepted: sent.body.patch}), 'confirm')
+})
+
+test('a lower detail needs an exact released claim for this course and cannot cross a confirmed floor', () => {
+  const current = {id: 'course', revision: 8} as CourseDetail
+  const lower = {...current, revision: 7}
+  const check = {requestId: 'A', courseId: 'course', attempted: 8, reported: 7}
+  const view = {course: current, studyHead: null}
+  assert.equal(acceptCourseDetail(view, lower), view)
+  assert.equal(acceptCourseDetail(view, lower, {...check, courseId: 'other'}), view)
+  assert.equal(acceptCourseDetail(view, lower, {...check, attempted: 9}), view)
+  assert.equal(acceptCourseDetail(view, lower, {...check, reported: 6}), view)
+  assert.equal(acceptCourseDetail(view, lower, check).course, lower)
+  const withReceipt = {course: current, studyHead: {courseId: 'course', revision: 8, lessons: new Map()}}
+  assert.equal(acceptCourseDetail(withReceipt, lower, check), withReceipt)
+  const unrelated = {...withReceipt, studyHead: {...withReceipt.studyHead, courseId: 'other'}}
+  assert.equal(acceptCourseDetail(unrelated, lower, check).course, lower)
+})

@@ -549,3 +549,196 @@ test('study receipt retries a lost row ID after readback without submitting a se
   assert.equal(next.body.patch.readings[1].id, committed.data.accepted.readings[1].id)
   assert.equal(next.body.patch.readings[1].title, 'Further edit')
 })
+
+for (const editAgain of [false, true]) {
+  test('stamped readback waits for the matching receipt, edit after readback ' + editAgain, async () => {
+    const course = reviewFixture()
+    course.revision = 7
+    const base = renderEditor(course)
+    const path = base + '/lessons/' + course.lessons[0].id + '/study'
+    const hold = deferred()
+    const stamped = '<h1 data-lp="T1">New heading</h1>'
+    server.on('PUT', path, async call => {
+      const result = acceptStudy(course, call, {textHtml: stamped})
+      await hold.promise
+      return result
+    })
+    await openContent()
+    input('<h1>New heading</h1>')
+    saveStudy()
+    await waitFor(() => assert.equal(course.revision, 8))
+    await act(async () => { reloadCourse() })
+    assert.equal(server.callsTo('GET', base).length, 2)
+    if (editAgain) input('<h1>Still editing</h1>')
+    await act(async () => { hold.resolve() })
+    assert.equal(Boolean(screen.queryByTestId('study-conflict-textHtml')), false)
+    assert.equal(text().innerHTML, editAgain ? '<h1>Still editing</h1>' : stamped)
+    assert.equal(screen.getByTestId('content-save-status').dataset.state, editAgain ? 'dirty' : 'saved')
+    assert.equal(screen.getByTestId('save-study').disabled, !editAgain)
+    assert.equal(server.callsTo('PUT', path).length, 1)
+  })
+}
+
+test('released legacy claim rechecks r8 against r7 before resubmitting the local draft', async () => {
+  const course = reviewFixture()
+  course.revision = 8
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  server.on('PUT', path, call => {
+    if (server.callsTo('PUT', path).length === 1) {
+      course.revision = 7
+      return {status: 412, error: 'COURSE_STALE', details: {revision: 7}}
+    }
+    return acceptStudy(course, call)
+  })
+  await openContent()
+  changeTitle('Draft retained after rollback')
+  await act(async () => { saveStudy() })
+  assert.equal(server.callsTo('GET', base).length, 2)
+  assert.equal(titleField().value, 'Draft retained after rollback')
+  assert.equal(screen.getByTestId('save-study').disabled, false)
+  await act(async () => { saveStudy() })
+  const calls = server.callsTo('PUT', path)
+  assert.deepEqual(calls.map(call => call.ifMatch), ['"r8"', '"r7"'])
+  assert.notEqual(calls[0].body.requestId, calls[1].body.requestId)
+  assert.deepEqual(calls[1].body.patch, {titleEn: 'Draft retained after rollback'})
+  assert.equal(screen.getByTestId('content-save-status').dataset.state, 'saved')
+})
+
+test('stamped readback merges genuine later edits against the confirmed text', async () => {
+  const course = reviewFixture()
+  course.revision = 7
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  const hold = deferred()
+  server.on('PUT', path, async call => {
+    const result = acceptStudy(course, call, {textHtml: '<h1 data-lp="T1">Accepted</h1>'})
+    await hold.promise
+    return result
+  })
+  await openContent()
+  input('<h1>Accepted</h1>')
+  saveStudy()
+  await waitFor(() => assert.equal(course.revision, 8))
+  input('<h1>Local continuation</h1>')
+  course.revision = 9
+  const remote = textLoc(course.lessons[0], 'en-GB')
+  remote.title = 'Parallel title'
+  remote.textHtml = '<h1 data-lp="T1">Parallel change</h1>'
+  await act(async () => { reloadCourse() })
+  await act(async () => { hold.resolve() })
+  assert.equal(titleField().value, 'Parallel title')
+  assert.equal(text().innerHTML, '<h1>Local continuation</h1>')
+  assert.equal(Boolean(screen.queryByTestId('study-conflict-textHtml')), true)
+  assert.equal(screen.getByTestId('save-study').disabled, true)
+  fireEvent.click(screen.getByTestId('use-remote-textHtml'))
+  assert.equal(text().innerHTML, remote.textHtml)
+})
+
+test('released legacy claim ignores an older recheck after a newer GET and preserves the local draft', async () => {
+  const course = reviewFixture()
+  course.revision = 8
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  const delayed = deferred()
+  server.on('PUT', path, call => server.callsTo('PUT', path).length === 1
+    ? {status: 412, error: 'COURSE_STALE', details: {revision: 7}}
+    : acceptStudy(course, call))
+  await openContent()
+  server.on('GET', base, () => delayed.promise)
+  changeTitle('Local title')
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('GET', base).length, 2))
+  const old = {...structuredClone(course), revision: 7}
+  course.revision = 9
+  server.on('GET', base, {data: course})
+  await act(async () => { reloadCourse() })
+  await act(async () => { delayed.resolve({data: old}) })
+  assert.equal(titleField().value, 'Local title')
+  await act(async () => { saveStudy() })
+  assert.deepEqual(server.callsTo('PUT', path).map(call => call.ifMatch), ['"r8"', '"r9"'])
+})
+
+test('released legacy claim cannot lower the revision of a confirmed study save', async () => {
+  const course = reviewFixture()
+  course.revision = 7
+  const before = structuredClone(course)
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  const hold = deferred()
+  server.on('PUT', path, async call => {
+    if (server.callsTo('PUT', path).length === 2) return {status: 412, error: 'COURSE_STALE', details: {revision: 7}}
+    const result = acceptStudy(course, call)
+    await hold.promise
+    return result
+  })
+  await openContent()
+  changeTitle('Confirmed')
+  saveStudy()
+  await waitFor(() => assert.equal(course.revision, 8))
+  await act(async () => { reloadCourse() })
+  await act(async () => { hold.resolve() })
+  server.on('GET', base, {data: before})
+  input('<h1>Independent change</h1>')
+  await act(async () => { saveStudy() })
+  assert.equal(titleField().value, 'Confirmed')
+  assert.equal(text().innerHTML, '<h1>Independent change</h1>')
+  server.on('GET', base, {data: course})
+  await act(async () => { saveStudy() })
+  assert.deepEqual(server.callsTo('PUT', path).map(call => call.ifMatch), ['"r7"', '"r8"', '"r8"'])
+})
+
+test('released legacy claim from an earlier editor cannot override a new request after remount', async () => {
+  const course = reviewFixture()
+  course.revision = 8
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  const previous = deferred()
+  const current = deferred()
+  server.on('PUT', path, async call => {
+    if (server.callsTo('PUT', path).length === 1) return previous.promise
+    await current.promise
+    return acceptStudy(course, call)
+  })
+  await openContent()
+  changeTitle('First title')
+  saveStudy()
+  fireEvent.click(screen.getByTestId('course-tab-info'))
+  await openContent()
+  changeTitle('Second title')
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  await act(async () => { previous.resolve({status: 412, error: 'COURSE_STALE', details: {revision: 7}}) })
+  assert.equal(server.callsTo('GET', base).length, 1)
+  await act(async () => { current.resolve() })
+  assert.equal(titleField().value, 'Second title')
+  assert.equal(screen.getByTestId('content-save-status').dataset.state, 'saved')
+})
+
+test('an ignored old course read cannot switch lesson or language or clear a newer failure', async () => {
+  const course = reviewFixture()
+  course.revision = 8
+  const base = renderEditor(course)
+  await openContent()
+  chooseLanguage('zh-CN')
+  fireEvent.click(screen.getByRole('button', {name: /^2\. /}))
+  changeTitle('Lesson two draft')
+  server.on('GET', base, {status: 500, error: 'SERVICE_UNAVAILABLE'})
+  await act(async () => { reloadCourse() })
+  assert.equal(Boolean(screen.queryByTestId('course-failure')), true)
+  server.on('GET', base, {data: {
+    ...course, revision: 7, learningLanguages: ['en-GB'], lessons: [course.lessons[0]],
+  }})
+  await act(async () => { reloadCourse() })
+  assert.equal(screen.getByRole('combobox', {name: 'Content language'}).value, 'zh-CN')
+  assert.equal(titleField().value, 'Lesson two draft')
+  assert.equal(Boolean(screen.queryByTestId('course-failure')), true)
+  const path = base + '/lessons/' + course.lessons[1].id + '/study'
+  server.on('GET', base, {data: course})
+  server.on('PUT', path, call => acceptStudy(course, call))
+  await act(async () => { saveStudy() })
+  const [call] = server.callsTo('PUT', path)
+  assert.equal(call.ifMatch, '"r8"')
+  assert.equal(call.body.language, 'zh-CN')
+  assert.deepEqual(call.body.patch, {titleEn: 'Lesson two draft'})
+})

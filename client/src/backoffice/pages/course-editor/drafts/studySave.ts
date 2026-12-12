@@ -166,7 +166,13 @@ export function acknowledgeStudy(
 }
 
 export function settleStudy(command: StudySave, revision: number, result: StudyResult | { stale: number }) {
-  if ('stale' in result) return result.stale > revision ? 'refresh' : 'ignore';
+  if ('stale' in result) {
+    if (!Number.isSafeInteger(result.stale) || result.stale < 0) return 'ignore';
+    if (result.stale > revision) return 'refresh';
+    if (result.stale < revision && revision === command.revision) return 'recheck';
+    return 'ignore';
+  }
   if (result.requestId !== command.body.requestId || result.revision !== command.revision + 1) return 'invalid';
-  return result.revision <= revision ? 'ignore' : 'apply';
+  if (result.revision === revision) return 'confirm';
+  return result.revision < revision ? 'ignore' : 'apply';
 }
