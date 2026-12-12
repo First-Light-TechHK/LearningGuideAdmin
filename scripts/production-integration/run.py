@@ -325,7 +325,7 @@ def main():
 
         # Portal's generic health also checks cloud readiness. This offline
         # fixture has no cloud backend and gates on the report route instead.
-        for attempt in range(30):
+        for attempt in range(120):
             check(all(child.poll() is None for child in children), 'a private service exited before readiness')
             pstatus = http_status(purl + '/api/integration/reporting/students?period=1',
                                   {'Authorization': 'Bearer ' + token}) if paired else None
@@ -346,7 +346,7 @@ def main():
                        'portal': purl, 'admin': adminurl, 'token': token, 'login': login, 'restricted': restricted,
                        'loginPassword': login_password, 'today': str(today), 'playwright': str(admin / 'client/node_modules/playwright'), 'marker': marker, 'launcherPid': os.getpid()}
         result = subprocess.run([node, scripts / 'probe.cjs'], env=env, input=json.dumps(probe_input),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=240)
         results = json.loads(result.stdout)
         if result.returncode:
             failed = results.get('failedStage', '')

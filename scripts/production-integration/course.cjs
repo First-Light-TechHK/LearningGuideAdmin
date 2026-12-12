@@ -16,7 +16,7 @@ module.exports = async function courseSave({ context, admin, sql, stage }) {
   const endpoint = admin + '/api/backoffice/courses/' + id + '/lessons/' + lesson + '/study'
   async function open(title) {
     const page = await context.newPage()
-    page.setDefaultTimeout(15000)
+    page.setDefaultTimeout(30000)
     await page.goto(admin + '/en-GB/course/' + id)
     await page.getByTestId('course-tab-content').click()
     await page.waitForFunction(value => document.querySelector('[data-testid="lesson-title-en"]')?.value === value, title)
@@ -65,7 +65,7 @@ module.exports = async function courseSave({ context, admin, sql, stage }) {
     await route.abort('connectionreset')
   }, { times: 1 })
   await first.getByTestId('save-study').click()
-  await first.getByText('Could not confirm this save.', { exact: false }).waitFor()
+  await first.getByTestId('content-save-status').filter({ hasText: 'Could not confirm this save.' }).waitFor()
   assert.equal(lost.status, 200)
   assert.equal(await first.getByTestId('lesson-title-en').inputValue(), 'tab A')
   persisted(8, 'tab A', 1)

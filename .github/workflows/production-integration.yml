@@ -15,45 +15,44 @@ permissions:
 
 jobs:
   integration:
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Paired production regression' || 'Course save production regression' }}
+    name: Paired production regression
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - name: Require a trusted Admin ref and an immutable Portal commit
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          TRUSTED_REF: refs/heads/${{ github.event.repository.default_branch }}
-          PORTAL_SHA: ${{ inputs.portal_sha }}
-        run: |
-          if [[ "$GITHUB_REF" != "$TRUSTED_REF" || ! "$PORTAL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Run this dispatch on the Admin default branch with a reviewed, full lowercase Portal commit SHA.'
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           path: admin
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Check that private Portal checkout is authorized
-        if: github.event_name == 'workflow_dispatch'
+      - name: Fetch the pinned public Portal commit anonymously
+        id: portal
         env:
-          AUTHORIZED: ${{ secrets.LG_PORTAL_CONTENTS_READ != '' }}
+          TRUSTED_REF: refs/heads/${{ github.event.repository.default_branch }}
+          REQUESTED_SHA: ${{ inputs.portal_sha }}
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
         run: |
-          if [[ "$AUTHORIZED" != true ]]; then
-            echo '::error::Paired integration requires LG_PORTAL_CONTENTS_READ with read-only Portal contents access. Run locally with two trusted checkouts until configured.'
+          set -euo pipefail
+          sha=$(cat admin/scripts/production-integration/portal.sha)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != "$TRUSTED_REF" ]]; then
+              echo '::error::Manual paired verification must use the Admin default branch.'
+              exit 1
+            fi
+            sha="$REQUESTED_SHA"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Expected a full lowercase Portal commit SHA.'
             exit 1
           fi
-      - name: Check out reviewed Portal commit
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v4
-        with:
-          repository: First-Light-TechHK/LearningGuidePortal
-          path: portal
-          ref: ${{ inputs.portal_sha }}
-          token: ${{ secrets.LG_PORTAL_CONTENTS_READ }}
-          persist-credentials: false
+          git init --quiet portal
+          git -C portal -c credential.helper= fetch --no-tags --depth=1 \
+            https://github.com/First-Light-TechHK/LearningGuidePortal.git "$sha"
+          test "$(git -C portal rev-parse 'FETCH_HEAD^{commit}')" = "$sha"
+          git -C portal checkout --quiet --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -68,12 +67,8 @@ jobs:
         run: python3 -B admin/scripts/production-integration/test_runner.py
       - name: Build and run migrations, transaction tests and real browser assertions
         env:
-          PORTAL_SHA: ${{ inputs.portal_sha }}
+          PORTAL_SHA: ${{ steps.portal.outputs.sha }}
         run: |
-          args=(--admin-only)
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            args=(--portal portal --portal-sha "$PORTAL_SHA")
-          fi
           python3 -B admin/scripts/production-integration/run.py \
             --admin admin --admin-sha "$GITHUB_SHA" --pg-bin /usr/lib/postgresql/16/bin \
-            --install-browser-deps "${args[@]}"
+            --install-browser-deps --portal portal --portal-sha "$PORTAL_SHA"

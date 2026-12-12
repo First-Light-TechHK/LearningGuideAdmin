@@ -52,18 +52,19 @@ midnight crossing invalidates the run.
 
 ## CI and trust
 
-`Production integration` runs the Admin-only suite on push and pull request.
-Portal runs its production report checks independently on both events. Neither
-automatic job needs cross-repository access.
+`Production integration` runs the paired suite on every Admin push and pull
+request. It checks out the triggering Admin commit, reads `portal.sha` and
+fetches only that exact public Portal commit without credentials. This works
+with shallow Git histories. An unavailable pin or missing contract fails CI.
+The repository name is fixed and neither checkout persists credentials.
+No service secret, personal token, cloud account or deployment is required.
 
-For a reviewed pair, use **Run workflow** on Admin's default branch and supply
-the complete lowercase Portal SHA. The Admin side is the triggering commit.
-A maintainer must already have authorized `LG_PORTAL_CONTENTS_READ`, a company
-credential scoped to read Portal contents only. No credential is provisioned by
-this code. The dispatch fails explicitly if the authorization is absent. Only
-the Portal checkout step receives that credential and neither checkout persists
-credentials. A local paired run is available without this setup. Dispatch is
-never triggered by a pull request. Run only reviewed source from both projects.
+Portal runs the HTTP suite independently on its own pushes and pull requests.
+To advance the pairing, review and publish the Portal commit first, then update
+`portal.sha` in an Admin PR. To test a reviewed alternative without changing
+the pin, use **Run workflow** on the Admin default branch with a full lowercase
+Portal SHA. Local runs always take explicit SHAs and support pre-publication
+testing. Run only trusted source from both projects.
 
 The Ubuntu CI provisioning script installs a checksum-verified version of
 pgvector on the disposable runner. Do not run it on a developer machine.
