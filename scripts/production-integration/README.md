@@ -36,7 +36,9 @@ share one signed-in employee. The first save commits, then the browser loses
 the response. A retry must reuse the same operation and leave a single receipt.
 The second page must retain its draft after HTTP 412. After explicit conflict
 resolution, a late replay and changed-payload retry must leave the resolved
-title intact. Independent pages and database reads verify persisted outcomes.
+title intact. Anonymous requests must be rejected. After the same employee's
+edit permission is revoked, reading stays available but neither a replay nor a
+new save may succeed. Independent pages and database reads verify persisted outcomes.
 
 The paired suite adds production Next and a separate database. The Portal
 reporting contract checks the ingestion endpoint and stored rows, Hong Kong

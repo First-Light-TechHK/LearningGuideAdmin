@@ -62,14 +62,6 @@ async function checkUi(page, count) {
     })
     assert.equal(signed.status(), 200)
     const mark = label => { stage = label }
-    const course = await require('./course.cjs')({
-      context, admin, sql: statement => sql(statement, adminName), stage: mark,
-    })
-    if (cfg.mode === 'admin') {
-      console.log(JSON.stringify({ course }))
-      return
-    }
-    assert.equal(cfg.mode, 'paired')
     stage = 'authorization'
     sql(`WITH restricted AS (
       INSERT INTO employees (login_email, role, account_status, email_verification, email_verified_at, password_hash)
@@ -85,7 +77,22 @@ async function checkUi(page, count) {
     assert.equal(restrictedLogin.status(), 200)
     const restrictedReport = await forbidden.request.get(admin + path)
     assert.equal(restrictedReport.status(), 403)
+    // GRAPHIC_DESIGNER can edit existing courses but was denied reporting.
+    // Revoke just course.edit after a successful write to verify that a cached
+    // receipt cannot disclose data after access is lost.
+    const anonymous = await browser.newContext({ ignoreHTTPSErrors: true })
+    const course = await require('./course.cjs')({
+      context: forbidden, anonymous, admin, sql: statement => sql(statement, adminName), stage: mark,
+      revoke: () => sql(`INSERT INTO employee_feature_grants (employee_id, feature, allowed)
+        SELECT employee_id, 'course.edit', false FROM employees WHERE login_email=${quote(restricted)}`, adminName),
+    })
+    await anonymous.close()
     await forbidden.close()
+    if (cfg.mode === 'admin') {
+      console.log(JSON.stringify({ course }))
+      return
+    }
+    assert.equal(cfg.mode, 'paired')
     const page = await context.newPage()
     const summary = await require(cfg.contract)({
       portal, token, today: cfg.today, sql, stage: mark,

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
 
 // Only identifiers and title sentinels are required. No uploaded media or lessons from a live tenant.
-module.exports = async function courseSave({ context, admin, sql, stage }) {
+module.exports = async function courseSave({ context, anonymous, admin, sql, stage, revoke }) {
   stage('course-seed')
   const id = randomUUID(), lesson = randomUUID()
   sql(`
@@ -99,8 +99,24 @@ module.exports = async function courseSave({ context, admin, sql, stage }) {
   assert.equal((await different.json()).error.code, 'REQUEST_ID_REUSED')
   persisted(9, 'tab B', 2)
   await (await open('tab B')).close()
+  stage('course-authorization')
+  const unauthenticated = await anonymous.request.put(endpoint, {
+    headers: { 'If-Match': '"r7"', Origin: admin }, data: a.body,
+  })
+  assert.equal(unauthenticated.status(), 401)
+  revoke()
+  assert.equal((await context.request.get(admin + '/api/backoffice/courses/' + id)).status(), 200)
+  const denied = await replay(a.body)
+  assert.equal(denied.status(), 403)
+  assert.equal((await denied.json()).error.code, 'NOT_AUTHORISED')
+  const newWrite = await context.request.put(endpoint, {
+    headers: { 'If-Match': '"r9"', Origin: admin }, data: { ...a.body, requestId: randomUUID() },
+  })
+  assert.equal(newWrite.status(), 403)
+  persisted(9, 'tab B', 2)
   await first.close()
   await second.close()
   return { initialRevision: 7, droppedResponseRetried: true, conflict: 412, resolvedRevision: 9, lateReplayRevision: a.data.revision,
-    changedReplay: different.status(), persistedReceipts: 2 }
+    changedReplay: different.status(), persistedReceipts: 2,
+    anonymous: unauthenticated.status(), revokedReplay: denied.status(), viewOnlyWrite: newWrite.status() }
 }

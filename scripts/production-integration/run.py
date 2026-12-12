@@ -358,7 +358,8 @@ def main():
             raise RuntimeError('probe stage failed: ' + failed + ' ' + line)
         check(hk_date() == today, 'Hong Kong midnight crossed while probing; discard and retry')
         check(results.get('course') == {'initialRevision': 7, 'droppedResponseRetried': True, 'conflict': 412, 'resolvedRevision': 9,
-              'lateReplayRevision': 8, 'changedReplay': 409, 'persistedReceipts': 2}, 'unexpected course result')
+              'lateReplayRevision': 8, 'changedReplay': 409, 'persistedReceipts': 2,
+              'anonymous': 401, 'revokedReplay': 403, 'viewOnlyWrite': 403}, 'unexpected course result')
         if paired:
             stage = 'report-comparison'
             check(results.get('summary') == expected_summary(today), 'unexpected report values or Hong Kong dates')
