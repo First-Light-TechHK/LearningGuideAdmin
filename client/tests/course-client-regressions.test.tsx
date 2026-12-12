@@ -511,44 +511,87 @@ test('study receipt associates the generated ID when a readback arrives before t
   assert.equal(second.ifMatch, '"r8"')
 })
 
-test('study receipt retries a lost row ID after readback without submitting a second insertion', async () => {
-  const course = reviewFixture()
-  course.revision = 7
-  course.lessons[0].readingListVersion = 'v7'
-  const base = renderEditor(course)
-  const path = base + '/lessons/' + course.lessons[0].id + '/study'
-  let committed
-  server.on('PUT', path, call => {
-    if (!committed) {
-      committed = acceptStudy(course, call)
-      course.lessons[0].readingListVersion = committed.data.readingVersion = 'v8'
-      throw new TypeError('lost response')
-    }
-    if (call.body.requestId === committed.data.requestId) return committed
-    return acceptStudy(course, call)
+for (const receipt of [
+  'lost response',
+  'truncated JSON',
+  'invalid JSON body',
+  'empty body',
+  'missing data',
+  'missing accepted patch',
+  'other request ID',
+  'wrong revision',
+  'missing reading version',
+  'broken row',
+  'duplicate row ID',
+]) {
+  test(`study receipt with ${receipt} retries the original after readback without a second insertion`, async () => {
+    const course = reviewFixture()
+    course.revision = 7
+    course.lessons[0].readingListVersion = 'v7'
+    const base = renderEditor(course)
+    const path = base + '/lessons/' + course.lessons[0].id + '/study'
+    let committed
+    server.on('PUT', path, call => {
+      if (!committed) {
+        committed = acceptStudy(course, call)
+        course.lessons[0].readingListVersion = committed.data.readingVersion = 'v8'
+        const headers = { 'content-type': 'application/json', etag: '"r8"' }
+        if (receipt === 'lost response') throw new TypeError('lost response')
+        if (receipt === 'truncated JSON') {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) { controller.enqueue(new TextEncoder().encode('{"success":true,"data":')) },
+            pull(controller) { controller.error(new TypeError('body stream interrupted')) },
+          })
+          return new Response(stream, { status: 200, headers })
+        }
+        if (receipt === 'empty body' || receipt === 'invalid JSON body') {
+          return new Response(receipt === 'empty body' ? null : '{"success":true,"data":', { status: 200, headers })
+        }
+        const damaged = structuredClone(committed.data)
+        const body = { success: true, data: damaged }
+        if (receipt === 'missing data') delete body.data
+        if (receipt === 'missing accepted patch') delete damaged.accepted.readings
+        if (receipt === 'other request ID') damaged.requestId = crypto.randomUUID()
+        if (receipt === 'wrong revision') damaged.revision = 999
+        if (receipt === 'missing reading version') delete damaged.readingVersion
+        if (receipt === 'broken row') damaged.accepted.readings[1] = null
+        if (receipt === 'duplicate row ID') damaged.accepted.readings[1].id = damaged.accepted.readings[0].id
+        return new Response(JSON.stringify(body), { status: 200, headers })
+      }
+      if (call.body.requestId === committed.data.requestId) return committed
+      return acceptStudy(course, call)
+    })
+    await openContent()
+    fireEvent.click(screen.getByTestId('add-reading'))
+    const reading = () => screen.getAllByTestId('reading-title').at(-1)
+    fireEvent.change(reading(), {target: {value: 'First'}})
+    saveStudy()
+    await waitFor(() => assert.equal(screen.getByTestId('content-save-status').dataset.state, 'error'))
+    const notice = screen.getByTestId('content-save-status').textContent
+    fireEvent.change(reading(), {target: {value: 'Further edit'}})
+    await act(async () => { reloadCourse() })
+    assert.deepEqual(screen.getAllByTestId('reading-title').map(field => field.value), ['A Good Book', 'Further edit'])
+    assert.match(notice, /Could not confirm this save/)
+    assert.equal(server.callsTo('PUT', path).length, 1)
+    saveStudy()
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+    assert.deepEqual(server.callsTo('PUT', path)[0].body, server.callsTo('PUT', path)[1].body)
+    assert.equal(server.callsTo('PUT', path)[1].ifMatch, '"r7"')
+    assert.equal(course.revision, 8)
+    await waitFor(() => assert.equal(screen.getByTestId('save-study').disabled, false))
+    assert.deepEqual(screen.getAllByTestId('reading-title').map(field => field.value), ['A Good Book', 'Further edit'])
+    saveStudy()
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 3))
+    const next = server.callsTo('PUT', path)[2]
+    assert.equal(next.ifMatch, '"r8"')
+    assert.equal(next.body.expectedVersion, 'v8')
+    assert.equal(next.body.patch.readings.length, 2)
+    assert.equal(next.body.patch.readings[1].id, committed.data.accepted.readings[1].id)
+    assert.equal(next.body.patch.readings[1].title, 'Further edit')
+    assert.notEqual(next.body.requestId, committed.data.requestId)
+    assert.equal(course.lessons[0].readings.length, 2)
   })
-  await openContent()
-  fireEvent.click(screen.getByTestId('add-reading'))
-  const reading = () => screen.getAllByTestId('reading-title').at(-1)
-  fireEvent.change(reading(), {target: {value: 'First'}})
-  saveStudy()
-  await waitFor(() => assert.equal(screen.getByTestId('content-save-status').dataset.state, 'error'))
-  fireEvent.change(reading(), {target: {value: 'Further edit'}})
-  await act(async () => { reloadCourse() })
-  assert.equal(screen.getAllByTestId('reading-title').length, 2)
-  saveStudy()
-  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
-  assert.deepEqual(server.callsTo('PUT', path)[0].body, server.callsTo('PUT', path)[1].body)
-  assert.equal(reading().value, 'Further edit')
-  saveStudy()
-  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 3))
-  const next = server.callsTo('PUT', path)[2]
-  assert.equal(next.ifMatch, '"r8"')
-  assert.equal(next.body.expectedVersion, 'v8')
-  assert.equal(next.body.patch.readings.length, 2)
-  assert.equal(next.body.patch.readings[1].id, committed.data.accepted.readings[1].id)
-  assert.equal(next.body.patch.readings[1].title, 'Further edit')
-})
+}
 
 for (const editAgain of [false, true]) {
   test('stamped readback waits for the matching receipt, edit after readback ' + editAgain, async () => {

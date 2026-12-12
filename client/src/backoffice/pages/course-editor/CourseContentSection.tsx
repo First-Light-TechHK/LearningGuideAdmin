@@ -671,7 +671,7 @@ export function CourseContentSection({
           : result.code === 'REQUEST_ID_REUSED' ? t(local,'course.ui.studyReused')
           : `${action}: ${courseErrorText(locale,result)}`;
         setSaveStatus({kind:'error',text,identity:targetIdentity});
-        if (active) reportFailure(action,result);
+        if (active && !uncertain) reportFailure(action,result);
       }
       if (isCurrent()) setSavingRevision(null);
       return;

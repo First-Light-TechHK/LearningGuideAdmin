@@ -42,5 +42,7 @@ export function acceptStudy(course: CourseDetail, call: Call, override = {}) {
     accepted.points = points
   }
   course.revision = (course.revision ?? 0) + 1
-  return { data: { requestId, revision: course.revision, accepted } }
+  const readingVersion = accepted.readings ? `v${course.revision}` : undefined
+  if (readingVersion !== undefined) lesson.readingListVersion = readingVersion
+  return { data: { requestId, revision: course.revision, accepted, readingVersion } }
 }
