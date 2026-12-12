@@ -120,7 +120,7 @@ export function CourseEditorPage() {
     if (current.course?.id !== command.courseId) return;
     commitView({ ...current, studyHead: recordStudyReceipt(current.studyHead, command, result) });
   };
-  const fetchLoad = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null> => {
+  const fetchLoad = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null | undefined> => {
     if (courseId !== activeCourse.current) return Promise.resolve(null);
     const loadId = ++latestLoad.current;
     return Promise.all([
@@ -143,7 +143,9 @@ export function CourseEditorPage() {
       }
       if (detail.data.id !== courseId) return null;
       const next = acceptCourseDetail(latestView.current, detail.data, recheck);
-      if (next === latestView.current) return null;
+      // An outdated but successful read has no detail to apply. Reserve null
+      // for a failure or cancelled load whose notice must not be replaced.
+      if (next === latestView.current) return undefined;
       commitView(next);
       setLoadFailure(null);
       setFailure(null);
@@ -176,7 +178,7 @@ export function CourseEditorPage() {
     setLoading(true);
   }
   // 已经打开的课程重新载入时留在原页面（不闪"加载中"）：否则每次保存后，正在看的部分、视频/文字标签都会被重置。
-  const load = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null> => {
+  const load = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null | undefined> => {
     if (course?.id !== courseId) {
       setLoadFailure(null);
       setLoading(true);

@@ -730,7 +730,7 @@ export function CourseContentSection({
         ),
       });
     }
-    if (reloaded) onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
+    if (reloaded !== null) onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
   }
 
   async function batchUploadExhibits(files: FileList | File[] | null) {
