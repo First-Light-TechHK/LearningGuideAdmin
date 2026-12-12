@@ -116,3 +116,15 @@ jobs:
       - name: Install Chromium for course layout tests
         run: npx --no-install playwright install --with-deps chromium
       - run: npm run test:e2e:course-layout
+      - name: Compare configured UI languages in Chromium
+        id: admin_i18n
+        env:
+          I18N_BROWSER_REPORT: ${{ runner.temp }}/admin-browser.json
+        run: npm run test:e2e:i18n
+      - name: Retain route and language results
+        if: always() && steps.admin_i18n.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-browser
+          path: ${{ runner.temp }}/admin-browser.json
+          if-no-files-found: error
