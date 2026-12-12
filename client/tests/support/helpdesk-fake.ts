@@ -14,6 +14,7 @@ export type Call = {
   path: string
   query: URLSearchParams
   idempotencyKey: string | null
+  ifMatch?: string
   body: unknown
 }
 
@@ -44,6 +45,7 @@ export function installFakeServer(): FakeServer {
       path: decodeURIComponent(url.pathname),
       query: url.searchParams,
       idempotencyKey: headers.get('Idempotency-Key'),
+      ...(headers.has('if-match') && {ifMatch:headers.get('if-match')!}),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
     }
     calls.push(call)

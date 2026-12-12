@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 // X（用户现场，SIT）：课程包导入后手动补内容时，任何一次课程重载（上传展品、保存/删除展品……
 // 都会走 onReload）都会把 CourseContentSection 里未保存的草稿重置成服务器快照。
 // 用户步骤：Course Content → 输入学习文本 / 课时标题简介（不点底部 Save）→「+ Upload exhibits」
@@ -114,15 +115,9 @@ function installEditorServer(initial: CourseDetail): EditorServer {
     return { data: {} }
   })
   fake.on('PUT', new RegExp(`^/api/backoffice/courses/${id}/lessons/${lessonId}/exhibits/`), { data: {} })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}`, (call) => {
-    const body = call.body as { language: string; title?: string; description?: string; textHtml?: string }
-    const localization = current.lessons[0].localizations.find((item) => item.language === body.language)
-    if (localization) {
-      if (body.title !== undefined) localization.title = body.title
-      if (body.description !== undefined) localization.description = body.description
-      if (body.textHtml !== undefined) localization.textHtml = body.textHtml
-    }
-    if (body.description !== undefined && body.description.trim()) {
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/study`, (call) => {
+    const reply = acceptStudy(current, call)
+    if (reply.data.accepted.descEn?.trim()) {
       // 服务器重算完整性：补上简介后，这条 REQUIRED 消失。
       current.completeness.issues = (current.completeness.issues ?? []).filter(
         (issue) => !(issue.step === 'COURSE_CONTENT' && issue.lessonId === lessonId && issue.field === 'description'),
@@ -134,31 +129,8 @@ function installEditorServer(initial: CourseDetail): EditorServer {
         step.infoComplete = true
       }
     }
-    return { data: structuredClone(current) }
+    return reply
   })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/readings`, (call) => {
-    const body = call.body as { readings: Array<{ id?: string; type: string; title: string; author: string; whyRecommended: string }> }
-    const saved = body.readings.map((row, index) => ({
-      id: row.id ?? `reading-${index + 1}`,
-      lessonId,
-      language: 'en-GB',
-      type: row.type,
-      title: row.title,
-      author: row.author,
-      whyRecommended: row.whyRecommended,
-      sortOrder: index,
-    }))
-    current.lessons[0].readings = saved
-    return { data: { readings: saved.map(({ id }) => ({ id })) } }
-  })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/learning-points`, (call) => {
-    const body = call.body as { language: string; points: Array<{ id?: string; code?: string; title: string; timeSeconds: number | null }> }
-    current.lessons[0].learningPoints = current.lessons[0].learningPoints.filter((point) => point.source !== 'VIDEO' || point.language !== body.language)
-    const points = body.points.map((point, index) => ({ ...point, id: point.id ?? `saved-${body.language}-${index}`, lessonId, language: body.language, source: 'VIDEO', code: point.code ?? `V${index + 1}`, sortOrder: index }))
-    current.lessons[0].learningPoints.push(...points)
-    return { data: { points: points.map(({ id, code }) => ({ id, code })) } }
-  })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/triggers`, { data: {} })
 
   return {
     fake,
@@ -334,8 +306,9 @@ test('保存中文学习与探索后保留尚未保存的英文正文草稿', as
 
   assert.match(server!.current().lessons[0].localizations.find((row) => row.language === 'zh-CN')?.textHtml ?? '', new RegExp(chineseMarker))
   assert.doesNotMatch(server!.current().lessons[0].localizations.find((row) => row.language === 'en-GB')?.textHtml ?? '', new RegExp(englishMarker))
-  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
-  assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { textHtml?: string }).textHtml?.includes(chineseMarker)))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}/study`)
+  assert.equal(lessonPuts.length, 1)
+  assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { patch: {textHtml?: string} }).patch.textHtml?.includes(chineseMarker)))
 
   fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, new RegExp(englishMarker)))
@@ -377,8 +350,9 @@ test('Y 的良性路径：lesson info 填好并保存后，服务器重算的必
   await waitForReloadToApply()
 
   // 保存序列确实把双语课时信息发给了服务器。
-  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
-  assert.ok(lessonPuts.some((call) => (call.body as { description?: string }).description === 'PROBE-DESC-SAVED-20261123'))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}/study`)
+  assert.equal(lessonPuts.length, 1)
+  assert.ok(lessonPuts.some((call) => (call.body as {patch: { descEn?: string }}).patch.descEn === 'PROBE-DESC-SAVED-20261123'))
   // 保存后按服务器新快照刷新：必填提示消失，输入值保留。
   await waitFor(() => {
     assert.equal(screen.queryAllByTestId('field-issue').length, 0, 'Required should clear after save + reload')

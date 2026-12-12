@@ -258,3 +258,135 @@ test('conditional legacy writes reject stale same actor, rollback on error; unve
     rejects(412, 'COURSE_STALE'),
   );
 });
+
+test('a study commit between publish preflight and the row lock prevents an obsolete publication', async () => {
+  const source = require('../../client/tests/fixtures/course-completeness-low3.detail.json');
+  const {
+    PublishingService,
+  } = require('../dist/commerce-courses/publishing.service');
+  const { TrialService } = require('../dist/commerce-courses/trial.service');
+  const { id, lessonId, exhibitId } = await fixture();
+  const categoryId = randomUUID();
+  const coverAssetId = randomUUID();
+  const original = source.lessons[0];
+  await db.courseCatalogueEntry.create({
+    data: { id: categoryId, name: categoryId },
+  });
+  try {
+    await db.courseMediaAsset.create({
+      data: {
+        id: coverAssetId,
+        courseId: id,
+        kind: 'IMAGE',
+        originalName: 'cover.png',
+        extension: 'png',
+        mimeType: 'image/png',
+        size: 100,
+        storageKey: coverAssetId,
+      },
+    });
+    await db.commerceCourse.update({
+      where: { id },
+      data: {
+        categoryId,
+        coverAssetId,
+        hasDraft: true,
+        learningMode: source.learningMode,
+        learningLanguages: source.learningLanguages,
+        localizations: {
+          create: source.localizations.map(
+            ({
+              language,
+              title,
+              shortDescription,
+              overview,
+              whatYouLearn,
+              provides,
+            }) => ({
+              language,
+              title,
+              shortDescription,
+              overview,
+              whatYouLearn,
+              provides,
+            }),
+          ),
+        },
+      },
+    });
+    await db.exhibit.delete({ where: { id: exhibitId } });
+    await db.lessonLocalization.deleteMany({ where: { lessonId } });
+    await db.lesson.update({
+      where: { id: lessonId },
+      data: {
+        localizations: {
+          create: original.localizations.map(
+            ({
+              language,
+              title,
+              description,
+              textHtml,
+              textLearningPoints,
+            }) => ({
+              language,
+              title,
+              description,
+              textHtml,
+              textLearningPoints,
+            }),
+          ),
+        },
+        readings: {
+          create: original.readings.map(({ id, lessonId, ...row }) => row),
+        },
+        learningPoints: {
+          create: original.learningPoints.map(
+            ({ id, lessonId, ...row }) => row,
+          ),
+        },
+      },
+    });
+    const publisher = new PublishingService(db, new TrialService(db), {});
+    // Keep both production reads and all validations, interposing a second
+    // connection solely at the boundary between preflight and FOR UPDATE.
+    const preflight = publisher.completenessForDraft.bind(publisher);
+    let checked = false;
+    publisher.completenessForDraft = async (...args) => {
+      const actual = await preflight(...args);
+      assert.equal(
+        actual.canPublish,
+        true,
+        JSON.stringify(actual.publishBlockerCodes),
+      );
+      assert.equal(checked, false);
+      checked = true;
+      await run(
+        other,
+        { id, lessonId },
+        command({ titleEn: 'changed', descZh: 'changed' }),
+      );
+      return actual;
+    };
+    await assert.rejects(
+      publisher.publish(id, null, { notifyLearners: false }),
+      rejects(409, 'COURSE_CHANGED'),
+    );
+    assert.equal(checked, true);
+    const course = await read({ id });
+    assert.equal(course.revision, 8);
+    assert.equal(course.liveVersionId, null);
+    assert.equal(await db.courseVersion.count({ where: { courseId: id } }), 0);
+    const rows = course.lessons[0].localizations;
+    assert.equal(rows.find((x) => x.language === 'en-GB').title, 'changed');
+    assert.equal(
+      rows.find((x) => x.language === 'zh-CN').description,
+      'changed',
+    );
+  } finally {
+    await db.commerceCourse.update({
+      where: { id },
+      data: { categoryId: null, coverAssetId: null },
+    });
+    await db.courseCatalogueEntry.delete({ where: { id: categoryId } });
+  }
+});

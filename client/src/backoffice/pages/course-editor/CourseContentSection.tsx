@@ -24,7 +24,7 @@ import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
 import { exactLoc, lessonDraftOf, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
 import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, settleStudy, startStudySave, type StudySave, type StudyField } from './drafts/studySave';
-import { submitStudy, syncStudyDrafts } from './studyRequest';
+import { submitStudy, syncStudyDrafts, syncSharedChoice } from './studyRequest';
 import { isDirty, sameValue } from './drafts/merge';
 import { useDraftAutosave } from './useDraftPersistence';
 import { getDraftStoreVersion, readDraft, removeDraft, subscribeDraftStore, type DraftIdentity } from '../../lib/editorDraftStore';
@@ -155,7 +155,7 @@ export function CourseContentSection({
   contentLanguage,
   issueFocus,
   onIssueFocused,
-  busy,
+  busy: pageBusy,
   setBusy,
   onReload,
   onNotice,
@@ -407,7 +407,11 @@ export function CourseContentSection({
   const [refreshRequired, setRefreshRequired] = useState<number | null>(null);
   const retry = useRef(new Map<string, StudySave>());
   const latestSave = useRef<string | null>(null);
+  const [savingRevision, setSavingRevision] = useState<number | null>(null);
   const revision = Math.max(course.revision ?? 0, draftSource?.courseId === course.id ? draftSource.revision : 0);
+  // A readback may confirm r8 while its response is still travelling.
+  // Keep the same base single-flight, but allow a new edit based on r8.
+  const busy = pageBusy || savingRevision === revision;
   if (refreshRequired !== null && revision >= refreshRequired) setRefreshRequired(null);
   const [draftServerChanged, setDraftServerChanged] = useState(false);
   const outgoingDraft: LessonDraft = {
@@ -449,7 +453,7 @@ export function CourseContentSection({
     if (sameLessonLanguageSwitch) {
       for (const field of SHARED_LESSON_DRAFT_KEYS) {
         if (conflicts.includes(field)) nextConflicts.add(field);
-        else nextConflicts.delete(field);
+        else if (sameValue(nextValue[field],serverDraft[field])) nextConflicts.delete(field);
       }
     }
     setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course, lesson: activeLesson,
@@ -582,13 +586,16 @@ export function CourseContentSection({
   function chooseValue(field: StudyField, choice: 'local' | 'remote', expected: number) {
     const next = resolveStudy({draft:currentDraft,base:draftBase,conflicts},liveDraftRef.current.revision,expected,field,choice);
     if (!next || refreshRequired !== null) return;
+    if (draftStorageIdentity && SHARED_LESSON_DRAFT_KEYS.some(key => key === field)) {
+      syncSharedChoice(draftStorageIdentity, course.learningLanguages, field, next.draft, draftBase);
+    }
     applyDraft(next.draft);
     setConflicts(next.conflicts);
     setSaveStatus(null);
   }
 
   async function saveStudy() {
-    if (!activeLesson || !canEdit || !draftDirty || conflicts.length || refreshRequired !== null) return;
+    if (busy || !activeLesson || !canEdit || !draftDirty || conflicts.length || refreshRequired !== null) return;
     const lessonId = activeLesson.id;
     const targetLanguage = contentLanguage;
     const targetIdentity = currentDraftIdentity;
@@ -597,13 +604,14 @@ export function CourseContentSection({
       readingVersion: draftSource?.readingVersion, hasText, hasVideo,
       defaultSegment: visibleSegments.length > 1 ? visibleSegments[0].id : undefined,
     }, {draft:currentDraft,base:draftBase}, crypto.randomUUID());
+    if (!Object.keys(candidate.body.patch).length) return;
     const previous = retry.current.get(targetIdentity);
     const command = previous && previous.revision === revision && previous.body.expectedVersion === candidate.body.expectedVersion &&
       sameValue(previous.body.patch,candidate.body.patch) ? previous : candidate;
     const requestId = command.body.requestId;
     latestSave.current = requestId;
     retry.current.set(targetIdentity,command);
-    setBusy(true);
+    setSavingRevision(revision);
     setRowErrorIdentity(targetIdentity);
     setSaveStatus({ kind: 'saving', text: L(locale, '保存中…', 'Saving…'), identity: targetIdentity });
     setRowErrors({ points: {}, triggers: {}, readings: {} });
@@ -611,7 +619,10 @@ export function CourseContentSection({
     const live = liveDraftRef.current;
     const active = live.identity === targetIdentity;
     const local = asLocale(locale);
-    if (latestSave.current !== requestId) return;
+    if (latestSave.current !== requestId) {
+      if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
+      return;
+    }
     if (!result.success) {
       const stale = result.status === 412 && result.code === 'COURSE_STALE';
       const uncertain = !result.status || result.status >= 500;
@@ -633,14 +644,14 @@ export function CourseContentSection({
         setSaveStatus({kind:'error',text,identity:targetIdentity});
         if (active) reportFailure(action,result);
       }
-      if (latestSave.current === requestId) setBusy(false);
+      if (latestSave.current === requestId) setSavingRevision(null);
       return;
     }
     const settled = settleStudy(command,live.revision,result.data);
     if (settled !== 'invalid') retry.current.delete(targetIdentity);
     if (settled !== 'apply') {
       setSaveStatus(settled === 'invalid' ? {kind:'error',text:t(local,'course.ui.studyUnconfirmed'),identity:targetIdentity} : null);
-      setBusy(false);
+      setSavingRevision(null);
       return;
     }
     const accepted = acceptedDraft(result.data);
@@ -655,7 +666,7 @@ export function CourseContentSection({
     }
     const reloaded = await onReload();
     if (latestSave.current !== requestId) return;
-    setBusy(false);
+    setSavingRevision(null);
     const time = new Date().toLocaleTimeString(locale.startsWith('zh') ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
     const langName = languageLabel(locale, targetLanguage);
     const reloadedIssues = reloaded
@@ -930,7 +941,8 @@ export function CourseContentSection({
   const videoHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isVideoStudyIssue(issue));
   const textHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isTextStudyIssue(issue));
   const langLabel = languageLabel(locale, contentLanguage);
-  const currentSaveStatus = saveStatus?.identity === currentDraftIdentity ? saveStatus : null;
+  const currentSaveStatus = saveStatus?.identity === currentDraftIdentity &&
+    (saveStatus.kind !== 'saving' || savingRevision === revision) ? saveStatus : null;
   const shownSaveStatus =
     currentSaveStatus?.kind === 'saving' || currentSaveStatus?.kind === 'error'
       ? currentSaveStatus

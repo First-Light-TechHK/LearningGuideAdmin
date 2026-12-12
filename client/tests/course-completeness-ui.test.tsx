@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 import './support/dom'
 
 import assert from 'node:assert/strict'
@@ -140,17 +141,16 @@ test('bilingual video issues stay in their language pane and save/reload keeps E
     assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*English/)
     assert.doesNotMatch(screen.getByTestId('video-study-panel').textContent ?? '', /Video is required|At least 1 learning point/)
 
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}`, { data: sample })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`, { data: { points: [{ id: 'video-point-1', code: 'V1' }, { id: 'video-point-2', code: 'V2' }] } })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/triggers`, { data: { triggers: [] } })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/readings`, { data: { readings: [] } })
+    const path = `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/study`
+    server.on('PUT', path, call => acceptStudy(sample,call))
+    fireEvent.change(screen.getAllByTestId('point-title')[0],{target:{value:'English edit'}})
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`).length, 1))
-    const saved = server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`)[0].body as { language: string; points: Array<{ title: string; timeSeconds: number }> }
-    assert.equal(saved.language, 'en-GB')
-    assert.deepEqual(saved.points.map(({ title, timeSeconds }) => ({ title, timeSeconds })), [
-      { title: 'English title', timeSeconds: 17 },
-      { title: '中文标题', timeSeconds: 17 },
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+    const saved = server.callsTo('PUT',path)[0].body as { language:string; patch:{points:Array<{title:string;timeSeconds:number}>} }
+    assert.equal(saved.language,'en-GB')
+    assert.deepEqual(saved.patch.points.map(({title,timeSeconds})=>({title,timeSeconds})),[
+      {title:'English edit',timeSeconds:17},
+      {title:'中文标题',timeSeconds:17},
     ])
     assert.equal(server.callsTo('GET', `/api/backoffice/courses/${sample.id}`).length, 2, 'save reloads the course detail')
 

@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 // 草稿本地暂存（sessionStorage）：切页签卸载、整页刷新（F5）后，未保存的编辑内容要原样回来。
 // 用户批准的行为（不是弹确认）：恢复 + 一条轻提示 + 「丢弃草稿」；保存成功 / 丢弃 / 草稿与服务器一致后不再打扰。
 // 这些用例先于实现写成，红在用户路径：当前实现切页签 / 刷新就把输入丢回服务器快照。
@@ -111,19 +112,10 @@ function installEditorServer(initial: CourseDetail): EditorServer {
   fake.on('GET', '/api/backoffice/courses/media-limits', {
     data: { imageBytes: 20_000_000, videoBytes: 500_000_000, audioBytes: 10_000_000, pdfBytes: 20_000_000, modelBytes: 25_000_000, chunkSize: 5_000_000 },
   })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}`, (call) => {
-    const body = call.body as { language: string; title?: string; description?: string; textHtml?: string }
-    const localization = current.lessons[0].localizations.find((item) => item.language === body.language)
-    if (localization) {
-      if (body.title !== undefined) localization.title = body.title
-      if (body.description !== undefined) localization.description = body.description
-      if (body.textHtml !== undefined) localization.textHtml = body.textHtml
-    }
-    return { data: structuredClone(current) }
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/study`, (call) => {
+    const reply = acceptStudy(current, call)
+    return reply
   })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/readings`, { data: { readings: [] } })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/learning-points`, { data: { points: [] } })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/triggers`, { data: {} })
   fake.on('PUT', `/api/backoffice/courses/${id}/information`, (call) => {
     const body = call.body as {
       categoryId: string | null
@@ -297,8 +289,9 @@ test('保存成功后清除本地草稿：重挂载时不再出现恢复提示',
   await waitFor(() => assert.ok(server!.detailGets() >= 2, 'save should reload the course'))
 
   // 服务器确实保存了这次输入。
-  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}`)
-  assert.ok(lessonPuts.some((call) => (call.body as { textHtml?: string }).textHtml?.includes(marker)))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}/study`)
+  assert.equal(lessonPuts.length, 1)
+  assert.ok(lessonPuts.some((call) => (call.body as { patch: {textHtml?: string} }).patch.textHtml?.includes(marker)))
   assert.equal(locOf(server!.current().lessons[0], 'en-GB')?.title, 'DRAFT-TITLE-SAVED-20261123')
 
   // 保存成功 + 重载合并为 clean 后，草稿记录被删除、提示不再出现，输入值保留。

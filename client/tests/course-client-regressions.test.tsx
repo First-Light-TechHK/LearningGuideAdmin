@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 import './support/dom'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -53,15 +54,13 @@ async function openContent() {
 }
 function allowSave(course, base, pendingText) {
   const lesson = course.lessons[0]
-  const path = base + '/lessons/' + lesson.id
-  server.on('PUT', path, call => {
-    if (call.body.textHtml !== undefined) {
-      textLoc(lesson, call.body.language).textHtml = '<h1 data-lp="T1">SAVED_STAMP_EN</h1><p>sent before edits</p>'
-      if (pendingText) return pendingText.promise
-    }
-    return { data: course }
+  const path = base + '/lessons/' + lesson.id + '/study'
+  server.on('PUT', path, async call => {
+    const reply = acceptStudy(course,call,call.body.patch.textHtml !== undefined ?
+      {textHtml:'<h1 data-lp="T1">SAVED_STAMP_EN</h1><p>sent before edits</p>'} : {})
+    if (pendingText) await pendingText.promise
+    return reply
   })
-  server.on('PUT', path + '/readings', { data: { readings: [] } })
   return path
 }
 for (const scenario of ['language-switch', 'lesson-switch', 'new-input', 'language-switch-no-edit']) {
@@ -86,7 +85,7 @@ for (const scenario of ['language-switch', 'lesson-switch', 'new-input', 'langua
     server.on('GET', base, () => holdRefresh.promise)
     input('<h1>SENT_EN</h1>')
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => assert.ok(server.callsTo('PUT', path).some(c => c.body.textHtml?.includes('SENT_EN'))))
+    await waitFor(() => assert.ok(server.callsTo('PUT', path).some(c => c.body.patch.textHtml?.includes('SENT_EN'))))
     if (scenario.startsWith('language-switch')) fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
     if (scenario === 'lesson-switch') fireEvent.click(screen.getByRole('button', { name: /^2\. / }))
     if (scenario !== 'language-switch-no-edit') input('<h1>NEW_USER_INPUT</h1>')
@@ -119,6 +118,7 @@ test('save refresh null reports successful completeness while old missing issue 
   allowSave(course, base)
   await openContent()
   server.on('GET', base, { status: 503, error: 'SERVICE_UNAVAILABLE' })
+  fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value:'Edited'}})
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => assert.equal(screen.getByTestId('content-save-status').dataset.state, 'saved'))
   const actual = {
@@ -169,10 +169,11 @@ test('T2 problem selects its heading without adding editor markup', async () => 
   await navigateIssue()
   const target = text().querySelector('[data-lp="T2"]')
   const actual = { targetedHeading: target?.textContent, focusedEditor: document.activeElement === text(), scrolledHeading: scrolled.includes(target), scrolledEditor: scrolled.includes(text()), tabIndex: target?.getAttribute('tabindex') }
+  input(text().innerHTML + '<p>Edited</p>')
   assert.deepEqual(actual, { targetedHeading: 'SECOND POINT', focusedEditor: true, scrolledHeading: true, scrolledEditor: false, tabIndex: null })
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  await waitFor(() => assert.ok(server.callsTo('PUT', path).some(call => call.body.textHtml !== undefined)))
-  const savedHtml = server.callsTo('PUT', path).find(call => call.body.textHtml !== undefined).body.textHtml
+  await waitFor(() => assert.ok(server.callsTo('PUT', path).some(call => call.body.patch.textHtml !== undefined)))
+  const savedHtml = server.callsTo('PUT', path).find(call => call.body.patch.textHtml !== undefined).body.patch.textHtml
   assert.doesNotMatch(savedHtml, /tabindex=/i)
 })
 test('content tab keeps the top language selector in study and understanding', async () => {
@@ -193,12 +194,13 @@ test('a new reading keeps its server ID when its title is edited during save', a
   const holdReadings = deferred()
   const path = allowSave(course, base)
   let observed
-  server.on('PUT', path + '/readings', call => {
+  server.on('PUT', path, async call => {
     if (observed === undefined) {
-      observed = call.body.readings
-      return holdReadings.promise
+      observed = call.body.patch.readings
+      const reply = await holdReadings.promise
+      return acceptStudy(course,call,{readings:observed.map((row,i)=>({...row,...reply.data.readings[i]}))})
     }
-    return { data: { readings: [{ id: observed[0].id }, { id: 'reading-new-2' }] } }
+    return acceptStudy(course,call)
   })
   await openContent()
   fireEvent.click(screen.getByTestId('add-reading'))
@@ -211,8 +213,8 @@ test('a new reading keeps its server ID when its title is edited during save', a
   await act(async () => { holdReadings.resolve({ data: { readings: [{ id: observed[0].id }, { id: 'reading-new-1' }] } }) })
   assert.equal(title().value, 'Edited while saving')
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  await waitFor(() => assert.equal(server.callsTo('PUT', path + '/readings').length, 2))
-  assert.equal(server.callsTo('PUT', path + '/readings')[1].body.readings[1].id, 'reading-new-1')
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  assert.equal(server.callsTo('PUT', path)[1].body.patch.readings[1].id, 'reading-new-1')
 })
 
 test('a replacement reading does not inherit the deleted pending row ID', async () => {
@@ -221,12 +223,13 @@ test('a replacement reading does not inherit the deleted pending row ID', async 
   const holdReadings = deferred()
   const path = allowSave(course, base)
   let observed
-  server.on('PUT', path + '/readings', call => {
+  server.on('PUT', path, async call => {
     if (observed === undefined) {
-      observed = call.body.readings
-      return holdReadings.promise
+      observed = call.body.patch.readings
+      const reply = await holdReadings.promise
+      return acceptStudy(course,call,{readings:observed.map((row,i)=>({...row,...reply.data.readings[i]}))})
     }
-    return { data: { readings: [{ id: observed[0].id }, { id: 'reading-replacement' }] } }
+    return acceptStudy(course,call)
   })
   await openContent()
   function addReading(title) {
@@ -241,8 +244,8 @@ test('a replacement reading does not inherit the deleted pending row ID', async 
   course.lessons[0].readings.push({ id: 'reading-pending', type: 'BOOK', title: 'Pending reading', author: '', whyRecommended: '' })
   await act(async () => { holdReadings.resolve({ data: { readings: [{ id: observed[0].id }, { id: 'reading-pending' }] } }) })
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  await waitFor(() => assert.equal(server.callsTo('PUT', path + '/readings').length, 2))
-  const replacement = server.callsTo('PUT', path + '/readings')[1].body.readings[1]
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  const replacement = server.callsTo('PUT', path)[1].body.patch.readings[1]
   assert.equal(replacement.title, 'Replacement reading')
   assert.equal(replacement.id, undefined)
 })
@@ -257,7 +260,7 @@ test('returning to the saved language shows server stamps without an old draft w
   server.on('GET', base, () => holdRefresh.promise)
   input('<h1>SENT_EN</h1>')
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  await waitFor(() => assert.ok(server.callsTo('PUT', path).some(call => call.body.textHtml?.includes('SENT_EN'))))
+  await waitFor(() => assert.ok(server.callsTo('PUT', path).some(call => call.body.patch.textHtml?.includes('SENT_EN'))))
   fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await act(async () => { pendingText.resolve({ data: course }) })
   await act(async () => { holdRefresh.resolve({ data: course }) })
@@ -266,7 +269,7 @@ test('returning to the saved language shows server stamps without an old draft w
   assert.doesNotMatch(screen.queryByTestId('content-save-status')?.textContent ?? '', /Unsaved changes/)
 })
 
-test('a partial failure stays with its origin language and retains acknowledged fields', async () => {
+test('a failed atomic save stays with its origin language and retains the entire draft', async () => {
   const course = fixture()
   course.learningMode = 'TEXT_ONLY'
   const pendingReadings = deferred()
@@ -274,18 +277,123 @@ test('a partial failure stays with its origin language and retains acknowledged 
   const base = renderEditor(course)
   const path = allowSave(course, base)
   server.on('GET', base, () => holdRefresh.promise)
-  server.on('PUT', path + '/readings', () => pendingReadings.promise)
+  server.on('PUT', path, () => pendingReadings.promise)
   await openContent()
   input('<h1>SENT_EN</h1>')
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  await waitFor(() => assert.equal(server.callsTo('PUT', path + '/readings').length, 1))
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
   fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await act(async () => { pendingReadings.resolve({ status: 500, error: 'INTERNAL_ERROR' }) })
   assert.equal(screen.queryByTestId('content-save-status'), null)
   assert.equal(screen.queryByTestId('course-failure'), null)
   await act(async () => { holdRefresh.resolve({ data: course }) })
   fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
-  await waitFor(() => assert.match(text().innerHTML, /data-lp="T1"/))
-  assert.match(screen.getByTestId('content-save-status').textContent, /Partially saved/)
-  assert.doesNotMatch(screen.getByTestId('content-save-status').textContent, /Unsaved changes/)
+  await waitFor(() => assert.match(text().innerHTML, /SENT_EN/))
+  assert.doesNotMatch(text().innerHTML,/data-lp="T1"/)
+  assert.match(screen.getByTestId('content-save-status').textContent,/Could not confirm this save/)
+  assert.doesNotMatch(screen.getByTestId('content-save-status').textContent,/Partially saved/)
+  assert.equal(server.callsTo('GET',base).length,1)
+})
+
+test('412 readback requires a choice across remount, then sends a new operation with the new baseline', async () => {
+  const course = reviewFixture()
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  let first = true
+  server.on('PUT',path,call => {
+    if(first) {
+      first=false
+      course.revision++
+      textLoc(course.lessons[0],'en-GB').title='Remote title'
+      return {status:412,error:'COURSE_STALE',details:{revision:course.revision}}
+    }
+    return acceptStudy(course,call)
+  })
+  await openContent()
+  assert.equal(screen.getByTestId('save-study').disabled,true)
+  fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value:'My title'}})
+  fireEvent.click(screen.getByTestId('save-study'))
+  await screen.findByTestId('study-conflict-titleEn')
+  assert.equal(screen.getByTestId('save-study').disabled,true)
+  assert.equal(screen.getByTestId('lesson-title-en').value,'My title')
+  fireEvent.click(screen.getByTestId('course-tab-info'))
+  await openContent()
+  assert.ok(screen.getByTestId('study-conflict-titleEn'))
+  assert.equal(screen.getByTestId('save-study').disabled,true)
+  fireEvent.click(screen.getByTestId('keep-local-titleEn'))
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(()=>assert.equal(screen.getByTestId('content-save-status').dataset.state,'saved'))
+  const calls=server.callsTo('PUT',path)
+  assert.equal(calls.length,2)
+  assert.notEqual(calls[0].body.requestId,calls[1].body.requestId)
+  assert.deepEqual(calls.map(call=>call.ifMatch),['"r6"','"r7"'])
+  assert.equal(textLoc(course.lessons[0],'en-GB').title,'My title')
+})
+
+test('lost reply retries exactly the original request; further editing starts a different command', async()=>{
+  const course=reviewFixture()
+  const base=renderEditor(course)
+  const path=base+'/lessons/'+course.lessons[0].id+'/study'
+  let committed
+  server.on('PUT',path,call=>{
+    if(!committed) {
+      committed=acceptStudy(course,call)
+      throw new TypeError('lost response')
+    }
+    return call.body.requestId===committed.data.requestId ? committed : acceptStudy(course,call)
+  })
+  await openContent()
+  fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value:'First'}})
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(()=>assert.equal(screen.getByTestId('content-save-status').dataset.state,'error'))
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(()=>assert.equal(screen.getByTestId('content-save-status').dataset.state,'saved'))
+  fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value:'Second'}})
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(()=>assert.equal(screen.getByTestId('content-save-status').dataset.state,'saved'))
+  const calls=server.callsTo('PUT',path)
+  assert.equal(calls.length,3)
+  assert.deepEqual(calls[0].body,calls[1].body)
+  assert.deepEqual(calls.map(call=>call.ifMatch),['"r6"','"r6"','"r7"'])
+  assert.notEqual(calls[2].body.requestId,calls[0].body.requestId)
+})
+
+test('readback permits r9 while the r8 response is held; the late response does not lower the baseline or clobber other input',async()=>{
+  const course=reviewFixture()
+  course.revision=7
+  const base=renderEditor(course)
+  const path=base+'/lessons/'+course.lessons[0].id+'/study'
+  const hold=deferred()
+  server.on('PUT',path,async call=>{
+    const result=acceptStudy(course,call)
+    if(result.data.revision===8) await hold.promise
+    return result
+  })
+  await openContent()
+  const edit=value=>fireEvent.change(screen.getByTestId('lesson-title-en'),{target:{value}})
+  const save=()=>fireEvent.click(screen.getByTestId('save-study'))
+  edit('A')
+  save()
+  assert.equal(screen.getByTestId('save-study').disabled,true)
+  save()
+  assert.equal(server.callsTo('PUT',path).length,1)
+  fireEvent.click(screen.getByRole('button',{name:'Reload'}))
+  await waitFor(()=>assert.equal(Boolean(screen.queryByTestId('content-save-status')),false))
+  edit('B')
+  save()
+  await waitFor(()=>assert.equal(screen.getByTestId('content-save-status').dataset.state,'saved'))
+  edit('C')
+  fireEvent.change(screen.getByRole('combobox',{name:'Content language'}),{target:{value:'zh-CN'}})
+  input('<h1>Later edit</h1>')
+  await act(async()=>{hold.resolve()})
+  assert.equal(screen.getByTestId('lesson-title-en').value,'C')
+  assert.match(text().innerHTML,/Later edit/)
+  assert.equal(screen.getByTestId('content-save-status').dataset.state,'dirty')
+  save()
+  await waitFor(()=>assert.equal(server.callsTo('PUT',path).length,3))
+  const calls=server.callsTo('PUT',path)
+  assert.deepEqual(calls.map(call=>call.ifMatch),['"r7"','"r8"','"r9"'])
+  assert.equal(calls[2].body.language,'zh-CN')
+  assert.equal(calls[2].body.patch.titleEn,'C')
+  assert.match(calls[2].body.patch.textHtml,/Later edit/)
 })
