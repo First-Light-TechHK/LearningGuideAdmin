@@ -19,7 +19,7 @@ export function syncStudyDrafts(command: StudySave, languages: string[], patch: 
     const identity: DraftIdentity = { courseId, step: 'study', lessonId, language };
     const stored = readDraft(identity, parseLessonDraft);
     if (!stored) continue;
-    const next = acknowledgeStudy(stored, sent, patch, language !== body.language);
+    const next = acknowledgeStudy(stored, sent, patch, language !== body.language, true);
     const conflicts = stored.conflicts?.filter(
       (key) =>
         !Object.hasOwn(patch, key) ||

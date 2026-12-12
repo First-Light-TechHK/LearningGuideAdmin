@@ -147,13 +147,14 @@ export function acknowledgeStudy(
   sent: LessonDraft,
   accepted: Partial<LessonDraft>,
   sharedOnly: boolean,
+  stored = false,
 ) {
   const base = { ...state.base };
   const draft = { ...state.draft };
   for (const key of Object.keys(accepted) as StudyField[]) {
     if (sharedOnly && !shared.has(key)) continue;
     Object.assign(base, { [key]: accepted[key] });
-    if (sameValue(draft[key], sent[key]) || (sharedOnly && sameValue(draft[key], state.base[key]))) {
+    if (sameValue(draft[key], sent[key]) || (stored && sharedOnly && sameValue(draft[key], state.base[key]))) {
       Object.assign(draft, { [key]: accepted[key] });
     } else if (key === 'readingRows' && accepted.readingRows) {
       draft.readingRows = alignRows(draft.readingRows, sent.readingRows, accepted.readingRows);

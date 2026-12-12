@@ -22,8 +22,9 @@ import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
 import { L, buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
-import { exactLoc, lessonDraftOf, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
-import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, settleStudy, startStudySave, type StudySave, type StudyField } from './drafts/studySave';
+import { exactLoc, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
+import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, settleStudy, startStudySave, type StudySave, type StudyField, type StudyResult } from './drafts/studySave';
+import { needsRowIds, readStudy, type StudyHead } from './drafts/studyReadback';
 import { submitStudy, syncStudyDrafts, syncSharedChoice } from './studyRequest';
 import { isDirty, sameValue } from './drafts/merge';
 import { useDraftAutosave } from './useDraftPersistence';
@@ -155,6 +156,8 @@ export function CourseContentSection({
   contentLanguage,
   issueFocus,
   onIssueFocused,
+  studyHead,
+  onStudySaved,
   busy: pageBusy,
   setBusy,
   onReload,
@@ -168,6 +171,8 @@ export function CourseContentSection({
   contentLanguage: string;
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
+  studyHead: StudyHead | null;
+  onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
   onReload: () => Promise<CourseDetail | null | void>;
@@ -396,7 +401,31 @@ export function CourseContentSection({
       setRowErrors({ points: {}, triggers: {}, readings: {} });
     }
   };
-  const serverDraft = lessonDraftOf(activeLesson, contentLanguage);
+  const outgoingDraft: LessonDraft = {
+    titleEn: lessonTitleEn,
+    titleZh: lessonTitleZh,
+    descEn: lessonDescEn,
+    descZh: lessonDescZh,
+    videoLps,
+    triggerRows,
+    readingRows,
+    textHtml,
+  };
+  // A readback identifies neither generated row IDs nor edits made since
+  // submission. In those cases merge it after applying the receipt first.
+  const [awaitingReceipt, setAwaitingReceipt] = useState<{
+    course: CourseDetail;
+    identity: string;
+    command: StudySave;
+  } | null>(null);
+  const pending = awaitingReceipt?.course.id === course.id ? awaitingReceipt : null;
+  const pendingRows = pending && needsRowIds(pending.command) ? pending : null;
+  const deferRead = pending && (draftSource?.revision ?? 0) <= pending.command.revision &&
+    (pendingRows || !sameValue(outgoingDraft, pending.command.sent));
+  const studyCourse = deferRead && pending ? pending.course : course;
+  const retryRows = pendingRows?.identity === currentDraftIdentity ? pendingRows.command : null;
+  const studyLesson = studyCourse.lessons.find(lesson => lesson.id === activeLesson?.id);
+  const { draft: serverDraft, revision, readingVersion } = readStudy(studyCourse, studyLesson, contentLanguage, studyHead);
   // 草稿身份与 6a833b2 一致：课程 + 课时 + 内容语言；只读账号不读不写不提示。
   const draftIdentity: DraftIdentity | null = activeLesson
     ? { courseId: course.id, step: 'study', lessonId: activeLesson.id, language: contentLanguage }
@@ -408,22 +437,11 @@ export function CourseContentSection({
   const retry = useRef(new Map<string, StudySave>());
   const latestSave = useRef<string | null>(null);
   const [savingRevision, setSavingRevision] = useState<number | null>(null);
-  const revision = Math.max(course.revision ?? 0, draftSource?.courseId === course.id ? draftSource.revision : 0);
   // A readback may confirm r8 while its response is still travelling.
   // Keep the same base single-flight, but allow a new edit based on r8.
-  const busy = pageBusy || savingRevision === revision;
+  const busy = pageBusy || savingRevision === revision || Boolean(pendingRows && !retryRows);
   if (refreshRequired !== null && revision >= refreshRequired) setRefreshRequired(null);
   const [draftServerChanged, setDraftServerChanged] = useState(false);
-  const outgoingDraft: LessonDraft = {
-    titleEn: lessonTitleEn,
-    titleZh: lessonTitleZh,
-    descEn: lessonDescEn,
-    descZh: lessonDescZh,
-    videoLps,
-    triggerRows,
-    readingRows,
-    textHtml,
-  };
   const liveDraftRef = useRef({ identity: currentDraftIdentity, draft: outgoingDraft, base: serverDraft, revision });
 
   liveDraftRef.current = {
@@ -456,15 +474,15 @@ export function CourseContentSection({
         else if (sameValue(nextValue[field],serverDraft[field])) nextConflicts.delete(field);
       }
     }
-    setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course, lesson: activeLesson,
-      snapshot: serverDraft, revision, readingVersion: activeLesson?.readingListVersion });
+    setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course: studyCourse, lesson: studyLesson,
+      snapshot: serverDraft, revision, readingVersion });
     applyDraft(nextValue);
     setConflicts([...nextConflicts]);
     setDraftRestored(Boolean(stored && isDirty(nextValue, serverDraft)));
     setDraftServerChanged(Boolean(stored && !sameValue(stored.base, serverDraft)));
-  } else if ((draftSource.course !== course || draftSource.lesson !== activeLesson) && (course.revision ?? 0) >= draftSource.revision) {
+  } else if ((draftSource.course !== studyCourse || draftSource.lesson !== studyLesson || revision > draftSource.revision) && revision >= draftSource.revision) {
     const refreshed = refreshStudy({draft:outgoingDraft,base:draftSource.snapshot,conflicts},serverDraft);
-    setDraftSource({ ...draftSource, course, lesson: activeLesson, snapshot: serverDraft, revision, readingVersion: activeLesson?.readingListVersion });
+    setDraftSource({ ...draftSource, course: studyCourse, lesson: studyLesson, snapshot: serverDraft, revision, readingVersion });
     applyDraft(refreshed.draft);
     setConflicts(refreshed.conflicts);
   }
@@ -502,12 +520,12 @@ export function CourseContentSection({
       };
       const stored = readDraft(identity, parseLessonDraft);
       if (!stored) continue;
-      const otherServer = lessonDraftOf(activeLesson, language);
+      const otherServer = readStudy(studyCourse, studyLesson, language, studyHead).draft;
       const merged = mergeLessonDraft(stored.draft, stored.base, otherServer);
       if (hasLanguageSpecificDirty(merged, otherServer)) next.push(language);
     }
     return next;
-  }, [course, activeLesson, contentLanguage, canEdit, draftStoreVersion]);
+  }, [course, activeLesson, contentLanguage, canEdit, draftStoreVersion, studyCourse, studyLesson, studyHead]);
 
   const [studyMode, setStudyMode] = useState<boolean | null>(null);
   if (studyMode !== hasVideo) {
@@ -595,7 +613,7 @@ export function CourseContentSection({
   }
 
   async function saveStudy() {
-    if (busy || !activeLesson || !canEdit || !draftDirty || conflicts.length || refreshRequired !== null) return;
+    if (busy || !activeLesson || !canEdit || (!draftDirty && !retryRows) || conflicts.length || refreshRequired !== null) return;
     const lessonId = activeLesson.id;
     const targetLanguage = contentLanguage;
     const targetIdentity = currentDraftIdentity;
@@ -604,13 +622,17 @@ export function CourseContentSection({
       readingVersion: draftSource?.readingVersion, hasText, hasVideo,
       defaultSegment: visibleSegments.length > 1 ? visibleSegments[0].id : undefined,
     }, {draft:currentDraft,base:draftBase}, crypto.randomUUID());
-    if (!Object.keys(candidate.body.patch).length) return;
+    if (!retryRows && !Object.keys(candidate.body.patch).length) return;
     const previous = retry.current.get(targetIdentity);
-    const command = previous && previous.revision === revision && previous.body.expectedVersion === candidate.body.expectedVersion &&
-      sameValue(previous.body.patch,candidate.body.patch) ? previous : candidate;
+    const unchanged = previous && previous.revision === revision &&
+      previous.body.expectedVersion === candidate.body.expectedVersion &&
+      sameValue(previous.body.patch, candidate.body.patch);
+    // An ambiguous insertion must be identified before sending any later edits.
+    const command = retryRows ?? (unchanged ? previous : candidate);
     const requestId = command.body.requestId;
     latestSave.current = requestId;
     retry.current.set(targetIdentity,command);
+    setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
     setSavingRevision(revision);
     setRowErrorIdentity(targetIdentity);
     setSaveStatus({ kind: 'saving', text: L(locale, '保存中…', 'Saving…'), identity: targetIdentity });
@@ -626,6 +648,7 @@ export function CourseContentSection({
     if (!result.success) {
       const stale = result.status === 412 && result.code === 'COURSE_STALE';
       const uncertain = !result.status || result.status >= 500;
+      if (!uncertain || !needsRowIds(command)) setAwaitingReceipt(null);
       if (!uncertain) retry.current.delete(targetIdentity);
       if (stale) {
         const latest = Number(result.details?.revision);
@@ -648,12 +671,14 @@ export function CourseContentSection({
       return;
     }
     const settled = settleStudy(command,live.revision,result.data);
+    if (settled !== 'invalid' || !needsRowIds(command)) setAwaitingReceipt(null);
     if (settled !== 'invalid') retry.current.delete(targetIdentity);
     if (settled !== 'apply') {
       setSaveStatus(settled === 'invalid' ? {kind:'error',text:t(local,'course.ui.studyUnconfirmed'),identity:targetIdentity} : null);
       setSavingRevision(null);
       return;
     }
+    onStudySaved(command, result.data);
     const accepted = acceptedDraft(result.data);
     syncStudyDrafts(command, course.learningLanguages, accepted);
     const sameLesson = live.identity.startsWith(`${course.id}:${lessonId}:`);
@@ -1408,7 +1433,9 @@ export function CourseContentSection({
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button type="button" style={primaryBtn} data-testid="save-study" disabled={busy || !draftDirty || conflicts.length > 0 || refreshRequired !== null} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
+                <button type="button" style={primaryBtn} data-testid="save-study" disabled={busy || (!draftDirty && !retryRows) || conflicts.length > 0 || refreshRequired !== null} onClick={() => void saveStudy()}>
+                  {retryRows && !busy ? t(locale as Locale, 'common.retry') : L(locale, '保存', 'Save')}
+                </button>
                 {shownSaveStatus && (
                   <span
                     role={shownSaveStatus.kind === 'error' ? 'alert' : 'status'}

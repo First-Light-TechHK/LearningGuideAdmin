@@ -416,3 +416,136 @@ test('remote reading choice explains the whole list replacement and keeps other 
   assert.equal(screen.getByTestId('save-study').disabled,false)
   assert.equal(server.callsTo('PUT',base+'/lessons/'+course.lessons[0].id+'/study').length,0)
 })
+
+const titleField = () => screen.getByTestId('lesson-title-en')
+const changeTitle = value => fireEvent.change(titleField(), {target: {value}})
+const chooseLanguage = value => fireEvent.change(screen.getByRole('combobox', {name: 'Content language'}), {target: {value}})
+const saveStudy = () => fireEvent.click(screen.getByTestId('save-study'))
+const reloadCourse = () => fireEvent.click(screen.getByRole('button', {name: 'Reload'}))
+
+for (const readBeforeReply of [false, true]) test('study receipt retains a deliberate return to the original title after switching languages, early GET ' + readBeforeReply, async () => {
+  const course = reviewFixture()
+  course.revision = 7
+  const base = renderEditor(course)
+  const hold = deferred()
+  const path = allowSave(course, base, hold)
+  await openContent()
+  const original = titleField().value
+  changeTitle('Sent title')
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+  chooseLanguage('zh-CN')
+  changeTitle(original)
+  if (readBeforeReply) await act(async () => { reloadCourse() })
+  await act(async () => { hold.resolve() })
+  assert.equal(titleField().value, original)
+  assert.equal(screen.getByTestId('save-study').disabled, false)
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  const second = server.callsTo('PUT', path)[1]
+  assert.equal(second.ifMatch, '"r8"')
+  assert.deepEqual(second.body.patch, {titleEn: original})
+})
+
+for (const switchTo of ['language', 'lesson']) {
+  test('study receipt survives failed GET and switching ' + switchTo + ' until detail recovers', async () => {
+    const course = reviewFixture()
+    course.revision = 7
+    const base = renderEditor(course)
+    const path = allowSave(course, base)
+    await openContent()
+    server.on('GET', base, {status: 500, error: 'SERVICE_UNAVAILABLE'})
+    changeTitle('Sent title')
+    saveStudy()
+    await waitFor(() => assert.equal(screen.getByTestId('content-save-status').dataset.state, 'saved'))
+    assert.equal(titleField().value, 'Sent title')
+    if (switchTo === 'language') chooseLanguage('zh-CN')
+    else {
+      fireEvent.click(screen.getByRole('button', {name: /^2\. /}))
+      assert.notEqual(titleField().value, 'Sent title')
+      fireEvent.click(screen.getByRole('button', {name: /^1\. .*Text LP/}))
+    }
+    assert.equal(titleField().value, 'Sent title')
+    assert.equal(screen.getByTestId('save-study').disabled, true)
+    changeTitle('Still editing')
+    server.on('GET', base, {data: course})
+    await act(async () => { reloadCourse() })
+    assert.equal(titleField().value, 'Still editing')
+    saveStudy()
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+    assert.equal(server.callsTo('PUT', path)[1].ifMatch, '"r8"')
+  })
+}
+
+test('study receipt associates the generated ID when a readback arrives before the new reading response', async () => {
+  const course = reviewFixture()
+  course.revision = 7
+  course.lessons[0].readingListVersion = 'v7'
+  const base = renderEditor(course)
+  const hold = deferred()
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  server.on('PUT', path, async call => {
+    const result = acceptStudy(course, call)
+    if (course.revision === 8) {
+      course.lessons[0].readingListVersion = result.data.readingVersion = 'v8'
+      await hold.promise
+    }
+    return result
+  })
+  await openContent()
+  fireEvent.click(screen.getByTestId('add-reading'))
+  fireEvent.change(screen.getAllByTestId('reading-title').at(-1), {target: {value: 'Pending reading'}})
+  saveStudy()
+  await waitFor(() => assert.equal(course.revision, 8))
+  await act(async () => { reloadCourse() })
+  assert.deepEqual(screen.getAllByTestId('reading-title').map(field => field.value), ['A Good Book', 'Pending reading'])
+  changeTitle('Another edit')
+  saveStudy()
+  assert.equal(server.callsTo('PUT', path).length, 1)
+  await act(async () => { hold.resolve() })
+  assert.deepEqual(screen.getAllByTestId('reading-title').map(field => field.value), ['A Good Book', 'Pending reading'])
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  const second = server.callsTo('PUT', path)[1]
+  assert.deepEqual(second.body.patch, {titleEn: 'Another edit'})
+  assert.equal(second.ifMatch, '"r8"')
+})
+
+test('study receipt retries a lost row ID after readback without submitting a second insertion', async () => {
+  const course = reviewFixture()
+  course.revision = 7
+  course.lessons[0].readingListVersion = 'v7'
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + course.lessons[0].id + '/study'
+  let committed
+  server.on('PUT', path, call => {
+    if (!committed) {
+      committed = acceptStudy(course, call)
+      course.lessons[0].readingListVersion = committed.data.readingVersion = 'v8'
+      throw new TypeError('lost response')
+    }
+    if (call.body.requestId === committed.data.requestId) return committed
+    return acceptStudy(course, call)
+  })
+  await openContent()
+  fireEvent.click(screen.getByTestId('add-reading'))
+  const reading = () => screen.getAllByTestId('reading-title').at(-1)
+  fireEvent.change(reading(), {target: {value: 'First'}})
+  saveStudy()
+  await waitFor(() => assert.equal(screen.getByTestId('content-save-status').dataset.state, 'error'))
+  fireEvent.change(reading(), {target: {value: 'Further edit'}})
+  await act(async () => { reloadCourse() })
+  assert.equal(screen.getAllByTestId('reading-title').length, 2)
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+  assert.deepEqual(server.callsTo('PUT', path)[0].body, server.callsTo('PUT', path)[1].body)
+  assert.equal(reading().value, 'Further edit')
+  saveStudy()
+  await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 3))
+  const next = server.callsTo('PUT', path)[2]
+  assert.equal(next.ifMatch, '"r8"')
+  assert.equal(next.body.expectedVersion, 'v8')
+  assert.equal(next.body.patch.readings.length, 2)
+  assert.equal(next.body.patch.readings[1].id, committed.data.accepted.readings[1].id)
+  assert.equal(next.body.patch.readings[1].title, 'Further edit')
+})

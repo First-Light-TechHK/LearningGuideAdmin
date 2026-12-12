@@ -24,6 +24,7 @@ import { versionName } from './course-editor/versionNumbering';
 import { runEchoMotion } from './course-editor/versionMotion';
 
 import { CourseInfoSection } from './course-editor/CourseInfoSection';
+import { recordStudyReceipt, type StudyHead } from './course-editor/drafts/studyReadback';
 import { CourseContentSection } from './course-editor/CourseContentSection';
 import { CourseTrialSection } from './course-editor/CourseTrialSection';
 import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
@@ -41,6 +42,7 @@ export function CourseEditorPage() {
   const permissions = useCoursePermissions();
   const canEdit = permissions.edit;
   const canManageCommerce = permissions.create;
+  const [studyHead, setStudyHead] = useState<StudyHead | null>(null);
   const [course, setCourse] = useState<CourseDetail | null>(null);
   const [trial, setTrial] = useState<TrialSettings | null>(null);
   const [versions, setVersions] = useState<CourseVersion[]>([]);
@@ -435,7 +437,7 @@ export function CourseEditorPage() {
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
-          {tab === 'content' && <CourseContentSection locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          {tab === 'content' && <CourseContentSection studyHead={studyHead} onStudySaved={(command, result) => setStudyHead(head => recordStudyReceipt(head, command, result))} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
           {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>
