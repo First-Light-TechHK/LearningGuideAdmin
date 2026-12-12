@@ -1,3 +1,4 @@
+import { courseText } from '../lib/i18n/courseText';
 import { courseCount } from '../lib/courseCount';
 import type { CSSProperties } from 'react'
 import { useEffect, useState } from 'react'
@@ -75,8 +76,8 @@ function formatDuration(totalSeconds: number, locale: string): string {
   const minutes = Math.max(0, Math.round(totalSeconds / 60))
   const hours = Math.floor(minutes / 60)
   const rest = minutes % 60
-  if (!hours) return `${rest}${L(locale, '分钟', ' min')}`
-  return `${hours}${L(locale, '小时', ' h')}${rest}${L(locale, '分钟', ' min')}`
+  if (!hours) return `${rest}${courseText(locale, 'course.portalPreview.min')}`
+  return `${hours}${courseText(locale, 'course.portalPreview.h')}${rest}${courseText(locale, 'course.portalPreview.min')}`
 }
 
 function formatPrice(amountMinor: number, currency: string, locale: string): string {
@@ -93,8 +94,8 @@ function formatPrice(amountMinor: number, currency: string, locale: string): str
 function contentBadges(contents: PortalPreviewDetail['sections'][number]['lessons'][number]['contents'], locale: string): string[] {
   const types = new Set(contents.map((content) => content.type))
   const badges: string[] = []
-  if (types.has('video')) badges.push(L(locale, '视频', 'Video'))
-  if (types.has('text') || types.has('pdf')) badges.push(L(locale, '文本', 'Text'))
+  if (types.has('video')) badges.push(courseText(locale, 'course.portalPreview.video'))
+  if (types.has('text') || types.has('pdf')) badges.push(courseText(locale, 'course.portalPreview.text'))
   return badges
 }
 
@@ -111,7 +112,7 @@ export function PortalCoursePreviewPage() {
     let cancelled = false
     async function load() {
       if (!courseId || !token) {
-        setError(L(locale, '预览链接缺少课程或令牌。', 'The preview link is missing a course or token.'))
+        setError(courseText(locale, 'course.portalPreview.previewLinkMissingCourseToken'))
         setLoading(false)
         return
       }
@@ -127,7 +128,7 @@ export function PortalCoursePreviewPage() {
         return
       }
       setError(
-        result.message || L(locale, '预览链接无效或已过期，请回到后台重新生成。', 'This preview link is invalid or has expired. Create a new one from the Back Office.'),
+        result.message || courseText(locale, 'course.portalPreview.previewLinkInvalidHasExpired'),
       )
     }
     void load()
@@ -141,12 +142,12 @@ export function PortalCoursePreviewPage() {
     <div style={{ minHeight: '100vh', background: PAGE_BG, display: 'grid', placeItems: 'center', padding: 24 }}>
       <div style={{ ...CARD, maxWidth: 520, textAlign: 'center' }}>
         <h1 style={{ margin: 0, fontSize: 22 }}>
-          {loading ? L(locale, '加载中…', 'Loading…') : L(locale, '预览不可用', 'Preview unavailable')}
+          {loading ? courseText(locale, 'course.portalPreview.loading') : courseText(locale, 'course.portalPreview.previewUnavailable')}
         </h1>
         <p style={{ color: '#5A6577' }}>{loading ? '' : error}</p>
         {!loading && (
           <Link to={backHref} style={{ color: '#2B58C8', fontWeight: 600 }}>
-            {L(locale, '返回课程编辑', 'Back to course editor')}
+            {courseText(locale, 'course.portalPreview.backCourseEditor')}
           </Link>
         )}
       </div>
@@ -170,8 +171,8 @@ export function PortalCoursePreviewPage() {
     : lessons.reduce((total, lesson) => total + (lesson.mediaByLanguage?.[learningLanguage]?.durationSeconds ?? 0), 0)
   const bannerText =
     detail.preview.source === 'version'
-      ? `${L(locale, '版本预览', 'Version preview')} ${detail.preview.versionLabel ?? ''}`
-      : L(locale, '草稿预览（未发布）', 'Draft preview (not published)')
+      ? `${courseText(locale, 'course.portalPreview.versionPreview')} ${detail.preview.versionLabel ?? ''}`
+      : courseText(locale, 'course.portalPreview.draftPreviewNotPublished')
   const previewMediaUrl = (url: string) => {
     const match = /^\/api\/portal\/v1\/media\/[^/]+\/assets\/(.+)$/.exec(url)
     if (!match) return url
@@ -197,21 +198,21 @@ export function PortalCoursePreviewPage() {
           fontSize: 13,
         }}
       >
-        <strong>{L(locale, '课程预览', 'Course preview')}</strong>
+        <strong>{courseText(locale, 'course.portalPreview.coursePreview')}</strong>
         <span>{bannerText}</span>
         <span>{L(locale, '仅供预览，不计入学习记录，也不影响订阅与购买。', 'Preview only. Progress, subscriptions and purchases are not affected.')}</span>
         <Link to={backHref} style={{ marginLeft: 'auto', color: '#8A5A00', fontWeight: 600 }}>
-          {L(locale, '返回课程编辑', 'Back to course editor')}
+          {courseText(locale, 'course.portalPreview.backCourseEditor')}
         </Link>
       </div>
 
       <header style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 32px', background: '#fff', borderBottom: '1px solid #E5E7EB' }}>
-        <span style={{ fontWeight: 700, fontSize: 18, color: '#155DFC' }}>{L(locale, '学习指南', 'Learning Guide')}</span>
+        <span style={{ fontWeight: 700, fontSize: 18, color: '#155DFC' }}>{courseText(locale, 'course.portalPreview.learningGuide')}</span>
         <span style={{ color: '#7C7C7C', fontSize: 13 }}>{detail.code}</span>
       </header>
 
       <nav style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, padding: '16px 32px', background: '#fff', borderBottom: '1px solid #E5E7EB', fontSize: 14, color: '#7C7C7C' }}>
-        <Link to={`/${locale}/course`} style={{ color: 'inherit' }}>{L(locale, '课程列表', 'Courses')}</Link>
+        <Link to={`/${locale}/course`} style={{ color: 'inherit' }}>{courseText(locale, 'course.portalPreview.courses')}</Link>
         <span>›</span>
         {detail.category && <><span>{categoryLabel(locale, detail.category)}</span><span>›</span></>}
         <span style={{ color: '#0A0A0A' }} lang={titleLanguage}>{title}</span>
@@ -240,11 +241,11 @@ export function PortalCoursePreviewPage() {
       <div style={{ width: 'min(1280px, calc(100% - 64px))', margin: '32px auto 80px', display: 'grid', gridTemplateColumns: 'minmax(0, 2.2fr) minmax(0, 1fr)', alignItems: 'start', gap: 20 }}>
         <div style={{ display: 'grid', gap: 20 }}>
           <section style={CARD}>
-            <h2 style={{ margin: 0, fontSize: 22 }}>{L(locale, '课程概览', 'Overview')}</h2>
+            <h2 style={{ margin: 0, fontSize: 22 }}>{courseText(locale, 'course.portalPreview.overview')}</h2>
             <p style={{ margin: '12px 0 0', fontSize: 14, lineHeight: 1.6, color: 'rgba(0,0,0,0.6)', whiteSpace: 'pre-line' }} lang={detailLanguage}>{(localized ? localized.overview : detail.description) ?? ''}</p>
             {outcomes.length > 0 && (
               <div style={{ marginTop: 24 }}>
-                <h3 style={{ margin: '0 0 8px', fontSize: 17, color: '#155DFC' }}>{L(locale, '你将学到什么', "What you'll learn")}</h3>
+                <h3 style={{ margin: '0 0 8px', fontSize: 17, color: '#155DFC' }}>{courseText(locale, 'course.portalPreview.whatYoullLearn')}</h3>
                 <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: '8px 24px', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', color: '#3C4B66', fontSize: 13 }}>
                   {outcomes.map((outcome) => (
                     <li key={outcome} lang={detailLanguage}>✓ {outcome}</li>
@@ -255,16 +256,16 @@ export function PortalCoursePreviewPage() {
           </section>
 
           <section style={CARD}>
-            <h2 style={{ margin: 0, fontSize: 22 }}>{L(locale, '课程大纲', 'Curriculum')}</h2>
+            <h2 style={{ margin: 0, fontSize: 22 }}>{courseText(locale, 'course.portalPreview.curriculum')}</h2>
             {learningLanguage !== requestedLanguage && (
-              <p style={{ fontSize: 13 }}>{L(locale, '学习语言', 'Learning language')} · {languageLabel(locale, learningLanguage)}</p>
+              <p style={{ fontSize: 13 }}>{courseText(locale, 'course.portalPreview.learningLanguage')} · {languageLabel(locale, learningLanguage)}</p>
             )}
             <div style={{ display: 'flex', gap: 24, margin: '10px 0 16px', color: '#99A1AF', fontSize: 14 }}>
               <span>{courseCount(locale, 'lessons', detail.lessonCount)}</span>
               <span>{formatDuration(duration, locale)}</span>
             </div>
             {lessons.length === 0 ? (
-              <p style={{ color: '#5A6577', fontSize: 13 }}>{L(locale, '该课程还没有课时。', 'This course has no lessons yet.')}</p>
+              <p style={{ color: '#5A6577', fontSize: 13 }}>{courseText(locale, 'course.portalPreview.courseHasNoLessonsYet')}</p>
             ) : (
               <div style={{ display: 'grid', gap: 12 }}>
                 {lessons.map((lesson, index) => {
@@ -295,9 +296,9 @@ export function PortalCoursePreviewPage() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 20 }}>
                         <div style={{ minWidth: 0 }}>
                           <h3 style={{ display: 'flex', gap: 14, alignItems: 'baseline', margin: '0 0 8px', fontSize: 16, fontWeight: 500, color: '#596478' }}>
-                            <span>{L(locale, '课时', 'Lesson')} {index + 1}</span>
+                            <span>{courseText(locale, 'course.portalPreview.lesson')} {index + 1}</span>
                             <span lang={lesson.titlesByLanguage?.[learningLanguage] ? learningLanguage : detail.defaultContentLanguage || locale}>{lessonTitle}</span>
-                            {lesson.isPublic && <span style={{ fontSize: 11, color: '#155DFC' }}>{L(locale, '试看', 'Trial')}</span>}
+                            {lesson.isPublic && <span style={{ fontSize: 11, color: '#155DFC' }}>{courseText(locale, 'course.portalPreview.trial')}</span>}
                           </h3>
                           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16, color: '#99A1AF', fontSize: 13 }}>
                             <time style={{ flex: '0 0 64px', borderRight: '1px solid rgba(0,0,0,0.1)', minHeight: 30 }}>
@@ -314,7 +315,7 @@ export function PortalCoursePreviewPage() {
                       </div>
                       {trialCutoff ? (
                         <p style={{ margin: 0, fontSize: 12, color: '#155DFC' }}>
-                          {L(locale, '试看范围', 'Trial')}：{formatDuration(trialCutoff, locale)}
+                          {courseText(locale, 'course.portalPreview.trialRange')}：{formatDuration(trialCutoff, locale)}
                         </p>
                       ) : null}
                       {videoSource?.url && (
@@ -360,18 +361,14 @@ export function PortalCoursePreviewPage() {
               </div>
             )}
             <p style={{ margin: '16px 0 0', color: '#99A1AF', fontSize: 12 }}>
-              {L(
-                locale,
-                '预览使用与正式 Portal 相同的课程投影数据；视频/正文来自同一个课程资产库（草稿内容仅员工可见）。试看范围以「学员视角预览」中的截止点为准。',
-                'This preview uses the same course projection data as the live Portal. Video and text come from the same course asset store (drafts are staff-only). Trial cut-offs follow the learner view preview.',
-              )}
+              {courseText(locale, 'course.portalPreview.previewUsesSameCourseProjection')}
             </p>
           </section>
         </div>
 
         <aside style={{ display: 'grid', gap: 20 }}>
           <section style={CARD}>
-            <h2 style={{ margin: 0, fontSize: 22 }}>{L(locale, '本课程提供', 'This course provides')}</h2>
+            <h2 style={{ margin: 0, fontSize: 22 }}>{courseText(locale, 'course.portalPreview.courseProvides')}</h2>
             <ul style={{ margin: '20px 0 0', padding: 0, listStyle: 'none', display: 'grid', gap: 14 }}>
               {(provides.length ? provides : []).map((item, index) => (
                 <li key={`${item.title}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 14 }}>
@@ -379,7 +376,7 @@ export function PortalCoursePreviewPage() {
                   <span>{item.title}</span>
                 </li>
               ))}
-              {provides.length === 0 && <li style={{ color: '#99A1AF', fontSize: 13 }}>{L(locale, '尚未填写。', 'Not provided yet.')}</li>}
+              {provides.length === 0 && <li style={{ color: '#99A1AF', fontSize: 13 }}>{courseText(locale, 'course.portalPreview.notProvidedYet')}</li>}
             </ul>
           </section>
 
@@ -397,24 +394,24 @@ export function PortalCoursePreviewPage() {
           )}
 
           <section style={{ ...CARD, padding: '20px 24px' }}>
-            <h2 style={{ margin: '0 0 12px', fontSize: 16 }}>{L(locale, '课程信息', 'Course information')}</h2>
+            <h2 style={{ margin: '0 0 12px', fontSize: 16 }}>{courseText(locale, 'course.portalPreview.courseInformation')}</h2>
             <dl style={{ margin: 0, display: 'grid', gap: 8, fontSize: 13, color: '#5A6577' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                <dt>{L(locale, '学习模式', 'Learning mode')}</dt>
+                <dt>{courseText(locale, 'course.portalPreview.learningMode')}</dt>
                 <dd style={{ margin: 0, color: '#0A0A0A' }}>{detail.learningMode ?? '—'}</dd>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                <dt>{L(locale, '学习语言', 'Learning languages')}</dt>
+                <dt>{courseText(locale, 'course.portalPreview.learningLanguages')}</dt>
                 <dd style={{ margin: 0, color: '#0A0A0A' }}>
                   {detail.learningLanguages.map((language) => (language === 'zh-CN' ? '中文' : 'English')).join(' / ')}
                 </dd>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                <dt>{L(locale, '课程代码', 'Course code')}</dt>
+                <dt>{courseText(locale, 'course.portalPreview.courseCode')}</dt>
                 <dd style={{ margin: 0, color: '#0A0A0A' }}>{detail.code}</dd>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                <dt>{L(locale, '短名', 'Slug')}</dt>
+                <dt>{courseText(locale, 'course.portalPreview.slug')}</dt>
                 <dd style={{ margin: 0, color: '#0A0A0A' }}>{detail.slug}</dd>
               </div>
             </dl>
@@ -423,7 +420,7 @@ export function PortalCoursePreviewPage() {
       </div>
 
       <footer style={{ padding: '24px 32px', background: '#fff', borderTop: '1px solid #E5E7EB', color: '#99A1AF', fontSize: 12 }}>
-        © 2026 Learning Guide · {L(locale, '预览模式，未发布内容不会对外公开。', 'Preview mode. Unpublished content stays private.')}
+        © 2026 Learning Guide · {courseText(locale, 'course.portalPreview.previewModeUnpublishedContentStays')}
       </footer>
     </div>
   )

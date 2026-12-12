@@ -1,3 +1,4 @@
+import { courseText } from '../../lib/i18n/courseText';
 import { useCallback, useEffect, useState } from 'react';
 import { issueFieldLabel } from '../../lib/courseIssues';
 import { formatDateTime } from '../../lib/i18n/format';
@@ -6,8 +7,8 @@ export const L = (locale: string, zh: string, en: string) => (locale.startsWith(
 
 /** 学习语言代码 → 展示名。 */
 export function languageLabel(locale: string, code: string): string {
-  if (code === 'zh-CN') return L(locale, '中文', 'Chinese');
-  if (code === 'en-GB' || code === 'en') return L(locale, '英文', 'English');
+  if (code === 'zh-CN') return courseText(locale, 'course.labels.chinese');
+  if (code === 'en-GB' || code === 'en') return courseText(locale, 'course.labels.english');
   return code;
 }
 
@@ -15,11 +16,11 @@ export function languageLabel(locale: string, code: string): string {
 export function learningModeLabel(locale: string, mode: string): string {
   switch (mode) {
     case 'VIDEO_ONLY':
-      return L(locale, '仅视频', 'Video only');
+      return courseText(locale, 'course.labels.videoOnly');
     case 'TEXT_ONLY':
-      return L(locale, '仅文字', 'Text only');
+      return courseText(locale, 'course.labels.textOnly');
     case 'VIDEO_AND_TEXT':
-      return L(locale, '视频与文字', 'Video & text');
+      return courseText(locale, 'course.labels.videoText');
     default:
       return mode;
   }
@@ -29,11 +30,11 @@ export function learningModeLabel(locale: string, mode: string): string {
 export function liveStatusLabel(locale: string, status: string): string {
   switch (status) {
     case 'ONLINE':
-      return L(locale, '在线', 'Online');
+      return courseText(locale, 'course.labels.online');
     case 'HIDDEN':
-      return L(locale, '已隐藏', 'Hidden');
+      return courseText(locale, 'course.labels.hidden');
     case 'OFFLINE':
-      return L(locale, '已下线', 'Offline');
+      return courseText(locale, 'course.labels.offline');
     default:
       return status;
   }
@@ -43,11 +44,11 @@ export function liveStatusLabel(locale: string, status: string): string {
 export function trialStatusLabel(locale: string, status: string): string {
   switch (status) {
     case 'READY':
-      return L(locale, '就绪', 'Ready');
+      return courseText(locale, 'course.labels.ready');
     case 'RE_CONFIRM':
-      return L(locale, '需重新确认', 'Re-confirm');
+      return courseText(locale, 'course.labels.reConfirm');
     case 'LOCKED':
-      return L(locale, '未选入', 'Locked');
+      return courseText(locale, 'course.labels.locked');
     default:
       return status;
   }
@@ -57,11 +58,11 @@ export function trialStatusLabel(locale: string, status: string): string {
 export function exhibitTypeLabel(locale: string, type: string): string {
   switch (type) {
     case 'IMAGE':
-      return L(locale, '图片', 'Image');
+      return courseText(locale, 'course.labels.image');
     case 'VIDEO':
-      return L(locale, '视频', 'Video');
+      return courseText(locale, 'course.labels.video');
     case 'MODEL3D':
-      return L(locale, '3D 模型', '3D');
+      return courseText(locale, 'course.labels.value3d');
     default:
       return type;
   }
@@ -71,13 +72,13 @@ export function exhibitTypeLabel(locale: string, type: string): string {
 export function readingTypeLabel(locale: string, type: string): string {
   switch (type) {
     case 'BOOK':
-      return L(locale, '图书', 'Book');
+      return courseText(locale, 'course.labels.book');
     case 'ARTICLE':
-      return L(locale, '文章', 'Article');
+      return courseText(locale, 'course.labels.article');
     case 'PAPER':
-      return L(locale, '论文', 'Paper');
+      return courseText(locale, 'course.labels.paper');
     case 'OTHER':
-      return L(locale, '其他', 'Other');
+      return courseText(locale, 'course.labels.other');
     default:
       return type;
   }

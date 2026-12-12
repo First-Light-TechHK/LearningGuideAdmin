@@ -1,3 +1,4 @@
+import { courseText } from '../lib/i18n/courseText';
 import { courseCount } from '../lib/courseCount';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -85,7 +86,7 @@ export function CourseManagementPage() {
 
 function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale> }) {
   const navigate = useNavigate()
-  const L = (zh: string, en: string) => (locale.startsWith('zh') ? zh : en)
+
   // 课程动作按账号级功能键逐项判定（旧服务端回退角色矩阵），不再硬编码角色。
   const permissions = useCoursePermissions()
   const canPublish = permissions.publish
@@ -202,15 +203,15 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     const titleEn = String(form.get('titleEn') || '').trim()
     const titleZh = String(form.get('titleZh') || '').trim()
     if (!titleEn || !titleZh) {
-      setMessage(L('英文和中文课程名称均为必填。', 'English and Chinese course titles are both required.'))
+      setMessage(courseText(locale, 'course.list.bilingualTitlesRequired'))
       return
     }
     if (!createCategoryId) {
-      setMessage(L('请选择分类。', 'Category is required.'))
+      setMessage(courseText(locale, 'course.list.categoryRequired'))
       return
     }
     if (createLanguages.length === 0) {
-      setMessage(L('请至少选择一种学习语言。', 'Select at least one learning language.'))
+      setMessage(courseText(locale, 'course.list.learningLanguageRequired'))
       return
     }
     setBusy(true)
@@ -222,7 +223,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     })
     if (!result.success) {
       setBusy(false)
-      setMessage(courseFailureNotice(locale, L('新建失败', 'Create failed'), result))
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.createFailed'), result))
       return
     }
     setBusy(false)
@@ -237,12 +238,12 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     const outcome = await waitForImportJob<JobView>(initial, (job) => {
       setImportJob(job)
       if (job.status === 'VALIDATING') {
-        setMessage(L(`正在后台解析并校验素材…（${job.progress ?? 0}%）`, `Parsing and validating materials… (${job.progress ?? 0}%)`))
+        setMessage(courseText(locale, 'course.list.importValidationProgress', { progress: String(job.progress ?? 0) }))
       }
     })
     if (!outcome.ok) {
       if (outcome.reason === 'timeout') {
-        setMessage(L('导入校验超时，请稍后重试。', 'Import validation timed out. Try again later.'))
+        setMessage(courseText(locale, 'course.list.importValidationTimeout'))
       } else {
         setMessage(uploadErrorText(locale, outcome.code ?? 'INTERNAL_ERROR', outcome.message))
       }
@@ -293,7 +294,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setUploadPct(Math.min(99, Math.round((sent / total) * 100)))
     }
     setUploadPct(null)
-    setMessage(L('上传完成，正在后台解析并校验…', 'Uploaded. Parsing and validating in the background…'))
+    setMessage(courseText(locale, 'course.list.uploadedParsingValidatingInBackground'))
     const comp = await boRequest<JobView>(`/api/backoffice/courses/import/${jobId}/complete`, { method: 'POST' })
     if (!comp.success) {
       setBusy(false)
@@ -303,12 +304,12 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     const job = await pollImportJob(comp.data)
     setBusy(false)
     setImportJob(job)
-    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : L('导入校验失败。', 'Import validation failed.'))
-    else if (job.status === 'AWAITING_CONFIRM') setMessage(L('原始素材已转换。确认前请先查看校验结果。', 'Raw materials converted. Review validation before confirming.'))
+    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : courseText(locale, 'course.list.importValidationFailed'))
+    else if (job.status === 'AWAITING_CONFIRM') setMessage(courseText(locale, 'course.list.rawMaterialsConvertedReviewValidation'))
   }
 
   async function importFromServerFolder() {
-    const dir = window.prompt(L('仓库内素材目录（相对仓库根）', 'Server material folder (relative to repo root)'), 'docs/modeling-life')
+    const dir = window.prompt(courseText(locale, 'course.list.serverMaterialFolderRelativeRepo'), 'docs/modeling-life')
     if (dir === null) return
     setBusy(true)
     setMessage(null)
@@ -323,18 +324,18 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setMessage(uploadErrorText(locale, result.error, result.message, result))
       return
     }
-    setMessage(L('已提交，正在后台解析素材…', 'Submitted. Parsing materials in the background…'))
+    setMessage(courseText(locale, 'course.list.submittedParsingMaterialsInBackground'))
     const job = await pollImportJob(result.data)
     setBusy(false)
     setImportJob(job)
-    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : L('导入校验失败。', 'Import validation failed.'))
-    else setMessage(L('已从本地目录解析素材，请在校验信息中确认后导入。', 'Parsed materials from the server folder. Review validation before confirming.'))
+    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : courseText(locale, 'course.list.importValidationFailed'))
+    else setMessage(courseText(locale, 'course.list.parsedMaterialsFromServerFolder'))
   }
 
   async function exportCourse(course: CourseList['courses'][number]) {
     // PRD §16.2：只导出当前线上版本（不提供草稿导出，也不会在失败时回退草稿）。
     if (!course.liveVersionId) {
-      setMessage(L('课程还没有线上版本，请先发布后再导出。', 'This course has no live version. Publish it before exporting.'))
+      setMessage(courseText(locale, 'course.list.courseHasNoLiveVersion'))
       return
     }
     setExportingId(course.id)
@@ -358,17 +359,17 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       if (status.data.status === 'READY') {
         window.location.href = `/api/backoffice/courses/export/${start.data.jobId}/download`
         setExportingId(null)
-        setMessage(L(`已导出 ${course.code}，正在下载课程包。`, `Exported ${course.code}. Downloading the package.`))
+        setMessage(courseText(locale, 'course.list.packageExported', { courseCode: String(course.code) }))
         return
       }
       if (status.data.status === 'FAILED') {
         setExportingId(null)
-        setMessage(L(`导出失败：${status.data.error ?? '未知错误'}`, `Export failed: ${status.data.error ?? 'unknown error'}`))
+        setMessage(courseText(locale, 'course.list.exportFailedReason', { reason: String(status.data.error ?? courseText(locale, 'course.list.unknownError')) }))
         return
       }
     }
     setExportingId(null)
-    setMessage(L('导出超时，请稍后在课程详情页重试。', 'Export timed out. Retry from the course detail page.'))
+    setMessage(courseText(locale, 'course.list.exportTimedOutRetryFrom'))
   }
 
   async function changeCourseStatus() {
@@ -383,8 +384,8 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       await load()
     } else if (result.code === 'COURSE_SLUG_CONFLICT') {
       setStatusCourse(null)
-      setMessage(courseFailureNotice(locale, L('状态更新失败', 'Status update failed'), result))
-    } else setMessage(L(`状态更新失败：${result.message ?? result.error}`, `Status update failed: ${result.message ?? result.error}`))
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.statusUpdateFailed'), result))
+    } else setMessage(courseText(locale, 'course.list.statusUpdateFailedReason', { reason: String(result.message ?? result.error) }))
   }
 
   async function confirmDeleteCourse() {
@@ -398,11 +399,11 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     setBusy(false)
     if (result.success) {
       setDeleteTarget(null)
-      setMessage(L(`已删除课程 ${target.code}。`, `Deleted course ${target.code}.`))
+      setMessage(courseText(locale, 'course.list.courseDeleted', { courseCode: String(target.code) }))
       await load()
     } else {
       setDeleteTarget(null)
-      setMessage(courseFailureNotice(locale, L('删除失败', 'Delete failed'), result))
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.deleteFailed'), result))
     }
   }
 
@@ -411,7 +412,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     setShowImport(true)
     const lower = file.name.toLowerCase()
     if (!lower.endsWith('.zip') && !lower.endsWith('.lgcourse.zip')) {
-      setMessage(L('只能导入 .lgcourse.zip 课程包。', 'Only .lgcourse.zip course packages can be imported.'))
+      setMessage(courseText(locale, 'course.list.onlyLgcourseZipCoursePackages'))
       if (fileRef.current) fileRef.current.value = ''
       return
     }
@@ -431,7 +432,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     const job = await pollImportJob(result.data)
     setBusy(false)
     setImportJob(job)
-    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : L('导入校验失败。', 'Import validation failed.'))
+    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : courseText(locale, 'course.list.importValidationFailed'))
   }
 
   async function confirmImport(onConflict: string, overwriteDraft = false) {
@@ -445,7 +446,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     })
     setBusy(false)
     if (!result.success) {
-      setMessage(L(`确认导入失败：${result.message ?? result.error}`, `Confirm failed: ${result.message ?? result.error}`))
+      setMessage(courseText(locale, 'course.list.confirmFailedReason', { reason: String(result.message ?? result.error) }))
       return
     }
     const outcome = result.data
@@ -478,20 +479,20 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     if (fileRef.current) fileRef.current.value = ''
     setShowImport(false)
     setPackageFile(null)
-    setMessage(L('已忽略该课程包（未覆盖同名草稿）。', 'Package ignored (existing draft left untouched).'))
+    setMessage(courseText(locale, 'course.list.packageIgnoredExistingDraftLeft'))
   }
 
   return (
     <section className="card cardGrow course-ui-overview" data-testid="course-overview-page">
       <div className="pageHead course-ui-overviewHead">
         <div className="course-ui-overviewHeadMain">
-          <h1 className="cardTitle course-ui-pageTitle">{L('课程概览', 'Course Overview')}</h1>
+          <h1 className="cardTitle course-ui-pageTitle">{courseText(locale, 'course.list.courseOverview')}</h1>
         </div>
         {(canCreate || canImport || canOperations) && (
           <div className="course-ui-overviewActions">
             {canOperations && (
               <button type="button" className="button buttonGhost" disabled={busy} onClick={() => navigate(`/${locale}/operations`)}>
-                {L('运营位', 'Operations')}
+                {courseText(locale, 'course.list.operations')}
               </button>
             )}
             {canImport && <div className="course-ui-importAnchor">
@@ -503,25 +504,25 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                 disabled={busy}
                 onClick={() => setImportMenuOpen((current) => !current)}
               >
-                {L('导入课程', 'Import course')} ▾
+                {courseText(locale, 'course.list.importCourse')} ▾
               </button>
               {importMenuOpen && (
-                <div role="menu" aria-label={L('导入', 'Import')} className="course-ui-importMenu">
+                <div role="menu" aria-label={courseText(locale, 'course.list.import')} className="course-ui-importMenu">
                   <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); setShowImport(true) }}>
-                    {L('导入课程包', 'Import course package')}
+                    {courseText(locale, 'course.list.importCoursePackage')}
                   </button>
                   <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); rawFileRef.current?.click() }}>
-                    {L('导入原始素材（.zip）', 'Import raw materials (.zip)')}
+                    {courseText(locale, 'course.list.importRawMaterialsZip')}
                   </button>
                   <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); void importFromServerFolder() }}>
-                    {L('本地目录导入', 'Import from server folder')}
+                    {courseText(locale, 'course.list.importFromServerFolder')}
                   </button>
                 </div>
               )}
             </div>}
             {canCreate && (
               <button type="button" className="button" disabled={busy} onClick={() => setShowCreate(true)}>
-                {L('新建课程', 'Create course')}
+                {courseText(locale, 'course.list.createCourse')}
               </button>
             )}
           </div>
@@ -541,17 +542,17 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       <div className="course-ui-overviewFilters">
         <select
           className="filterSelect"
-          aria-label={L('分类', 'Category')}
+          aria-label={courseText(locale, 'course.list.category')}
           value={categoryId}
           onChange={(event) => {
             setCategoryId(event.target.value)
             setPage(1)
           }}
         >
-          <option value="">{L('全部分类', 'All categories')}</option>
+          <option value="">{courseText(locale, 'course.list.allCategories')}</option>
           {categories.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select>
-        <button type="button" className="button buttonGhost buttonCompact" disabled={loading} onClick={() => void load()}>{L('刷新', 'Refresh')}</button>
+        <button type="button" className="button buttonGhost buttonCompact" disabled={loading} onClick={() => void load()}>{courseText(locale, 'course.list.refresh')}</button>
       </div>
 
       {message && (() => {
@@ -566,13 +567,13 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       {uploadPct !== null && (
         <div className="cardBody" role="status" style={{ marginTop: 4, marginBottom: 4 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
-            <span>{L('正在上传文件…', 'Uploading…')}</span>
+            <span>{courseText(locale, 'course.list.uploading')}</span>
             <span>{uploadPct}%</span>
           </div>
           <div style={{ height: 8, background: '#E8EDF5', borderRadius: 4, overflow: 'hidden' }}>
             <div style={{ width: `${uploadPct}%`, height: '100%', background: '#1D6BFF', transition: 'width 0.2s ease' }} />
           </div>
-          {uploadPct >= 100 && <div style={{ fontSize: 12, marginTop: 4, opacity: 0.7 }}>{L('上传完成，正在解析与校验，请稍候…', 'Upload complete. Parsing and validating…')}</div>}
+          {uploadPct >= 100 && <div style={{ fontSize: 12, marginTop: 4, opacity: 0.7 }}>{courseText(locale, 'course.list.uploadCompleteParsingValidating')}</div>}
         </div>
       )}
 
@@ -594,21 +595,21 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
           >
             <div className="modalHead">
               <div>
-                <h2 id="create-course-title" className="modalTitle" style={{ margin: 0 }}>{L('新建课程', 'Create course')}</h2>
-                <p style={{ margin: '6px 0 0', fontSize: 13, opacity: 0.7 }}>{L('创建后会进入课程编辑页，可继续填写内容、试看和价格。', 'After creating, you will enter the course editor to continue with content, trial and pricing.')}</p>
+                <h2 id="create-course-title" className="modalTitle" style={{ margin: 0 }}>{courseText(locale, 'course.list.createCourse')}</h2>
+                <p style={{ margin: '6px 0 0', fontSize: 13, opacity: 0.7 }}>{courseText(locale, 'course.list.afterCreatingWillEnterCourse')}</p>
               </div>
-              <button type="button" className="modalClose" aria-label={L('关闭', 'Close')} onClick={() => setShowCreate(false)}>×</button>
+              <button type="button" className="modalClose" aria-label={courseText(locale, 'course.list.close')} onClick={() => setShowCreate(false)}>×</button>
             </div>
             <div className="course-ui-dRule" aria-hidden="true" />
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{L('课程名称（英文）', 'Course title (English)')} *<input name="titleEn" required autoFocus style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{L('课程名称（中文）', 'Course title (Chinese)')} *<input name="titleZh" required style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleEnglish')} *<input name="titleEn" required autoFocus style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleChinese')} *<input name="titleZh" required style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{t(locale, 'course.ui.createCourseId')}<input data-testid="create-course-id" readOnly aria-readonly="true" value={nextCode === null ? t(locale, 'course.ui.createCourseIdLoading') : nextCode || t(locale, 'course.ui.createCourseIdUnavailable')} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', background: '#F5F7FA', boxSizing: 'border-box' }} /></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{L('学习模式', 'Learning mode')}<select value={createMode} onChange={(e) => setCreateMode(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="VIDEO_ONLY">{L('仅视频', 'Video only')}</option><option value="TEXT_ONLY">{L('仅文字', 'Text only')}</option><option value="VIDEO_AND_TEXT">{L('视频和文字', 'Video and text')}</option></select></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{L('分类', 'Category')} *<select required value={createCategoryId} onChange={(e) => setCreateCategoryId(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="">{L('请选择分类', 'Select a category')}</option>{catalogCategories.map((cat) => <option key={cat.id} value={cat.id}>{categoryLabel(locale, cat.name)}</option>)}</select></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.learningMode')}<select value={createMode} onChange={(e) => setCreateMode(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="VIDEO_ONLY">{courseText(locale, 'course.list.videoOnly')}</option><option value="TEXT_ONLY">{courseText(locale, 'course.list.textOnly')}</option><option value="VIDEO_AND_TEXT">{courseText(locale, 'course.list.videoText')}</option></select></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.category')} *<select required value={createCategoryId} onChange={(e) => setCreateCategoryId(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="">{courseText(locale, 'course.list.selectCategory')}</option>{catalogCategories.map((cat) => <option key={cat.id} value={cat.id}>{categoryLabel(locale, cat.name)}</option>)}</select></label>
             </div>
             <fieldset style={{ border: '1px solid #D5DCE8', borderRadius: 8, padding: 12, marginTop: 14 }}>
-              <legend style={{ fontSize: 13, fontWeight: 600, padding: '0 4px' }}>{L('学习语言', 'Learning languages')} *</legend>
+              <legend style={{ fontSize: 13, fontWeight: 600, padding: '0 4px' }}>{courseText(locale, 'course.list.learningLanguages')} *</legend>
               <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13 }}>
                 {[['en-GB', languageLabel(locale, 'en-GB')], ['zh-CN', languageLabel(locale, 'zh-CN')]].map(([code, label]) => (
                   <label key={code} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -623,11 +624,11 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                   </label>
                 ))}
               </div>
-              <div style={{ fontSize: 12, opacity: 0.65, marginTop: 6 }}>{L('学习语言创建后只能增加，不能删除。', 'Learning languages can only be added later, not removed.')}</div>
+              <div style={{ fontSize: 12, opacity: 0.65, marginTop: 6 }}>{courseText(locale, 'course.list.learningLanguagesCanOnlyBe')}</div>
             </fieldset>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 24 }}>
-              <button type="button" className="button buttonGhost" onClick={() => setShowCreate(false)}>{L('取消', 'Cancel')}</button>
-              <button className="button" disabled={busy}>{busy ? L('创建中…', 'Creating…') : L('创建并编辑', 'Create and edit')}</button>
+              <button type="button" className="button buttonGhost" onClick={() => setShowCreate(false)}>{courseText(locale, 'course.list.cancel')}</button>
+              <button className="button" disabled={busy}>{busy ? courseText(locale, 'course.list.creating') : courseText(locale, 'course.list.createEdit')}</button>
             </div>
           </form>
         </div>
@@ -649,10 +650,10 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
           <div role="dialog" aria-modal="true" aria-labelledby="import-package-title" className="course-ui-dialog" style={{ width: 'min(760px, 100%)', maxHeight: '90vh', overflowY: 'auto' }}>
             <div className="modalHead">
               <div>
-                <h2 id="import-package-title" className="modalTitle" style={{ margin: 0 }}>{L('导入课程包', 'Import course package')}</h2>
-                <p style={{ margin: '6px 0 0', fontSize: 13, opacity: 0.7 }}>{L('上传 .lgcourse.zip 或 .zip 课程包，系统会校验结构、课时、媒体和学习点。', 'Upload a .lgcourse.zip or .zip package. The system validates structure, lessons, media and learning points.')}</p>
+                <h2 id="import-package-title" className="modalTitle" style={{ margin: 0 }}>{courseText(locale, 'course.list.importCoursePackage')}</h2>
+                <p style={{ margin: '6px 0 0', fontSize: 13, opacity: 0.7 }}>{courseText(locale, 'course.list.uploadLgcourseZipZipPackage')}</p>
               </div>
-              <button type="button" className="modalClose" aria-label={L('关闭', 'Close')} disabled={busy} onClick={() => { setShowImport(false); setImportJob(null); setPackageFile(null); if (fileRef.current) fileRef.current.value = '' }}>×</button>
+              <button type="button" className="modalClose" aria-label={courseText(locale, 'course.list.close')} disabled={busy} onClick={() => { setShowImport(false); setImportJob(null); setPackageFile(null); if (fileRef.current) fileRef.current.value = '' }}>×</button>
             </div>
             <div className="course-ui-dRule" aria-hidden="true" />
 
@@ -666,9 +667,9 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                 }}
                 style={{ border: '2px dashed #B7C3D8', borderRadius: 12, padding: 28, textAlign: 'center', background: '#F7F9FC' }}
               >
-                <div style={{ fontSize: 14, fontWeight: 600 }}>{packageFile ? packageFile.name : L('拖拽文件到此处，或点击选择文件', 'Drag a file here, or click to choose')}</div>
-                <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>{L('支持 .zip / .lgcourse.zip', 'Supports .zip / .lgcourse.zip')}</div>
-                <button type="button" className="button" disabled={busy} style={{ marginTop: 14 }} onClick={() => fileRef.current?.click()}>{L('选择文件', 'Choose file')}</button>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>{packageFile ? packageFile.name : courseText(locale, 'course.list.dragFileHereClickChoose')}</div>
+                <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>{courseText(locale, 'course.list.supportsZipLgcourseZip')}</div>
+                <button type="button" className="button" disabled={busy} style={{ marginTop: 14 }} onClick={() => fileRef.current?.click()}>{courseText(locale, 'course.list.chooseFile')}</button>
                 <input
                   ref={fileRef}
                   type="file"
@@ -703,10 +704,10 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
           className="modalBackdrop course-ui-scrim" style={{ zIndex: 50 }}
         >
           <div role="dialog" aria-modal="true" aria-labelledby="change-status-title" className="course-ui-dialog" style={{ width: 'min(520px, 100%)' }}>
-            <h2 id="change-status-title" className="modalTitle" style={{ margin: 0 }}>{L('更改状态', 'Change status')}</h2>
+            <h2 id="change-status-title" className="modalTitle" style={{ margin: 0 }}>{courseText(locale, 'course.list.changeStatus')}</h2>
             <div className="course-ui-dRule" aria-hidden="true" />
             <p style={{ margin: '8px 0 0', fontSize: 13, opacity: 0.7 }}>{statusCourse.code} · {statusCourse.title}</p>
-            <p style={{ margin: '8px 0 0', fontSize: 12, opacity: 0.65 }}>{L('更改状态不会生成新版本。', 'Changing the status does not create a version.')}</p>
+            <p style={{ margin: '8px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.list.changingStatusDoesNotCreate')}</p>
             <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
               {(['ONLINE', 'HIDDEN', 'OFFLINE'] as const).map((status) => (
                 <button
@@ -723,19 +724,19 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                     cursor: 'pointer',
                   }}
                 >
-                  {status === 'ONLINE' ? L('在线', 'Online') : status === 'HIDDEN' ? L('已隐藏', 'Hidden') : L('已下线', 'Offline')}
-                  {statusCourse.liveStatus === status ? ` · ${L('当前', 'Current')}` : ''}
+                  {status === 'ONLINE' ? courseText(locale, 'course.list.online') : status === 'HIDDEN' ? courseText(locale, 'course.list.hidden') : courseText(locale, 'course.list.offline')}
+                  {statusCourse.liveStatus === status ? ` · ${courseText(locale, 'course.list.current')}` : ''}
                 </button>
               ))}
             </div>
             <label style={{ display: 'block', marginTop: 14, fontSize: 13, fontWeight: 600 }}>
-              {L('原因', 'Reason')} *
+              {courseText(locale, 'course.list.reason')} *
               <textarea rows={3} value={statusReason} onChange={(event) => setStatusReason(event.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', resize: 'vertical' }} />
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}>
-              <button type="button" className="button buttonGhost" onClick={() => setStatusCourse(null)}>{L('取消', 'Cancel')}</button>
+              <button type="button" className="button buttonGhost" onClick={() => setStatusCourse(null)}>{courseText(locale, 'course.list.cancel')}</button>
               <button type="button" className="button" disabled={busy || !statusReason.trim()} onClick={() => void changeCourseStatus()}>
-                {busy ? L('更新中…', 'Updating…') : L('更改状态', 'Change status')}
+                {busy ? courseText(locale, 'course.list.updating') : courseText(locale, 'course.list.changeStatus')}
               </button>
             </div>
           </div>
@@ -749,7 +750,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
           className="modalBackdrop course-ui-scrim" style={{ zIndex: 50 }}
         >
           <div role="dialog" aria-modal="true" aria-labelledby="delete-course-title" className="course-ui-dialog" style={{ width: 'min(480px, 100%)' }}>
-            <h2 id="delete-course-title" className="modalTitle" style={{ margin: 0 }}>{L('删除课程', 'Delete course')}</h2>
+            <h2 id="delete-course-title" className="modalTitle" style={{ margin: 0 }}>{courseText(locale, 'course.list.deleteCourse')}</h2>
             <div className="course-ui-dRule" aria-hidden="true" />
             <p style={{ margin: '8px 0 0', fontSize: 13, fontWeight: 600 }}>{deleteTarget.code} · {deleteTarget.title}</p>
             {deleteTarget.published && deleteTarget.liveStatus === 'ONLINE' && (
@@ -766,20 +767,14 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                   lineHeight: 1.5,
                 }}
               >
-                {L(
-                  '该课程当前处于「在线」状态。删除后将立即下线，学员端将不再展示，并同步从运营位移除。',
-                  'This course is currently Online. Deleting it will immediately take it offline, hide it from learners, and remove it from Operations placements.',
-                )}
+                {courseText(locale, 'course.list.courseCurrentlyOnlineDeletingWill')}
               </div>
             )}
             <p style={{ margin: '12px 0 0', fontSize: 13, color: '#475467', lineHeight: 1.55 }}>
-              {L(
-                '确认删除该课程？删除后课程将从课程概览中移除，且无法在后台恢复；课程编号不会被复用，已存在的学员历史记录仍可保留。',
-                'Delete this course? It will be removed from Course Overview and cannot be restored in BackOffice. Its course ID will not be reused, and existing learner history is preserved.',
-              )}
+              {courseText(locale, 'course.list.deleteCourseWillBeRemoved')}
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}>
-              <button type="button" className="button buttonGhost" disabled={busy} onClick={() => setDeleteTarget(null)}>{L('取消', 'Cancel')}</button>
+              <button type="button" className="button buttonGhost" disabled={busy} onClick={() => setDeleteTarget(null)}>{courseText(locale, 'course.list.cancel')}</button>
               <button
                 type="button"
                 data-testid="confirm-delete-course"
@@ -788,7 +783,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                 style={{ background: '#B42318', borderColor: '#B42318', color: '#fff' }}
                 onClick={() => void confirmDeleteCourse()}
               >
-                {busy ? L('删除中…', 'Deleting…') : L('删除课程', 'Delete course')}
+                {busy ? courseText(locale, 'course.list.deleting') : courseText(locale, 'course.list.deleteCourse')}
               </button>
             </div>
           </div>
@@ -803,13 +798,13 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
             {courseTable.colGroup}
             <thead>
               <tr>
-                <th>{L('课程', 'Course')}{courseTable.resizeHandle(0)}</th>
-                <th>{L('课程 ID', 'Course ID')}{courseTable.resizeHandle(1)}</th>
-                <th>{L('分类', 'Category')}{courseTable.resizeHandle(2)}</th>
-                <th>{L('版本', 'Version')}{courseTable.resizeHandle(3)}</th>
-                <th>{L('状态', 'Status')}{courseTable.resizeHandle(4)}</th>
-                <th>{L('更新时间', 'Updated')}{courseTable.resizeHandle(5)}</th>
-                <th>{L('操作', 'Actions')}{courseTable.resizeHandle(6)}</th>
+                <th>{courseText(locale, 'course.list.course')}{courseTable.resizeHandle(0)}</th>
+                <th>{courseText(locale, 'course.list.courseId')}{courseTable.resizeHandle(1)}</th>
+                <th>{courseText(locale, 'course.list.category')}{courseTable.resizeHandle(2)}</th>
+                <th>{courseText(locale, 'course.list.version')}{courseTable.resizeHandle(3)}</th>
+                <th>{courseText(locale, 'course.list.status')}{courseTable.resizeHandle(4)}</th>
+                <th>{courseText(locale, 'course.list.updated')}{courseTable.resizeHandle(5)}</th>
+                <th>{courseText(locale, 'course.list.actions')}{courseTable.resizeHandle(6)}</th>
               </tr>
             </thead>
             <tbody>
@@ -821,7 +816,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                     <button type="button" onClick={() => openCourse(course.id)} style={{ fontWeight: 600, background: 'none', border: 0, padding: 0, color: 'var(--cl-text)', cursor: 'pointer', textAlign: 'left', fontSize: 13.5 }}>{course.title}</button>
                     <div className="course-ui-cellSub">
                       {learningModeLabel(locale, course.learningMode)} · {course.learningLanguages.map((language) => languageLabel(locale, language)).join(', ')} · {courseCount(locale, 'lessons', course.lessonCount)}
-                      {course.trialEnabled ? ` · ${L('含试看', 'trial')}` : ''}
+                      {course.trialEnabled ? ` · ${courseText(locale, 'course.list.trial')}` : ''}
                     </div>
                   </td>
                   <td style={{ fontFamily: 'var(--cl-mono)', fontSize: 12.5 }}>{course.code}</td>
@@ -829,7 +824,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                   <td>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                       <span style={{ fontWeight: 500 }}>{course.liveVersionLabel ? versionName(locale, course.liveVersionLabel) : '—'}</span>
-                      {course.hasDraft ? <span className="course-ui-cellSub" style={{ color: 'var(--cl-amber-ink)' }}>{L('有未发布草稿', 'Draft not published')}</span> : <span className="course-ui-cellSub">{L('无草稿', 'No draft')}</span>}
+                      {course.hasDraft ? <span className="course-ui-cellSub" style={{ color: 'var(--cl-amber-ink)' }}>{courseText(locale, 'course.list.draftNotPublished')}</span> : <span className="course-ui-cellSub">{courseText(locale, 'course.list.noDraft')}</span>}
                     </div>
                   </td>
                   <td>
@@ -837,10 +832,10 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                       {course.published ? (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           <span className={`course-ui-statusDot ${course.liveStatus === 'ONLINE' ? 'isOnline' : course.liveStatus === 'HIDDEN' ? 'isHidden' : 'isOffline'}`} aria-hidden="true" />
-                          {course.liveStatus === 'ONLINE' ? L('在线', 'Online') : course.liveStatus === 'HIDDEN' ? L('已隐藏', 'Hidden') : course.liveStatus === 'OFFLINE' ? L('已下线', 'Offline') : course.liveStatus}
+                          {course.liveStatus === 'ONLINE' ? courseText(locale, 'course.list.online') : course.liveStatus === 'HIDDEN' ? courseText(locale, 'course.list.hidden') : course.liveStatus === 'OFFLINE' ? courseText(locale, 'course.list.offline') : course.liveStatus}
                         </span>
                       ) : (
-                        <span style={{ color: 'var(--cl-text-3)' }}>{L('未发布', 'Not published')}</span>
+                        <span style={{ color: 'var(--cl-text-3)' }}>{courseText(locale, 'course.list.notPublished')}</span>
                       )}
                       {course.published && course.liveVersionWentLiveAt && <span className="course-ui-cellSub">{t(locale, 'course.ui.header.since', { date: formatDay(course.liveVersionWentLiveAt, locale) })}</span>}
                     </div>
@@ -859,7 +854,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                         className="button buttonGhost"
                         onClick={() => setActionMenuId((current) => (current === course.id ? null : course.id))}
                       >
-                        {L('操作', 'Actions')} ▾
+                        {courseText(locale, 'course.list.actions')} ▾
                       </button>
                       {actionMenuId === course.id && (
                         <div
@@ -880,27 +875,27 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                             gap: 4,
                           }}
                         >
-                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{L('编辑内容', 'Edit content')}</button>
-                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{L('版本', 'Versions')}</button>
+                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{courseText(locale, 'course.list.editContent')}</button>
+                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{courseText(locale, 'course.list.versions')}</button>
                           {canPublish && <button
                             type="button"
                             className="button buttonGhost"
                             disabled={!course.published}
                             style={{ justifyContent: 'flex-start' }}
                             onClick={() => { setActionMenuId(null); if (course.published) setStatusCourse(course) }}
-                            title={!course.published ? L('请先发布', 'Publish first') : undefined}
+                            title={!course.published ? courseText(locale, 'course.list.publishFirst') : undefined}
                           >
-                            {L('更改状态', 'Change status')}
+                            {courseText(locale, 'course.list.changeStatus')}
                           </button>}
                           {canExport && <button
                             type="button"
                             className="button buttonGhost"
                             disabled={busy || exportingId !== null || !course.liveVersionId}
                             style={{ justifyContent: 'flex-start' }}
-                            title={!course.liveVersionId ? L('请先发布线上版本', 'Publish a live version first') : undefined}
+                            title={!course.liveVersionId ? courseText(locale, 'course.list.publishLiveVersionFirst') : undefined}
                             onClick={() => { setActionMenuId(null); void exportCourse(course) }}
                           >
-                            {exportingId === course.id ? L('导出中…', 'Exporting…') : L('导出', 'Export')}
+                            {exportingId === course.id ? courseText(locale, 'course.list.exporting') : courseText(locale, 'course.list.export')}
                           </button>}
                           {canDelete && (
                             <>
@@ -917,7 +912,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                                 }}
                                 onClick={() => { setActionMenuId(null); setDeleteTarget(course) }}
                               >
-                                {L('删除', 'Delete')}
+                                {courseText(locale, 'course.list.delete')}
                               </button>
                             </>
                           )}
@@ -931,7 +926,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
               {list.courses.length === 0 && (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', padding: 24, opacity: 0.7 }}>
-                    {L('还没有课程。可以新建课程或导入课程包。', 'No courses yet. Create a course or import a course package.')}
+                    {courseText(locale, 'course.list.noCoursesYetCreateCourse')}
                   </td>
                 </tr>
               )}

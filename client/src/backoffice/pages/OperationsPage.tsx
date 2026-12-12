@@ -1,3 +1,4 @@
+import { courseText } from '../lib/i18n/courseText';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
@@ -15,7 +16,6 @@ import { useResizableColumns } from '../components/resizableColumns';
 import { liveStatusLabel } from './course-editor/shared-utils';
 import { formatDateTime } from '../lib/i18n/format';
 
-const L = (locale: string, zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
 
 const inputStyle: React.CSSProperties = { width: '100%', padding: 10, border: '1px solid #d9e0ea', borderRadius: 8, boxSizing: 'border-box', fontSize: 14 };
 const labelStyle: React.CSSProperties = { display: 'block', fontWeight: 600, margin: '12px 0 6px', color: '#25314C', fontSize: 13 };
@@ -115,7 +115,7 @@ export function OperationsPage() {
     setBusy(false);
     if (result.success) {
       setPopular(result.data);
-      setNotice(L(locale, '热门课程已保存，发布后立即生效。', 'Popular Courses saved. Publish to make it live.'));
+      setNotice(courseText(locale, 'operations.ui.popularCoursesSavedPublishMake'));
     } else {
       setNotice(`Save failed: ${result.error}`);
     }
@@ -130,7 +130,7 @@ export function OperationsPage() {
     });
     setBusy(false);
     if (result.success) {
-      setNotice(L(locale, '已发布，立即在本环境网站生效（不生成课程版本）。', 'Published. Effective immediately in this environment (no course version created).'));
+      setNotice(courseText(locale, 'operations.ui.publishedEffectiveImmediatelyInEnvironment'));
       await load();
     } else {
       setNotice(`Publish failed: ${result.error}`);
@@ -148,7 +148,7 @@ export function OperationsPage() {
     setBusy(false);
     if (result.success) {
       setBanner(result.data);
-      setNotice(L(locale, '横幅已保存，发布后立即生效。', 'Banner saved. Publish to make it live.'));
+      setNotice(courseText(locale, 'operations.ui.bannerSavedPublishMakeLive'));
     } else {
       setNotice(`Save failed: ${result.error}`);
     }
@@ -170,15 +170,15 @@ export function OperationsPage() {
     <section className="card cardGrow" style={{ overflow: 'auto' }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <div>
-          <button type="button" style={buttonStyle} onClick={() => navigate(`/${locale}/course`)}>← {L(locale, '课程列表', 'Course Overview')}</button>
-          <h1 style={{ margin: '10px 0 0', fontSize: 24 }}>{L(locale, '运营位', 'Operations')}</h1>
+          <button type="button" style={buttonStyle} onClick={() => navigate(`/${locale}/course`)}>← {courseText(locale, 'operations.ui.courseOverview')}</button>
+          <h1 style={{ margin: '10px 0 0', fontSize: 24 }}>{courseText(locale, 'operations.ui.operations')}</h1>
           <p style={{ margin: '6px 0 0', opacity: 0.7, fontSize: 13 }}>
-            {L(locale, '运营位不设草稿；发布后立即生效，不生成课程版本。两套环境各自配置。', 'Operations has no draft; Publish takes effect immediately and creates no course version. Each environment is configured separately.')}
+            {courseText(locale, 'operations.ui.operationsHasNoDraftPublish')}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" style={{ ...buttonStyle, fontWeight: 600, borderColor: tab === 'popular' ? '#2B58C8' : '#d9e0ea', color: tab === 'popular' ? '#2B58C8' : '#25314C' }} onClick={() => setTab('popular')}>{L(locale, '热门课程', 'Popular Courses')}</button>
-          <button type="button" style={{ ...buttonStyle, fontWeight: 600, borderColor: tab === 'banner' ? '#2B58C8' : '#d9e0ea', color: tab === 'banner' ? '#2B58C8' : '#25314C' }} onClick={() => setTab('banner')}>{L(locale, '发现横幅', 'Discovery Banner')}</button>
+          <button type="button" style={{ ...buttonStyle, fontWeight: 600, borderColor: tab === 'popular' ? '#2B58C8' : '#d9e0ea', color: tab === 'popular' ? '#2B58C8' : '#25314C' }} onClick={() => setTab('popular')}>{courseText(locale, 'operations.ui.popularCourses')}</button>
+          <button type="button" style={{ ...buttonStyle, fontWeight: 600, borderColor: tab === 'banner' ? '#2B58C8' : '#d9e0ea', color: tab === 'banner' ? '#2B58C8' : '#25314C' }} onClick={() => setTab('banner')}>{courseText(locale, 'operations.ui.discoveryBanner')}</button>
         </div>
       </header>
 
@@ -188,25 +188,25 @@ export function OperationsPage() {
         <div style={card}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '热门课程（1–6 门）', 'Popular Courses (1–6)')}</h2>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'operations.ui.popularCourses16')}</h2>
               <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>
-                {L(locale, '只列出已上线课程；卡片内容读取课程信息。课程失效后保留并标红，发布前需替换。', 'Only Online courses can be added. Card content comes from Course Information. Offline courses stay marked red until replaced.')}
+                {courseText(locale, 'operations.ui.onlyOnlineCoursesCanBe')}
               </p>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <select value={addCourseId} onChange={(event) => setAddCourseId(event.target.value)} style={{ padding: 8, borderRadius: 8, minWidth: 220 }}>
-                <option value="">{L(locale, '选择已上线课程', 'Select an Online course')}</option>
+                <option value="">{courseText(locale, 'operations.ui.selectOnlineCourse')}</option>
                 {unusedCourses.map((course) => <option key={course.id} value={course.id}>{course.code} · {course.title}</option>)}
               </select>
-              <button type="button" style={buttonStyle} disabled={!addCourseId || popular.items.length >= 6 || busy} onClick={addCourse}>{L(locale, '+ 添加', '+ Add course')}</button>
-              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void savePopular()}>{L(locale, '保存', 'Save')}</button>
-              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish('popular')}>{L(locale, '发布', 'Publish')}</button>
+              <button type="button" style={buttonStyle} disabled={!addCourseId || popular.items.length >= 6 || busy} onClick={addCourse}>{courseText(locale, 'operations.ui.addCourse')}</button>
+              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void savePopular()}>{courseText(locale, 'operations.ui.save')}</button>
+              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish('popular')}>{courseText(locale, 'operations.ui.publish')}</button>
             </div>
           </div>
           <div className="tableScroll" style={{ marginTop: 14 }}>
             <table className="table" style={popularTable.tableStyle}>
               {popularTable.colGroup}
-              <thead><tr><th>#{popularTable.resizeHandle(0)}</th><th>{L(locale, '课程', 'Course')}{popularTable.resizeHandle(1)}</th><th>{L(locale, '分类', 'Category')}{popularTable.resizeHandle(2)}</th><th>{L(locale, '状态', 'Status')}{popularTable.resizeHandle(3)}</th><th>{popularTable.resizeHandle(4)}</th></tr></thead>
+              <thead><tr><th>#{popularTable.resizeHandle(0)}</th><th>{courseText(locale, 'operations.ui.course')}{popularTable.resizeHandle(1)}</th><th>{courseText(locale, 'operations.ui.category')}{popularTable.resizeHandle(2)}</th><th>{courseText(locale, 'operations.ui.status')}{popularTable.resizeHandle(3)}</th><th>{popularTable.resizeHandle(4)}</th></tr></thead>
             <tbody>
               {popular.items.map((item, index) => (
                 <tr key={item.courseId} style={item.invalid ? { background: '#FFF7F7' } : undefined}>
@@ -222,23 +222,23 @@ export function OperationsPage() {
                   </td>
                   <td>{item.category ? localizedName(locale, item.category) : '—'}</td>
                   <td style={{ color: item.invalid ? '#b42318' : '#1E7A3C', fontWeight: 600 }}>
-                    {liveStatusLabel(locale, item.liveStatus)}{item.invalid ? ` · ${L(locale, '需替换', 'replace')}` : ''}
+                    {liveStatusLabel(locale, item.liveStatus)}{item.invalid ? ` · ${courseText(locale, 'operations.ui.replace')}` : ''}
                   </td>
                   <td>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <button type="button" style={buttonStyle} disabled={index === 0} onClick={() => move(index, -1)}>↑</button>
                       <button type="button" style={buttonStyle} disabled={index === popular.items.length - 1} onClick={() => move(index, 1)}>↓</button>
-                      <button type="button" style={{ ...buttonStyle, color: '#b42318' }} onClick={() => setItems(popular.items.filter((entry) => entry.courseId !== item.courseId))}>{L(locale, '移除', 'Remove')}</button>
+                      <button type="button" style={{ ...buttonStyle, color: '#b42318' }} onClick={() => setItems(popular.items.filter((entry) => entry.courseId !== item.courseId))}>{courseText(locale, 'operations.ui.remove')}</button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {popular.items.length === 0 && <tr><td colSpan={5} style={{ textAlign: 'center', padding: 20, opacity: 0.7 }}>{L(locale, '尚未配置。', 'Nothing configured yet.')}</td></tr>}
+              {popular.items.length === 0 && <tr><td colSpan={5} style={{ textAlign: 'center', padding: 20, opacity: 0.7 }}>{courseText(locale, 'operations.ui.nothingConfiguredYet')}</td></tr>}
             </tbody>
             </table>
           </div>
           <p style={{ fontSize: 12, opacity: 0.65, marginTop: 12 }}>
-            {L(locale, '最近发布', 'Last published')}: {formatDateTime(locale, popular.publishedAt)}
+            {courseText(locale, 'operations.ui.lastPublished')}: {formatDateTime(locale, popular.publishedAt)}
           </p>
         </div>
       )}
@@ -247,25 +247,25 @@ export function OperationsPage() {
         <div style={card}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '发现横幅', 'Discovery Banner')}</h2>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'operations.ui.discoveryBanner')}</h2>
               <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>
-                {L(locale, '单例、不轮播；推荐课程必须已上线且已开启试看；中英文文案均必填。', 'Single instance, no carousel; the featured course must be Online with Trial enabled; EN and ZH copy are required.')}
+                {courseText(locale, 'operations.ui.singleInstanceNoCarouselFeatured')}
               </p>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <label style={{ fontSize: 14 }}><input type="checkbox" checked={banner.enabled} onChange={(event) => setBanner({ ...banner, enabled: event.target.checked })} /> {L(locale, '显示横幅', 'Show banner')}</label>
-              <button type="button" style={buttonStyle} disabled={busy} onClick={() => void saveBanner()}>{L(locale, '保存', 'Save')}</button>
-              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish('banner')}>{L(locale, '发布', 'Publish')}</button>
+              <label style={{ fontSize: 14 }}><input type="checkbox" checked={banner.enabled} onChange={(event) => setBanner({ ...banner, enabled: event.target.checked })} /> {courseText(locale, 'operations.ui.showBanner')}</label>
+              <button type="button" style={buttonStyle} disabled={busy} onClick={() => void saveBanner()}>{courseText(locale, 'operations.ui.save')}</button>
+              <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish('banner')}>{courseText(locale, 'operations.ui.publish')}</button>
             </div>
           </div>
           {banner.invalid && (
             <p style={{ color: '#b42318', background: '#FDECEC', padding: '8px 12px', borderRadius: 8, fontSize: 13 }}>
-              {L(locale, '当前横幅已停止展示：课程未上线或试看已关闭。请更换课程并重新发布。', 'The banner is currently hidden: the course is not Online or Trial is disabled. Replace the course and publish again.')}
+              {courseText(locale, 'operations.ui.bannerCurrentlyHiddenCourseNot')}
             </p>
           )}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
             <div>
-              <label style={labelStyle}>{L(locale, '推荐课程（已上线且开启试看）', 'Featured course (Online + Trial)')}
+              <label style={labelStyle}>{courseText(locale, 'operations.ui.featuredCourseOnlineTrial')}
                 <select
                   value={banner.courseId ?? ''}
                   onChange={(event) => setBanner({ ...banner, courseId: event.target.value || null })}
@@ -277,14 +277,14 @@ export function OperationsPage() {
               </label>
               <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
                 <button type="button" style={{ ...buttonStyle, fontWeight: bannerLanguage === 'en-GB' ? 700 : 400 }} onClick={() => setBannerLanguage('en-GB')}>EN</button>
-                <button type="button" style={{ ...buttonStyle, fontWeight: bannerLanguage === 'zh-CN' ? 700 : 400 }} onClick={() => setBannerLanguage('zh-CN')}>{L(locale, '中文', 'Chinese')}</button>
+                <button type="button" style={{ ...buttonStyle, fontWeight: bannerLanguage === 'zh-CN' ? 700 : 400 }} onClick={() => setBannerLanguage('zh-CN')}>{courseText(locale, 'operations.ui.chinese')}</button>
               </div>
-              <label style={labelStyle}>{L(locale, '主标题', 'Headline')}<input value={localizedEntry.headline ?? ''} onChange={(event) => updateLocalized('headline', event.target.value)} style={inputStyle} /></label>
-              <label style={labelStyle}>{L(locale, '副标题', 'Subheading')}<input value={localizedEntry.subheading ?? ''} onChange={(event) => updateLocalized('subheading', event.target.value)} style={inputStyle} /></label>
-              <label style={labelStyle}>{L(locale, '按钮文案', 'Button label')}<input value={localizedEntry.buttonLabel ?? ''} onChange={(event) => updateLocalized('buttonLabel', event.target.value)} style={inputStyle} /></label>
+              <label style={labelStyle}>{courseText(locale, 'operations.ui.headline')}<input value={localizedEntry.headline ?? ''} onChange={(event) => updateLocalized('headline', event.target.value)} style={inputStyle} /></label>
+              <label style={labelStyle}>{courseText(locale, 'operations.ui.subheading')}<input value={localizedEntry.subheading ?? ''} onChange={(event) => updateLocalized('subheading', event.target.value)} style={inputStyle} /></label>
+              <label style={labelStyle}>{courseText(locale, 'operations.ui.buttonLabel')}<input value={localizedEntry.buttonLabel ?? ''} onChange={(event) => updateLocalized('buttonLabel', event.target.value)} style={inputStyle} /></label>
             </div>
             <div>
-              <h3 style={{ marginTop: 0, fontSize: 15 }}>{L(locale, '横幅预览', 'Banner preview')}</h3>
+              <h3 style={{ marginTop: 0, fontSize: 15 }}>{courseText(locale, 'operations.ui.bannerPreview')}</h3>
               <div
                 style={{
                   borderRadius: 16,
@@ -298,17 +298,17 @@ export function OperationsPage() {
                   gap: 10,
                 }}
               >
-                <div style={{ fontSize: 26, fontWeight: 700 }}>{localizedEntry.headline || L(locale, '主标题', 'Headline')}</div>
-                <div style={{ fontSize: 15, opacity: 0.9 }}>{localizedEntry.subheading || L(locale, '副标题', 'Subheading')}</div>
+                <div style={{ fontSize: 26, fontWeight: 700 }}>{localizedEntry.headline || courseText(locale, 'operations.ui.headline')}</div>
+                <div style={{ fontSize: 15, opacity: 0.9 }}>{localizedEntry.subheading || courseText(locale, 'operations.ui.subheading')}</div>
                 <div style={{ alignSelf: 'flex-start', marginTop: 6, padding: '8px 16px', borderRadius: 999, background: '#fff', color: '#1D2B50', fontWeight: 700, fontSize: 13 }}>
-                  {localizedEntry.buttonLabel || L(locale, '开始试看', 'Start trial')}
+                  {localizedEntry.buttonLabel || courseText(locale, 'operations.ui.startTrial')}
                 </div>
                 {featureCourse && <div style={{ fontSize: 12, opacity: 0.8 }}>{featureCourse.code} · {featureCourse.title}</div>}
               </div>
             </div>
           </div>
           <p style={{ fontSize: 12, opacity: 0.65, marginTop: 12 }}>
-            {L(locale, '最近发布', 'Last published')}: {formatDateTime(locale, banner.publishedAt)}
+            {courseText(locale, 'operations.ui.lastPublished')}: {formatDateTime(locale, banner.publishedAt)}
           </p>
         </div>
       )}

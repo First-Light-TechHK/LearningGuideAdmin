@@ -1,5 +1,5 @@
+import { courseText, courseUiLocale } from './i18n/courseText';
 import type { CourseDetail, CourseIssue } from '../contracts/course';
-import type { Locale } from './i18n/config';
 import { t } from './i18n/messages';
 
 /**
@@ -7,11 +7,10 @@ import { t } from './i18n/messages';
  * 这里不判断任何完整性，只按字段路径找出属于某个位置的那几条。
  */
 
-const asLocale = (locale: string): Locale => (locale.startsWith('zh') ? 'zh-CN' : 'en-GB');
-const L = (locale: string, zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
+
 
 function languageName(locale: string, code: string): string {
-  const l = asLocale(locale);
+  const l = courseUiLocale(locale);
   if (code === 'zh-CN') return t(l, 'course.ui.languageChinese');
   if (code === 'en-GB' || code === 'en') return t(l, 'course.ui.languageEnglish');
   return code;
@@ -28,7 +27,7 @@ function detailOf(message: string): string {
 }
 
 export function issueText(locale: string, issue: Pick<CourseIssue, 'code' | 'message'>): string {
-  const l = asLocale(locale);
+  const l = courseUiLocale(locale);
   const key = `course.issues.${issue.code}`;
   if (t(l, key) === key) return t(l, 'course.issues.UNKNOWN');
   return t(l, key, { detail: detailOf(issue.message) });
@@ -39,93 +38,93 @@ export type IssueFormatCourse = Pick<CourseDetail, 'lessons'>;
 export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' | 'part' | 'field' | 'rowKey'>): string {
   const { field, step } = issue;
   switch (field) {
-    case 'category': return L(locale, '分类', 'Category');
-    case 'cover': return L(locale, '课程封面', 'Course cover');
-    case 'learningLanguages': return L(locale, '学习语言', 'Learning languages');
+    case 'category': return courseText(locale, 'course.issueLabels.category');
+    case 'cover': return courseText(locale, 'course.issueLabels.courseCover');
+    case 'learningLanguages': return courseText(locale, 'course.issueLabels.learningLanguages');
     case 'title':
       return step === 'COURSE_INFORMATION'
-        ? L(locale, '课程名称', 'Course title')
-        : L(locale, '课时标题', 'Lesson title');
-    case 'shortDescription': return L(locale, '简述', 'Short description');
-    case 'overview': return L(locale, '课程概览', 'Overview');
-    case 'learn': return L(locale, '你将学到什么', "What you'll learn");
-    case 'provides': return L(locale, '本课程提供', 'This course provides');
-    case 'lessons': return L(locale, '课时', 'Lessons');
-    case 'description': return L(locale, '课时简介', 'Lesson description');
-    case 'video': return L(locale, '视频', 'Video');
+        ? courseText(locale, 'course.issueLabels.courseTitle')
+        : courseText(locale, 'course.issueLabels.lessonTitle');
+    case 'shortDescription': return courseText(locale, 'course.issueLabels.shortDescription');
+    case 'overview': return courseText(locale, 'course.issueLabels.overview');
+    case 'learn': return courseText(locale, 'course.issueLabels.whatYoullLearn');
+    case 'provides': return courseText(locale, 'course.issueLabels.courseProvides');
+    case 'lessons': return courseText(locale, 'course.issueLabels.lessons');
+    case 'description': return courseText(locale, 'course.issueLabels.lessonDescription');
+    case 'video': return courseText(locale, 'course.issueLabels.video');
     case 'video.duration':
-    case 'videoDurationSeconds': return L(locale, '视频时长', 'Video duration');
-    case 'videoLearningPoints': return L(locale, '视频学习点', 'Video learning points');
-    case 'text': return L(locale, '文字内容', 'Text content');
-    case 'textLearningPoints': return L(locale, '文字学习点', 'Text learning points');
-    case 'readings': return L(locale, '推荐阅读', 'Recommended reading');
-    case 'knowledge': return L(locale, '知识测试', 'Knowledge test');
-    case 'application': return L(locale, '应用测试', 'Application test');
-    case 'application.scenario': return L(locale, '应用测试 · 题目', 'Application test · Question');
-    case 'application.referenceAnswer': return L(locale, '应用测试 · 参考答案', 'Application test · Reference answer');
-    case 'trial.lessons': return L(locale, '试看课时', 'Trial lessons');
-    case 'trial.cutoff.video': return L(locale, '视频试看截止点', 'Video trial cut-off');
-    case 'trial.cutoff.text': return L(locale, '文本试看截止点', 'Text trial cut-off');
+    case 'videoDurationSeconds': return courseText(locale, 'course.issueLabels.videoDuration');
+    case 'videoLearningPoints': return courseText(locale, 'course.issueLabels.videoLearningPoints');
+    case 'text': return courseText(locale, 'course.issueLabels.textContent');
+    case 'textLearningPoints': return courseText(locale, 'course.issueLabels.textLearningPoints');
+    case 'readings': return courseText(locale, 'course.issueLabels.recommendedReading');
+    case 'knowledge': return courseText(locale, 'course.issueLabels.knowledgeTest');
+    case 'application': return courseText(locale, 'course.issueLabels.applicationTest');
+    case 'application.scenario': return courseText(locale, 'course.issueLabels.applicationTestQuestion');
+    case 'application.referenceAnswer': return courseText(locale, 'course.issueLabels.applicationTestReferenceAnswer');
+    case 'trial.lessons': return courseText(locale, 'course.issueLabels.trialLessons');
+    case 'trial.cutoff.video': return courseText(locale, 'course.issueLabels.videoTrialCutOff');
+    case 'trial.cutoff.text': return courseText(locale, 'course.issueLabels.textTrialCutOff');
   }
 
   const learnMatch = field.match(/^learn\[(\d+)\]$/);
   if (learnMatch) {
     const n = Number(learnMatch[1]) + 1;
-    return L(locale, `你将学到什么 · 第 ${n} 项`, `What you'll learn · Item ${n}`);
+    return courseText(locale, 'course.issueLabels.whatYoullLearnItemItemnumber', { itemNumber: String(n) });
   }
   const providesMatch = field.match(/^provides\[(\d+)\]$/);
   if (providesMatch) {
     const n = Number(providesMatch[1]) + 1;
-    return L(locale, `本课程提供 · 第 ${n} 项`, `This course provides · Item ${n}`);
+    return courseText(locale, 'course.issueLabels.courseProvidesItemItemnumber', { itemNumber: String(n) });
   }
   const videoLpMatch = field.match(/^videoLearningPoints\[([^\]]+)\]\.(title|timeSeconds)$/);
   if (videoLpMatch) {
     const code = videoLpMatch[1];
     return videoLpMatch[2] === 'title'
-      ? L(locale, `视频学习点 ${code} · 标题`, `Video learning point ${code} · Title`)
-      : L(locale, `视频学习点 ${code} · 时间`, `Video learning point ${code} · Time`);
+      ? courseText(locale, 'course.issueLabels.videoLearningPointItemcodeTitle', { itemCode: String(code) })
+      : courseText(locale, 'course.issueLabels.videoLearningPointItemcodeTime', { itemCode: String(code) });
   }
   const triggerMatch = field.match(/^triggers\[(\d+)\]\.(exhibitId|timeSeconds)$/);
   if (triggerMatch) {
     const n = Number(triggerMatch[1]) + 1;
     return triggerMatch[2] === 'exhibitId'
-      ? L(locale, `展品触发点 · 第 ${n} 行 · 展品`, `Exhibit trigger · Row ${n} · Exhibit`)
-      : L(locale, `展品触发点 · 第 ${n} 行 · 时间`, `Exhibit trigger · Row ${n} · Time`);
+      ? courseText(locale, 'course.issueLabels.exhibitTriggerRowItemnumberExhibit', { itemNumber: String(n) })
+      : courseText(locale, 'course.issueLabels.exhibitTriggerRowItemnumberTime', { itemNumber: String(n) });
   }
   const textLpMatch = field.match(/^textLearningPoints\[([^\]]+)\]\.(title|body)$/);
   if (textLpMatch) {
     const code = textLpMatch[1];
     return textLpMatch[2] === 'title'
-      ? L(locale, `文字学习点 ${code} · 标题`, `Text learning point ${code} · Title`)
-      : L(locale, `文字学习点 ${code} · 正文`, `Text learning point ${code} · Body`);
+      ? courseText(locale, 'course.issueLabels.textLearningPointItemcodeTitle', { itemCode: String(code) })
+      : courseText(locale, 'course.issueLabels.textLearningPointItemcodeBody', { itemCode: String(code) });
   }
   const exhibitMatch = field.match(/^exhibits\[([^\]]+)\]\.(type|media|thumbnail|title|description)$/);
   if (exhibitMatch) {
     const code = exhibitMatch[1];
     switch (exhibitMatch[2]) {
-      case 'type': return L(locale, `展品 ${code} · 媒体类型`, `Exhibit ${code} · Media type`);
-      case 'media': return L(locale, `展品 ${code} · 文件`, `Exhibit ${code} · File`);
-      case 'thumbnail': return L(locale, `展品 ${code} · 缩略图`, `Exhibit ${code} · Thumbnail`);
-      case 'title': return L(locale, `展品 ${code} · 标题`, `Exhibit ${code} · Title`);
-      case 'description': return L(locale, `展品 ${code} · 描述`, `Exhibit ${code} · Description`);
+      case 'type': return courseText(locale, 'course.issueLabels.exhibitItemcodeMediaType', { itemCode: String(code) });
+      case 'media': return courseText(locale, 'course.issueLabels.exhibitItemcodeFile', { itemCode: String(code) });
+      case 'thumbnail': return courseText(locale, 'course.issueLabels.exhibitItemcodeThumbnail', { itemCode: String(code) });
+      case 'title': return courseText(locale, 'course.issueLabels.exhibitItemcodeTitle', { itemCode: String(code) });
+      case 'description': return courseText(locale, 'course.issueLabels.exhibitItemcodeDescription', { itemCode: String(code) });
     }
   }
   const readingMatch = field.match(/^readings\[(\d+)\]\.(type|title|author|whyRecommended)$/);
   if (readingMatch) {
     const n = Number(readingMatch[1]) + 1;
     switch (readingMatch[2]) {
-      case 'type': return L(locale, `推荐阅读 · 第 ${n} 行 · 类型`, `Recommended reading · Row ${n} · Type`);
-      case 'title': return L(locale, `推荐阅读 · 第 ${n} 行 · 标题`, `Recommended reading · Row ${n} · Title`);
-      case 'author': return L(locale, `推荐阅读 · 第 ${n} 行 · 作者`, `Recommended reading · Row ${n} · Author`);
-      case 'whyRecommended': return L(locale, `推荐阅读 · 第 ${n} 行 · 推荐理由`, `Recommended reading · Row ${n} · Why recommended`);
+      case 'type': return courseText(locale, 'course.issueLabels.recommendedReadingRowItemnumberType', { itemNumber: String(n) });
+      case 'title': return courseText(locale, 'course.issueLabels.recommendedReadingRowItemnumberTitle', { itemNumber: String(n) });
+      case 'author': return courseText(locale, 'course.issueLabels.recommendedReadingRowItemnumberAuthor', { itemNumber: String(n) });
+      case 'whyRecommended': return courseText(locale, 'course.issueLabels.recommendedReadingRowItemnumberWhy', { itemNumber: String(n) });
     }
   }
   const knowledgeMatch = field.match(/^knowledge\[([^\]]+)\]\.(question|referenceAnswer)$/);
   if (knowledgeMatch) {
     const code = knowledgeMatch[1];
     return knowledgeMatch[2] === 'question'
-      ? L(locale, `知识测试 ${code} · 题目`, `Knowledge test ${code} · Question`)
-      : L(locale, `知识测试 ${code} · 参考答案`, `Knowledge test ${code} · Reference answer`);
+      ? courseText(locale, 'course.issueLabels.knowledgeTestItemcodeQuestion', { itemCode: String(code) })
+      : courseText(locale, 'course.issueLabels.knowledgeTestItemcodeReferenceAnswer', { itemCode: String(code) });
   }
   return field;
 }
@@ -168,7 +167,7 @@ export function issueReasonText(locale: string, issue: CourseIssue, course?: Iss
     ) {
       const entered = fmtClock(enteredSeconds);
       const max = fmtClock(maxSeconds);
-      return L(locale, `时间填了 ${entered}，视频只有 ${max}`, `Entered ${entered}, video is ${max}`);
+      return courseText(locale, 'course.issueLabels.enteredEnteredtimeVideoVideoduration', { enteredTime: String(entered), videoDuration: String(max) });
     }
   }
   return issueText(locale, issue);
@@ -181,22 +180,22 @@ export function formatCourseIssue(
 ): string {
   const stepLabel =
     issue.step === 'COURSE_INFORMATION'
-      ? L(locale, '课程信息', 'Course Information')
+      ? courseText(locale, 'course.issueLabels.courseInformation')
       : issue.step === 'TRIAL'
-        ? L(locale, '试看设置', 'Trial')
-        : L(locale, '课程内容', 'Course Content');
+        ? courseText(locale, 'course.issueLabels.trial')
+        : courseText(locale, 'course.issueLabels.courseContent');
   const lessonOrStep = options?.omitLesson
     ? null
     : issue.lessonCode
       ? issue.lessonPosition
-        ? `${issue.lessonCode} · ${L(locale, `第 ${issue.lessonPosition} 课`, `Lesson ${issue.lessonPosition}`)}`
+        ? `${issue.lessonCode} · ${courseText(locale, 'course.issueLabels.lessonLessonnumber', { lessonNumber: String(issue.lessonPosition) })}`
         : issue.lessonCode
       : stepLabel;
   const language = issue.language ? languageName(locale, issue.language) : null;
   const field = issueFieldLabel(locale, issue);
   const reason = issueReasonText(locale, issue, options?.course);
   const prefix = [lessonOrStep, language, field].filter(Boolean).join(' · ');
-  return prefix ? `${prefix}${L(locale, '：', ': ')}${reason}` : reason;
+  return prefix ? `${prefix}${courseText(locale, 'course.issueLabels.fieldReasonSeparator')}${reason}` : reason;
 }
 
 export type IssueSpot = {

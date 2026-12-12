@@ -1,8 +1,9 @@
+import { courseText } from '../../lib/i18n/courseText';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 import { Modal } from './shared';
-import { L, buttonStyle, exhibitTypeLabel, inputStyle } from './shared-utils';
+import { buttonStyle, exhibitTypeLabel, inputStyle } from './shared-utils';
 
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => {
@@ -81,7 +82,7 @@ export function TextEditor({
   function insertExhibit(exhibit: Exhibit) {
     const title = exhibit.localized?.[language]?.title ?? exhibit.localized?.['en-GB']?.title ?? exhibit.code;
     const description = exhibit.localized?.[language]?.description ?? exhibit.localized?.['en-GB']?.description ?? '';
-    const html = `<figure data-exhibit-code="${escapeHtml(exhibit.code)}" data-exhibit-id="${exhibit.id}" class="course-exhibit-card" contenteditable="false" style="border:1px solid #E8EDF5;border-radius:10px;padding:12px;margin:14px 0;display:flex;gap:12px;align-items:center;background:#F9FBFE"><div style="flex:1"><strong>${escapeHtml(title)}</strong><div style="font-size:12px;color:#5A6577;margin-top:4px">${escapeHtml(exhibit.type)} · ${escapeHtml(exhibit.code)}</div><div style="font-size:13px;margin-top:6px">${escapeHtml(description)}</div></div><span style="font-size:12px;color:#2B58C8">${escapeHtml(L(locale, '展品', 'Exhibit'))}</span></figure><p><br/></p>`;
+    const html = `<figure data-exhibit-code="${escapeHtml(exhibit.code)}" data-exhibit-id="${exhibit.id}" class="course-exhibit-card" contenteditable="false" style="border:1px solid #E8EDF5;border-radius:10px;padding:12px;margin:14px 0;display:flex;gap:12px;align-items:center;background:#F9FBFE"><div style="flex:1"><strong>${escapeHtml(title)}</strong><div style="font-size:12px;color:#5A6577;margin-top:4px">${escapeHtml(exhibit.type)} · ${escapeHtml(exhibit.code)}</div><div style="font-size:13px;margin-top:6px">${escapeHtml(description)}</div></div><span style="font-size:12px;color:#2B58C8">${escapeHtml(courseText(locale, 'course.textEditor.exhibit'))}</span></figure><p><br/></p>`;
     setPickerOpen(false);
     setTimeout(() => {
       editorRef.current?.focus();
@@ -102,7 +103,7 @@ export function TextEditor({
     if (html !== null) {
       editorRef.current!.innerHTML = html;
       onChange(html);
-      onNotice(L(locale, 'Word 文档已载入编辑器。', 'Word document loaded into the editor.'));
+      onNotice(courseText(locale, 'course.textEditor.wordDocumentLoadedIntoEditor'));
     }
   }
 
@@ -133,17 +134,17 @@ export function TextEditor({
         <button
           type="button"
           data-testid="text-editor-h1"
-          title={L(locale, '一级标题（识别为学习点）', 'Heading 1 (recognized as a learning point)')}
+          title={courseText(locale, 'course.textEditor.heading1RecognizedAsLearning')}
           style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700, borderColor: '#C5D5F5', color: '#2B58C8', background: '#F5F8FF' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('formatBlock', '<h1>')}
         >
-          {L(locale, 'H1 一级标题', 'H1 Heading')}
+          {courseText(locale, 'course.textEditor.h1Heading')}
         </button>
         <button
           type="button"
           data-testid="text-editor-h2"
-          title={L(locale, '二级标题', 'Heading 2')}
+          title={courseText(locale, 'course.textEditor.heading2')}
           style={{ ...buttonStyle, padding: '5px 9px' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('formatBlock', '<h2>')}
@@ -153,7 +154,7 @@ export function TextEditor({
         <button
           type="button"
           data-testid="text-editor-h3"
-          title={L(locale, '三级标题', 'Heading 3')}
+          title={courseText(locale, 'course.textEditor.heading3')}
           style={{ ...buttonStyle, padding: '5px 9px' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('formatBlock', '<h3>')}
@@ -163,16 +164,16 @@ export function TextEditor({
         <button
           type="button"
           data-testid="text-editor-p"
-          title={L(locale, '恢复为正文段落', 'Normal paragraph')}
+          title={courseText(locale, 'course.textEditor.normalParagraph')}
           style={{ ...buttonStyle, padding: '5px 9px' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('formatBlock', '<p>')}
         >
-          {L(locale, '正文', 'Body')}
+          {courseText(locale, 'course.textEditor.body')}
         </button>
         <button
           type="button"
-          title={L(locale, '加粗', 'Bold')}
+          title={courseText(locale, 'course.textEditor.bold')}
           style={{ ...buttonStyle, padding: '5px 9px', fontWeight: 700 }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('bold')}
@@ -181,7 +182,7 @@ export function TextEditor({
         </button>
         <button
           type="button"
-          title={L(locale, '斜体', 'Italic')}
+          title={courseText(locale, 'course.textEditor.italic')}
           style={{ ...buttonStyle, padding: '5px 9px', fontStyle: 'italic' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('italic')}
@@ -190,21 +191,21 @@ export function TextEditor({
         </button>
         <button
           type="button"
-          title={L(locale, '无序列表', 'Bulleted list')}
+          title={courseText(locale, 'course.textEditor.bulletedList')}
           style={{ ...buttonStyle, padding: '5px 9px' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('insertUnorderedList')}
         >
-          {L(locale, '• 列表', '• List')}
+          {courseText(locale, 'course.textEditor.list')}
         </button>
         <button
           type="button"
-          title={L(locale, '有序列表', 'Numbered list')}
+          title={courseText(locale, 'course.textEditor.numberedList')}
           style={{ ...buttonStyle, padding: '5px 9px' }}
           onMouseDown={keepEditorSelection}
           onClick={() => command('insertOrderedList')}
         >
-          {L(locale, '1. 列表', '1. List')}
+          {courseText(locale, 'course.textEditor.value1List')}
         </button>
         <button
           type="button"
@@ -212,16 +213,16 @@ export function TextEditor({
           onMouseDown={keepEditorSelection}
           onClick={() => { rememberSelection(); setPickerOpen(true); }}
         >
-          + {L(locale, '插入展品', 'Insert exhibit')}
+          + {courseText(locale, 'course.textEditor.insertExhibit')}
         </button>
         <label style={{ ...buttonStyle, padding: '5px 9px', marginLeft: 'auto', cursor: busyDocx ? 'not-allowed' : 'pointer' }}>
-          {busyDocx ? L(locale, '导入中…', 'Importing…') : L(locale, '导入 .docx', 'Import .docx')}
+          {busyDocx ? courseText(locale, 'course.textEditor.importing') : courseText(locale, 'course.textEditor.importDocx')}
           <input type="file" accept=".docx" disabled={busyDocx} style={{ display: 'none' }} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importDocx(file); event.currentTarget.value = ''; }} />
         </label>
       </div>
       {!value && (
         <div style={{ border: '1px solid #E8EDF5', borderTop: 0, padding: '8px 12px', fontSize: 12, color: '#5A6577', background: '#fff' }}>
-          {L(locale, '从 Google Docs 整篇粘贴，或点击导入 .docx。每个学习点标题请使用一级标题（H1）。', 'Paste a lesson from Google Docs, or Import .docx. Use “H1 Heading” for each learning point.')}
+          {courseText(locale, 'course.textEditor.pasteLessonFromGoogleDocs')}
         </div>
       )}
       <div
@@ -239,8 +240,8 @@ export function TextEditor({
       />
 
       {pickerOpen && (
-        <Modal title={L(locale, '插入展品', 'Insert exhibit')} onClose={() => setPickerOpen(false)}>
-          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={L(locale, '搜索本课时的展品', "Search this lesson's exhibits")} style={inputStyle} />
+        <Modal title={courseText(locale, 'course.textEditor.insertExhibit')} onClose={() => setPickerOpen(false)}>
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={courseText(locale, 'course.textEditor.searchLessonsExhibits')} style={inputStyle} />
           <div style={{ marginTop: 10, maxHeight: 360, overflow: 'auto' }}>
             {filtered.map((exhibit) => {
               const title = exhibit.localized?.[language]?.title ?? exhibit.localized?.['en-GB']?.title ?? exhibit.code;
@@ -251,7 +252,7 @@ export function TextEditor({
                 </button>
               );
             })}
-            {filtered.length === 0 && <p style={{ opacity: 0.65 }}>{L(locale, '没有匹配的展品。', 'No matching exhibits.')}</p>}
+            {filtered.length === 0 && <p style={{ opacity: 0.65 }}>{courseText(locale, 'course.textEditor.noMatchingExhibits')}</p>}
           </div>
         </Modal>
       )}

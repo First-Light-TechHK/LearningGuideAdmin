@@ -116,6 +116,13 @@ function auditPackages(config, index, read, compare, references) {
           if (!value.trim()) issues.push({ kind: 'blank message', locale, path: key });
         }
         const sites = references.get(name)?.get(key) ?? [];
+        const expected = [...new Set(placeholders)].sort();
+        for (const { parameters, file, line } of sites) {
+          if (parameters === undefined) continue;
+          if (parameters === null || [...parameters].sort().join(',') !== expected.join(',')) {
+            issues.push({ kind: 'message arguments mismatch', locale, path: key, file, line, expected, actual: parameters });
+          }
+        }
         leaves.push({ locale, path: key, type, placeholders, usage: sites.length ? 'literal-reference' : 'unresolved', sites });
       };
       if (data !== undefined) {

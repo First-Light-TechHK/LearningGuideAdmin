@@ -169,10 +169,11 @@ function inspectSource(file, text) {
         report('paired inline call', node);
       }
       const bundle = { getMessages: '{locale}', getCourseManagementMessages: 'course-management/{locale}', lessonMessages: 'lesson-authoring-{locale}' };
-      if (callee === 't' || Object.hasOwn(bundle, callee)) {
-        const schema = callee === 't' ? '{locale}' : bundle[callee];
-        let key = callee === 't' ? literal(args[1]) : undefined;
-        if (callee !== 't') {
+      const rootLookup = callee === 't' || callee === 'courseText';
+      if (rootLookup || Object.hasOwn(bundle, callee)) {
+        const schema = rootLookup ? '{locale}' : bundle[callee];
+        let key = rootLookup ? literal(args[1]) : undefined;
+        if (!rootLookup) {
           const segments = [];
           let cursor = node;
           while (ts.isPropertyAccessExpression(cursor.parent) && cursor.parent.expression === cursor) {
@@ -182,8 +183,19 @@ function inspectSource(file, text) {
           if (segments.length) key = segments.join('.');
         }
         if (callee === 't' && directT && !key && args.length === 1) key = literal(args[0]);
-        if (key !== undefined) references.push({ schema, key, direct: callee === 't' && directT, ...site(node) });
-        else unresolved.push({ callee, ...site(node) });
+        if (key !== undefined) {
+          const direct = callee === 'courseText' || callee === 't' && directT;
+          const reference = { schema, key, direct, ...site(node) };
+          if (callee === 'courseText') {
+            const vars = args[2];
+            reference.parameters = !vars ? [] : ts.isObjectLiteralExpression(vars) && vars.properties.every(property =>
+              ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name))
+              || ts.isShorthandPropertyAssignment(property))
+              ? vars.properties.map(property => property.name.text)
+              : null;
+          }
+          references.push(reference);
+        } else unresolved.push({ callee, ...site(node) });
       }
     }
     ts.forEachChild(node, visit);

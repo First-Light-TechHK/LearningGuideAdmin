@@ -52,7 +52,12 @@ test('英文语言包没有中文（语言切换标签和中英文对照编辑�
 
 test('中文语言包没有未翻译的英文词', () => {
   const allowedKeys = new Set(['shell.switchLanguage', 'helpDesk.trace.fields.traceId'])
-  const bad = zh.filter(([key, value]) => !allowedKeys.has(key) && latinWords(value).some((word) => !ZH_ALLOWED_TERMS.has(word)))
+  const formatNames = new Map([
+    ['course.exhibit.glbFileLimit', 'GLB'],
+    ['course.exhibit.imageFileGuidance', 'WebP'],
+  ])
+  const bad = zh.filter(([key, value]) => !allowedKeys.has(key)
+    && latinWords(value).some((word) => !ZH_ALLOWED_TERMS.has(word) && word !== formatNames.get(key)))
   assert.deepEqual(bad, [])
 })
 

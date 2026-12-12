@@ -1,3 +1,4 @@
+import { courseText } from '../../lib/i18n/courseText';
 import { courseCount } from '../../lib/courseCount';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
@@ -12,7 +13,7 @@ import { useMediaLimits } from '../../lib/mediaLimits';
 import { UploadProgress } from '../../components/UploadProgress';
 import { useReportFailure } from './feedback';
 import { Chip, Field, IssueText, Modal } from './shared';
-import { L, buttonStyle, card, dangerBtn, inputStyle, labelStyle, languageLabel, learningModeLabel, primaryBtn, useNarrowLayout } from './shared-utils';
+import { buttonStyle, card, dangerBtn, inputStyle, labelStyle, languageLabel, learningModeLabel, primaryBtn, useNarrowLayout } from './shared-utils';
 import { PRESETS, infoDraftOf, mergeInfoDraft, parseInfoDraft, type InfoDraft, type LearnRowDraft, type ProvidesRowDraft } from './drafts/infoDraft';
 import { isDirty } from './drafts/merge';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
@@ -167,7 +168,7 @@ export function CourseInfoSection({
   const issues = course.completeness.issues;
   const infoComplete = course.completeness.steps.courseInformation.complete;
   const at = (field: string, language?: string | null) => issueLine(locale, issues, { step: 'COURSE_INFORMATION', language, field });
-  const listIssue = (list: 'learn' | 'provides') => [...new Set((['en-GB', 'zh-CN'] as const).map((language) => at(list, language)).filter(Boolean))].join(L(locale, '；', '; ')) || null;
+  const listIssue = (list: 'learn' | 'provides') => [...new Set((['en-GB', 'zh-CN'] as const).map((language) => at(list, language)).filter(Boolean))].join(courseText(locale, 'course.info.issueSeparator')) || null;
   const listHasIssue = (list: 'learn' | 'provides') =>
     (issues ?? []).some((issue) => issue.step === 'COURSE_INFORMATION' && (issue.field === list || issue.field.startsWith(`${list}[`)));
   const canAddProvide = providesRows.length < 6;
@@ -248,11 +249,7 @@ export function CourseInfoSection({
     if (coverInFlight.current) return;
     if (mediaLimits && file.size > mediaLimits.imageBytes) {
       setCoverError(
-        L(
-          locale,
-          `封面超过单文件上限 ${formatBytes(mediaLimits.imageBytes)}（当前 ${formatBytes(file.size)}）。`,
-          `Cover exceeds the ${formatBytes(mediaLimits.imageBytes)} per-file limit (this file is ${formatBytes(file.size)}).`,
-        ),
+        courseText(locale, 'course.info.coverFileTooLarge', { imageLimit: String(formatBytes(mediaLimits.imageBytes)), fileSize: String(formatBytes(file.size)) }),
       );
       return;
     }
@@ -263,19 +260,19 @@ export function CourseInfoSection({
     try {
       const fitted = await fitCover(file);
       if (!fitted) {
-        setCoverError(L(locale, '请使用有效的 JPG 或 PNG 图片。', 'Use a valid JPG or PNG image.'));
+        setCoverError(courseText(locale, 'course.info.useValidJpgPngImage'));
         return;
       }
       if (mediaLimits && fitted.size > mediaLimits.imageBytes) {
-        setCoverError(L(locale, '适配后的封面超过单文件上限，请使用较简单的图片。', 'The fitted cover exceeds the per-file limit. Please use a simpler image.'));
+        setCoverError(courseText(locale, 'course.info.fittedCoverExceedsPerFile'));
         return;
       }
       const result = await uploadFileWithProgress(`/api/backoffice/courses/${course.id}/cover`, fitted, setCoverPct);
       if (result.success) {
-        onNotice(L(locale, '封面已上传。', 'Cover uploaded.'));
+        onNotice(courseText(locale, 'course.info.coverUploaded'));
         await onReload();
       } else {
-        setCoverError(result.errorMessage ?? L(locale, '封面上传失败。', 'Cover upload failed.'));
+        setCoverError(result.errorMessage ?? courseText(locale, 'course.info.coverUploadFailed'));
       }
     } finally {
       coverInFlight.current = false;
@@ -285,16 +282,16 @@ export function CourseInfoSection({
   }
 
   async function removeCover() {
-    if (coverInFlight.current || !window.confirm(L(locale, '移除当前封面？', 'Remove the current cover?'))) return;
+    if (coverInFlight.current || !window.confirm(courseText(locale, 'course.info.removeCurrentCover'))) return;
     coverInFlight.current = true;
     setCoverBusy(true);
     try {
       const result = await boRequest(`/api/backoffice/courses/${course.id}/cover`, { method: 'DELETE' });
       if (result.success) {
-        onNotice(L(locale, '封面已移除。', 'Cover removed.'));
+        onNotice(courseText(locale, 'course.info.coverRemoved'));
         await onReload();
       } else {
-        setCoverError(result.message ?? L(locale, '移除封面失败。', 'Could not remove the cover.'));
+        setCoverError(result.message ?? courseText(locale, 'course.info.couldNotRemoveCover'));
       }
     } finally {
       coverInFlight.current = false;
@@ -317,11 +314,11 @@ export function CourseInfoSection({
     if (result.success) {
       // 服务器已接受这份内容：把它作为新基线。草稿随之变 clean，由「只在脏时写」规则删除本地记录。
       setDraftSource((current) => (current ? { ...current, snapshot: sent } : current));
-      onNotice(L(locale, '课程信息已保存。', 'Course information saved.'));
+      onNotice(courseText(locale, 'course.info.courseInformationSaved'));
       await onReload();
       if (next) onNext();
     } else {
-      reportFailure(L(locale, '保存失败', 'Save failed'), result);
+      reportFailure(courseText(locale, 'course.info.saveFailed'), result);
     }
   }
 
@@ -336,10 +333,10 @@ export function CourseInfoSection({
     });
     if (updated.success) {
       setLanguageOpen(false);
-      onNotice(L(locale, `已添加学习语言 ${languageLabel(locale, newLanguage)}。`, `Learning language ${languageLabel(locale, newLanguage)} added.`));
+      onNotice(courseText(locale, 'course.info.learningLanguageLanguageAdded', { language: String(languageLabel(locale, newLanguage)) }));
       await onReload();
     } else {
-      reportFailure(L(locale, '添加语言失败', 'Add language failed'), updated);
+      reportFailure(courseText(locale, 'course.info.addLanguageFailed'), updated);
     }
     setBusy(false);
   }
@@ -385,20 +382,20 @@ export function CourseInfoSection({
       <div style={{ ...card, marginTop: 0 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
-            <h2 className="course-ui-blockTitle">{L(locale, '基础信息', 'Basics')}</h2>
+            <h2 className="course-ui-blockTitle">{courseText(locale, 'course.info.basics')}</h2>
             <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>
-              {L(locale, '课程信息是学生端课程卡片和详情页的唯一数据源。所有中英文字段均为必填。', 'Course Information is the single source for learner cards and the course page. All EN and ZH fields are required.')}
+              {courseText(locale, 'course.info.courseInformationSingleSourceLearner')}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <span data-testid="info-complete"><Chip tone={infoComplete ? 'green' : 'amber'}>
-              {infoComplete ? L(locale, '已完成', 'Complete') : L(locale, '未完成', 'Incomplete')}
+              {infoComplete ? courseText(locale, 'course.info.complete') : courseText(locale, 'course.info.incomplete')}
             </Chip></span>
           </div>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.2fr) minmax(0, 1fr)', gap: 18, marginTop: 16 }}>
-          <Field label={L(locale, '分类 *', 'Category *')}>
+          <Field label={courseText(locale, 'course.info.category')}>
             {(() => {
               const categoryIssue = at('category', null);
               return (
@@ -410,7 +407,7 @@ export function CourseInfoSection({
                     aria-invalid={categoryIssue ? true : undefined}
                     style={{ ...inputStyle, ...(categoryIssue ? { borderColor: '#b42318' } : {}) }}
                   >
-                    <option value="">{L(locale, '未分类', 'Uncategorized')}</option>
+                    <option value="">{courseText(locale, 'course.info.uncategorized')}</option>
                     {categories.map((category) => (
                       <option key={category.id} value={category.id}>{category.name}</option>
                     ))}
@@ -421,15 +418,11 @@ export function CourseInfoSection({
             })()}
           </Field>
           <Field
-            label={L(locale, '课程封面 *', 'Course cover *')}
+            label={courseText(locale, 'course.info.courseCover')}
             hint={
               mediaLimits
-                ? L(
-                    locale,
-                    `上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。原图不得超过 ${formatBytes(mediaLimits.imageBytes)}。`,
-                    `JPG or PNG covers are fitted automatically to 400 × 185 px. Upload an original image up to ${formatBytes(mediaLimits.imageBytes)}.`,
-                  )
-                : L(locale, '上传 JPG 或 PNG，系统会自动适配为 400 × 185 px。', 'JPG or PNG covers are fitted automatically to 400 × 185 px.')
+                ? courseText(locale, 'course.info.coverDimensionsAndLimit', { imageLimit: String(formatBytes(mediaLimits.imageBytes)) })
+                : courseText(locale, 'course.info.coverDimensions')
             }
           >
             {(() => {
@@ -441,7 +434,7 @@ export function CourseInfoSection({
                       <img src={`/api/backoffice/courses/${course.id}/cover?asset=${encodeURIComponent(course.cover.id)}`} alt="" style={{ width: 120, maxWidth: '100%', height: 'auto', aspectRatio: '400 / 185', objectFit: 'contain', borderRadius: 8, border: `1px solid ${coverIssue ? '#b42318' : '#E8EDF5'}` }} />
                     ) : (
                       <div style={{ width: 120, height: 56, borderRadius: 8, background: '#F3F5F9', display: 'grid', placeItems: 'center', fontSize: 12, color: '#5A6577', ...(coverIssue ? { border: '1px solid #b42318' } : {}) }}>
-                        {L(locale, '未上传', 'No image')}
+                        {courseText(locale, 'course.info.noImage')}
                       </div>
                     )}
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -453,7 +446,7 @@ export function CourseInfoSection({
                         onClick={() => coverInputRef.current?.click()}
                         style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', cursor: coverBusy ? 'not-allowed' : 'pointer', ...(coverIssue ? { borderColor: '#b42318' } : {}) }}
                       >
-                        {course.cover ? L(locale, '替换图片', 'Replace image') : L(locale, '上传封面', 'Upload cover')}
+                        {course.cover ? courseText(locale, 'course.info.replaceImage') : courseText(locale, 'course.info.uploadCover')}
                       </button>
                       <input
                         ref={coverInputRef}
@@ -467,13 +460,13 @@ export function CourseInfoSection({
                           event.currentTarget.value = '';
                         }}
                       />
-                      {course.cover && <button type="button" style={dangerBtn} disabled={coverBusy} onClick={() => void removeCover()}>{L(locale, '移除', 'Remove')}</button>}
+                      {course.cover && <button type="button" style={dangerBtn} disabled={coverBusy} onClick={() => void removeCover()}>{courseText(locale, 'course.info.remove')}</button>}
                     </div>
                   </div>
                   {coverBusy && (
                     <UploadProgress
                       tone="active"
-                      title={L(locale, '正在上传封面…', 'Uploading cover…')}
+                      title={courseText(locale, 'course.info.uploadingCover')}
                       pct={coverPct ?? 0}
                     />
                   )}
@@ -486,12 +479,12 @@ export function CourseInfoSection({
         </div>
 
         <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: '#F7F9FC', display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 13 }}>
-          <span><strong>{L(locale, '学习模式', 'Learning mode')}:</strong> {learningModeLabel(locale, course.learningMode)}</span>
-          <span><strong>{L(locale, '学习语言', 'Learning languages')}:</strong> {course.learningLanguages.map((language) => languageLabel(locale, language)).join(', ')}</span>
-          <span style={{ opacity: 0.65 }}>{L(locale, '— 创建后锁定', '— locked at creation')}</span>
+          <span><strong>{courseText(locale, 'course.info.learningMode')}:</strong> {learningModeLabel(locale, course.learningMode)}</span>
+          <span><strong>{courseText(locale, 'course.info.learningLanguages')}:</strong> {course.learningLanguages.map((language) => languageLabel(locale, language)).join(', ')}</span>
+          <span style={{ opacity: 0.65 }}>{courseText(locale, 'course.info.lockedAtCreation')}</span>
           {languageOptions.length > 0 && (
             <button type="button" style={buttonStyle} onClick={() => { setNewLanguage(languageOptions[0]); setLanguageOpen(true); }}>
-              + {L(locale, '添加学习语言', 'Add learning language')}
+              + {courseText(locale, 'course.info.addLearningLanguage')}
             </button>
           )}
         </div>
@@ -509,15 +502,15 @@ export function CourseInfoSection({
       <div style={card}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'baseline', flexWrap: 'wrap' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '你将学到什么', "What you'll learn")}</h2>
-            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '推荐 6 条 · 至少 4 条 · 可排序', '6 recommended · minimum 4 · drag to reorder')}</p>
+            <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'course.info.whatYoullLearn')}</h2>
+            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.info.value6RecommendedMinimum4Drag')}</p>
           </div>
           <Chip tone={listHasIssue('learn') ? 'amber' : 'green'}>
-            {courseCount(locale, 'items', learnRows.length)} · {learnRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : L(locale, '已足够', 'ready')}
+            {courseCount(locale, 'items', learnRows.length)} · {learnRows.length < 6 ? courseText(locale, 'course.info.value6Recommended') : courseText(locale, 'course.info.ready')}
           </Chip>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, marginTop: 12, fontSize: 12, fontWeight: 600, color: '#5A6577' }}>
-          <span>#</span><span>{L(locale, '英文', 'English')}</span><span>{L(locale, '中文', 'Chinese')}</span><span />
+          <span>#</span><span>{courseText(locale, 'course.info.english')}</span><span>{courseText(locale, 'course.info.chinese')}</span><span />
         </div>
         {learnRows.map((row, index) => {
           const enIssue = at(`learn[${index}]`, 'en-GB');
@@ -541,21 +534,21 @@ export function CourseInfoSection({
           );
         })}
         <IssueText>{listIssue('learn')}</IssueText>
-        <button type="button" data-testid="info-add-learn" style={{ ...buttonStyle, marginTop: 12 }} onClick={addLearnRow}>+ {L(locale, '添加一项', 'Add item')}</button>
+        <button type="button" data-testid="info-add-learn" style={{ ...buttonStyle, marginTop: 12 }} onClick={addLearnRow}>+ {courseText(locale, 'course.info.addItem')}</button>
       </div>
 
       <div style={card}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'baseline', flexWrap: 'wrap' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '本课程提供', 'This course provides')}</h2>
-            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '最多 6 条 · 6 条推荐 · 可排序', 'Up to 6 · 6 recommended · drag to reorder')}</p>
+            <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'course.info.courseProvides')}</h2>
+            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.info.up66RecommendedDrag')}</p>
           </div>
           <Chip tone={listHasIssue('provides') ? 'amber' : 'green'}>
-            {providesRows.length} / 6 · {providesRows.length < 6 ? L(locale, '推荐 6 条', '6 recommended') : '6 / 6'}
+            {providesRows.length} / 6 · {providesRows.length < 6 ? courseText(locale, 'course.info.value6Recommended') : '6 / 6'}
           </Chip>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, marginTop: 12, fontSize: 12, fontWeight: 600, color: '#5A6577' }}>
-          <span>#</span><span>{L(locale, '英文', 'English')}</span><span>{L(locale, '中文', 'Chinese')}</span><span />
+          <span>#</span><span>{courseText(locale, 'course.info.english')}</span><span>{courseText(locale, 'course.info.chinese')}</span><span />
         </div>
         {providesRows.map((row, index) => {
           const preset = row.key ? PRESETS.find((item) => item.key === row.key) : undefined;
@@ -567,7 +560,7 @@ export function CourseInfoSection({
                 <span style={{ fontSize: 13 }}>{index + 1}</span>
                 <div>
                   <input data-testid={`provides-en-${index}`} aria-invalid={enIssue ? true : undefined} value={row.en} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, en: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(enIssue ? { borderColor: '#b42318' } : {}) }} />
-                  {preset && <div style={{ fontSize: 11, color: '#5A6577', marginTop: 2 }}>{L(locale, '预设', 'Preset')}</div>}
+                  {preset && <div style={{ fontSize: 11, color: '#5A6577', marginTop: 2 }}>{courseText(locale, 'course.info.preset')}</div>}
                 </div>
                 <input data-testid={`provides-zh-${index}`} aria-invalid={zhIssue ? true : undefined} value={row.zh} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, zh: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(zhIssue ? { borderColor: '#b42318' } : {}) }} />
                 <div style={{ display: 'flex', gap: 4 }}>
@@ -585,7 +578,7 @@ export function CourseInfoSection({
         <IssueText>{listIssue('provides')}</IssueText>
         <div style={{ position: 'relative', marginTop: 12 }}>
           <button type="button" data-testid="info-add-provides" style={buttonStyle} disabled={!canAddProvide} onClick={() => setAddMenu((value) => !value)}>
-            + {canAddProvide ? L(locale, '添加一项', 'Add item') : L(locale, '已满 6 项', 'Full · 6 / 6')}
+            + {canAddProvide ? courseText(locale, 'course.info.addItem') : courseText(locale, 'course.info.full66')}
           </button>
           {addMenu && canAddProvide && (
             <div style={{ position: 'absolute', zIndex: 5, marginTop: 6, width: 330, maxWidth: '100%', background: '#fff', border: '1px solid #E8EDF5', borderRadius: 10, boxShadow: '0 8px 20px rgba(15,23,42,0.1)', padding: 8 }}>
@@ -594,12 +587,12 @@ export function CourseInfoSection({
                 return (
                   <button key={preset.key} type="button" disabled={added} onClick={() => addPreset(preset.key)} style={{ display: 'flex', justifyContent: 'space-between', width: '100%', border: 0, background: 'none', padding: '8px 10px', textAlign: 'left', cursor: added ? 'not-allowed' : 'pointer', opacity: added ? 0.45 : 1, borderRadius: 6 }}>
                     <span>{preset.en}<div style={{ fontSize: 11, opacity: 0.65 }}>{preset.zh}</div></span>
-                    <span style={{ fontSize: 11 }}>{added ? L(locale, '已添加', 'Added') : ''}</span>
+                    <span style={{ fontSize: 11 }}>{added ? courseText(locale, 'course.info.added') : ''}</span>
                   </button>
                 );
               })}
               <button type="button" onClick={() => { setCustomOpen(true); setAddMenu(false); }} style={{ width: '100%', border: 0, borderTop: '1px solid #EEF1F6', background: 'none', padding: '9px 10px', textAlign: 'left', cursor: 'pointer', color: '#2B58C8', fontWeight: 600 }}>
-                + {L(locale, '自定义项', 'Custom item')}
+                + {courseText(locale, 'course.info.customItem')}
               </button>
             </div>
           )}
@@ -609,7 +602,7 @@ export function CourseInfoSection({
         </div>
         <div data-testid="info-right" data-panel="info-right" style={{ overflow: 'auto', minWidth: 0, minHeight: 0 }}>
       <div style={{ ...card, marginTop: 0 }}>
-        <h2 className="course-ui-blockTitle">{L(locale, '标题与简介', 'Title and descriptions')}</h2>
+        <h2 className="course-ui-blockTitle">{courseText(locale, 'course.info.titleDescriptions')}</h2>
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 18, marginTop: 12 }}>
           {(() => {
             const titleEnIssue = at('title', 'en-GB');
@@ -621,31 +614,31 @@ export function CourseInfoSection({
             return (
               <>
                 <div>
-                  <label style={labelStyle}>{L(locale, '英文', 'English')}</label>
-                  <Field label={L(locale, '课程名称 *', 'Course title *')} hint={`${titleEn.length} / 30`}>
+                  <label style={labelStyle}>{courseText(locale, 'course.info.english')}</label>
+                  <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleEn.length} / 30`}>
                     <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-en" />
                     <IssueText>{titleEnIssue}</IssueText>
                   </Field>
-                  <Field label={L(locale, '简述 *', 'Short description *')} hint={`${descEn.length} / 225`}>
+                  <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descEn.length} / 225`}>
                     <textarea rows={4} value={descEn} onChange={(event) => setDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-desc-en" />
                     <IssueText>{descEnIssue}</IssueText>
                   </Field>
-                  <Field label={L(locale, '课程概览 *', 'Overview *')} hint={`${overviewEn.length} / 650`}>
+                  <Field label={courseText(locale, 'course.info.overview')} hint={`${overviewEn.length} / 650`}>
                     <textarea rows={7} value={overviewEn} onChange={(event) => setOverviewEn(event.target.value)} aria-invalid={overviewEnIssue ? true : undefined} style={{ ...inputStyle, ...(overviewEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-overview-en" />
                     <IssueText>{overviewEnIssue}</IssueText>
                   </Field>
                 </div>
                 <div>
-                  <label style={labelStyle}>{L(locale, '中文', 'Chinese')}</label>
-                  <Field label={L(locale, '课程名称 *', 'Course title *')} hint={`${titleZh.length} / 14`}>
+                  <label style={labelStyle}>{courseText(locale, 'course.info.chinese')}</label>
+                  <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleZh.length} / 14`}>
                     <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-zh" />
                     <IssueText>{titleZhIssue}</IssueText>
                   </Field>
-                  <Field label={L(locale, '简述 *', 'Short description *')} hint={`${descZh.length} / 100`}>
+                  <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descZh.length} / 100`}>
                     <textarea rows={4} value={descZh} onChange={(event) => setDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-desc-zh" />
                     <IssueText>{descZhIssue}</IssueText>
                   </Field>
-                  <Field label={L(locale, '课程概览 *', 'Overview *')} hint={`${overviewZh.length} / 380`}>
+                  <Field label={courseText(locale, 'course.info.overview')} hint={`${overviewZh.length} / 380`}>
                     <textarea rows={7} value={overviewZh} onChange={(event) => setOverviewZh(event.target.value)} aria-invalid={overviewZhIssue ? true : undefined} style={{ ...inputStyle, ...(overviewZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-overview-zh" />
                     <IssueText>{overviewZhIssue}</IssueText>
                   </Field>
@@ -657,35 +650,35 @@ export function CourseInfoSection({
       </div>
         </div>
         <div style={{ gridColumn: '1 / -1', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" style={primaryBtn} disabled={busy} onClick={() => void save(false)}>{L(locale, '保存', 'Save')}</button>
-          <button type="button" style={buttonStyle} disabled={busy} onClick={() => void save(true)}>{L(locale, '保存并下一步', 'Save & next')}</button>
+          <button type="button" style={primaryBtn} disabled={busy} onClick={() => void save(false)}>{courseText(locale, 'course.info.save')}</button>
+          <button type="button" style={buttonStyle} disabled={busy} onClick={() => void save(true)}>{courseText(locale, 'course.info.saveNext')}</button>
         </div>
       </div>
 
       {customOpen && (
-        <Modal title={L(locale, '自定义项', 'Custom item')} onClose={() => setCustomOpen(false)}>
-          <Field label={L(locale, '英文 *', 'English *')}><input data-testid="custom-en" value={customEn} onChange={(event) => setCustomEn(event.target.value)} style={inputStyle} /></Field>
-          <Field label={L(locale, '中文 *', 'Chinese *')}><input data-testid="custom-zh" value={customZh} onChange={(event) => setCustomZh(event.target.value)} style={inputStyle} /></Field>
+        <Modal title={courseText(locale, 'course.info.customItem')} onClose={() => setCustomOpen(false)}>
+          <Field label={courseText(locale, 'course.info.englishRequired')}><input data-testid="custom-en" value={customEn} onChange={(event) => setCustomEn(event.target.value)} style={inputStyle} /></Field>
+          <Field label={courseText(locale, 'course.info.chineseRequired')}><input data-testid="custom-zh" value={customZh} onChange={(event) => setCustomZh(event.target.value)} style={inputStyle} /></Field>
           <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
-            <button type="button" style={primaryBtn} disabled={!customEn.trim() || !customZh.trim()} onClick={addCustom}>{L(locale, '添加', 'Add')}</button>
-            <button type="button" style={buttonStyle} onClick={() => setCustomOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={!customEn.trim() || !customZh.trim()} onClick={addCustom}>{courseText(locale, 'course.info.add')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setCustomOpen(false)}>{courseText(locale, 'course.info.cancel')}</button>
           </div>
         </Modal>
       )}
 
       {languageOpen && (
-        <Modal title={L(locale, '添加学习语言', 'Add learning language')} onClose={() => setLanguageOpen(false)}>
+        <Modal title={courseText(locale, 'course.info.addLearningLanguage')} onClose={() => setLanguageOpen(false)}>
           <p style={{ fontSize: 13, color: '#5A6577' }}>
-            {L(locale, '添加后不能删除。所有课时需要补齐该语言的全套学习材料。', 'A language cannot be removed after it is added. Every lesson must then be completed in that language.')}
+            {courseText(locale, 'course.info.languageCannotBeRemovedAfter')}
           </p>
-          <Field label={L(locale, '要添加的语言', 'Language to add')}>
+          <Field label={courseText(locale, 'course.info.languageAdd')}>
             <select value={newLanguage} onChange={(event) => setNewLanguage(event.target.value)} style={inputStyle}>
               {languageOptions.map((language) => <option key={language} value={language}>{languageLabel(locale, language)}</option>)}
             </select>
           </Field>
           <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
-            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void addLanguage()}>{L(locale, '添加', 'Add')}</button>
-            <button type="button" style={buttonStyle} onClick={() => setLanguageOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void addLanguage()}>{courseText(locale, 'course.info.add')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setLanguageOpen(false)}>{courseText(locale, 'course.info.cancel')}</button>
           </div>
         </Modal>
       )}

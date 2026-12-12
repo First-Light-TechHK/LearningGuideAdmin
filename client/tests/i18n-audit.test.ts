@@ -127,3 +127,32 @@ test('direct static t calls must resolve, while computed keys remain unverified'
   const [result] = auditPackages(config, index, () => '{"good":{"key":"Bonjour"}}', compareCatalogues, references);
   assert.deepEqual(result.issues.map(item => item.kind), ['missing literal key']);
 });
+
+test('course dictionary calls participate in the static catalogue lookup check', () => {
+  const input = "courseText(locale, 'course.preview.title'); courseText(locale, key);";
+  const result = inspectSource('src/backoffice/pages/CoursePreviewPage.tsx', input);
+  assert.deepEqual(result.references.map(({ key }) => key), ['course.preview.title']);
+  assert.equal(result.unresolved.length, 1);
+});
+
+test('course lookup reports misspelled keys and missing arguments even when both dictionaries agree', () => {
+  const config = { directory: 'messages', locales: ['en-GB', 'zh-CN'], defaultLocale: 'en-GB' };
+  const files = config.locales.map(locale => 'messages/' + locale + '.json');
+  const imports = new Map(files.map(file => [file, [{ file: 'lib/i18n/messages.ts', line: 1 }]]));
+  const index = catalogueIndex(config, files, [], imports);
+  const read = (file: string) => file.includes('en-GB')
+    ? '{"course":{"count":"{count} lessons","duplicate":"{count} of {count}"}}'
+    : '{"course":{"count":"{count} 课","duplicate":"{count} 课 · 共 {count} 课"}}';
+  const input = [
+    "courseText(locale, 'course.cuont', { count });",
+    "courseText(locale, 'course.count', { total });",
+    "courseText(locale, 'course.duplicate', { count: 0 });",
+  ].join('\n');
+  const sites = inspectSource('pages/Courses.tsx', input).references;
+  const references = new Map([['messages/{locale}.json', new Map(sites.map(site => [site.key, [site]]))]]);
+  const [result] = auditPackages(config, index, read, compareCatalogues, references);
+  assert.equal(result.issues.filter(issue => issue.kind === 'missing literal key').length, 1);
+  assert.deepEqual(result.issues.filter(issue => issue.kind === 'message arguments mismatch').map(issue => issue.locale),
+    ['en-GB', 'zh-CN']);
+  assert.equal(result.issues.length, 3);
+});
