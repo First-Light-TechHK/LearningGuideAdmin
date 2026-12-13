@@ -1,5 +1,5 @@
 import { courseText } from '../../lib/i18n/courseText';
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 import { Modal } from './shared';
@@ -40,7 +40,8 @@ export function TextEditor({
   const [search, setSearch] = useState('');
   const [busyDocx, setBusyDocx] = useState(false);
 
-  useEffect(() => {
+  // A remounted editable node must reflect the draft before its first paint or blur.
+  useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
     if (editor.innerHTML !== value) editor.innerHTML = value;
@@ -85,25 +86,38 @@ export function TextEditor({
     const html = `<figure data-exhibit-code="${escapeHtml(exhibit.code)}" data-exhibit-id="${exhibit.id}" class="course-exhibit-card" contenteditable="false" style="border:1px solid #E8EDF5;border-radius:10px;padding:12px;margin:14px 0;display:flex;gap:12px;align-items:center;background:#F9FBFE"><div style="flex:1"><strong>${escapeHtml(title)}</strong><div style="font-size:12px;color:#5A6577;margin-top:4px">${escapeHtml(exhibit.type)} · ${escapeHtml(exhibit.code)}</div><div style="font-size:13px;margin-top:6px">${escapeHtml(description)}</div></div><span style="font-size:12px;color:#2B58C8">${escapeHtml(courseText(locale, 'course.textEditor.exhibit'))}</span></figure><p><br/></p>`;
     setPickerOpen(false);
     setTimeout(() => {
-      editorRef.current?.focus();
+      const editor = editorRef.current;
+      if (!editor) return;
+      editor.focus();
       const selection = window.getSelection();
-      if (selection && rangeRef.current) {
+      if (selection && rangeRef.current && editor.contains(rangeRef.current.commonAncestorContainer)) {
         selection.removeAllRanges();
         selection.addRange(rangeRef.current);
       }
       document.execCommand('insertHTML', false, html);
-      onChange(editorRef.current?.innerHTML ?? '');
+      onChange(editor.innerHTML);
     }, 0);
   }
 
   async function importDocx(file: File) {
+    const target = editorRef.current;
+    if (!target || busyDocx) return;
+    const original = target.innerHTML;
     setBusyDocx(true);
-    const html = await onImportDocx(file);
-    setBusyDocx(false);
-    if (html !== null) {
-      editorRef.current!.innerHTML = html;
+    try {
+      const html = await onImportDocx(file);
+      // The editor is keyed by course, lesson and language. A late conversion
+      // must never overwrite a new target or changes made during the upload.
+      if (html === null || target !== editorRef.current) return;
+      if (target.innerHTML !== original) {
+        onNotice(courseText(locale, 'course.textEditor.wordImportDraftChanged'));
+        return;
+      }
+      target.innerHTML = html;
       onChange(html);
       onNotice(courseText(locale, 'course.textEditor.wordDocumentLoadedIntoEditor'));
+    } finally {
+      setBusyDocx(false);
     }
   }
 

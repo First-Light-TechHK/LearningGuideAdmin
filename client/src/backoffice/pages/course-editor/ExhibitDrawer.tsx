@@ -2,6 +2,7 @@ import { courseText, courseUiLocale } from '../../lib/i18n/courseText';
 import { useState } from 'react';
 
 import type { Exhibit, Lesson } from '../../contracts/course';
+import { EXHIBIT_COPY_LIMITS, invalidExhibitCopy } from '../../contracts/exhibitCopy';
 import { boRequest, type ApiFailure } from '../../lib/api';
 import { courseErrorText, failureNeedsReload, isStale } from '../../lib/courseErrors';
 import { useReportFailure } from './feedback';
@@ -13,6 +14,17 @@ import { Chip, Field, Modal } from './shared';
 import { buttonStyle, dangerBtn, exhibitTypeLabel, inputStyle, languageLabel, primaryBtn } from './shared-utils';
 
 type Asset = { id: string; kind?: string; originalName?: string; size?: number; mimeType?: string };
+
+function copyError(locale: string, field: keyof typeof EXHIBIT_COPY_LIMITS, value: string, language?: string) {
+  const limit = EXHIBIT_COPY_LIMITS[field];
+  const reason = value.length > limit
+    ? courseText(locale, 'course.issues.DELIVERY_TEXT_TOO_LONG', { detail: limit })
+    : invalidExhibitCopy(value)
+      ? courseText(locale, 'course.issues.DELIVERY_TEXT_INVALID') : '';
+  if (!reason) return '';
+  const label = courseText(locale, `course.exhibit.${field}`).replace(/\s*\*$/, '');
+  return [language && languageLabel(locale, language), label, reason].filter(Boolean).join(' · ');
+}
 
 export function ExhibitDrawer({
   locale,
@@ -119,6 +131,14 @@ export function ExhibitDrawer({
       setError(courseText(locale, 'course.exhibit.completeTitleDescriptionMissinglanguages', { missingLanguages: String(missing) }));
       return;
     }
+    for (const language of learningLanguages) {
+      for (const field of ['title', 'description'] as const) {
+        const problem = copyError(locale, field, localized[language][field], language);
+        if (problem) { setError(problem); return; }
+      }
+    }
+    const invalidSource = copyError(locale, 'source', source.trim());
+    if (invalidSource) { setError(invalidSource); return; }
     setBusy(true);
     setError('');
     const payload = {
@@ -218,17 +238,17 @@ export function ExhibitDrawer({
             <div style={{ fontSize: 13, fontWeight: 700, marginTop: 8 }}>{languageLabel(locale, language)}</div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
               <Field label={courseText(locale, 'course.exhibit.title')}>
-                <input value={localized[language]?.title ?? ''} onChange={(event) => setLocalized((current) => ({ ...current, [language]: { ...current[language], title: event.target.value } }))} style={inputStyle} />
+                <input aria-label={`${languageLabel(locale, language)} · ${courseText(locale, 'course.exhibit.title')}`} value={localized[language]?.title ?? ''} onChange={(event) => setLocalized((current) => ({ ...current, [language]: { ...current[language], title: event.target.value } }))} style={inputStyle} />
               </Field>
               <Field label={courseText(locale, 'course.exhibit.description')}>
-                <input value={localized[language]?.description ?? ''} onChange={(event) => setLocalized((current) => ({ ...current, [language]: { ...current[language], description: event.target.value } }))} style={inputStyle} />
+                <input aria-label={`${languageLabel(locale, language)} · ${courseText(locale, 'course.exhibit.description')}`} value={localized[language]?.description ?? ''} onChange={(event) => setLocalized((current) => ({ ...current, [language]: { ...current[language], description: event.target.value } }))} style={inputStyle} />
               </Field>
             </div>
           </div>
         ))}
 
         <Field label={courseText(locale, 'course.exhibit.source')}>
-          <input value={source} onChange={(event) => setSource(event.target.value)} placeholder={courseText(locale, 'course.exhibit.optionalEGWikimediaCommons')} style={inputStyle} />
+          <input aria-label={courseText(locale, 'course.exhibit.source')} value={source} onChange={(event) => setSource(event.target.value)} placeholder={courseText(locale, 'course.exhibit.optionalEGWikimediaCommons')} style={inputStyle} />
         </Field>
 
         {uploadPct !== null && (
@@ -238,7 +258,7 @@ export function ExhibitDrawer({
             pct={uploadPct}
           />
         )}
-        {error && <p data-testid="exhibit-error" style={{ color: '#b42318', background: '#FDECEC', padding: '8px 12px', borderRadius: 8, fontSize: 13 }}>{error}</p>}
+        {error && <p role="alert" data-testid="exhibit-error" style={{ color: '#b42318', background: '#FDECEC', padding: '8px 12px', borderRadius: 8, fontSize: 13 }}>{error}</p>}
 
         <div style={{ display: 'flex', gap: 8, marginTop: 18, flexWrap: 'wrap' }}>
           <button type="button" style={primaryBtn} disabled={busy} onClick={() => void save()}>{courseText(locale, 'course.exhibit.saveExhibit')}</button>

@@ -1,0 +1,85 @@
+/* The preview can be narrower than the browser inside an environment frame. */
+[data-portal-preview] {
+  container: course-preview / inline-size;
+  overflow-wrap: anywhere;
+  --preview-gutter: clamp(16px, 5vw, 32px);
+}
+
+.coursePreviewLayout {
+  width: min(1280px, calc(100% - 2 * var(--preview-gutter)));
+  margin: 32px auto 80px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+
+@container course-preview (min-width: 60rem) {
+  .coursePreviewLayout {
+    grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr);
+  }
+}
+
+.coursePreviewLayout > div,
+.coursePreviewLayout > aside,
+.coursePreviewLayout article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+
+.coursePreviewLayout article {
+  gap: 14px;
+  padding: 16px clamp(12px, 4cqi, 18px);
+  border: 1px solid rgba(0,0,0,0.1);
+  border-radius: 8px;
+}
+
+.coursePreviewLayout :is(video, img, iframe) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.coursePreviewVideo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  font-size: 13px;
+  color: #3C4B66;
+}
+
+.coursePreviewVideo h4 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.coursePreviewVideo video {
+  width: 100%;
+  max-height: 420px;
+  background: #000;
+  border-radius: 8px;
+}
+
+.coursePreviewVideo ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.coursePreviewRichText {
+  overflow-x: auto;
+  line-height: 1.7;
+  font-size: 14px;
+}
+
+.coursePreviewLessonHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.coursePreviewLessonHeading > div:first-child {
+  min-width: 0;
+  flex: 1 1 15rem;
+}

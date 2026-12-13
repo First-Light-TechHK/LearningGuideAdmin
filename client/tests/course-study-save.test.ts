@@ -1,3 +1,5 @@
+import { hasLanguageSpecificDirty } from '../src/backoffice/pages/course-editor/useOtherDirtyLanguages'
+import { nextStudyCommand, studyOutcome } from '../src/backoffice/pages/course-editor/drafts/studyOutcome'
 import { test } from 'node:test'
 import type { CourseDetail } from '../src/backoffice/contracts/course'
 import { acceptCourseDetail } from '../src/backoffice/pages/course-editor/drafts/studyReadback'
@@ -197,4 +199,53 @@ test('a lower detail needs an exact released claim for this course and cannot cr
   assert.equal(acceptCourseDetail(withReceipt, lower, check), withReceipt)
   const unrelated = {...withReceipt, studyHead: {...withReceipt.studyHead, courseId: 'other'}}
   assert.equal(acceptCourseDetail(unrelated, lower, check).course, lower)
+})
+
+
+test('command reuse is isolated by lesson, language, patch, version and pending row identity', () => {
+  const prior = startStudySave(target, { base, draft }, 'prior')
+  const current = startStudySave(target, { base, draft }, 'current')
+  assert.equal(nextStudyCommand(current, prior), prior)
+  for (const changed of [
+    { ...current, revision: 8 },
+    { ...current, courseId: 'other' },
+    { ...current, lessonId: 'other' },
+    { ...current, body: { ...current.body, language: 'zh-CN' } },
+    { ...current, body: { ...current.body, expectedVersion: 'readings-v2' } },
+    startStudySave(target, { base, draft: { ...draft, titleEn: 'new' } }, 'changed'),
+  ]) assert.equal(nextStudyCommand(changed, prior), changed)
+  const empty = startStudySave(target, { base, draft: base }, 'none')
+  assert.equal(nextStudyCommand(empty), null)
+  assert.equal(nextStudyCommand(empty, undefined, prior), prior)
+})
+
+test('response policy routes late conflicts and ambiguous commits independently from React', () => {
+  const command = startStudySave(target, { base, draft }, 'A')
+  const failure = { success: false, error: 'INTERNAL_ERROR', data: null } as const
+  for (const status of [undefined, 0, 500, 503]) {
+    assert.deepEqual(studyOutcome(command, 7, { ...failure, status }), { kind: 'unconfirmed', awaitRows: false })
+  }
+  for (const status of [400, 403, 409]) {
+    assert.equal(studyOutcome(command, 7, { ...failure, status }).kind, 'rejected')
+  }
+  const stale = { ...failure, status: 412, code: 'COURSE_STALE', details: { revision: 8 } }
+  assert.deepEqual(studyOutcome(command, 7, stale), { kind: 'refresh', latest: 8 })
+  assert.deepEqual(studyOutcome(command, 9, stale), { kind: 'ignore' })
+  assert.deepEqual(studyOutcome(command, 7, { ...stale, details: { revision: 6 } }), { kind: 'recheck', latest: 6 })
+})
+
+test('language badges ignore shared titles and readings but include every local field', () => {
+  const shared = { ...base, titleEn: 'renamed', descZh: '修改', readingRows: [
+    { type: 'Book', title: 'Book', author: 'Writer', whyRecommended: 'Read' },
+  ] }
+  assert.equal(hasLanguageSpecificDirty(shared, base), false)
+  for (const change of [
+    { videoLps: [{ title: 'Intro', timeText: '0:03' }] },
+    { triggerRows: [{ exhibitId: 'art', timeText: '0:20' }] },
+    { textHtml: '<p>New</p>' },
+  ]) {
+    const edited = { ...base, ...change }
+    assert.equal(hasLanguageSpecificDirty(edited, base), true)
+    assert.equal(hasLanguageSpecificDirty(edited, structuredClone(edited)), false)
+  }
 })

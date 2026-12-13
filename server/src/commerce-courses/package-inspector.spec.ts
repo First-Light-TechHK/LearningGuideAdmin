@@ -111,6 +111,27 @@ const MP4 = Buffer.concat([
 ]);
 
 describe('PackageInspector', () => {
+  it('requires portable Word images to be present, correctly bound and intact even without checksums.sha256', async () => {
+    const path = 'media/inline/' + CourseStorageService.sha256(PNG) + '.png';
+    const inspect = async (src: string, image?: Buffer) => {
+      const manifest = validManifest();
+      manifest.course.lessons[0].localized['en-GB'].text.html =
+        '<img alt="figure" src = "' + src + '">';
+      const zip = await buildZip({
+        'manifest.json': JSON.stringify(manifest),
+        'media/cover.png': PNG,
+        'media/video/L001/en-GB.mp4': MP4,
+        ...(image ? { [path]: image } : {}),
+      }, false);
+      return inspector().inspect(zip);
+    };
+    expect((await inspect(path, PNG)).report.errors).toEqual([]);
+    await expect(inspect(path)).rejects.toMatchObject({ code: 'PACKAGE_MEDIA_INVALID' });
+    await expect(inspect(path, Buffer.concat([PNG, PNG]))).rejects.toMatchObject({ code: 'PACKAGE_CHECKSUM_MISMATCH' });
+    await expect(inspect('/api/backoffice/courses/another/media/photo')).rejects.toMatchObject({ code: 'PACKAGE_MEDIA_INVALID' });
+    await expect(inspect('media/inline/unknown.png')).rejects.toMatchObject({ code: 'PACKAGE_MEDIA_INVALID' });
+  });
+
   it('accepts a valid package', async () => {
     const zip = await buildZip({
       'manifest.json': JSON.stringify(validManifest()),

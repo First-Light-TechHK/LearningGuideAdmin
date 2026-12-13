@@ -186,6 +186,7 @@ test('content tab keeps the top language selector in study and understanding', a
   assert.equal(study.globalSelect, true)
   assert.equal(study.inline, true)
   assert.equal(understanding.globalSelect, true)
+  assert.equal(screen.getByRole('combobox', { name: 'Content language' }).value, before)
 })
 
 test('a new reading keeps its server ID when its title is edited during save', async () => {

@@ -44,16 +44,17 @@ class RunnerTest(unittest.TestCase):
         suites = [
             'test/commerce-courses-workflow.e2e-spec.ts', 'test/course-write.e2e-spec.ts',
             'test/publishing-lifecycle-races.e2e-spec.ts', 'test/course-readings.e2e-spec.ts',
+            'test/course-package-qa-20261120.e2e-spec.ts',
         ]
         self.assertEqual(list(run.COURSE_E2E), suites)
         report = {
-            'success': True, 'wasInterrupted': False, 'numTotalTestSuites': 4, 'numPassedTestSuites': 4,
-            'numTotalTests': 4, 'numPassedTests': 4, 'numFailedTests': 0, 'numFailedTestSuites': 0,
+            'success': True, 'wasInterrupted': False, 'numTotalTestSuites': len(suites), 'numPassedTestSuites': len(suites),
+            'numTotalTests': len(suites), 'numPassedTests': len(suites), 'numFailedTests': 0, 'numFailedTestSuites': 0,
             'numPendingTestSuites': 0, 'numPendingTests': 0, 'numTodoTests': 0, 'numRuntimeErrorTestSuites': 0,
             'testResults': [{'name': str(server / path), 'status': 'passed',
                              'assertionResults': [{'status': 'passed'}]} for path in suites],
         }
-        self.assertEqual(run.count_course_e2e(report, server), 4)
+        self.assertEqual(run.count_course_e2e(report, server), len(suites))
         for key, value in [('success', False), ('wasInterrupted', True), ('numTotalTestSuites', 3),
                            ('numPassedTests', 0), ('numTodoTests', 1), ('numPendingTests', 1),
                            ('numFailedTests', 1), ('numFailedTestSuites', 1), ('numRuntimeErrorTestSuites', 1),
@@ -75,7 +76,7 @@ class RunnerTest(unittest.TestCase):
             def invoke(command, extra, cwd, timeout):
                 self.assertEqual(cwd, server)
                 self.assertEqual(command[:7], ['npm', 'run', 'test:e2e', '--', '--runInBand', '--ci', '--runTestsByPath'])
-                self.assertEqual(command[7:11], list(run.COURSE_E2E))
+                self.assertEqual(command[7:7+len(run.COURSE_E2E)], list(run.COURSE_E2E))
                 self.assertIn('--json', command)
                 self.assertEqual(extra['DATABASE_URL'], 'isolated')
                 self.assertEqual(extra['HELPDESK_TEST_DATABASE_URL'], 'isolated')

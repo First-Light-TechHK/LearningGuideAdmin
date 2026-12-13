@@ -649,14 +649,15 @@ export class CommerceCoursesController {
   }
 
   @Post(':id/docx')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 64 * 1024 * 1024 } }))
   parseDocx(
+    @Param('id') courseId: string,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ): Promise<{
     html: string;
     messages: Array<{ type: string; message: string }>;
   }> {
-    return this.authoring.parseDocx(file);
+    return this.authoring.parseDocx(file, courseId);
   }
 
   @Post(':id/readings/import')

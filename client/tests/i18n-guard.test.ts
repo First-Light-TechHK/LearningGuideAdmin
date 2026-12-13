@@ -78,6 +78,7 @@ test('L(zh, en) 两边语言不串：中文一侧是中文、没有未翻译的�
     const file = parse(path)
     walk(file, (node) => {
       if (!ts.isCallExpression(node) || node.expression.getText() !== 'L') return
+      bad.push(`${path.slice(src.length + 1)}: inline bilingual calls must use the locale catalogue`)
       const args = node.arguments
       const offset = args.length === 3 ? 1 : 0
       const [zhArg, enArg] = [args[offset], args[offset + 1]]

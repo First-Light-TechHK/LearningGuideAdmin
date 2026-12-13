@@ -1,3 +1,4 @@
+import { useCourseExport } from '../../lib/useCourseExport';
 import { courseText, courseUiLocale } from '../../lib/i18n/courseText';
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -122,7 +123,8 @@ export function CourseVersionsSection({
   const [importBusy, setImportBusy] = useState(false);
   const [importProgress, setImportProgress] = useState<number | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportBusy, setExportBusy] = useState(false);
+  const { run: runExport, exportingId } = useCourseExport(course.id);
+  const exportBusy = exportingId !== null;
 
   // 导出完成后本地把线上版本标成已导出（服务端 worker 已写 exportedAt；不再多发一次请求）；props 一变就作废。
   const [exportedLocally, setExportedLocally] = useState<{ source: CourseVersion[]; id: string; at: string } | null>(null);
@@ -307,42 +309,28 @@ export function CourseVersionsSection({
     }
   }
 
-  async function exportPackage() {
-    // PRD §16.2：只导出当前线上版本；导出前由服务端再次校验 3 步完整。
-    setExportBusy(true);
-    const start = await boRequest<{ jobId: string }>(`/api/backoffice/courses/${course.id}/export`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ version: 'live' }),
-    });
-    if (!start.success) {
-      setExportBusy(false);
+  function exportPackage() {
+    return runExport(course.id, result => {
       setExportOpen(false);
-      reportFailure(courseText(locale, 'course.versionHistory.exportFailed'), start);
-      return;
-    }
-    for (let attempt = 0; attempt < 120; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const status = await boRequest<{ status: string; progress: number; error?: string }>(`/api/backoffice/courses/export/${start.data.jobId}`);
-      if (!status.success) continue;
-      if (status.data.status === 'READY') {
-        if (liveVersion) setExportedLocally({ source: versionsProp, id: liveVersion.id, at: new Date().toISOString() });
-        window.location.href = `/api/backoffice/courses/export/${start.data.jobId}/download`;
-        setExportBusy(false);
-        setExportOpen(false);
-        onNotice(courseText(locale, 'course.versionHistory.coursePackageDownloading'));
-        return;
+      const action = courseText(locale, 'course.versionHistory.exportFailed');
+      switch (result.kind) {
+        case 'ready': {
+          const id = result.versionId ?? liveVersion?.id;
+          if (id) setExportedLocally({ source: versionsProp, id, at: result.at });
+          onNotice(courseText(locale, 'course.versionHistory.coursePackageDownloading'));
+          return;
+        }
+        case 'error':
+          reportFailure(action, result.failure);
+          return;
+        case 'failed':
+          reportFailure(action, { success: false, data: null, error: 'INTERNAL_ERROR', status: 500,
+            message: result.detail ? serverText(result.detail, courseUiLocale(locale)) : undefined });
+          return;
+        case 'timeout':
+          onNotice(courseText(locale, 'course.versionHistory.exportTimedOut'));
       }
-      if (status.data.status === 'FAILED') {
-        setExportBusy(false);
-        setExportOpen(false);
-        reportFailure(courseText(locale, 'course.versionHistory.exportFailed'), { success: false, data: null, error: 'INTERNAL_ERROR', message: status.data.error ? serverText(status.data.error, courseUiLocale(locale)) : undefined, status: 500 });
-        return;
-      }
-    }
-    setExportBusy(false);
-    setExportOpen(false);
-    onNotice(courseText(locale, 'course.versionHistory.exportTimedOut'));
+    });
   }
 
   // 能不能发布服务器已经在课程详情里说了：打开对话框就列出原因（不自己判断）；被拒时（竞争）用 PUBLISH_BLOCKED 的内容。
@@ -445,23 +433,11 @@ export function CourseVersionsSection({
   })();
 
   /** 列表行：下一次发布（虚线）→ 各版本；沙盒里已导出系列的较早版本折叠成一行。 */
-  type Row = { kind: 'version'; version: CourseVersion } | { kind: 'fold'; series: number; labels: string[] };
-  const rows = useMemo<Row[]>(() => {
-    const out: Row[] = [];
-    const newestSeries = newest?.versionSeries;
-    const exportedSeries = new Set(sortedVersions.filter((v) => v.exportedAt).map((v) => v.versionSeries));
-    const folded = (v: CourseVersion) => mode === 'sandbox' && v.versionSeries !== newestSeries && exportedSeries.has(v.versionSeries) && !v.exportedAt && !v.isLive;
-    const seenFold = new Set<number>();
-    for (const version of sortedVersions) {
-      if (!folded(version)) { out.push({ kind: 'version', version }); continue; }
-      if (!seenFold.has(version.versionSeries)) {
-        seenFold.add(version.versionSeries);
-        out.push({ kind: 'fold', series: version.versionSeries, labels: sortedVersions.filter((x) => x.versionSeries === version.versionSeries && folded(x)).map((x) => x.versionLabel) });
-      }
-      if (openFolds.has(version.versionSeries)) out.push({ kind: 'version', version });
-    }
-    return out;
-  }, [sortedVersions, openFolds, mode, newest]);
+  const sandbox = mode === 'sandbox';
+  const rows = useMemo(
+    () => versionRows(sortedVersions, openFolds, sandbox),
+    [sortedVersions, openFolds, sandbox],
+  );
   const anyExported = versions.some((version) => version.exportedAt);
 
   // 拴线：虚线从草稿板到“下次发布”节点，实线从线上板到灯；只在两栏布局画。
@@ -515,16 +491,16 @@ export function CourseVersionsSection({
       motionPending.current = null;
       fadeIn(...Array.from(draftPlate?.children ?? []).slice(1), grid.querySelector('[data-testid="version-next"]'));
     }
-  }, [versionsProp, hasDraft]);
+  }, [versionsProp, hasDraft, locale, liveVersion]);
 
   // 导出完成：线上行的节点实心化、Exported 日期从左向右显出
   useLayoutEffect(() => {
-    if (!exportedLocally || !liveVersion) return;
+    if (!exportedLocally || exportedLocally.source !== versionsProp || exportedLocally.id !== liveVersion?.id) return;
     const row = gridRef.current?.querySelector(`[data-testid="version-row-${liveVersion.id}"]`);
     row?.classList.add('course-ui-sealed');
     const timer = window.setTimeout(() => row?.classList.remove('course-ui-sealed'), 400);
     return () => window.clearTimeout(timer);
-  }, [exportedLocally]);
+  }, [exportedLocally, liveVersion, versionsProp]);
 
   const versionCells = (version: CourseVersion) => {
     const origin = versionSourceLabel(version, locale);
@@ -955,4 +931,28 @@ export function CourseVersionsSection({
       )}
     </div>
   );
+}
+
+type Row = { kind: 'version'; version: CourseVersion } | { kind: 'fold'; series: number; labels: string[] };
+
+function versionRows(versions: CourseVersion[], open: ReadonlySet<number>, sandbox: boolean): Row[] {
+  const rows: Row[] = [];
+  const newest = versions[0]?.versionSeries;
+  const exported = new Set(versions.filter(v => v.exportedAt).map(v => v.versionSeries));
+  const labelsBySeries = new Map<number, string[]>();
+  for (const version of versions) {
+    const series = version.versionSeries;
+    if (sandbox && series !== newest && exported.has(series) && !version.exportedAt && !version.isLive) {
+      let labels = labelsBySeries.get(series);
+      if (!labels) {
+        labels = [];
+        labelsBySeries.set(series, labels);
+        rows.push({ kind: 'fold', series, labels });
+      }
+      labels.push(version.versionLabel);
+      if (!open.has(series)) continue;
+    }
+    rows.push({ kind: 'version', version });
+  }
+  return rows;
 }

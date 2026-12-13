@@ -1,3 +1,5 @@
+import { inlineImageIds } from './lesson-projection';
+import { courseImage, mapImageSources } from './inline-images';
 import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -21,7 +23,7 @@ import {
  * Restore 回旧内容时，新版本与旧版本指纹相同。
  */
 
-type AssetKey = (assetId: string | null) => string | null;
+type AssetKey = (assetId: string | null, owner?: string) => string | null;
 
 /** RFC 8785（JCS）规范化：对象键按 UTF-16 码元排序，数字与字符串按 ES 序列化。 */
 export function canonicalJson(value: unknown): string {
@@ -115,7 +117,10 @@ function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
         } : {}),
         videoAssetId: asset(loc.videoAssetId),
         textHtml:
-          loc.textHtml === null ? null : stripLearningPointStamps(loc.textHtml),
+          loc.textHtml === null ? null : mapImageSources(stripLearningPointStamps(loc.textHtml), src => {
+            const image = courseImage(src);
+            return image ? asset(image.id, image.owner) ?? src : src;
+          }),
       }),
     ),
     exhibits: exhibitsInOrder(lesson.exhibits).map((exhibit) => ({
@@ -185,7 +190,7 @@ export function contentHash(snapshot: VersionSnapshot, asset: AssetKey) {
 }
 
 /** 快照里引用到的全部资产 ID。 */
-export function snapshotAssetIds(snapshot: VersionSnapshot): string[] {
+export function snapshotAssetIds(snapshot: VersionSnapshot, courseId?: string): string[] {
   const ids = new Set<string>();
   const add = (id: string | null) => {
     if (id) ids.add(id);
@@ -194,6 +199,7 @@ export function snapshotAssetIds(snapshot: VersionSnapshot): string[] {
   for (const lesson of snapshot.course.lessons) {
     for (const loc of lesson.localizations) {
       add(loc.videoAssetId);
+      for (const id of inlineImageIds(loc.textHtml ?? '', courseId)) add(id);
       for (const segment of loc.videoSegments ?? []) add(segment.assetId);
     }
     for (const exhibit of lesson.exhibits) {
@@ -210,17 +216,18 @@ type Db = PrismaService | Prisma.TransactionClient;
 export async function assetKeyFor(
   db: Db,
   snapshot: VersionSnapshot,
+  courseId: string,
 ): Promise<AssetKey> {
-  const ids = snapshotAssetIds(snapshot);
+  const ids = snapshotAssetIds(snapshot, courseId);
   const rows = ids.length
     ? await db.courseMediaAsset.findMany({
-        where: { id: { in: ids } },
+        where: { courseId, id: { in: ids } },
         select: { id: true, checksum: true },
       })
     : [];
   const checksumById = new Map(rows.map((row) => [row.id, row.checksum]));
-  return (id) => {
-    if (!id) return null;
+  return (id, owner) => {
+    if (!id || (owner && owner !== courseId)) return null;
     const checksum = checksumById.get(id);
     return checksum ? `sha256:${checksum}` : `asset:${id}`;
   };
@@ -229,8 +236,9 @@ export async function assetKeyFor(
 export async function snapshotContentHash(
   db: Db,
   snapshot: VersionSnapshot,
+  courseId: string,
 ): Promise<string> {
-  return contentHash(snapshot, await assetKeyFor(db, snapshot));
+  return contentHash(snapshot, await assetKeyFor(db, snapshot, courseId));
 }
 
 /** 当前草稿（工作区）的指纹。 */
@@ -238,7 +246,7 @@ export async function draftContentHash(
   db: Db,
   courseId: string,
 ): Promise<string> {
-  return snapshotContentHash(db, await captureVersionSnapshot(db, courseId));
+  return snapshotContentHash(db, await captureVersionSnapshot(db, courseId), courseId);
 }
 
 /** 版本的指纹：已存则直接用；旧版本没存时按快照现算（版本不可变，结果稳定）。 */
@@ -248,12 +256,13 @@ export async function versionContentHash(
 ): Promise<string | null> {
   const version = await db.courseVersion.findUnique({
     where: { id: versionId },
-    select: { contentHash: true, snapshotData: true },
+    select: { courseId: true, contentHash: true, snapshotData: true },
   });
   if (!version) return null;
   if (version.contentHash) return version.contentHash;
   return snapshotContentHash(
     db,
     version.snapshotData as unknown as VersionSnapshot,
+    version.courseId,
   );
 }

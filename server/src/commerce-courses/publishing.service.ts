@@ -296,7 +296,7 @@ export class PublishingService {
           .filter((lesson) => lesson.studyComplete)
           .map((lesson) => lesson.lessonId);
         const source = this.resolveSource(locked);
-        const contentHash = await snapshotContentHash(tx, snapshot);
+        const contentHash = await snapshotContentHash(tx, snapshot, courseId);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
         if (
           locked.liveVersionId &&

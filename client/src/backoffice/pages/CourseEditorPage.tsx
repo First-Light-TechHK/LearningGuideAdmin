@@ -77,12 +77,15 @@ export function CourseEditorPage() {
   const showNotice = useCallback((message: string) => {
     setFailure(null);
     setNotice(message);
+    setToast(message ? { kind: 'success', text: message } : null);
   }, []);
   const reportFailure = useCallback(
     (action: string, result: ApiFailure) => {
       setNotice('');
+      const text = isStale(result) ? courseErrorText(locale, result) : courseFailureNotice(locale, action, result);
+      setToast({ kind: 'error', text });
       setFailure({
-        text: isStale(result) ? courseErrorText(locale, result) : courseFailureNotice(locale, action, result),
+        text,
         stale: isStale(result) || failureNeedsReload(result),
       });
     },
@@ -91,14 +94,10 @@ export function CourseEditorPage() {
 
   // 失败一直显示到手动关闭；成功 4 秒后自动消失。顶部条保留（stale 时需要“重新载入”按钮）。
   useEffect(() => {
-    if (failure) setToast({ kind: 'error', text: failure.text });
-  }, [failure]);
-  useEffect(() => {
-    if (!notice) return;
-    setToast({ kind: 'success', text: notice });
-    const timer = window.setTimeout(() => setToast(null), 4000);
+    if (toast?.kind !== 'success') return;
+    const timer = window.setTimeout(() => setToast(current => current === toast ? null : current), 4000);
     return () => window.clearTimeout(timer);
-  }, [notice]);
+  }, [toast]);
 
   // 预览入口（PREVIEW_ENTRY）：learner = 上游学员视角预览页；portal = 生产投影渲染草稿（一次点击生成链接并打开）。
   const previewEntry = cachedPreviewEntry();
@@ -218,9 +217,7 @@ export function CourseEditorPage() {
     setPreviewOpening(false);
     if (!result.success) {
       popup?.close();
-      setNotice(
-        `${courseText(locale, 'course.editor.couldNotCreatePortalPreview')} ${result.message ?? result.error}`,
-      );
+      reportFailure(courseText(locale, 'course.editor.couldNotCreatePortalPreview'), result);
       return;
     }
     if (popup) {

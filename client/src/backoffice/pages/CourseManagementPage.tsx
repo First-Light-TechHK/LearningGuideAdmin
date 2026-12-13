@@ -1,3 +1,4 @@
+import { useCourseExport } from '../lib/useCourseExport'
 import { courseText } from '../lib/i18n/courseText';
 import { courseCount } from '../lib/courseCount';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -123,7 +124,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   const [createCategoryId, setCreateCategoryId] = useState('')
   const [createMode, setCreateMode] = useState('VIDEO_AND_TEXT')
   const [createLanguages, setCreateLanguages] = useState<string[]>([locale.startsWith('zh') ? 'zh-CN' : 'en-GB'])
-  const [exportingId, setExportingId] = useState<string | null>(null)
+  const { run: runExport, exportingId } = useCourseExport('course-list')
   const fileRef = useRef<HTMLInputElement | null>(null)
   const rawFileRef = useRef<HTMLInputElement | null>(null)
   const openCourse = (id: string) => navigate(`/${locale}/course/${id}`)
@@ -180,7 +181,6 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   useEffect(() => {
     if (!showCreate) return
     let cancelled = false
-    setNextCode(null)
     void boRequest<{ code: string }>('/api/backoffice/courses/next-code').then((result) => {
       if (!cancelled) setNextCode(result.success ? result.data.code : '')
     })
@@ -338,38 +338,24 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setMessage(courseText(locale, 'course.list.courseHasNoLiveVersion'))
       return
     }
-    setExportingId(course.id)
     setMessage(null)
-    const start = await boRequest<{ jobId: string; fileName?: string }>(`/api/backoffice/courses/${course.id}/export`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ version: 'live' }),
+    await runExport(course.id, result => {
+      switch (result.kind) {
+        case 'ready':
+          setMessage(courseText(locale, 'course.list.packageExported', { courseCode: String(course.code) }))
+          return
+        case 'error':
+          setMessage(courseText(locale, 'course.list.exportFailedReason', { reason: courseErrorText(locale, result.failure) }))
+          return
+        case 'failed':
+          setMessage(courseText(locale, 'course.list.exportFailedReason', {
+            reason: result.detail ? serverText(result.detail, locale as Locale) : courseText(locale, 'course.list.unknownError'),
+          }))
+          return
+        case 'timeout':
+          setMessage(courseText(locale, 'course.list.exportTimedOutRetryFrom'))
+      }
     })
-    if (!start.success) {
-      setExportingId(null)
-      setMessage(uploadErrorText(locale, start.error, start.message, start))
-      return
-    }
-    for (let attempt = 0; attempt < 120; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      const status = await boRequest<{ status: string; progress: number; fileLabel?: string; error?: string }>(
-        `/api/backoffice/courses/export/${start.data.jobId}`,
-      )
-      if (!status.success) continue
-      if (status.data.status === 'READY') {
-        window.location.href = `/api/backoffice/courses/export/${start.data.jobId}/download`
-        setExportingId(null)
-        setMessage(courseText(locale, 'course.list.packageExported', { courseCode: String(course.code) }))
-        return
-      }
-      if (status.data.status === 'FAILED') {
-        setExportingId(null)
-        setMessage(courseText(locale, 'course.list.exportFailedReason', { reason: String(status.data.error ?? courseText(locale, 'course.list.unknownError')) }))
-        return
-      }
-    }
-    setExportingId(null)
-    setMessage(courseText(locale, 'course.list.exportTimedOutRetryFrom'))
   }
 
   async function changeCourseStatus() {
@@ -521,7 +507,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
               )}
             </div>}
             {canCreate && (
-              <button type="button" className="button" disabled={busy} onClick={() => setShowCreate(true)}>
+              <button type="button" className="button" disabled={busy} onClick={() => { setNextCode(null); setShowCreate(true) }}>
                 {courseText(locale, 'course.list.createCourse')}
               </button>
             )}

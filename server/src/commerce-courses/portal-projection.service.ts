@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -10,17 +9,34 @@ import {
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
-import { parseLocalized, pickLocalized } from '../common/i18n/localized';
+import { parseLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
 import { computeCompleteness } from './completeness';
-import { previewTextThroughPoint } from './text-structure';
-
-function videoContentId(...parts: string[]) {
-  return 'video-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-}
+import { lessonProjection } from './lesson-projection';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
+
+// Older imports can contain control characters that invalidate the entire
+// learner payload. Clean only the exhibit display copy, never the snapshot
+// used by the editor, package export or publication checks.
+function withReadableExhibits(lesson: SnapshotLesson): SnapshotLesson {
+  if (!lesson.exhibits?.length) return lesson;
+  const clean = (text: string) =>
+    text.replace(/\p{Cc}/gu, (char) =>
+      char.charCodeAt(0) < 32 && !'\n\r\t'.includes(char) ? ' ' : char,
+    );
+  const exhibits = lesson.exhibits.map((entry) => {
+    const localized = parseLocalized(entry.localized, EXHIBIT_FIELDS);
+    for (const fields of Object.values(localized)) {
+      if (fields.title) fields.title = clean(fields.title);
+      if (fields.description) fields.description = clean(fields.description);
+    }
+    const sourceText = entry.sourceText ? clean(entry.sourceText) : entry.sourceText;
+    return { ...entry, localized, sourceText };
+  });
+  return { ...lesson, exhibits };
+}
 
 function titleMap(localizations: Array<{ language: string; title: string }>) {
   return Object.fromEntries(
@@ -62,10 +78,18 @@ function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
       trialEnabled: false,
       trialRows: [],
     }));
-    if (!completeness.canPublish) return snapshot;
+    // Reconstruct the Study gate in effect before snapshots stored their visible IDs.
+    // New delivery limits block republishing but must not expose other unfinished lessons.
+    if (!completeness.steps.courseInformation.complete) return snapshot;
     visible = completeness.steps.content.lessons
-      .filter((lesson) => lesson.studyComplete)
+      .filter((lesson) => !lesson.issues.some(({ part, code }) =>
+        (part === 'LESSON_INFO' || part === 'STUDY') &&
+        code !== 'LESSON_DELIVERY_LIMIT' &&
+        code !== 'DELIVERY_TEXT_TOO_LONG' &&
+        code !== 'DELIVERY_TEXT_INVALID',
+      ))
       .map((lesson) => lesson.lessonId);
+    if (!visible.length) return snapshot;
   }
   const ids = new Set(visible);
   return {
@@ -303,7 +327,7 @@ export class PortalProjectionService {
       select: { snapshotData: true },
     });
     const snapshot = live?.snapshotData;
-    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(learnerSnapshot(snapshot)).includes(assetId)) return null;
+    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(learnerSnapshot(snapshot), courseId).includes(assetId)) return null;
     const asset = await this.prisma.courseMediaAsset.findFirst({
       where: { id: assetId, courseId },
       select: { storageKey: true, extension: true, size: true },
@@ -352,7 +376,7 @@ export class PortalProjectionService {
         select: { snapshotData: true },
       });
       const snapshot = version?.snapshotData;
-      if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(snapshot).includes(assetId)) return null;
+      if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(snapshot, courseId).includes(assetId)) return null;
     }
     const asset = await this.prisma.courseMediaAsset.findFirst({
       where: { id: assetId, courseId },
@@ -432,6 +456,8 @@ export class PortalProjectionService {
       title: loc?.title ?? row.slug,
       publishedVersionId: row.liveVersionId,
       titlesByLanguage: titleMap(snapshot.course.localizations),
+      shortDescriptionsByLanguage: Object.fromEntries(snapshot.course.localizations
+        .map(loc => [loc.language, loc.shortDescription ?? ''])),
       subtitle: row.subtitle ?? null,
       shortDescription: loc?.shortDescription ?? null,
       description: loc?.overview ?? null,
@@ -504,7 +530,7 @@ export class PortalProjectionService {
     const trialRowByLesson = new Map(
       row.trialRows.map((trial) => [trial.lessonId, trial]),
     );
-    const lessons = [...snapshot.course.lessons].sort(
+    const lessons = snapshot.course.lessons.map(withReadableExhibits).sort(
       (a, b) => a.sortOrder - b.sortOrder,
     );
     return {
@@ -513,6 +539,8 @@ export class PortalProjectionService {
       code: snapshot.course.code ?? row.code,
       title: loc?.title ?? row.slug,
       titlesByLanguage: titleMap(snapshot.course.localizations),
+      shortDescriptionsByLanguage: Object.fromEntries(snapshot.course.localizations
+        .map(loc => [loc.language, loc.shortDescription ?? ''])),
       subtitle: row.subtitle ?? null,
       shortDescription: loc?.shortDescription ?? null,
       description: loc?.overview ?? null,
@@ -590,8 +618,9 @@ export class PortalProjectionService {
                   language,
                   {
                     summary: localized.description ?? null,
+                    resources: lessonProjection.resources(lesson, language, row.id),
                     durationSeconds: lessonVideoDuration(lesson.id, language, localized),
-                    contents: this.rebuildContents(
+                    contents: lessonProjection.rebuildContents(
                       lesson,
                       snapshot,
                       row.id,
@@ -645,7 +674,7 @@ export class PortalProjectionService {
                     textCutoffCode: defaultTextCutoff.code,
                   }
                 : null,
-              contents: this.rebuildContents(
+              contents: lessonProjection.rebuildContents(
                 lesson, snapshot, row.id, defaultLanguage,
                 isPublic ? defaultTextCutoff.code : undefined,
               ),
@@ -655,210 +684,6 @@ export class PortalProjectionService {
         },
       ],
     };
-  }
-
-  private rebuildContents(
-    lesson: SnapshotLesson,
-    snapshot: VersionSnapshot,
-    courseId: string,
-    language = snapshot.course.defaultContentLanguage,
-    textCutoffCode?: string | null,
-  ) {
-    const loc = this.pickLocalization(
-      lesson.localizations,
-      language,
-    );
-    const contents: unknown[] = [];
-    if (loc?.videoSegments?.length) {
-      let offsetSeconds = 0;
-      const firstSegmentId = loc.videoSegments[0].id;
-      const isLegacyDefault = language === snapshot.course.defaultContentLanguage;
-      const exhibitByCode = new Map(lesson.exhibits.map((exhibit) => [exhibit.code, exhibit]));
-      for (const [index, segment] of loc.videoSegments.entries()) {
-        const legacySegment = isLegacyDefault && segment.id.startsWith('legacy:');
-        const rootId = legacySegment
-          ? `${lesson.code}-video`
-          : videoContentId(lesson.id, language, segment.id);
-        const nodes = legacySegment ? this.buildVideoNodes(lesson, loc.language, courseId, segment.id, firstSegmentId) : (lesson.triggers ?? []).flatMap((trigger, triggerIndex) => {
-          if (trigger.language !== loc.language || (trigger.videoSegmentId ?? firstSegmentId) !== segment.id ||
-            trigger.timeSeconds === null || !trigger.exhibitCode) return [];
-          const exhibit = exhibitByCode.get(trigger.exhibitCode);
-          return exhibit ? [{
-            id: videoContentId(rootId, exhibit.code, String(triggerIndex)),
-            title: pickLocalized(parseLocalized(exhibit.localized, EXHIBIT_FIELDS), 'title', loc.language, exhibit.code),
-            type: this.mapExhibitType(exhibit.type),
-            url: exhibit.mediaAssetId ? this.mediaUrl(courseId, exhibit.mediaAssetId) : undefined,
-            triggerTime: trigger.timeSeconds,
-          }] : [];
-        });
-        const base = {
-          id: rootId, type: 'video', title: '', mode: 'lecture',
-          url: this.mediaUrl(courseId, segment.assetId), nodes,
-          videoSegment: { id: segment.id, index, offsetSeconds, durationSeconds: segment.durationSeconds },
-        };
-        contents.push(base);
-        const segmentPoints = lesson.learningPoints.filter((point) => point.language === loc.language && point.source === 'VIDEO' &&
-          (point.videoSegmentId ?? firstSegmentId) === segment.id && point.timeSeconds !== null);
-        if (segmentPoints.length > 0) {
-          // Keep the established learner bookmark IDs and exhibit grouping for
-          // old single-video lessons as they move to the segment projection.
-          const videoPoints = [...segmentPoints].sort((a, b) =>
-            (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || (a.timeSeconds ?? 0) - (b.timeSeconds ?? 0));
-          const starts = videoPoints.map((point) => Math.max(0, Math.round(point.timeSeconds ?? 0)));
-          const buckets: Array<typeof nodes> = videoPoints.map(() => []);
-          const orderedIndices = videoPoints.map((_, pointIndex) => pointIndex)
-            .sort((a, b) => starts[a] - starts[b] || a - b);
-          for (const node of nodes) {
-            let targetIndex = orderedIndices[0];
-            for (const pointIndex of orderedIndices) {
-              if (starts[pointIndex] <= node.triggerTime) targetIndex = pointIndex;
-            }
-            buckets[targetIndex].push(node);
-          }
-          const usedIds = new Set<string>();
-          for (const [pointIndex, point] of videoPoints.entries()) {
-            const codePart = point.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${pointIndex + 1}`;
-            const pointId = legacySegment ? `${lesson.code}-video-${codePart}` : videoContentId(rootId, point.code);
-            let id = pointId;
-            let suffix = 2;
-            while (usedIds.has(id)) id = `${pointId}-${suffix++}`;
-            usedIds.add(id);
-            contents.push({ ...base, id, title: point.title?.trim() || loc.title || lesson.code, startSeconds: starts[pointIndex], nodes: buckets[pointIndex] });
-          }
-        }
-        offsetSeconds += segment.durationSeconds ?? 0;
-      }
-    } else if (loc?.videoAssetId) {
-      const videoUrl = this.mediaUrl(courseId, loc.videoAssetId);
-      const nodes = this.buildVideoNodes(lesson, loc.language, courseId);
-      const videoPoints = [...(lesson.learningPoints ?? [])]
-        .filter((lp) => lp.source === 'VIDEO' && lp.language === loc.language)
-        .sort(
-          (a, b) =>
-            (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
-            (a.timeSeconds ?? 0) - (b.timeSeconds ?? 0),
-        );
-      if (videoPoints.length > 0) {
-        const starts = videoPoints.map((lp) =>
-          Math.max(0, Math.round(lp.timeSeconds ?? 0)),
-        );
-        const buckets: Array<typeof nodes> = videoPoints.map(() => []);
-        const orderedIndices = videoPoints
-          .map((_, index) => index)
-          .sort((a, b) => starts[a] - starts[b] || a - b);
-        for (const node of nodes) {
-          let targetIndex = orderedIndices[0];
-          for (const index of orderedIndices) {
-            if (starts[index] <= node.triggerTime) targetIndex = index;
-          }
-          buckets[targetIndex].push(node);
-        }
-        const usedIds = new Set<string>();
-        for (const [index, lp] of videoPoints.entries()) {
-          const codePart =
-            lp.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${index + 1}`;
-          let id = `${lesson.code}-video-${codePart}`;
-          let suffix = 2;
-          while (usedIds.has(id)) {
-            id = `${lesson.code}-video-${codePart}-${suffix++}`;
-          }
-          usedIds.add(id);
-          contents.push({
-            id,
-            title: lp.title?.trim() || loc.title || lesson.code,
-            type: 'video',
-            mode: 'lecture',
-            url: videoUrl,
-            startSeconds: starts[index],
-            nodes: buckets[index],
-          });
-        }
-      } else {
-        contents.push({
-          id: `${lesson.code}-video`,
-          title: loc.title || lesson.code,
-          type: 'video',
-          mode: 'lecture',
-          url: videoUrl,
-          nodes,
-        });
-      }
-    }
-    if (loc?.textHtml) {
-      contents.push({
-        id: `${lesson.code}-text`,
-        title: loc.title || lesson.code,
-        type: 'text',
-        mode: 'lecture',
-        html: loc.textHtml,
-        ...(textCutoffCode !== undefined ? {
-          previewHtml: previewTextThroughPoint(loc.textHtml, textCutoffCode, (lesson.learningPoints ?? [])
-            .filter((point) => point.source === 'TEXT' && point.language === loc.language)),
-        } : {}),
-        nodes: [],
-      });
-    }
-    return contents;
-  }
-
-  private buildVideoNodes(
-    lesson: SnapshotLesson,
-    language: string,
-    courseId: string,
-    videoSegmentId?: string,
-    defaultVideoSegmentId?: string,
-  ) {
-    const usedIds = new Set<string>();
-    const uniqueId = (base: string) => {
-      const clean = base.replace(/[^a-zA-Z0-9_-]/g, '') || 'exhibit';
-      let id = clean;
-      let suffix = 2;
-      while (usedIds.has(id)) id = `${clean}-${suffix++}`;
-      usedIds.add(id);
-      return id;
-    };
-    const nodes: Array<{
-      id: string;
-      title: string;
-      type: string;
-      url?: string;
-      triggerTime: number;
-    }> = [];
-    for (const exhibit of lesson.exhibits) {
-      const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
-      const title = pickLocalized(localized, 'title', language, exhibit.code);
-      const allTriggers = lesson.triggers.filter(
-        (entry) =>
-          entry.exhibitCode === exhibit.code && entry.language === language,
-      );
-      const triggers = videoSegmentId
-        ? allTriggers.filter((entry) => (entry.videoSegmentId ?? defaultVideoSegmentId) === videoSegmentId)
-        : allTriggers;
-      const url = exhibit.mediaAssetId
-        ? this.mediaUrl(courseId, exhibit.mediaAssetId)
-        : undefined;
-      const type = this.mapExhibitType(exhibit.type);
-      if (triggers.length > 0) {
-        for (const trigger of triggers) {
-          nodes.push({
-            id: uniqueId(exhibit.code),
-            title,
-            type,
-            url,
-            triggerTime: Math.max(0, trigger.timeSeconds ?? 0),
-          });
-        }
-      } else if (allTriggers.length === 0) {
-        nodes.push({
-          id: uniqueId(exhibit.code),
-          title,
-          type,
-          url,
-          triggerTime: 0,
-        });
-      }
-    }
-    return nodes;
   }
 
   private localizedDetail(localization: VersionSnapshot['course']['localizations'][number]) {
@@ -911,10 +736,6 @@ export class PortalProjectionService {
     return items;
   }
 
-  private mediaUrl(courseId: string, assetId: string): string {
-    return `/api/portal/v1/media/${courseId}/assets/${assetId}`;
-  }
-
   /** 按语言取视频截止秒数，缺省回退到单语言字段。 */
   private cutoffForLanguage(
     byLanguage: unknown,
@@ -950,10 +771,5 @@ export class PortalProjectionService {
     }, 0);
   }
 
-  private mapExhibitType(type: string): string {
-    if (type === 'IMAGE') return 'image';
-    if (type === 'VIDEO') return 'video';
-    if (type === 'MODEL3D') return 'model3d';
-    return 'image';
-  }
+
 }

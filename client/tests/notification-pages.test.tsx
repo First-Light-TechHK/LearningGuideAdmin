@@ -5,7 +5,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { NotificationConfigurationPage } from '../src/backoffice/pages/notification/NotificationConfigurationPage'
+import { Link } from 'react-router-dom'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
@@ -840,4 +842,40 @@ test('notification email preview localises the footer in the message language', 
   assert.match(view.container.textContent ?? '', /隐私政策/)
   view.rerender(<NotificationPreview copy={{ emailBody: 'English message body' }} channel="email" locale="zh-CN" messageLocale="en-GB" />)
   assert.ok(screen.getByText(/have a Learning Guide subscription/))
+})
+
+test('a delayed template response from the previous locale cannot replace a newer list', async () => {
+  let resolveOld!: (reply: Response) => void
+  const previous = new Promise<Response>(resolve => { resolveOld = resolve })
+  let calls = 0
+  globalThis.fetch = async input => {
+    if (String(input).endsWith('/templates')) {
+      calls++
+      if (calls === 1) return previous
+      return ok({ templates: [template({ name: '新模板' })] })
+    }
+    return ok({ broadcasts: [], total: 0 })
+  }
+  render(
+    <EmployeeContext.Provider value={employee}>
+      <MemoryRouter initialEntries={['/en-GB/settings']}>
+        <Routes>
+          <Route path="/:locale/settings" element={<>
+            <Link to="/zh-CN/settings">Switch language</Link>
+            <NotificationConfigurationPage />
+          </>} />
+        </Routes>
+      </MemoryRouter>
+    </EmployeeContext.Provider>,
+  )
+  await waitFor(() => assert.equal(calls, 1))
+  fireEvent.click(screen.getByText('Switch language'))
+  await screen.findByText('新模板')
+  await act(async () => {
+    resolveOld(await ok({ templates: [template({ name: 'Previous locale' })] }))
+    await previous
+  })
+  assert.equal(calls, 2)
+  assert.ok(screen.getByText('新模板'))
+  assert.equal(screen.queryByText('Previous locale'), null)
 })

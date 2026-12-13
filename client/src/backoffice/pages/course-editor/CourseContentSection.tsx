@@ -1,17 +1,17 @@
 import { courseText, courseUiLocale } from '../../lib/i18n/courseText';
 import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
-import { boRequest, type ApiFailure } from '../../lib/api';
+import { boRequest } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
 import { exhibitOrderBody, lessonCreateBody, lessonOrderBody, movedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
 import { useReportFailure } from './feedback';
-import { formatBytes, uploadFileWithProgress } from '../../lib/upload';
+import { formatBytes } from '../../lib/upload';
 import { useMediaLimits } from '../../lib/mediaLimits';
 import { UploadProgress } from '../../components/UploadProgress';
 import { UnderstandingPanel } from './UnderstandingPanel';
@@ -23,22 +23,20 @@ import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
 import { buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
-import { exactLoc, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
-import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, settleStudy, startStudySave, type StudySave, type StudyField, type StudyResult } from './drafts/studySave';
+import { exactLoc, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
+import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, startStudySave, type StudySave, type StudyField, type StudyResult } from './drafts/studySave';
 import { mayAdvanceStudy, needsRowIds, readStudy, type RevisionRecheck, type StudyHead } from './drafts/studyReadback';
 import { submitStudy, syncStudyDrafts, syncSharedChoice } from './studyRequest';
 import { isDirty, sameValue } from './drafts/merge';
 import { useDraftAutosave } from './useDraftPersistence';
-import { getDraftStoreVersion, readDraft, removeDraft, subscribeDraftStore, type DraftIdentity } from '../../lib/editorDraftStore';
+import { readDraft, removeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
-type UploadResult = { id: string; kind?: string; originalName?: string };
-
-type ExhibitUploadState = {
-  index: number;
-  total: number;
-  fileName: string;
-  pct: number;
-} | null;
+import { isStudyPartIssue, isVideoStudyIssue, isTextStudyIssue, useContentIssueFocus } from './useContentIssueFocus';
+import { parseTextLearningPoints } from './textLearningPoints';
+import { useOtherDirtyLanguages } from './useOtherDirtyLanguages';
+import { nextStudyCommand, studyOutcome } from './drafts/studyOutcome';
+import { savedStudyText } from './studyFeedback';
+import { uploadExhibits, type ExhibitUploadState } from './exhibitBatch';
 
 function displayLessonTitle(lesson: Lesson | undefined, language: string): string {
   if (!lesson) return '';
@@ -46,37 +44,6 @@ function displayLessonTitle(lesson: Lesson | undefined, language: string): strin
   if (exact) return exact;
   const fallback = lesson.localizations?.find((item) => item.title?.trim())?.title?.trim();
   return fallback || lesson.code;
-}
-
-function isVideoStudyIssue(issue: CourseIssue): boolean {
-  return (
-    issue.field === 'video' ||
-    issue.field === 'video.duration' ||
-    issue.field === 'videoLearningPoints' ||
-    issue.field.startsWith('videoLearningPoints[') ||
-    issue.field.startsWith('triggers[')
-  );
-}
-
-function isTextStudyIssue(issue: CourseIssue): boolean {
-  return (
-    issue.field === 'text' ||
-    issue.field === 'textLearningPoints' ||
-    issue.field.startsWith('textLearningPoints[')
-  );
-}
-
-function isStudyPartIssue(issue: CourseIssue): boolean {
-  return (
-    issue.part === 'STUDY' ||
-    (!issue.part &&
-      issue.field !== 'title' &&
-      issue.field !== 'description' &&
-      issue.field !== 'knowledge' &&
-      issue.field !== 'application' &&
-      !issue.field.startsWith('knowledge[') &&
-      !issue.field.startsWith('application.'))
-  );
 }
 
 function overlaySharedFields(
@@ -91,14 +58,6 @@ function overlaySharedFields(
     }
   }
   return next;
-}
-
-function hasLanguageSpecificDirty(draft: LessonDraft, server: LessonDraft): boolean {
-  return (
-    !sameValue(draft.videoLps, server.videoLps) ||
-    !sameValue(draft.triggerRows, server.triggerRows) ||
-    !sameValue(draft.textHtml, server.textHtml)
-  );
 }
 
 function beyondVideoLengthHint(locale: string, timeText: string, duration: number | null | undefined): { text: string; neutral: boolean } {
@@ -124,29 +83,10 @@ function beyondVideoLengthHint(locale: string, timeText: string, duration: numbe
   return { text: courseText(locale, 'course.content.enterTimeAsMmSs'), neutral: false };
 }
 
-/**
- * 推荐阅读只有一份列表。服务器保存时把没出现在请求里的行都删掉（别的语言的旧行本应并入这一份），
- * 所以这里要列出全部行，保存时才不会把其他语言的行误删。
- */
-export function readingsOf(lesson: Lesson) {
-  return lesson.readings;
-}
-
 function lessonVideoDuration(localization: ReturnType<typeof exactLoc>): number | null {
   if (!localization?.videoSegments?.length) return localization?.videoDurationSeconds ?? null;
   if (localization.videoSegments.some((segment) => segment.durationSeconds == null)) return null;
   return localization.videoSegments.reduce((sum, segment) => sum + (segment.durationSeconds ?? 0), 0);
-}
-
-/**
- * 正文里的一级标题（H1）和服务器盖在它身上的学习点编号（data-lp）。
- * 只用来在编辑器旁边列出标题；标题下有没有正文、标题是不是空的，由服务器的 completeness.issues 判断。
- */
-export function parseTextLearningPoints(html: string): Array<{ heading: string; code: string | null }> {
-  return [...html.matchAll(/<h1\b([^>]*)>([\s\S]*?)<\/h1>/gi)].map((match) => ({
-    heading: match[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim(),
-    code: match[1].match(/\bdata-lp\s*=\s*"([^"]*)"/i)?.[1] ?? null,
-  }));
 }
 
 export function CourseContentSection({
@@ -223,10 +163,7 @@ export function CourseContentSection({
   const [videoList, setVideoList] = useState<{ key: string; segments: LessonVideoSegment[] } | null>(null);
   const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState<{ lessonId: string; course: CourseDetail; text: string } | null>(null);
 
-
-  useEffect(() => {
-    setExhibitRefreshNotice(null);
-  }, [course]);
+  if (exhibitRefreshNotice && exhibitRefreshNotice.course !== course) setExhibitRefreshNotice(null);
 
   const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
   const activeLesson = sortedLessons.find((lesson) => lesson.id === activeLessonId) ?? sortedLessons[0];
@@ -237,149 +174,6 @@ export function CourseContentSection({
   const hasVideo = course.learningMode !== 'TEXT_ONLY';
   const hasText = course.learningMode !== 'VIDEO_ONLY';
   const lessonCompleteness = (course.completeness.steps.content.lessons ?? []).find((item) => item.lessonId === activeLesson?.id);
-
-  const focusIssue = issueFocus?.step === 'COURSE_CONTENT' ? issueFocus : null;
-  const focusIsLessons = focusIssue?.field === 'lessons';
-  const focusIsInfo = Boolean(
-    focusIssue &&
-      !focusIsLessons &&
-      (focusIssue.part === 'LESSON_INFO' || focusIssue.field === 'title' || focusIssue.field === 'description'),
-  );
-  const focusIsUnderstanding = Boolean(
-    focusIssue &&
-      !focusIsLessons &&
-      !focusIsInfo &&
-      (focusIssue.part === 'UNDERSTANDING' || /^(knowledge|application)(\[|\.|$)/.test(focusIssue.field)),
-  );
-  const focusTargetPart: 'study' | 'understanding' | null =
-    !focusIssue || focusIsLessons || focusIsInfo
-      ? null
-      : focusIsUnderstanding
-        ? 'understanding'
-        : 'study';
-  const focusWantsText = Boolean(
-    focusIssue &&
-      (focusIssue.field === 'text' ||
-        focusIssue.field === 'textLearningPoints' ||
-        focusIssue.field.startsWith('textLearningPoints[')),
-  );
-  const focusWantsVideo = Boolean(
-    focusIssue &&
-      (focusIssue.field === 'video' ||
-        focusIssue.field === 'video.duration' ||
-        focusIssue.field === 'videoLearningPoints' ||
-        focusIssue.field.startsWith('videoLearningPoints[') ||
-        focusIssue.field.startsWith('triggers[')),
-  );
-  const focusTargetStudyTab: 'video' | 'text' | null =
-    focusTargetPart === 'study'
-      ? focusWantsText && hasText
-        ? 'text'
-        : focusWantsVideo && hasVideo
-          ? 'video'
-          : null
-      : null;
-  const focusReady = Boolean(
-    focusIssue &&
-      (focusIsLessons ||
-        ((!focusIssue.lessonId || activeLesson?.id === focusIssue.lessonId) &&
-          (!focusIssue.language ||
-            !course.learningLanguages.includes(focusIssue.language) ||
-            contentLanguage === focusIssue.language))),
-  );
-
-  const [alignedFocusIssue, setAlignedFocusIssue] = useState<CourseIssue | null>(null);
-
-  // Phase 2: once part, studyTab, lessonId, and contentLanguage have settled, focus the DOM target.
-  useEffect(() => {
-    if (!focusIssue || !focusReady || alignedFocusIssue !== focusIssue) return;
-    if (focusTargetPart && part !== focusTargetPart) return;
-    if (focusTargetStudyTab && studyTab !== focusTargetStudyTab) return;
-    if (focusTargetPart === 'understanding') return;
-
-    const frame = window.requestAnimationFrame(() => {
-      let target: HTMLElement | null = null;
-      let textPointTarget: HTMLElement | null = null;
-      let textEditorTarget: HTMLElement | null = null;
-      if (focusIsLessons) {
-        target = document.querySelector<HTMLElement>('[data-testid="add-lesson"]');
-      } else {
-        const root = document.querySelector<HTMLElement>('[data-testid="content-detail"]');
-        if (root) {
-          if (focusIsInfo) {
-            const isZh = focusIssue.language === 'zh-CN';
-            if (focusIssue.field === 'title') {
-              target = root.querySelector<HTMLElement>(isZh ? '[data-testid="lesson-title-zh"]' : '[data-testid="lesson-title-en"]');
-            } else if (focusIssue.field === 'description') {
-              target = root.querySelector<HTMLElement>(isZh ? '[data-testid="lesson-desc-zh"]' : '[data-testid="lesson-desc-en"]');
-            }
-          } else if (focusIssue.field === 'video' || focusIssue.field === 'video.duration') {
-            target =
-              root.querySelector<HTMLElement>('[data-testid="video-upload-trigger"]') ??
-              root.querySelector<HTMLElement>('[data-testid="video-study-panel"]');
-          } else if (focusIssue.field === 'videoLearningPoints') {
-            target = root.querySelector<HTMLElement>('[data-testid="add-point"]');
-          } else if (focusIssue.field === 'readings') {
-            target = root.querySelector<HTMLElement>('[data-testid="add-reading"]');
-          } else if (focusIssue.field.startsWith('exhibits[')) {
-            const code = focusIssue.rowKey ?? focusIssue.field.match(/^exhibits\[([^\]]+)\]/)?.[1];
-            if (code) {
-              const row = Array.from(root.querySelectorAll<HTMLElement>('[data-exhibit-code]')).find(
-                (element) => element.dataset.exhibitCode === code,
-              );
-              target = row?.querySelector<HTMLElement>('[data-testid="exhibit-action"]') ?? row ?? null;
-            }
-          } else if (focusWantsText) {
-            const textEditor = root.querySelector<HTMLElement>('[data-testid="text-editor"]');
-            const pointCode = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
-            if (textEditor && pointCode) {
-              textPointTarget = Array.from(textEditor.querySelectorAll<HTMLElement>('[data-lp]')).find(
-                (heading) => heading.dataset.lp === pointCode,
-              ) ?? null;
-              textEditorTarget = textEditor;
-            }
-            target ??=
-              textEditor ??
-              root.querySelector<HTMLElement>('[data-testid="text-study-panel"]');
-          } else {
-            const rowKey = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
-            const specificField = focusIssue.field.match(/\.([^.]+)$/)?.[1];
-            if (rowKey !== undefined) {
-              const rowSelector = focusIssue.field.startsWith('videoLearningPoints[')
-                ? '[data-testid="point-row"][data-issue-row]'
-                : focusIssue.field.startsWith('triggers[')
-                  ? '[data-testid="trigger-row"][data-issue-row]'
-                  : focusIssue.field.startsWith('readings[')
-                    ? '[data-testid="reading-row"][data-issue-row]'
-                    : '[data-issue-row]';
-              const row = Array.from(root.querySelectorAll<HTMLElement>(rowSelector)).find(
-                (element) => element.dataset.issueRow === rowKey,
-              );
-              if (row && specificField) {
-                target = row.querySelector<HTMLElement>(`[data-issue-field="${specificField}"]`);
-              }
-              target ??= row ?? null;
-            }
-          }
-          target ??= root;
-        }
-      }
-      if (textPointTarget && textEditorTarget) {
-        textPointTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        textEditorTarget.focus({ preventScroll: true });
-        const range = document.createRange();
-        range.selectNodeContents(textPointTarget);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      } else {
-        target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        target?.focus({ preventScroll: true });
-      }
-      onIssueFocused?.();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [focusIssue, focusReady, alignedFocusIssue, focusIsLessons, focusIsInfo, focusWantsText, focusTargetPart, focusTargetStudyTab, part, studyTab, onIssueFocused]);
 
   const [draftSource, setDraftSource] = useState<{
     courseId: string;
@@ -446,10 +240,12 @@ export function CourseContentSection({
   const [draftServerChanged, setDraftServerChanged] = useState(false);
   const liveDraftRef = useRef({ identity: currentDraftIdentity, draft: outgoingDraft, base: serverDraft, revision });
 
-  liveDraftRef.current = {
-    identity: `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`,
-    draft: outgoingDraft, base: draftSource?.snapshot ?? serverDraft, revision,
-  };
+  // Only a committed render can advance the draft a late save will acknowledge.
+  useLayoutEffect(() => {
+    liveDraftRef.current = {
+      identity: currentDraftIdentity, draft: outgoingDraft, base: draftSource?.snapshot ?? serverDraft, revision,
+    };
+  });
   if (
     !draftSource ||
     draftSource.courseId !== course.id ||
@@ -490,16 +286,7 @@ export function CourseContentSection({
     setConflicts(refreshed.conflicts);
   }
 
-  const currentDraft: LessonDraft = {
-    titleEn: lessonTitleEn,
-    titleZh: lessonTitleZh,
-    descEn: lessonDescEn,
-    descZh: lessonDescZh,
-    videoLps,
-    triggerRows,
-    readingRows,
-    textHtml,
-  };
+  const currentDraft = outgoingDraft;
   const draftBase = draftSource?.snapshot ?? serverDraft;
   useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty, 500, conflicts);
   // 草稿回到与服务器一致（保存后重载合并 / 用户改回原值）时视为无草稿，恢复提示随之消失。
@@ -509,26 +296,9 @@ export function CourseContentSection({
     setDraftServerChanged(false);
   }
 
-  const draftStoreVersion = useSyncExternalStore(subscribeDraftStore, getDraftStoreVersion, getDraftStoreVersion);
-  const otherDirtyLanguages = useMemo(() => {
-    if (draftStoreVersion < 0 || !canEdit || !activeLesson) return [];
-    const next: string[] = [];
-    for (const language of course.learningLanguages) {
-      if (language === contentLanguage) continue;
-      const identity: DraftIdentity = {
-        courseId: course.id,
-        step: 'study',
-        lessonId: activeLesson.id,
-        language,
-      };
-      const stored = readDraft(identity, parseLessonDraft);
-      if (!stored) continue;
-      const otherServer = readStudy(studyCourse, studyLesson, language, studyHead).draft;
-      const merged = mergeLessonDraft(stored.draft, stored.base, otherServer);
-      if (hasLanguageSpecificDirty(merged, otherServer)) next.push(language);
-    }
-    return next;
-  }, [course, activeLesson, contentLanguage, canEdit, draftStoreVersion, studyCourse, studyLesson, studyHead]);
+  const otherDirtyLanguages = useOtherDirtyLanguages(
+    course, canEdit ? activeLesson?.id : undefined, contentLanguage, studyCourse, studyLesson, studyHead,
+  );
 
   const [studyMode, setStudyMode] = useState<boolean | null>(null);
   if (studyMode !== hasVideo) {
@@ -536,14 +306,10 @@ export function CourseContentSection({
     setStudyTab(hasVideo ? 'video' : 'text');
   }
 
-  // Phase 1: align part & studyTab with target focusIssue before Phase 2 runs in useEffect.
-  if (!focusIssue && alignedFocusIssue !== null) {
-    setAlignedFocusIssue(null);
-  } else if (focusIssue && focusReady && alignedFocusIssue !== focusIssue) {
-    setAlignedFocusIssue(focusIssue);
-    if (focusTargetPart && part !== focusTargetPart) setPart(focusTargetPart);
-    if (focusTargetStudyTab && studyTab !== focusTargetStudyTab) setStudyTab(focusTargetStudyTab);
-  }
+  const focusReady = useContentIssueFocus({
+    issueFocus, activeLessonId: activeLesson?.id, languages: course.learningLanguages,
+    contentLanguage, hasVideo, hasText, part, setPart, studyTab, setStudyTab, onIssueFocused,
+  });
 
   const [importLanguage, setImportLanguage] = useState(contentLanguage);
   if (importLanguage !== contentLanguage) {
@@ -625,13 +391,8 @@ export function CourseContentSection({
       readingVersion: draftSource?.readingVersion, hasText, hasVideo,
       defaultSegment: visibleSegments.length > 1 ? visibleSegments[0].id : undefined,
     }, {draft:currentDraft,base:draftBase}, crypto.randomUUID());
-    if (!retryRows && !Object.keys(candidate.body.patch).length) return;
-    const previous = retry.current.get(targetIdentity);
-    const unchanged = previous && previous.revision === revision &&
-      previous.body.expectedVersion === candidate.body.expectedVersion &&
-      sameValue(previous.body.patch, candidate.body.patch);
-    // An ambiguous insertion must be identified before sending any later edits.
-    const command = retryRows ?? (unchanged ? previous : candidate);
+    const command = nextStudyCommand(candidate, retry.current.get(targetIdentity), retryRows);
+    if (!command) return;
     const requestId = command.body.requestId;
     const isCurrent = beginStudySave(requestId);
     retry.current.set(targetIdentity,command);
@@ -648,86 +409,65 @@ export function CourseContentSection({
       if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
       return;
     }
-    if (!result.success) {
-      const stale = result.status === 412 && result.code === 'COURSE_STALE';
-      const uncertain = !result.status || result.status >= 500;
-      if (!uncertain || !needsRowIds(command)) setAwaitingReceipt(null);
-      if (!uncertain) retry.current.delete(targetIdentity);
-      if (stale) {
-        const latest = result.details?.revision;
-        const decision = typeof latest === 'number' ? settleStudy(command, live.revision, { stale: latest }) : 'ignore';
-        if (typeof latest === 'number' && (decision === 'refresh' || decision === 'recheck')) {
-          if (decision === 'refresh') setRefreshRequired(previous => Math.max(previous ?? 0, latest));
+    const outcome = studyOutcome(command, live.revision, result);
+    if (outcome.kind !== 'unconfirmed' || !outcome.awaitRows) setAwaitingReceipt(null);
+    if (outcome.kind !== 'unconfirmed') retry.current.delete(targetIdentity);
+    try {
+      switch (outcome.kind) {
+        case 'ignore':
+          setSaveStatus(null);
+          return;
+        case 'unconfirmed':
+          setSaveStatus({ kind: 'error', text: t(local, 'course.ui.studyUnconfirmed'), identity: targetIdentity });
+          return;
+        case 'refresh':
+        case 'recheck': {
+          const { latest } = outcome;
+          if (outcome.kind === 'refresh') setRefreshRequired(previous => Math.max(previous ?? 0, latest));
           setSaveStatus({ kind: 'error', text: t(local, 'course.ui.studyStale', { revision: latest }), identity: targetIdentity });
-          await onReload(decision === 'recheck'
+          await onReload(outcome.kind === 'recheck'
             ? { requestId, courseId: command.courseId, attempted: command.revision, reported: latest }
             : undefined);
-        } else setSaveStatus(null);
-      } else {
-        const field = result.details?.studyField;
-        if (active && (field === 'points' || field === 'triggers' || field === 'readings')) placeRowError(field,result);
-        const action = t(local,'course.ui.studyFailed');
-        const text = uncertain ? t(local,'course.ui.studyUnconfirmed')
-          : result.code === 'REQUEST_ID_REUSED' ? t(local,'course.ui.studyReused')
-          : `${action}: ${courseErrorText(locale,result)}`;
-        setSaveStatus({kind:'error',text,identity:targetIdentity});
-        if (active && !uncertain) reportFailure(action,result);
+          return;
+        }
+        case 'rejected': {
+          const { failure } = outcome;
+          const field = failure.details?.studyField;
+          if (active && (field === 'points' || field === 'triggers' || field === 'readings')) placeRowError(field, failure);
+          const action = t(local, 'course.ui.studyFailed');
+          const text = failure.code === 'REQUEST_ID_REUSED' ? t(local, 'course.ui.studyReused')
+            : `${action}: ${courseErrorText(locale, failure)}`;
+          setSaveStatus({ kind: 'error', text, identity: targetIdentity });
+          if (active) reportFailure(action, failure);
+          return;
+        }
+        case 'confirm':
+          onStudySaved(command, outcome.receipt);
+          setSaveStatus(null);
+          return;
       }
+      const { receipt } = outcome;
+      onStudySaved(command, receipt);
+      const accepted = acceptedDraft(receipt);
+      syncStudyDrafts(command, course.learningLanguages, accepted);
+      const sameLesson = live.identity.startsWith(`${course.id}:${lessonId}:`);
+      if (sameLesson) {
+        const next = acknowledgeStudy(live,command.sent,accepted,!active);
+        applyDraft(next.draft);
+        setDraftSource(current => current && current.courseId === course.id && current.lessonId === lessonId
+          ? {...current,snapshot:next.base,revision:receipt.revision,readingVersion:receipt.readingVersion ?? current.readingVersion}
+          : current);
+      }
+      const reloaded = await onReload();
+      if (!isCurrent()) return;
+      setSaveStatus({
+        kind: 'saved', identity: targetIdentity,
+        text: savedStudyText(locale, targetLanguage, lessonId, reloaded, new Date()),
+      });
+      if (reloaded !== null) onNotice(courseText(locale, 'course.content.studyExplorationSaved'));
+    } finally {
       if (isCurrent()) setSavingRevision(null);
-      return;
     }
-    const settled = settleStudy(command,live.revision,result.data);
-    if (settled !== 'invalid' || !needsRowIds(command)) setAwaitingReceipt(null);
-    if (settled !== 'invalid') retry.current.delete(targetIdentity);
-    if (settled === 'confirm') onStudySaved(command, result.data);
-    if (settled !== 'apply') {
-      setSaveStatus(settled === 'invalid' ? {kind:'error',text:t(local,'course.ui.studyUnconfirmed'),identity:targetIdentity} : null);
-      setSavingRevision(null);
-      return;
-    }
-    onStudySaved(command, result.data);
-    const accepted = acceptedDraft(result.data);
-    syncStudyDrafts(command, course.learningLanguages, accepted);
-    const sameLesson = live.identity.startsWith(`${course.id}:${lessonId}:`);
-    if (sameLesson) {
-      const next = acknowledgeStudy(live,command.sent,accepted,!active);
-      applyDraft(next.draft);
-      setDraftSource(current => current && current.courseId === course.id && current.lessonId === lessonId
-        ? {...current,snapshot:next.base,revision:result.data.revision,readingVersion:result.data.readingVersion ?? current.readingVersion}
-        : current);
-    }
-    const reloaded = await onReload();
-    if (!isCurrent()) return;
-    setSavingRevision(null);
-    const time = new Date().toLocaleTimeString(locale.startsWith('zh') ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
-    const langName = languageLabel(locale, targetLanguage);
-    const reloadedIssues = reloaded
-      ? (reloaded.completeness.issues ?? []).filter((issue) => issue.step === 'COURSE_CONTENT' && issue.lessonId === lessonId)
-      : [];
-    if (!reloaded) {
-      setSaveStatus({
-        kind: 'saved',
-        text: courseText(locale, 'course.content.savedWithoutCompleteness', { time: String(time), language: String(langName) }),
-        identity: targetIdentity,
-      });
-    } else if (reloadedIssues.length === 0) {
-      setSaveStatus({ kind: 'saved', text: courseText(locale, 'course.content.savedAt', { time: String(time), language: String(langName) }), identity: targetIdentity });
-    } else {
-      const whereParts: string[] = [];
-      if (reloadedIssues.some((issue) => issue.language === targetLanguage)) whereParts.push(langName);
-      for (const other of reloadedIssues.map((issue) => issue.language).filter((language): language is string => Boolean(language && language !== targetLanguage))) {
-        const label = languageLabel(locale, other);
-        if (!whereParts.includes(label)) whereParts.push(label);
-      }
-      if (reloadedIssues.some((issue) => !issue.language)) whereParts.push(courseText(locale, 'course.content.shared'));
-      const whereText = whereParts.join(locale.startsWith('zh') ? '、' : ', ');
-      setSaveStatus({
-        kind: 'saved',
-        identity: targetIdentity,
-        text: courseText(locale, 'course.content.savedWithIssues', { time: String(time), language: String(langName), count: String(reloadedIssues.length), location: String(whereText) }),
-      });
-    }
-    if (reloaded !== null) onNotice(courseText(locale, 'course.content.studyExplorationSaved'));
   }
 
   async function batchUploadExhibits(files: FileList | File[] | null) {
@@ -735,46 +475,15 @@ export function CourseContentSection({
     const list = Array.from(files);
     if (list.length === 0) return;
     setBusy(true);
-    const failures: string[] = [];
-    let lastApiFailure: ApiFailure | null = null;
-    let uploadedCount = 0;
-    let refreshFailed = false;
+    let summary: Awaited<ReturnType<typeof uploadExhibits>>;
     try {
-      for (let index = 0; index < list.length; index++) {
-        const file = list[index];
-        setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct: 0 });
-        const uploaded = await uploadFileWithProgress<UploadResult>(
-          `/api/backoffice/courses/${course.id}/media`,
-          file,
-          (pct) => setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct }),
-        );
-        if (!uploaded.success) {
-          failures.push(`${file.name}（${uploaded.errorMessage ?? uploaded.error}）`);
-          continue;
-        }
-        const type =
-          uploaded.data.kind === 'VIDEO' ? 'VIDEO' : uploaded.data.kind === 'MODEL3D' ? 'MODEL3D' : 'IMAGE';
-        const created = await boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            type,
-            mediaAssetId: uploaded.data.id,
-            ...(type === 'IMAGE' ? { thumbnailAssetId: uploaded.data.id } : {}),
-            localized: {},
-          }),
-        });
-        if (!created.success) {
-          lastApiFailure = created;
-          failures.push(`${file.name}（${courseErrorText(locale, created)}）`);
-          continue;
-        }
-        uploadedCount += 1;
-      }
+      summary = await uploadExhibits(course.id, activeLesson.id, list, locale, setExhibitUpload);
     } finally {
       setExhibitUpload(null);
       setBusy(false);
     }
+    const { failures, lastApiFailure, uploadedCount } = summary;
+    let refreshFailed = false;
     if (uploadedCount > 0) {
       const refreshedCourse = await onReload();
       if (refreshedCourse) {
@@ -1352,6 +1061,7 @@ export function CourseContentSection({
                       <strong data-testid="text-learning-points-title">{courseText(locale, 'course.content.textLearningPoints')} · {languageLabel(locale, contentLanguage)}</strong>
                     </div>
                     <TextEditor
+                      key={currentDraftIdentity}
                       locale={locale}
                       value={textHtml}
                       onChange={setTextHtml}

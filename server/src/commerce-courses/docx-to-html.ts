@@ -63,6 +63,7 @@ export interface DocxConvertOptions {
    * 「标题 1」样式；原始素材导入传 true。
    */
   promoteBoldNumbered?: boolean;
+  saveImage?: (bytes: Buffer, contentType: string) => Promise<string>;
 }
 
 /**
@@ -120,7 +121,21 @@ export async function convertDocxToHtml(
   let html: string;
   const warnings: string[] = [];
   try {
-    const result = await mammoth.convertToHtml({ buffer: bytes });
+    const save = options.saveImage;
+    let failed = false;
+    const convertImage = save && mammoth.images.imgElement(async image => {
+      try {
+        return { src: await save(await image.readAsBuffer(), image.contentType) };
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    });
+    const result = await mammoth.convertToHtml({ buffer: bytes }, convertImage ? { convertImage } : {});
+    // Mammoth reports callback errors in messages and can still return partial HTML.
+    if (failed || result.messages.some(message => message.type === 'error')) {
+      throw new Error('Word document conversion failed.');
+    }
     html = normalizeDocxHtml(result.value, options);
     for (const message of result.messages) {
       if (message.type === 'warning') warnings.push(message.message);

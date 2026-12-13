@@ -418,3 +418,55 @@ test('the top course language selector is reachable on narrow screens and preser
     }
   }
 })
+
+test('course preview reflows without obscuring lessons or metadata in either language', async () => {
+  const slug = 'ocean-' + 'current'.repeat(8)
+  const projection = {
+    id: 'c1', code: 'CRS-1', slug, title: 'Oceans and climate',
+    titlesByLanguage: { 'en-GB': 'Oceans and climate', 'zh-CN': '海洋与气候' },
+    description: 'How do currents affect the climate?', whatYouLearn: ['Compare the currents'],
+    learningLanguages: ['en-GB', 'zh-CN'], defaultContentLanguage: 'en-GB',
+    lessonCount: 1, totalDurationSeconds: 60, plans: [],
+    preview: { source: 'version', versionLabel: '1.1' },
+    sections: [{ id: 's', lessons: [{
+      id: 'lesson', title: 'Ocean currents', titlesByLanguage: { 'zh-CN': '探索洋流' },
+      contents: [{ id: 'text', type: 'text', html: '<p>Currents</p>' }],
+    }] }],
+  }
+  for (const locale of ['en-GB', 'zh-CN']) {
+    const { context, page } = await open({width: 1440, height: 900}, locale)
+    try {
+      await page.route('**/api/backoffice/courses/c1/portal-preview/content?*', route => route.fulfill(ok(projection)))
+      await page.goto(base + '/' + locale + '/portal-preview/c1?token=local-test')
+      const preview = page.locator('[data-portal-preview]')
+      await preview.getByRole('heading', {name: projection.titlesByLanguage[locale],exact:true}).waitFor()
+      await preview.getByText(slug,{exact:true}).waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      for (const width of [1440, 880, 768, 390, 320]) {
+        await page.setViewportSize({width,height:800})
+        const result = await preview.evaluate(root => {
+          const content = root.querySelector('article').closest('section').parentElement
+          const side = root.querySelector('aside')
+          const a = content.getBoundingClientRect()
+          const b = side.getBoundingClientRect()
+          const clipped = Array.from(root.querySelectorAll('article, h1, h2, h3, dd, a, video')).filter(el => {
+            const r = el.getBoundingClientRect()
+            return r.left < -1 || r.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0
+          }).map(el => el.tagName)
+          return {
+            clipped, overflow: root.scrollWidth > root.clientWidth + 1,
+            beside: a.right <= b.left + 1, below: a.bottom <= b.top + 1,
+          }
+        })
+        const label = locale + ' at ' + width + 'px'
+        assert.deepEqual(result.clipped, [], label + ' clips content')
+        assert.equal(result.overflow, false, label + ' overflows')
+        assert.ok(result.beside || result.below, label + ' columns overlap')
+        if (width <= 390) assert.ok(result.below, label + ' stacks metadata')
+        if (width >= 1280) assert.ok(result.beside, label + ' keeps the desktop layout')
+      }
+    } finally {
+      await context.close()
+    }
+  }
+})

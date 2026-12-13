@@ -1,4 +1,8 @@
-import { Logger } from '@nestjs/common';
+import { portalTransport, type TransportOptions } from '../portalIntegration';
+export {
+  portalIntegrationConfig as portalStudentsConfig,
+  type PortalIntegrationConfig as PortalStudentsConfig,
+} from '../portalIntegration';
 
 import type { StaffActor } from './contracts';
 
@@ -12,8 +16,6 @@ import type { StaffActor } from './contracts';
  * - Portal 的 RFC 9457 problem+json 在这里映射成 BackOffice 错误码；成功体原样转给页面（形状由 Portal 契约定）。
  */
 
-const TIMEOUT_MS = 8_000;
-
 export class StudentsError extends Error {
   constructor(
     readonly status: number,
@@ -25,45 +27,12 @@ export class StudentsError extends Error {
   }
 }
 
-export type PortalStudentsConfig = { baseUrl: string; token: string };
-
-export function portalStudentsConfig(): PortalStudentsConfig | null {
-  const rawBase = (
-    process.env.PORTAL_STUDENTS_BASE_URL?.trim() ||
-    process.env.PORTAL_HELPDESK_BASE_URL?.trim() ||
-    ''
-  ).trim();
-  const token = (
-    process.env.PORTAL_STUDENTS_TOKEN?.trim() ||
-    process.env.PORTAL_HELPDESK_TOKEN?.trim() ||
-    ''
-  ).trim();
-  if (rawBase === '' || token === '') return null;
-  try {
-    const url = new URL(rawBase);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-  } catch {
-    return null;
-  }
-  return { baseUrl: rawBase.replace(/\/+$/, ''), token };
-}
-
 /** Portal problem code → BackOffice 错误码与状态；detail 只在校验类错误时转给员工（不含学员隐私以外的内容）。 */
 const PROBLEM_MAP: Record<
   string,
   { status: number; code: string; useDetail: boolean }
 > = {
   validation_failed: { status: 400, code: 'INVALID_INPUT', useDetail: true },
-  orders_unavailable: {
-    status: 503,
-    code: 'ORDERS_UNAVAILABLE',
-    useDetail: false,
-  },
-  analytics_unavailable: {
-    status: 503,
-    code: 'ANALYTICS_UNAVAILABLE',
-    useDetail: false,
-  },
   students_unavailable: {
     status: 503,
     code: 'STUDENTS_UNAVAILABLE',
@@ -103,10 +72,6 @@ function unavailable(status = 502): StudentsError {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 export type PortalStudentsClient = {
   get: (path: string) => Promise<Record<string, unknown>>;
   write: (
@@ -118,78 +83,26 @@ export type PortalStudentsClient = {
 };
 
 export function createPortalStudentsClient(
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: TransportOptions = {},
 ): PortalStudentsClient {
-  const logger = new Logger('PortalStudentsClient');
-  const fetchImpl: typeof fetch =
-    options.fetchImpl ?? ((input, init) => fetch(input, init));
-  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
-
-  async function send(
-    method: 'GET' | 'PUT' | 'POST',
-    path: string,
-    body?: unknown,
-  ): Promise<Record<string, unknown>> {
-    const config = portalStudentsConfig();
-    if (!config) throw notConnected();
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${config.token}`,
-      accept: 'application/json, application/problem+json',
-    };
-    if (body !== undefined) headers['content-type'] = 'application/json';
-    let response: Response;
-    try {
-      response = await fetchImpl(`${config.baseUrl}/api/integration${path}`, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-        redirect: 'error',
-      });
-    } catch (error) {
-      const name = error instanceof Error ? error.name : '';
-      if (name === 'TimeoutError' || name === 'AbortError') {
-        logger.warn(`Portal students timed out after ${timeoutMs}ms`);
-        throw unavailable(504);
-      }
-      logger.warn('Portal students is unreachable');
-      throw unavailable();
-    }
-    let parsed: unknown = null;
-    try {
-      const text = await response.text();
-      parsed = text.trim() ? (JSON.parse(text) as unknown) : null;
-    } catch {
-      if (response.ok) throw unavailable();
-    }
-    if (!response.ok) {
-      const code =
-        isRecord(parsed) && typeof parsed.code === 'string' ? parsed.code : '';
-      if (code === 'invalid_token' || code === 'integration_disabled') {
-        logger.error(`Portal rejected the service token (${code})`);
-        throw notConnected();
-      }
-      const mapped = PROBLEM_MAP[code];
-      if (!mapped) {
-        logger.warn(
-          `Portal students answered ${response.status} ${code || '(no code)'}`,
-        );
-        throw unavailable();
-      }
-      const detail =
-        mapped.useDetail &&
-        isRecord(parsed) &&
-        typeof parsed.detail === 'string'
-          ? parsed.detail.slice(0, 300)
-          : mapped.code === 'STUDENT_NOT_FOUND'
-            ? 'Student not found'
-            : 'Request failed';
-      throw new StudentsError(mapped.status, mapped.code, detail);
-    }
-    if (!isRecord(parsed)) throw unavailable();
-    return parsed;
-  }
-
+  const send = portalTransport(
+    {
+      disconnected: notConnected,
+      unavailable,
+      problem(code, detail) {
+        if (!Object.hasOwn(PROBLEM_MAP, code)) return unavailable();
+        const mapped = PROBLEM_MAP[code];
+        const message =
+          mapped.useDetail && detail !== undefined
+            ? detail
+            : mapped.code === 'STUDENT_NOT_FOUND'
+              ? 'Student not found'
+              : 'Request failed';
+        return new StudentsError(mapped.status, mapped.code, message);
+      },
+    },
+    options,
+  );
   return {
     get: (path) => send('GET', path),
     write: (method, path, body, actor) =>

@@ -1,4 +1,3 @@
-import { packageVideos } from './contracts/manifest';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -11,7 +10,7 @@ import { appEnvName } from '../backoffice/lib/env';
 import { tryRecordAuditEvent } from '../backoffice/repositories/auditRepository';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
-import { PackageInspector, PackageError } from './package-inspector';
+import { collectMediaRefs, PackageInspector, PackageError } from './package-inspector';
 import { PackageImporter, ImportError } from './package-importer';
 import type {
   PackageManifest,
@@ -866,8 +865,8 @@ export class PackageJobsService {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Validation failed';
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
+      await this.prisma.coursePackageJob.updateMany({
+        where: { id: jobId, status: 'VALIDATING' },
         data: { status: 'FAILED', error: message, progress: 100 },
       });
     } finally {
@@ -891,8 +890,8 @@ export class PackageJobsService {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Validation failed';
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
+      await this.prisma.coursePackageJob.updateMany({
+        where: { id: jobId, status: 'VALIDATING' },
         data: { status: 'FAILED', error: message, progress: 100 },
       });
     } finally {
@@ -913,8 +912,13 @@ export class PackageJobsService {
       report: PackageValidationReport;
       files: string[];
     }>('inspect', { packagePath, outDir, config: this.config });
-    await this.prisma.coursePackageJob.update({
-      where: { id: jobId },
+    // Confirmation reads __manifest.json immediately. Persist it and all referenced
+    // media before allowing a poller to claim the job. A write failure remains FAILED.
+    if (result.report.errors.length === 0) {
+      await this.persistExtractedFromDir(jobId, outDir, result.files, result.manifest);
+    }
+    const updated = await this.prisma.coursePackageJob.updateMany({
+      where: { id: jobId, status: 'VALIDATING' },
       data: {
         status: result.report.errors.length > 0 ? 'FAILED' : 'AWAITING_CONFIRM',
         stage: 'VALIDATED',
@@ -930,13 +934,13 @@ export class PackageJobsService {
             : null,
       },
     });
-    // 暂存解压内容到 staging（媒体二进制 + manifest）。
-    await this.persistExtractedFromDir(
-      jobId,
-      outDir,
-      result.files,
-      result.manifest,
-    );
+    // Cancellation may have cleared the prefix while a final write was still in flight.
+    if (!updated.count) {
+      const job = await this.prisma.coursePackageJob.findUnique({
+        where: { id: jobId }, select: { status: true },
+      });
+      if (job?.status === 'CANCELLED') await this.storage.clearStagingPrefix(jobId);
+    }
   }
 
   private async persistExtractedFromDir(
@@ -1203,19 +1207,7 @@ export class PackageJobsService {
     manifest: PackageManifest,
   ): Promise<Map<string, Buffer>> {
     const files = new Map<string, Buffer>();
-    const collect = (rel: string | undefined) => {
-      if (rel) files.set(rel, Buffer.alloc(0));
-    };
-    if (manifest.course.cover) collect(manifest.course.cover);
-    for (const lesson of manifest.course.lessons ?? []) {
-      for (const loc of Object.values(lesson.localized ?? {})) {
-        for (const video of packageVideos(loc)) collect(video.file);
-      }
-      for (const ex of lesson.exhibits ?? []) {
-        collect(ex.file);
-        collect(ex.thumbnail);
-      }
-    }
+    for (const [, path] of collectMediaRefs(manifest.course)) files.set(path, Buffer.alloc(0));
     for (const rel of [...files.keys()]) {
       try {
         const bytes = await this.storage.getStaging(
@@ -1311,14 +1303,9 @@ export class PackageJobsService {
   }
 
   private countMedia(manifest: PackageManifest): number {
-    let n = manifest.course.cover ? 1 : 0;
-    for (const lesson of manifest.course.lessons ?? []) {
-      for (const loc of Object.values(lesson.localized ?? {}))
-        if (loc.video?.file) n++;
-      for (const ex of lesson.exhibits ?? [])
-        n += (ex.file ? 1 : 0) + (ex.thumbnail ? 1 : 0);
-    }
-    return n;
+    // Old job reports can reference the source Admin. They remain readable even
+    // though a fresh import of those non-portable references is refused.
+    return new Set(collectMediaRefs(manifest.course, { reportOnly: true }).map(([, path]) => path)).size;
   }
 
   async listJobs(actorEmployeeId: string | null, kinds?: readonly string[]) {

@@ -44,7 +44,7 @@ export type CourseCompleteness = {
   completedSteps: number;
   canPublish: boolean;
   publishBlockers: string[];
-  publishBlockerCodes?: Array<'COURSE_INFORMATION' | 'LESSON_STUDY'>;
+  publishBlockerCodes?: Array<'COURSE_INFORMATION' | 'LESSON_STUDY' | 'LESSON_DELIVERY_LIMIT'>;
   issues?: CourseIssue[];
   incompleteLessons?: IncompleteLesson[];
 };
@@ -324,15 +324,16 @@ export type PortalPreviewLink = {
   versionId: string | null;
 };
 
-type PortalPreviewContent = {
+export type PortalPreviewContent = {
   id: string;
   title?: string;
   type: string;
   mode?: string;
   url?: string;
   startSeconds?: number | null;
+  videoSegment?: { id: string; index: number; offsetSeconds: number; durationSeconds: number | null };
   html?: string;
-  nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
+  nodes?: Array<{ id: string; title: string; description?: string; thumbnail?: string; triggerTime?: number; url?: string; type?: string }>;
 };
 
 /** Admin 自建 Portal 风格预览页读取的投影详情（与 Portal v1 投影同构）。 */

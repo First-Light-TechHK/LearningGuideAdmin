@@ -16,13 +16,13 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
     : [[BOOK_TYPE, courseText(locale, 'course.importHelp.book')], ['Article', courseText(locale, 'course.importHelp.article')], ['Paper', courseText(locale, 'course.importHelp.paper')], ['Other', courseText(locale, 'course.importHelp.other')]];
   const example = questions
     ? [
-        ['Type', <TemplateToken>{KNOWLEDGE_TYPE}</TemplateToken>],
+        ['Type', <TemplateToken key="knowledge">{KNOWLEDGE_TYPE}</TemplateToken>],
         ['Question', courseText(locale, 'course.importHelp.whoLedCompilationZizhiTongjian')],
         ['Reference answer', courseText(locale, 'course.importHelp.simaGuang')],
       ] as const
     : [
-        ['Type', <TemplateToken>{BOOK_TYPE}</TemplateToken>],
-        ['Title', <cite lang="en">{EXAMPLE_BOOK_TITLE}</cite>],
+        ['Type', <TemplateToken key="book">{BOOK_TYPE}</TemplateToken>],
+        ['Title', <cite key="title" lang="en">{EXAMPLE_BOOK_TITLE}</cite>],
         ['Author', 'Garfinkel, Shevtsov, Guo'],
         ['Why we recommend it', courseText(locale, 'course.importHelp.introductionStateSpaces')],
       ] as const;

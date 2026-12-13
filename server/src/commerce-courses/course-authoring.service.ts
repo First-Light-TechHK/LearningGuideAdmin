@@ -1,3 +1,4 @@
+import { deliveryIssue } from './lesson-delivery';
 import {
   BadRequestException,
   ConflictException,
@@ -735,6 +736,7 @@ export class CourseAuthoringService {
 
   async parseDocx(
     file: { originalname: string; buffer: Buffer } | undefined,
+    courseId: string,
   ): Promise<{
     html: string;
     messages: Array<{ type: string; message: string }>;
@@ -751,8 +753,29 @@ export class CourseAuthoringService {
         message: 'Use a .docx file.',
       });
     }
+    const uploaded: Array<{ id: string; extension: string }> = [];
+    const images = new Map<string, Promise<string>>();
     try {
-      const result = await convertDocxToHtml(file.buffer);
+      const result = await convertDocxToHtml(file.buffer, {
+        saveImage: (bytes, contentType) => {
+          const digest = CourseStorageService.sha256(bytes);
+          const cached = images.get(digest);
+          if (cached) return cached;
+          const extension = new Map([['image/jpeg','jpg'],['image/png','png'],['image/webp','webp'],['image/gif','gif']]).get(contentType);
+          if (!extension) throw new Error('Unsupported Word image type');
+          const pending = this.uploadMedia(courseId, {
+            originalname: 'word-' + digest + '.' + extension, buffer: bytes, mimetype: contentType,
+          }, 'IMAGE').then(asset => {
+            uploaded.push(asset);
+            return '/api/backoffice/courses/' + courseId + '/media/' + asset.id;
+          });
+          images.set(digest, pending);
+          return pending;
+        },
+      });
+      if (deliveryIssue([{html: result.html}])) {
+        throw new BadRequestException({code:'LESSON_DELIVERY_LIMIT', message:'Word content exceeds the lesson size limit.'});
+      }
       if (!result.html) {
         throw new BadRequestException({
           code: 'DOCX_INVALID',
@@ -767,6 +790,8 @@ export class CourseAuthoringService {
         })),
       };
     } catch (error) {
+      await Promise.allSettled(images.values());
+      await Promise.all(uploaded.map(asset => this.discardUploadedAsset(courseId, asset)));
       if (error instanceof BadRequestException) throw error;
       throw new BadRequestException({
         code: 'DOCX_INVALID',

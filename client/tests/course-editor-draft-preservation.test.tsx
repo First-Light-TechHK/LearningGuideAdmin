@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 
 import type { CourseDetail, CourseIssue } from '../src/backoffice/contracts/course'
@@ -489,3 +489,35 @@ test('the sign-in header switches locale without adding URL parameters or writin
     fake.restore()
   }
 })
+
+for (const action of ['lesson', 'language', 'edit', 'unchanged'] as const) {
+  test(`Word conversion only applies to its original unchanged draft after ${action}`, async () => {
+    const detail = fixture()
+    const second = structuredClone(detail.lessons[0])
+    second.id = 'second'
+    second.code = 'L002'
+    second.sortOrder = 2
+    for (const loc of second.localizations) {
+      loc.lessonId = second.id
+      loc.title = 'Second lesson'
+      loc.textHtml = '<p>Other draft</p>'
+    }
+    detail.lessons.push(second)
+    const editor = renderEditor(detail)
+    const upload = Promise.withResolvers<{ data: { html: string } }>()
+    const path = `/api/backoffice/courses/${detail.id}/docx`
+    editor.fake.on('POST', path, () => upload.promise)
+    await openContentTab()
+    const input = document.querySelector<HTMLInputElement>('input[accept=".docx"]')!
+    fireEvent.change(input, { target: { files: [new File(['word'], 'sample.docx')] } })
+    await waitFor(() => assert.ok(input.disabled))
+    if (action === 'lesson') fireEvent.click(screen.getByRole('button', { name: /Second lesson/ }))
+    if (action === 'language') fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+    if (action === 'edit') typeStudyText('Newer changes')
+    const expected = { lesson: 'Other draft', language: '贝塔标题', edit: 'Newer changes', unchanged: 'Converted Word' }[action]
+    if (action !== 'unchanged') await waitFor(() => assert.ok(textEditor().textContent?.includes(expected)))
+    await act(async () => { upload.resolve({ data: { html: '<p>Converted Word</p>' } }) })
+    await waitFor(() => assert.equal(document.querySelector<HTMLInputElement>('input[accept=".docx"]')?.disabled, false))
+    assert.ok(textEditor().textContent?.includes(expected), textEditor().innerHTML)
+  })
+}

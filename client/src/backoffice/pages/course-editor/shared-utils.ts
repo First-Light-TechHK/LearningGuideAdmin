@@ -3,7 +3,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { issueFieldLabel } from '../../lib/courseIssues';
 import { formatDateTime } from '../../lib/i18n/format';
 
-export const L = (locale: string, zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
 
 /** 学习语言代码 → 展示名。 */
 export function languageLabel(locale: string, code: string): string {

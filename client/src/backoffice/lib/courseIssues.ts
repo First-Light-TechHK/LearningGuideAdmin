@@ -98,7 +98,7 @@ export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' 
       ? courseText(locale, 'course.issueLabels.textLearningPointItemcodeTitle', { itemCode: String(code) })
       : courseText(locale, 'course.issueLabels.textLearningPointItemcodeBody', { itemCode: String(code) });
   }
-  const exhibitMatch = field.match(/^exhibits\[([^\]]+)\]\.(type|media|thumbnail|title|description)$/);
+  const exhibitMatch = field.match(/^exhibits\[([^\]]+)\]\.(type|media|thumbnail|title|description|sourceText)$/);
   if (exhibitMatch) {
     const code = exhibitMatch[1];
     switch (exhibitMatch[2]) {
@@ -107,6 +107,7 @@ export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' 
       case 'thumbnail': return courseText(locale, 'course.issueLabels.exhibitItemcodeThumbnail', { itemCode: String(code) });
       case 'title': return courseText(locale, 'course.issueLabels.exhibitItemcodeTitle', { itemCode: String(code) });
       case 'description': return courseText(locale, 'course.issueLabels.exhibitItemcodeDescription', { itemCode: String(code) });
+      case 'sourceText': return courseText(locale, 'course.issueLabels.exhibitItemcodeSource', { itemCode: String(code) });
     }
   }
   const readingMatch = field.match(/^readings\[(\d+)\]\.(type|title|author|whyRecommended)$/);

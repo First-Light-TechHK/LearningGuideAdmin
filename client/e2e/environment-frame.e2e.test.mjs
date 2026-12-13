@@ -317,6 +317,7 @@ test('collapsed sidebar keeps menu icons visible and restores the saved preferen
 
     await reporting.locator('.navIcon svg').click()
     await page.waitForURL('**/en-GB/reporting')
+    await page.locator('.navItemActive[href$="/reporting"]').waitFor()
     assert.match(await reporting.getAttribute('class'), /\bnavItemActive\b/)
     await page.reload()
     await expand.waitFor()
@@ -399,7 +400,8 @@ for (const kind of ['sandbox', 'production']) {
         await shot(page, `${kind}-publish-confirm-${width}`)
 
         await page.getByRole('dialog').getByRole('button', { name: 'Publish', exact: true }).click()
-        await page.getByText('Published successfully.').waitFor()
+        await page.getByTestId('course-toast').getByText('Published successfully.', { exact: true }).waitFor()
+        await page.locator('p[role="status"]').filter({ hasText: /^Published successfully\.$/ }).waitFor()
         await page.waitForTimeout(900)
         assert.equal(state.publishCalls, 1)
         assert.equal(await page.getByTestId('version-next').count(), 0)
@@ -579,3 +581,34 @@ test('extras: neutral list, export confirm, Chinese versions, stacked versions',
     await session.context.close()
   }
 })
+
+for (const locale of ['en-GB', 'zh-CN']) {
+  for (const entry of ['list', 'versions']) {
+    test(`export from ${entry} reports a missing job immediately in ${locale}`, async () => {
+      const { page, context } = await open('sandbox', { width: 1440, height: 900 }, locale)
+      let polls = 0, downloads = 0
+      try {
+        page.locale = locale
+        await page.route('**/export/j1', route => {
+          polls++
+          return route.fulfill(fail(404, 'PACKAGE_JOB_NOT_FOUND', 'Job not found.'))
+        })
+        await page.route('**/export/j1/download', route => { downloads++; return route.abort() })
+        if (entry === 'list') {
+          await page.goto(`${base}/${locale}/course`)
+          await page.getByTestId('course-actions-c1').click()
+          await page.getByRole('button', { name: locale === 'zh-CN' ? '导出' : 'Export', exact: true }).click()
+        } else {
+          await openVersions(page)
+          await page.getByTestId('export-open').click()
+          await page.getByTestId('export-confirm').click()
+        }
+        const message = locale === 'zh-CN' ? '找不到导出任务，请重新导出。' : 'Export job not found. Start a new export.'
+        await page.getByText(message, { exact: false }).first().waitFor({ timeout: 7000 })
+        assert.equal(polls, 1)
+        assert.equal(downloads, 0)
+        assert.equal(await page.getByTestId('export-confirm').count(), 0)
+      } finally { await context.close() }
+    })
+  }
+}

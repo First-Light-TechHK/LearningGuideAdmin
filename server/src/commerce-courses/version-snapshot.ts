@@ -1,3 +1,6 @@
+import { lessonProjection } from './lesson-projection';
+import { courseImage, imageSources } from './inline-images';
+import { deliveryIssue, rewriteInlineImages } from './lesson-delivery';
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { LessonVideoSegment } from './lesson-video-segments';
@@ -604,6 +607,71 @@ export function completenessTrial(trial: {
  * 快照 → 完成度输入。草稿、线上版本、导出检查和预览都先拍快照再走这里，
  * 所以同一份内容在哪里算出的 issues 都一样。
  */
+function projectedDeliveryIssue(
+  snapshot: VersionSnapshot,
+  lesson: VersionSnapshot['course']['lessons'][number],
+  language: string,
+) {
+  // A snapshot is portable and has no course UUID. Reuse the media owner for
+  // measurement only. Real projection always uses the authorized course ID.
+  const source =
+    lesson.localizations.find((loc) => loc.language === language)?.textHtml ??
+    '';
+  const courseId =
+    imageSources(source)
+      .map(({ src }) => courseImage(src))
+      .find(Boolean)?.owner ?? '00000000-0000-4000-8000-000000000000';
+  const rows = lessonProjection.rebuildContents(
+    lesson,
+    snapshot,
+    courseId,
+    language,
+  );
+  const problem = deliveryIssue(rows);
+  if (problem) return problem;
+
+  // Measure the largest possible trial (full excerpt), including proxy URLs.
+  const proxy = (asset: string) =>
+    '/api/admin-course-media/' +
+    courseId +
+    '/assets/' +
+    asset +
+    '?language=' +
+    language;
+  const projected = rows.map((raw) => {
+    const row = raw as {
+      type: string;
+      html?: string;
+      url?: string;
+      nodes: { id: string; url?: string; thumbnail?: string }[];
+    };
+    const learnerUrl = (url?: string) =>
+      url?.startsWith('/api/portal/v1/media/')
+        ? proxy(url.split('/').pop()!)
+        : url;
+    const nodes = row.nodes.map((node) => ({
+      ...node,
+      url: learnerUrl(node.url),
+      thumbnail: learnerUrl(node.thumbnail),
+    }));
+    if (row.type !== 'text')
+      return {
+        ...row,
+        nodes,
+        url: learnerUrl(row.url),
+        exhibitMode: 'authored',
+      };
+    const images = new Map(
+      nodes
+        .filter((n) => n.id.startsWith('inline-'))
+        .map((n) => [n.id.slice(7), n.url]),
+    );
+    const html = rewriteInlineImages(row.html ?? '', courseId, images);
+    return { ...row, nodes, html, previewHtml: html, exhibitMode: 'authored' };
+  });
+  return deliveryIssue(projected);
+}
+
 export function snapshotToCompletenessInput(
   snapshot: VersionSnapshot,
   trial: CompletenessTrial,
@@ -622,6 +690,7 @@ export function snapshotToCompletenessInput(
       videoDurationSeconds: loc.videoDurationSeconds,
       videoSegments: loc.videoSegments,
       textHtml: loc.textHtml,
+      deliveryProblem: projectedDeliveryIssue(snapshot, lesson, loc.language),
     })),
     learningPoints: lesson.learningPoints.map((lp) => ({
       language: lp.language,
@@ -642,6 +711,7 @@ export function snapshotToCompletenessInput(
       type: exhibit.type,
       mediaAssetId: exhibit.mediaAssetId,
       thumbnailAssetId: exhibit.thumbnailAssetId,
+      sourceText: exhibit.sourceText,
       localized: exhibit.localized,
     })),
     readings: lesson.readings ?? [],

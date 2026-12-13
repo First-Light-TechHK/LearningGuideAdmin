@@ -18,6 +18,53 @@ describe('buildCoursePackage — 草稿导出不携带软删除课时', () => {
 });
 
 describe('export media diagnostics', () => {
+  it('keeps only owned, readable lesson images and writes identical uploads once', async () => {
+    const src = (owner: string, id: string) => '<img src="/api/backoffice/courses/' + owner + '/media/' + id + '">';
+    const lesson = {
+      id: 'L1', code: 'L1', sortOrder: 1, readings: [], questions: [], applicationTests: [],
+      learningPoints: [], triggers: [], exhibits: [],
+      localizations: [{ language: 'en-GB', title: 'First', textHtml: src('foreign', 'other') }],
+    };
+    const course = {
+      code: 'C1', slug: 'c1', defaultContentLanguage: 'en-GB', learningLanguages: ['en-GB'],
+      localizations: [], lessons: [lesson], plans: [], trialRows: [], trialEnabled: false,
+    };
+    const media = jest.fn().mockResolvedValue([]);
+    const prisma = {
+      commerceCourse: { findUnique: async () => course },
+      courseVersion: { findUnique: async () => ({ courseId: 'owner', versionLabel: '1.0', snapshotData: { course } }) },
+      courseMediaAsset: { findMany: media },
+    };
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    const getMedia = jest.fn().mockResolvedValue(png);
+    const run = () => buildCoursePackageFromSnapshot(prisma as never, { getMedia } as never, 'owner', {
+      environment: 'SANDBOX', versionId: 'v',
+    });
+    await expect(run()).rejects.toThrow('invalid course image reference');
+    expect(getMedia).not.toHaveBeenCalled();
+    expect(media).not.toHaveBeenCalled();
+    lesson.localizations[0].textHtml = src('owner', 'first') + src('owner', 'second');
+    await expect(run()).rejects.toThrow('lesson image is missing');
+    expect(media).toHaveBeenCalledWith(expect.objectContaining({
+      where: { courseId: 'owner', id: { in: ['first', 'second'] }, kind: 'IMAGE', brokenAt: null },
+    }));
+    const assets = ['first', 'second'].map(id => ({ id, storageKey: id, extension: 'png' }));
+    media.mockResolvedValue(assets);
+    getMedia.mockRejectedValueOnce({ code: 'ENOENT' });
+    await expect(run()).rejects.toThrow('media object is missing');
+    const exported = await run();
+    const draft = await buildCoursePackage(prisma as never, { getMedia } as never, 'owner', 'working');
+    for (const bytes of [exported.bytes, draft]) {
+      const zip = await JSZip.loadAsync(bytes);
+      const paths = Object.keys(zip.files).filter(path => path.endsWith('.png'));
+      expect(paths).toHaveLength(1);
+      expect(await zip.file(paths[0])!.async('nodebuffer')).toEqual(png);
+      const manifest = await zip.file('manifest.json')!.async('string');
+      expect(manifest.split(paths[0])).toHaveLength(3);
+      expect(manifest).not.toContain('/api/backoffice/');
+    }
+  });
+
   it.each([
     [{ code: 'ENOENT' }, /media object is missing/i],
     [{ name: 'NoSuchKey' }, /media object is missing/i],
