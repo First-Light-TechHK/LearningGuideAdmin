@@ -11,12 +11,11 @@ jobs:
   server:
     name: Server build and test
     runs-on: ubuntu-latest
-    # HelpDesk PostgreSQL specs (version CAS, published-only candidates, GIN index plan,
-    # outcome first-wins, 90-day purge) skip without HELPDESK_TEST_DATABASE_URL.
-    # The specs apply only the helpdesk migrations in their own schema: plain PostgreSQL 16.
+    # HelpDesk applies its own migrations. Full migrations also need vector in
+    # admin_jest and in the throwaway databases created by the bootstrap tests.
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:0.8.7-pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -41,9 +40,20 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npm run build
-      - run: npm test -- --runInBand
+      - name: Migrate the isolated test database and run every server test
         env:
           HELPDESK_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/helpdesk_test
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+          RELEASE_WORKSPACE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+          PROFESSOR_QA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+        run: |
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" createdb -U postgres admin_jest
+          npx --no-install prisma migrate deploy
+          report=$(mktemp "$RUNNER_TEMP/admin-jest.XXXXXXXX")
+          npm test -- --runInBand --json --outputFile="$report"
+          python3 -B ../scripts/production-integration/check_server_jest.py "$report"
       - run: npm run test:scripts
 
   helpdesk-eval:

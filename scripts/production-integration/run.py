@@ -114,31 +114,53 @@ def count_passing_tests(tap):
     return counts['pass']
 
 
-def count_course_e2e(report, server):
+def count_jest(report, expected, *, normalize=str):
     """Require the exact files and reconcile Jest totals with individual assertions."""
-    reason = 'missing, failed or incomplete course E2E tests'
-    check(isinstance(report, dict) and report.get('success') is True
-          and report.get('wasInterrupted') is False, reason)
+    check(expected, 'no expected Jest suites')
+    names = {normalize(path) for path in expected}
+    check(len(names) == len(expected), 'duplicate expected Jest suite')
+    check(isinstance(report, dict), 'invalid Jest report')
+    check(report.get('wasInterrupted') is False, 'Jest interrupted or missing wasInterrupted')
     suites = report.get('testResults')
-    expected = {str(server / path) for path in COURSE_E2E}
-    check(isinstance(suites, list) and len(suites) == len(expected), reason)
+    check(isinstance(suites, list), 'missing Jest testResults')
+    seen = set()
+    problems = []
     passed = 0
     for suite in suites:
-        check(isinstance(suite, dict) and suite.get('name') in expected
-              and suite.get('status') == 'passed', reason)
-        expected.remove(suite['name'])
+        check(isinstance(suite, dict) and isinstance(suite.get('name'), str), 'missing Jest suite name')
+        name = normalize(suite['name'])
+        check(name in names, f'unexpected Jest suite: {name}')
+        check(name not in seen, f'duplicate Jest suite: {name}')
+        seen.add(name)
+        if suite.get('status') != 'passed':
+            problems.append(f"{name}: suite {suite.get('status')}")
         assertions = suite.get('assertionResults')
-        check(isinstance(assertions, list) and assertions
-              and all(isinstance(test, dict) and test.get('status') == 'passed' for test in assertions), reason)
+        check(isinstance(assertions, list) and assertions, f'{name}: no Jest assertions')
+        for index, test in enumerate(assertions, 1):
+            check(isinstance(test, dict), f'{name}: invalid assertion #{index}')
+            if test.get('status') != 'passed':
+                title = test.get('fullName') or test.get('title') or f'assertion #{index}'
+                problems.append(f"{name}: {test.get('status')} — {title}")
         passed += len(assertions)
+    problems.extend(f'missing Jest suite: {name}' for name in sorted(names - seen))
+    check(not problems, '\n'.join(problems))
+    check(report.get('success') is True, 'Jest success must be true')
     counts = {
-        'numTotalTestSuites': len(COURSE_E2E), 'numPassedTestSuites': len(COURSE_E2E),
+        'numTotalTestSuites': len(names), 'numPassedTestSuites': len(names),
         'numTotalTests': passed, 'numPassedTests': passed, 'numFailedTests': 0,
         'numFailedTestSuites': 0, 'numPendingTests': 0, 'numPendingTestSuites': 0,
         'numRuntimeErrorTestSuites': 0, 'numTodoTests': 0,
     }
-    check(passed > 0 and all(type(report.get(key)) is int and report[key] == n for key, n in counts.items()), reason)
+    for key, n in counts.items():
+        check(type(report.get(key)) is int and report[key] == n, f'Jest {key}: expected {n}, got {report.get(key)}')
     return passed
+
+
+def count_course_e2e(report, server):
+    try:
+        return count_jest(report, [server / path for path in COURSE_E2E])
+    except RuntimeError as error:
+        raise RuntimeError('missing, failed or incomplete course E2E tests') from error
 
 
 def run_course_e2e(run, npm, server, root, database):

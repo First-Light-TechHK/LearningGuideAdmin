@@ -1,6 +1,7 @@
 """Local guard tests, including failure paths that must never become 'skipped'."""
 import copy
 import datetime
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -68,6 +69,80 @@ class RunnerTest(unittest.TestCase):
             bad['testResults'][0].update(mutation)
             with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
                 run.count_course_e2e(bad, server)
+
+        with self.assertRaisesRegex(RuntimeError, 'missing, failed or incomplete course E2E tests'):
+            run.count_course_e2e({}, server)
+
+    def test_server_jest_cli_requires_both_roots_and_reports_skipped_assertions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'server'
+            alias = Path(tmp) / 'alias'
+            specs = ['src/nested/files.spec.ts', 'eval/answers.spec.ts']
+            for name in [*specs, 'src/helper.ts', 'test/other.e2e-spec.ts']:
+                file = server / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            alias.symlink_to(server, target_is_directory=True)
+            report = {
+                'success': True, 'wasInterrupted': False,
+                'numTotalTestSuites': 2, 'numPassedTestSuites': 2, 'numFailedTestSuites': 0,
+                'numPendingTestSuites': 0, 'numRuntimeErrorTestSuites': 0,
+                'numTotalTests': 3, 'numPassedTests': 3, 'numFailedTests': 0,
+                'numPendingTests': 0, 'numTodoTests': 0,
+                'testResults': [
+                    {'name': str(alias / specs[0]), 'status': 'passed',
+                     'assertionResults': [{'status': 'passed'}, {'fullName': 'convert legacy doc', 'status': 'passed'}]},
+                    {'name': str(server / specs[1]), 'status': 'passed', 'assertionResults': [{'status': 'passed'}]},
+                ],
+            }
+            output = server / 'jest.json'
+
+            def invoke():
+                return subprocess.run([sys.executable, '-B', run.HERE / 'check_server_jest.py', output.name],
+                                      cwd=server, capture_output=True, text=True)
+
+            def reject(bad, diagnostic):
+                output.write_text(json.dumps(bad))
+                result = invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
+            output.write_text(json.dumps(report))
+            good = invoke()
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn('2 suites, 3 passed', good.stdout)
+            for status in ('pending', 'skipped', 'todo', 'failed', 'disabled'):
+                bad = copy.deepcopy(report)
+                bad['testResults'][0]['assertionResults'][1]['status'] = status
+                with self.subTest(status=status):
+                    reject(bad, 'convert legacy doc')
+            for changes, diagnostic in [
+                ({'wasInterrupted': True}, 'interrupted'), ({'success': False}, 'success'),
+                ({'numTotalTests': 4}, 'numTotalTests'), ({'numPassedTests': True}, 'numPassedTests'),
+                ({'numPendingTestSuites': 1}, 'numPendingTestSuites'), ({'numTodoTests': 1}, 'numTodoTests'),
+                ({'testResults': []}, 'missing'),
+                ({'testResults': report['testResults'][:1], 'numTotalTestSuites': 1, 'numPassedTestSuites': 1,
+                  'numTotalTests': 2, 'numPassedTests': 2}, specs[1]),
+            ]:
+                with self.subTest(diagnostic=diagnostic):
+                    reject({**report, **changes}, diagnostic)
+            for changes, diagnostic in [
+                ({'name': str(server / specs[0])}, 'duplicate'),
+                ({'name': str(server / 'test/other.e2e-spec.ts')}, 'unexpected'),
+                ({'status': 'failed'}, specs[1]), ({'assertionResults': []}, specs[1]),
+            ]:
+                bad = copy.deepcopy(report)
+                bad['testResults'][1].update(changes)
+                with self.subTest(diagnostic=diagnostic):
+                    reject(bad, diagnostic)
+            output.unlink()
+            self.assertNotEqual(invoke().returncode, 0)
+            output.write_text('{')
+            self.assertNotEqual(invoke().returncode, 0)
+            for name in specs:
+                (server / name).unlink()
+            reject(report, 'no expected')
 
     def test_course_e2e_uses_its_own_roots_and_does_not_accept_a_missing_report(self):
         with tempfile.TemporaryDirectory() as tmp:
