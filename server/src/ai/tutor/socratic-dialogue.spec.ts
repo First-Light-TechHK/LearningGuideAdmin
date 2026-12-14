@@ -82,10 +82,10 @@ describe('Epicureanism published misconception example', () => {
     return { result, stream };
   }
 
-  it('uses the approved correction and low question for a unique complete statement', async () => {
+  it('opens a low question without revealing the correction for a unique statement', async () => {
     const { result, stream } = replay(statement.replace('。', ''));
     await expect(result).resolves.toMatchObject({
-      blocks: [extension.answerMd, extension.questions[0].question],
+      blocks: [extension.questions[0].question],
       state: { cardId: extension.id, questionId: 'extension-low' },
       log: { action: 'matched', decision: 'published_example' },
     });
@@ -156,12 +156,214 @@ describe('Epicureanism published misconception example', () => {
     );
     expect(result.log).toMatchObject({
       decision: 'correct',
-      action: 'missing_question',
+      action: 'concluded',
     });
     expect(result.blocks?.slice(0, 2)).toEqual([
       '答对了。',
-      extension.questions[0].answerMd,
+      extension.answerMd,
     ]);
+  });
+});
+
+describe('misunderstandings without Professor Q&A', () => {
+  const claim = '只要把 photo.png 改成 photo.jpg，它就是 JPEG 了。';
+  const correction = '**修改扩展名只会改变文件名。**';
+  const evidence = '文件格式取决于数据编码，转换格式需要重新编码。';
+  const question = '如果要把这张图真正转换成 JPEG，文件内部需要发生什么变化？';
+  const entry: SocraticMisunderstanding = {
+    ...card('extension'),
+    name: '文件名与格式',
+    questions: [],
+    description: `例如「${claim}」`,
+    answerMd: correction,
+    definitions: [{ id: 'encoding', name: '编码', answerMd: evidence }],
+  };
+  const active = { ...pack, misunderstandings: [entry] };
+  const generated = { question, source: 1, evidence };
+  const verified = { supported: true, answer: '需要重新编码。', evidence };
+  function replay(
+    message: string,
+    replies: unknown[],
+    state?: SocraticState,
+    selected = entry,
+    guidance?: { goal: string; question: string },
+  ) {
+    const calls: string[] = [];
+    const result = runSocraticTurn({
+      pack: { ...active, misunderstandings: [selected] },
+      state,
+      guidance,
+      message,
+      topic: '',
+      locale: 'zh-CN',
+      pages: [],
+      provider: {
+        name: 'fake',
+        // eslint-disable-next-line @typescript-eslint/require-await
+        async *stream(options) {
+          calls.push(options.messages[1].content);
+          yield JSON.stringify(replies.shift() ?? {});
+        },
+      },
+      runtime: { model: 'fake', apiKey: '', baseUrl: '' },
+    });
+    return { result, calls };
+  }
+
+  it('shows the published correction, then grades a new question with its own source and attempts', async () => {
+    const start = replay(claim, [generated, verified]);
+    const opened = await start.result;
+    expect(opened.blocks).toEqual([correction, question]);
+    expect(start.calls[0]).toContain(claim);
+    expect(opened.state?.questionId).toMatch(/^correction:/);
+    expect(opened.state?.clarified).toBe(false);
+    expect(opened.state?.firstAttempt).toBeUndefined();
+    const token = writeSocraticTrace(opened.state!, scope);
+    const state = readSocraticTrace(token, scope);
+    expect(state).toEqual(opened.state);
+    expect(JSON.stringify(state)).not.toContain(evidence);
+    expect(
+      readSocraticTrace(token, { ...scope, releaseId: 'r2' }),
+    ).toBeUndefined();
+    const guess = '修改图标。';
+    const hint = '图片查看器读取的是文件的哪一部分？';
+    const attempt = replay(
+      guess,
+      [{ kind: 'incorrect', evidence: guess, hint }],
+      state,
+    );
+    const prompted = await attempt.result;
+    expect(attempt.calls).toHaveLength(1);
+    expect(JSON.parse(attempt.calls[0]) as unknown).toMatchObject({
+      pending: {
+        question,
+        professorAnswer: evidence,
+        prompted: false,
+        correctionCheck: true,
+      },
+    });
+    expect(prompted.blocks).toEqual([hint]);
+    expect(prompted.state?.questionId).toBe(state?.questionId);
+    const recap = await replay(
+      '总结一下',
+      [{ kind: 'summary' }],
+      prompted.state,
+    ).result;
+    expect(recap.blocks?.join('')).toContain(question);
+    expect(recap.blocks?.join('')).not.toContain(evidence);
+    const last = await replay(
+      guess,
+      [{ kind: 'incorrect', evidence: guess }],
+      recap.state,
+    ).result;
+    expect(last.blocks).toEqual(['这题答错了。', evidence]);
+    expect(last.log.outcome).toBe('explained');
+    expect(last.state).toBeUndefined();
+    const correct = await replay(
+      '重新编码',
+      [{ kind: 'correct', evidence: '重新编码' }],
+      state,
+    ).result;
+    expect(correct.blocks).toEqual(['答对了。']);
+    expect(correct.log.outcome).toBe('independent');
+    expect(correct.state).toBeUndefined();
+  });
+
+  it.each([
+    [
+      { ...generated, evidence: '没有出现在任何已发布资料里的编造内容。' },
+      verified,
+    ],
+    [generated, { supported: false }],
+    [{ ...generated, question: '先改后缀？再重新编码？' }, verified],
+    [{}, {}],
+  ])(
+    'narrows an unverified check to the correction itself (%#)',
+    async (draft, check) => {
+      const opened = await replay(claim, [draft, check]).result;
+      expect(opened.blocks).toEqual([
+        correction,
+        expect.stringContaining('编码'),
+      ]);
+      expect(opened.state?.correctionCheck?.source).toBe('contrast');
+      expect(opened.blocks?.[1]).not.toBe(question);
+    },
+  );
+
+  it.each([
+    '不知道',
+    '能给我提示吗？',
+    '有人说改名就是 JPEG。',
+    '改名就是 JPEG 吗？',
+  ])(
+    'does not reveal the correction for a non-claim even on a spurious match: %s',
+    async (message) => {
+      const reply = replay(message, [
+        { kind: 'match', cardId: entry.id, depth: 'low', evidence: message },
+      ]);
+      expect((await reply.result).blocks).toBeUndefined();
+      expect(reply.calls).toHaveLength(1);
+    },
+  );
+
+  it('retains the original question and reserves room for a hint even with a long trace', async () => {
+    const guidance = {
+      goal: '学'.repeat(350),
+      question: '问'.repeat(236) + '？',
+    };
+    const long = { ...generated, question: '想'.repeat(235) + '？' };
+    const opened = replay(
+      '会',
+      [{ kind: 'match', cardId: entry.id, evidence: '会' }, long, verified],
+      undefined,
+      entry,
+      guidance,
+    );
+    const result = await opened.result;
+    expect(opened.calls[1]).toContain(guidance.question);
+    expect(result.blocks?.[0]).toBe(correction);
+    expect(result.blocks).toHaveLength(2);
+    expect(result.state?.returnTo?.goal).toBe(guidance.goal);
+    const hint = await replay(
+      '不知道',
+      [{ kind: 'insufficient' }],
+      result.state,
+    ).result;
+    expect(hint.state?.clarified).toBe(true);
+    const state = readSocraticTrace(
+      writeSocraticTrace(hint.state!, scope),
+      scope,
+    );
+    expect(state?.questionId).toBe(result.state?.questionId);
+    const last = await replay('还不会', [{ kind: 'insufficient' }], state)
+      .result;
+    expect(last.resumeGuidance?.question).toBe(guidance.question);
+    expect(last.blocks?.at(-1)).toBe(guidance.question);
+  });
+
+  it('never grades a generated question against replaced or missing source text', async () => {
+    const opened = await replay(claim, [generated, verified]).result;
+    const changed = replay('重新编码', [], opened.state, {
+      ...entry,
+      definitions: [],
+    });
+    expect((await changed.result).log.action).toBe('decision_unavailable');
+    expect(changed.calls).toHaveLength(0);
+  });
+
+  it('uses an unused teacher question at the closest depth and distinguishes exhausted Q&A', async () => {
+    const onlyHigh = { ...entry, questions: [child.questions[3]] };
+    const first = await replay(claim, [], undefined, onlyHigh).result;
+    expect(first.blocks).toEqual([child.questions[3].question]);
+    const exhausted = replay(
+      claim,
+      [],
+      { ...first.state!, questionId: undefined },
+      onlyHigh,
+    );
+    expect((await exhausted.result).log.action).toBe('missing_question');
+    expect((await exhausted.result).blocks).not.toContain(correction);
+    expect(exhausted.calls).toHaveLength(0);
   });
 });
 
@@ -174,6 +376,7 @@ function turn(
     evidence?: string;
     missing?: string;
     nextEvidence?: string;
+    resolved?: boolean;
   } = {},
   activePack = pack,
 ) {
@@ -211,43 +414,28 @@ async function start(cardId = child.id, depth: SocraticDepth = 'low') {
   return turn('match', undefined, { cardId, depth });
 }
 
-it('shows approved content verbatim and moves low to medium to high before closing', async () => {
+it('confirms intermediate steps and concludes the misconception once', async () => {
   const first = await start();
-  expect(first.blocks).toEqual([child.answerMd, child.questions[0].question]);
+  expect(first.blocks).toEqual([child.questions[0].question]);
   const second = await turn('correct', first.state);
-  expect(second.blocks).toEqual([
-    'Correct.',
-    child.questions[0].answerMd,
-    child.questions[2].question,
-  ]);
+  expect(second.blocks).toEqual(['Correct.', child.questions[2].question]);
   const third = await turn('correct', second.state);
-  expect(third.blocks).toEqual([
-    'Correct.',
-    child.questions[2].answerMd,
-    child.questions[3].question,
-  ]);
+  expect(third.blocks).toEqual(['Correct.', child.questions[3].question]);
   const last = await turn('correct', third.state);
-  expect(last.blocks?.slice(0, 2)).toEqual([
-    'Correct.',
-    child.questions[3].answerMd,
-  ]);
+  expect(last.blocks?.slice(0, 2)).toEqual(['Correct.', child.answerMd]);
   expect(last.state).toBeUndefined();
   expect(last.log.action).toBe('passed');
 });
 
 it('gives the last low answer before the parent lesson and starts a fresh parent loop', async () => {
   const first = await turn('incorrect', (await start()).state);
-  expect(first.blocks).toEqual([
-    'That answer is incorrect.',
-    child.questions[0].answerMd,
-    child.questions[1].question,
-  ]);
+  expect(first.blocks).not.toContain(child.questions[0].answerMd);
+  expect(first.state?.questionId).toBe(child.questions[0].id);
   const prerequisite = await turn('incorrect', first.state);
   expect(prerequisite.blocks).toEqual([
     'That answer is incorrect.',
-    child.questions[1].answerMd,
+    child.questions[0].answerMd,
     'Let’s start with the prerequisite “trajectory”.',
-    parent.answerMd,
     parent.questions[0].question,
   ]);
   expect(prerequisite.state).toMatchObject({
@@ -259,8 +447,47 @@ it('gives the last low answer before the parent lesson and starts a fresh parent
   const high = await turn('correct', medium.state);
   const complete = await turn('correct', high.state);
   expect(complete.log.action).toBe('parent_passed');
-  const resumed = await turn('resume', complete.state);
-  expect(resumed.blocks).toEqual([child.questions[2].question]);
+  expect(complete.blocks?.at(-1)).toBe(child.questions[1].question);
+  expect(complete.state).toMatchObject({ cardId: child.id, clarified: false });
+});
+
+it('preserves a pending question on recap, combines attempts and ends without unrelated practice', async () => {
+  const first = await start();
+  const hint = await turn('partial', first.state);
+  const summary = await turn('summary', hint.state);
+  expect(summary.state).toEqual(hint.state);
+  expect(summary.blocks?.join(' ')).not.toContain(child.answerMd);
+  const next = await turn('correct', summary.state);
+  expect(next.log.outcome).toBe('prompted');
+  const recap = await turn('summary_stop', next.state);
+  expect(recap.blocks?.join(' ')).toContain(child.questions[0].answerMd);
+  expect(recap.blocks?.join(' ')).not.toContain(child.questions[2].answerMd);
+  expect(recap.state).toBeUndefined();
+  const last = await turn('direct', (await turn('hint', next.state)).state, {
+    resolved: true,
+  });
+  expect(last.blocks).toContain(child.questions[2].answerMd);
+  expect(last.log).toMatchObject({ action: 'concluded', outcome: 'explained' });
+  expect(last.state).toBeUndefined();
+});
+
+it('returns through two prerequisites even without definitions or follow-up QA', async () => {
+  const root = { ...card('root'), definitions: [], questions: [] };
+  const middle = { ...parent, parentId: root.id };
+  const active = { ...pack, misunderstandings: [child, middle, root] };
+  const answer = (kind: string, state?: SocraticState) =>
+    turn(kind, state, {}, active);
+  const missTwice = async (state?: SocraticState) =>
+    answer('insufficient', (await answer('hint', state)).state);
+  const a = await missTwice((await start()).state);
+  const b = await missTwice(a.state);
+  expect(b.state?.cardId).toBe(root.id);
+  expect(b.blocks).not.toContain(root.answerMd);
+  const back = await answer('correct', b.state);
+  expect(back.state?.cardId).toBe(middle.id);
+  const last = await turn('correct', back.state, { resolved: true }, active);
+  expect(last.state?.cardId).toBe(child.id);
+  expect(last.state?.clarified).toBe(false);
 });
 
 it('can start a different related exercise after passing high', async () => {
@@ -272,19 +499,29 @@ it('can start a different related exercise after passing high', async () => {
     { cardId: other.id, depth: 'low', nextEvidence: 'in my own words' },
     { ...pack, misunderstandings: [...pack.misunderstandings, other] },
   );
-  expect(next.blocks).toEqual([
-    'Correct.',
-    child.questions[3].answerMd,
-    other.answerMd,
-    other.questions[0].question,
-  ]);
+  expect(next.blocks).toEqual(['Correct.', other.questions[0].question]);
   expect(next.log.action).toBe('passed_then_matched');
+});
+
+it('corrects a separate explicit misunderstanding without Q&A after a teacher question', async () => {
+  const other = { ...card('other'), questions: [], definitions: [] };
+  const first = await start(child.id, 'high');
+  const next = await turn(
+    'correct',
+    first.state,
+    { cardId: other.id, depth: 'low', nextEvidence: 'in my own words' },
+    { ...pack, misunderstandings: [...pack.misunderstandings, other] },
+  );
+  expect(next.blocks?.slice(0, 2)).toEqual(['Correct.', other.answerMd]);
+  expect(next.blocks?.[2]).toContain('other');
+  expect(next.state?.cardId).toBe(other.id);
+  expect(next.state?.clarified).toBe(false);
 });
 
 it('recommends the linked published course material when the root is still unclear', async () => {
   const first = await turn('incorrect', (await start(parent.id)).state);
   const last = await turn('incorrect', first.state);
-  expect(last.blocks?.[1]).toBe(parent.questions[1].answerMd);
+  expect(last.blocks?.[1]).toBe(parent.questions[0].answerMd);
   expect(last.blocks?.[2]).toContain(
     '“Trajectory” in “State space and trajectories”',
   );
@@ -292,17 +529,19 @@ it('recommends the linked published course material when the root is still uncle
 });
 
 it('lowers the difficulty after a wrong answer and closes when the requested depth is exhausted', async () => {
-  const medium = await turn('incorrect', (await start(child.id, 'high')).state);
+  const highHint = await turn(
+    'incorrect',
+    (await start(child.id, 'high')).state,
+  );
+  const medium = await turn('incorrect', highHint.state);
   expect(medium.log.nextDepth).toBe('medium');
-  const low = await turn('incorrect', medium.state);
+  const mediumHint = await turn('incorrect', medium.state);
+  const low = await turn('incorrect', mediumHint.state);
   expect(low.log.nextDepth).toBe('low');
   const exhausted = await turn('correct', low.state);
-  expect(exhausted.log.action).toBe('missing_question');
+  expect(exhausted.log.action).toBe('concluded');
   expect(exhausted.state).toBeUndefined();
-  expect(exhausted.blocks?.slice(0, 2)).toEqual([
-    'Correct.',
-    child.questions[0].answerMd,
-  ]);
+  expect(exhausted.blocks?.slice(0, 2)).toEqual(['Correct.', child.answerMd]);
 });
 
 describe('independent practice after a correct answer', () => {
@@ -320,6 +559,7 @@ describe('independent practice after a correct answer', () => {
   };
   const current = {
     cardId: source.id,
+    furtherPractice: true,
     questionId: source.questions[0].id,
     answered: [],
     lowMisses: 0,
@@ -338,16 +578,13 @@ describe('independent practice after a correct answer', () => {
     ],
   };
 
-  it('keeps the approved answer, excludes prerequisite question copies, and grades the next question separately', async () => {
+  it('avoids repeating the approved answer, excludes prerequisite question copies, and grades the next question separately', async () => {
     const first = await turn('correct', current, {}, publication);
-    expect(first.blocks?.slice(0, 2)).toEqual([
-      'Correct.',
-      source.questions[0].answerMd,
-    ]);
+    expect(first.blocks?.[0]).toBe('Correct.');
+    expect(first.blocks).not.toContain(source.questions[0].answerMd);
     expect(first.blocks?.join(' ')).not.toMatch(/review|prerequisite/);
     expect(first.log).toMatchObject({
       action: 'missing_question',
-      nextDepth: 'medium',
       practiceSource: 'approved',
     });
     expect(first.state).toMatchObject({
@@ -365,16 +602,14 @@ describe('independent practice after a correct answer', () => {
       {},
       publication,
     );
-    expect(next.blocks?.slice(0, 2)).toEqual([
-      'That answer is incorrect.',
-      question?.answerMd,
-    ]);
+    expect(next.blocks).not.toContain(question?.answerMd);
     expect(next.log).toMatchObject({
-      action: 'practice_answer',
+      action: 'practice_clarify',
       cardId: alternate.id,
-      nextCardId: alternate.id,
     });
-    expect(next.log.nextQuestionId).not.toBe(question?.id);
+    expect(next.state?.clarified).toBe(true);
+    const explained = await turn('partial', next.state, {}, publication);
+    expect(explained.blocks).toContain(question?.answerMd);
     expect(next.state?.lowMisses).toBe(0);
   });
 
@@ -464,11 +699,8 @@ describe('independent practice after a correct answer', () => {
       state: readSocraticTrace(token, scope),
       provider: provider(generated),
     });
-    expect(next.blocks?.slice(0, 3)).toEqual([
-      'Correct.',
-      'From “Tokenisation”.',
-      evidence,
-    ]);
+    expect(next.blocks?.[0]).toBe('Correct.');
+    expect(next.blocks).not.toContain(evidence);
     const invalid = await runSocraticTurn({
       ...input,
       provider: provider({
@@ -477,7 +709,7 @@ describe('independent practice after a correct answer', () => {
       }),
     });
     expect(invalid.state).toBeUndefined();
-    expect(invalid.blocks?.[1]).toBe(source.questions[0].answerMd);
+    expect(invalid.blocks).not.toContain(source.questions[0].answerMd);
     expect(invalid.blocks).not.toContain(generated.question);
 
     const unsupported = {
@@ -601,7 +833,8 @@ describe('independent practice after a correct answer', () => {
       provider: { name: 'unused', stream: jest.fn() },
       runtime: { model: 'fake', apiKey: '', baseUrl: '' },
     });
-    expect(note.blocks?.slice(0, 2)).toEqual(['这题答错了。', '用 3/8 表示。']);
+    expect(note.blocks).not.toContain('用 3/8 表示。');
+    expect(note.state?.clarified).toBe(true);
     expect(note.log).toMatchObject({
       decision: 'incorrect',
       questionId: 'fraction-low',
@@ -637,8 +870,8 @@ it('keeps a pending question across unclear or unavailable judging and accepts d
     clarified: true,
   });
   const direct = await turn('direct', hint.state);
-  expect(direct.blocks).toEqual([child.questions[0].answerMd]);
-  expect(direct.state).toBeUndefined();
+  expect(direct.blocks).toContain(child.questions[0].answerMd);
+  expect(direct.state?.cardId).toBe(parent.id);
 });
 
 it('falls back on a neutral question or when a diagnosis lacks supporting evidence', async () => {

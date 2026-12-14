@@ -93,6 +93,12 @@ import {
 } from './tutor/lecture-references';
 import { validateTutorTurn } from './tutor/validator';
 import { classifyLectureTopic } from './tutor/lecture-topic-classifier';
+import {
+  guidanceRules,
+  guidedReply,
+  studentAttempt,
+  type GuidanceState,
+} from './tutor/socratic-guidance';
 import { readingListAnswer } from './tutor/reading-list';
 import {
   runSocraticTurn,
@@ -315,7 +321,7 @@ export class AiChatService {
     let promptHash: string | undefined;
     let teaching: AiChatLogEntry['teaching'];
     let socratic: AiChatLogEntry['socratic'];
-    let socraticState: SocraticState | undefined;
+    let socraticState: SocraticState | GuidanceState | undefined;
     let socraticScope: Omit<SocraticScope, 'question' | 'answer'> | undefined;
     let followUpRouting: AiChatLogEntry['followUpRouting'];
     let evidenceLog: AiChatLogEntry['evidence'];
@@ -399,11 +405,8 @@ export class AiChatService {
       const pack = release.socraticPackage;
       if (
         input.mode === 'SOCRATIC' &&
-        input.testRoute?.useKnowledge !== false &&
         input.conversationId &&
-        input.socraticOwner &&
-        pack?.version === 1 &&
-        pack.misunderstandings.length
+        input.socraticOwner
       ) {
         socraticScope = {
           owner: input.socraticOwner,
@@ -412,25 +415,35 @@ export class AiChatService {
           releaseId,
         };
       }
-      const previousState =
+      const scope =
         socraticScope && previousUser && previousAssistant?.role === 'assistant'
-          ? readSocraticTrace(previousAssistant.socraticTrace, {
+          ? {
               ...socraticScope,
               question: previousUser.content,
               answer: previousAssistant.content,
-            })
+            }
           : undefined;
+      const trace = previousAssistant?.socraticTrace;
+      const previousState =
+        scope && input.testRoute?.useKnowledge !== false
+          ? readSocraticTrace(trace, scope)
+          : undefined;
+      const guidance = scope
+        ? readSocraticTrace(trace, scope, true)
+        : undefined;
+      const firstAttempt = studentAttempt(guidance?.firstAttempt, history);
       const reading =
         input.testRoute?.useKnowledge !== false
           ? readingListAnswer(
               release.teachingPackage,
               question,
               lectureLanguage(question, previousUser?.content, input.locale),
+              input.mode === 'SOCRATIC',
             )
           : undefined;
       if (reading !== undefined) {
         input.signal?.throwIfAborted();
-        socraticState = previousState;
+        socraticState = previousState ?? guidance;
         providerName = 'local';
         progress('reading_list_direct_answer');
         answer = reading;
@@ -438,12 +451,22 @@ export class AiChatService {
         finished = true;
         return;
       }
-      if (socraticScope && pack) {
-        const { runtime } = await resolveDialogueRun();
+      if (
+        socraticScope &&
+        input.testRoute?.useKnowledge !== false &&
+        pack?.version === 1 &&
+        pack.misunderstandings.length &&
+        (!guidance ||
+          pack.misunderstandings.some((card) => !card.questions.length))
+      ) {
+        const { runtime, dialoguePrompts } = await resolveDialogueRun();
         const decisionModel = input.testRoute?.model ?? runtime.model;
         const turn = await runSocraticTurn({
           pack,
+          prompts: dialoguePrompts,
           state: previousState,
+          guidance,
+          firstAttempt: studentAttempt(previousState?.firstAttempt, history),
           message: question,
           topic: previousUser?.content ?? '',
           locale:
@@ -476,7 +499,7 @@ export class AiChatService {
           model = decisionModel;
           providerName = runtime.provider;
           promptHash = socraticPromptHash;
-          socraticState = turn.state;
+          socraticState = turn.resumeGuidance ?? turn.state;
           const refs = new Map(pack.references.map((ref) => [ref.id, ref]));
           const externalId =
             input.channel === 'learner' ? input.courseIdHint : undefined;
@@ -2017,7 +2040,12 @@ export class AiChatService {
                         ? [continuation.anchor]
                         : []),
                     ]
-                  : [...courseGaps, question, ...(wiki?.focus?.names ?? [])]
+                  : [
+                      ...courseGaps,
+                      question,
+                      ...(guidance ? [guidance.goal, guidance.question] : []),
+                      ...(wiki?.focus?.names ?? []),
+                    ]
                 )
                   .filter(Boolean)
                   .join(' '),
@@ -2169,6 +2197,10 @@ export class AiChatService {
       const compiled = compileMotherbaseDialogue({
         model,
         basePrompt: dialoguePrompts.basePrompt,
+        socraticRules:
+          input.mode === 'SOCRATIC'
+            ? guidanceRules(guidance, firstAttempt)
+            : undefined,
         modePrompt: [
           dialoguePrompts.modePrompt,
           approvedPrefix
@@ -2293,8 +2325,13 @@ export class AiChatService {
             else usage = event.usage;
           },
         });
+        let draft = '';
         for await (const chunk of gen) {
           input.signal?.throwIfAborted();
+          if (input.mode === 'SOCRATIC') {
+            draft += chunk;
+            continue;
+          }
           const delta = renderer ? renderer.write(chunk) : chunk;
           if (!delta) continue;
           if (answer.length === prefixLength) progress('first_delta', 1);
@@ -2303,6 +2340,22 @@ export class AiChatService {
         }
         if (finishReason === 'length') {
           throw new ConflictException('AI 回答达到输出上限，内容未完成');
+        }
+        if (input.mode === 'SOCRATIC' && draft.trim()) {
+          const turn = guidedReply({
+            raw: draft,
+            state: guidance,
+            message: question,
+            knowledge: knowledgeText,
+            zh: answerLanguage === 'zh-CN',
+            history,
+          });
+          socratic = turn.log;
+          socraticState = turn.state;
+          answer = turn.text;
+          progress('first_delta', 1);
+          yield answer;
+          input.signal?.throwIfAborted();
         }
         if (
           !answer.slice(prefixLength).trim() &&

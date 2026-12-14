@@ -15,6 +15,7 @@ export function readingListAnswer(
   teachingPackage: unknown,
   question: string,
   locale: string,
+  titlesOnly = false,
 ): string | undefined {
   const recommends = readingRequest.test(question);
   if (!recommends && !bookDetails.test(question)) return;
@@ -58,6 +59,12 @@ export function readingListAnswer(
       : 'The course reading list has no matching recommendations.';
   return [
     chinese ? '这门课的推荐书目' : 'Recommended reading for this course',
-    ...selected.slice(0, 3).map((ref) => lectureReferenceMarkdown(ref, '')),
+    ...selected
+      .slice(0, 3)
+      .map((ref) =>
+        titlesOnly
+          ? lectureReferenceMarkdown(ref, '').split('\n')[0]
+          : lectureReferenceMarkdown(ref, ''),
+      ),
   ].join('\n\n');
 }

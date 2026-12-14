@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { SocraticState } from './socratic-dialogue';
 
+import type { GuidanceState } from './socratic-guidance';
+
 export interface SocraticScope {
   owner: string;
   conversationId: string;
@@ -13,14 +15,14 @@ export interface SocraticScope {
 const localKey = randomBytes(32);
 const MAX_PAYLOAD_LENGTH = 4096;
 
-export function fitsSocraticTrace(state: SocraticState) {
+export function fitsSocraticTrace(state: SocraticState | GuidanceState) {
   return (
     Math.ceil((Buffer.byteLength(JSON.stringify(state)) * 4) / 3) <=
     MAX_PAYLOAD_LENGTH
   );
 }
 
-function sign(payload: string, scope: SocraticScope) {
+function sign(payload: string, scope: SocraticScope, ordinary: boolean) {
   const key =
     process.env.AUTH_TOKEN?.trim() ||
     process.env.SESSION_SECRET?.trim() ||
@@ -28,7 +30,7 @@ function sign(payload: string, scope: SocraticScope) {
   return createHmac('sha256', key)
     .update(
       JSON.stringify([
-        'socratic-state-v1',
+        ordinary ? 'socratic-guidance-v2' : 'socratic-state-v1',
         scope.owner,
         scope.conversationId,
         scope.courseId,
@@ -41,20 +43,39 @@ function sign(payload: string, scope: SocraticScope) {
     .digest();
 }
 
-export function writeSocraticTrace(state: SocraticState, scope: SocraticScope) {
+export function writeSocraticTrace(
+  state: SocraticState | GuidanceState,
+  scope: SocraticScope,
+) {
+  if (!fitsSocraticTrace(state)) return undefined;
   const payload = Buffer.from(JSON.stringify(state)).toString('base64url');
-  return payload + '.' + sign(payload, scope).toString('base64url');
+  return (
+    payload + '.' + sign(payload, scope, 'goal' in state).toString('base64url')
+  );
 }
 
 export function readSocraticTrace(
   token: string | undefined,
   scope: SocraticScope,
-): SocraticState | undefined {
+): SocraticState | undefined;
+export function readSocraticTrace(
+  token: string | undefined,
+  scope: SocraticScope,
+  ordinary: true,
+): GuidanceState | undefined;
+export function readSocraticTrace(
+  token: string | undefined,
+  scope: SocraticScope,
+  ordinary = false,
+): SocraticState | GuidanceState | undefined {
   const match = token && /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(token);
   if (
     !match ||
     match[1].length > MAX_PAYLOAD_LENGTH ||
-    !timingSafeEqual(Buffer.from(match[2], 'base64url'), sign(match[1], scope))
+    !timingSafeEqual(
+      Buffer.from(match[2], 'base64url'),
+      sign(match[1], scope, ordinary),
+    )
   )
     return;
   return JSON.parse(
