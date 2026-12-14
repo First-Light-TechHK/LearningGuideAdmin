@@ -14,6 +14,7 @@ export class OpenRouterHttpError extends HttpException {
   constructor(
     readonly upstreamStatus: number,
     readonly diagnostic: string,
+    readonly retryAfterMs?: number,
   ) {
     super(`LLM 上游返回 ${upstreamStatus}`, HttpStatus.BAD_GATEWAY);
   }
@@ -104,7 +105,29 @@ async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
   } catch {
     // 非 JSON 错误仍保留 HTTP 状态，供日志区分。
   }
-  return new OpenRouterHttpError(res.status, diagnostic);
+  const delay = res.headers?.get('retry-after')?.trim();
+  const ms = delay
+    ? /^\d+$/.test(delay)
+      ? Number(delay) * 1000
+      : Date.parse(delay) - Date.now()
+    : undefined;
+  return new OpenRouterHttpError(
+    res.status,
+    diagnostic,
+    ms && ms > 0 && Number.isFinite(ms) ? ms : undefined,
+  );
+}
+
+function generationSettings(opts: LlmStreamOptions) {
+  const { reasoningEffort: effort, reasoningEnabled: enabled } = opts;
+  return {
+    temperature: opts.temperature,
+    max_tokens: opts.maxOutputTokens,
+    reasoning:
+      effort === undefined && enabled === undefined
+        ? undefined
+        : { effort, enabled },
+  };
 }
 
 async function readWithTimeout(
@@ -147,7 +170,7 @@ export class OpenRouterProvider implements LlmProvider {
         model: opts.model,
         messages: opts.messages,
         stream: false,
-        max_tokens: opts.maxOutputTokens,
+        ...generationSettings(opts),
         provider: { require_parameters: true },
         response_format: {
           type: 'json_schema',
@@ -172,6 +195,11 @@ export class OpenRouterProvider implements LlmProvider {
       );
     })) as {
       error?: unknown;
+      usage?: {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        completion_tokens_details?: { reasoning_tokens?: unknown };
+      };
       choices?: Array<{
         error?: unknown;
         finish_reason?: unknown;
@@ -182,7 +210,21 @@ export class OpenRouterProvider implements LlmProvider {
     if (payload?.error || choice?.error) {
       throw new OpenRouterHttpError(response.status, 'completion_error');
     }
+    const count = (n: unknown) =>
+      typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+        ? n
+        : undefined;
+    const usage = payload?.usage;
     return {
+      ...(usage && {
+        usage: {
+          inputTokens: count(usage.prompt_tokens),
+          outputTokens: count(usage.completion_tokens),
+          reasoningTokens: count(
+            usage.completion_tokens_details?.reasoning_tokens,
+          ),
+        },
+      }),
       content:
         typeof choice?.message?.content === 'string'
           ? choice.message.content
@@ -240,25 +282,7 @@ export class OpenRouterProvider implements LlmProvider {
       messages: opts.messages satisfies LlmMessage[],
       stream: true,
       usage: { include: true },
-      ...(opts.temperature === undefined
-        ? {}
-        : { temperature: opts.temperature }),
-      ...(opts.maxOutputTokens === undefined
-        ? {}
-        : { max_tokens: opts.maxOutputTokens }),
-      ...(opts.reasoningEffort === undefined &&
-      opts.reasoningEnabled === undefined
-        ? {}
-        : {
-            reasoning: {
-              ...(opts.reasoningEffort === undefined
-                ? {}
-                : { effort: opts.reasoningEffort }),
-              ...(opts.reasoningEnabled === undefined
-                ? {}
-                : { enabled: opts.reasoningEnabled }),
-            },
-          }),
+      ...generationSettings(opts),
     };
     let res: Response;
     try {

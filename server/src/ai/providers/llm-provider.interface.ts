@@ -29,7 +29,15 @@ export interface LlmStreamOptions {
 
 export interface LlmStructuredOptions extends Pick<
   LlmStreamOptions,
-  'model' | 'messages' | 'apiKey' | 'baseUrl' | 'maxOutputTokens' | 'signal'
+  | 'model'
+  | 'messages'
+  | 'apiKey'
+  | 'baseUrl'
+  | 'temperature'
+  | 'maxOutputTokens'
+  | 'reasoningEffort'
+  | 'reasoningEnabled'
+  | 'signal'
 > {
   schema: Record<string, unknown>;
 }
@@ -37,6 +45,11 @@ export interface LlmStructuredOptions extends Pick<
 export interface LlmStructuredResult {
   content: string;
   finishReason: string | null;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    reasoningTokens?: number;
+  };
 }
 
 export type LlmStreamFailureStage =
