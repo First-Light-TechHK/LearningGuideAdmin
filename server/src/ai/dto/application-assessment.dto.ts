@@ -1,5 +1,12 @@
 import {
   IsIn,
+  IsInt,
+  Min,
+  Max,
+  ArrayMaxSize,
+  IsObject,
+  IsArray,
+  IsOptional,
   IsString,
   ValidateIf,
   IsUUID,
@@ -26,5 +33,53 @@ export class ApplicationAssessmentDto implements ApplicationAssessmentRequest {
   @IsString()
   @MinLength(1)
   @MaxLength(100)
-  releaseId?: string;
+  courseVersionId?: string;
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  lessonId?: string;
+  @ValidateIf(
+    (o: ApplicationAssessmentDto, value) =>
+      value !== undefined && !(value === null && o.courseVersionId),
+  )
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  releaseId?: string | null;
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(['Science', 'Chinese Humanities', 'European Humanities'])
+  discipline?: 'Science' | 'Chinese Humanities' | 'European Humanities';
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(['application_feedback.v3', 'application_feedback.v4'])
+  feedbackVersion?: 'application_feedback.v3' | 'application_feedback.v4';
+  @IsOptional() @IsIn(['teaching.v1']) teachingVersion?: 'teaching.v1';
+  @IsOptional() @IsString() @MaxLength(64) contentLanguage?: string;
+}
+
+export class AssessmentStepDto extends ApplicationAssessmentDto {
+  @IsUUID('4') attemptId!: string;
+  @IsInt() @Min(0) @Max(4) attempt!: number;
+  @IsArray() @ArrayMaxSize(100) accepted!: unknown[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(110)
+  @Matches(/^[a-zA-Z0-9._-]{1,80}$/, { each: true })
+  issues?: string[];
+  @IsOptional() @IsString() @MaxLength(2000) reviewReason?: string;
+}
+
+export class ApplicationTutorDto extends ApplicationAssessmentDto {
+  @IsOptional() @IsObject() teaching?: Record<string, unknown>;
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) bindingId?: string;
+  @IsOptional()
+  @IsObject()
+  assessment?: import('../../contracts/application-assessment').ApplicationFeedback;
+  @IsString() @MaxLength(4000) message!: string;
+  @IsOptional()
+  @IsObject()
+  state?: import('../tutor/application-dialogue').ApplicationDialogueState;
+  @IsOptional() @IsString() @MaxLength(16000) regenerate?: string;
+  @IsOptional() @IsString() @MaxLength(2000) previousDifficulty?: string;
+  @IsOptional() @IsArray() @IsString({ each: true }) seen?: string[];
 }
