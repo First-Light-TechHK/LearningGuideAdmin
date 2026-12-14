@@ -8,13 +8,15 @@ export type TeachingRef = { id: string; kind: 'image' | 'latex' | 'book'; label:
 export const followUpDepths = ['low', 'medium', 'high'] as const
 export type FollowUp = { cardId: string; depth: typeof followUpDepths[number] | '' }
 type ReferenceContent = { name?: string; explanation?: string; kind?: TeachingRef['kind']; value?: string; author?: string; sourceUrl?: string }
+export type ApplicationLink = { courseId: string; lessonId: string; language: string; questionHash: string }
+export type CourseApplication = ApplicationLink & { code: string; title: string }
 export type TeachingDraft = {
   type: string
   topic: string
   conceptId: string
   canonicalPoint: string
   bilingual: { conceptLabel: TeachingText; summary: TeachingText; triggers: TeachingList }
-  approvedPayload: ReferenceContent & { definitionName?: string; sourcePageId?: string; question?: string; similarQuestions?: string[]; code?: string; aliases?: string[]; displayName?: string; answerMd: string; refObjects?: TeachingRef[]; misunderstandingName?: string; misunderstandingDescription?: string; definitionIds?: string[]; followUps?: FollowUp[]; parentId?: string; socraticOnly?: boolean }
+  approvedPayload: ReferenceContent & { definitionName?: string; sourcePageId?: string; question?: string; similarQuestions?: string[]; code?: string; aliases?: string[]; displayName?: string; answerMd: string; refObjects?: TeachingRef[]; misunderstandingName?: string; misunderstandingDescription?: string; definitionIds?: string[]; followUps?: FollowUp[]; parentId?: string; applicationLinks?: ApplicationLink[]; socraticOnly?: boolean }
   relatedCreates?: { key: string; draft: TeachingDraft }[]
   useWhen: string[]
   doNotUseWhen: string[]
@@ -59,9 +61,9 @@ export type ReferenceDraft = {
 
 export type DeleteBlocker = { id: string; source: string; kind: 'draft' | 'approved' | 'changed' | 'wiki' | 'base' }
 type DeleteItem = Pick<TeachingEntry, 'id' | 'revision'>
-export const teachingSheetNames = { concept: 'Definitions', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References', book: 'Reading List' } as const
+export const teachingSheetNames = { concept: 'Definitions', misunderstanding: 'Misunderstandings', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References', book: 'Reading List' } as const
 export type TeachingSheetKind = keyof typeof teachingSheetNames
-export type TeachingImportKind = Exclude<TeachingSheetKind, 'book'>
+export type TeachingImportKind = Exclude<TeachingSheetKind, 'book' | 'misunderstanding'>
 export type TeachingTransferKind = 'workbook' | 'image' | 'latex'
 export type TeachingSheetSelection = { kind: TeachingSheetKind; ids: string[] }
 export type TeachingImportIssue = {
@@ -93,6 +95,11 @@ export type TeachingSheetReview = {
     hasImage?: boolean
     cells?: (string | null)[]
     requires?: { key: string; code: string }[]
+    choices?: { key: string; label: string; selected?: string; options: { id: string; title: string }[] }[]
+    fixed?: boolean
+    warning?: boolean
+    removed?: number
+    socraticOnly?: boolean
   }[]
 }
 export type TeachingWorkbookReview = { stamp: string; sheets: TeachingSheetReview[]; skippedSheets: string[] }
@@ -159,9 +166,15 @@ function workspaceHeaders(stamp?: string) {
 }
 
 export const teachingCardsApi = {
-  downloadWorkbook: (courseId: string, sheets: TeachingSheetSelection[]) =>
+  applications: (courseId: string) =>
+    http.get<{ source: 'legacy' | 'commerce'; items: CourseApplication[] }>(base(courseId) + '/applications').then(({ data }) => data),
+  previewDownload: (courseId: string, sheets: TeachingSheetSelection[]) =>
+    http.post<{ groups: { kind: TeachingSheetKind; manual: number; count: number }[]; digest: string }>(
+      base(courseId) + '/export/workbook', { sheets, includeRelated: true, previewOnly: true },
+    ).then(({ data }) => data),
+  downloadWorkbook: (courseId: string, sheets: TeachingSheetSelection[], digest?: string) =>
     fetchFileDownload('/api' + base(courseId) + '/export/workbook', 'Teaching Entries.xlsx', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sheets }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sheets, ...(digest && { includeRelated: true, digest }) }),
     }),
   download: async (courseId: string, kind: TeachingImportKind, ids: string[], locale: string) => {
     const extension = kind === 'image' || kind === 'latex' ? 'docx' : 'xlsx'
@@ -190,6 +203,8 @@ export const teachingCardsApi = {
   workbookTemplate: (courseId: string, kind: 'workbook' | 'example', kinds: TeachingSheetKind[]) =>
     '/api' + base(courseId) + '/templates/' + kind + '?kinds=' + encodeURIComponent(kinds.join(',')),
   previewWorkbook: uploadTeachingWorkbook,
+  reviewWorkbook: (courseId: string, id: string, targets: Record<string, string>) =>
+    http.patch<TeachingWorkbookReview>(transfer(courseId, id) + '/review', { targets }, { timeout: 45000 }).then(({ data }) => data),
   cancelWorkbook: (courseId: string, id: string) => http.post(transfer(courseId, id) + '/cancel'),
   workbookImage: (courseId: string, id: string, row: number) => '/api' + transfer(courseId, id) + '/images/' + row,
   applyWorkbook: (courseId: string, sessionId: string, picks: SheetPick[]) => {

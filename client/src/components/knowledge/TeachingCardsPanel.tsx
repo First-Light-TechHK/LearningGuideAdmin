@@ -1,3 +1,4 @@
+import { CourseApplicationLinks } from './CourseApplicationLinks'
 import { useStore } from 'zustand'
 import { useContext, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -13,6 +14,7 @@ import { definitionBody, definitionFields, followUpDepths, referenceNamePreview,
 import { TutorMarkdown } from '../ai/TutorMarkdown'
 import { useKText } from './i18n'
 import { DefinitionEditor } from './DefinitionEditor'
+import { assessmentRows } from './assessmentRows'
 import { MisunderstandingEditor } from './MisunderstandingEditor'
 import { CourseReferencePicker } from './CourseReferencePicker'
 import { TeachingTransferModal } from './TeachingTransferModal'
@@ -84,9 +86,9 @@ function requiredFields(draft: TeachingDraft): Record<string, string> {
   if (draft.type === 'concept') return definitionFields(draft)
   const data = draft.approvedPayload
   if (draft.type === 'misunderstanding') return {
-    misunderstandingName: data.misunderstandingName ?? '', misunderstandingDescription: data.misunderstandingDescription ?? '',
-    correction: data.answerMd, relatedDefinitions: (data.definitionIds ?? []).join(''),
-    socraticFollowUps: data.followUps?.length && data.followUps.every(item => item.depth && followUpDepths.includes(item.depth)) ? 'valid' : '',
+    misunderstandingName: data.misunderstandingName ?? '',
+    correction: data.answerMd,
+    socraticFollowUps: !data.followUps?.length || data.followUps.every(item => item.depth && followUpDepths.includes(item.depth)) ? 'valid' : '',
   }
   const ref = data.refObjects?.[0]
   if (draft.type === 'ref_obj' && ref?.kind === 'book') return {
@@ -242,6 +244,10 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const loading = !!courseId && listResult?.courseId !== courseId
   const loadError = loading ? undefined : listResult?.error
   const [pages, setPages] = useState<PageNode[]>([])
+  const [applications, setApplications] = useState<{ courseId: string; result: Awaited<ReturnType<typeof teachingCardsApi.applications>> }>()
+  const applicationChoices = applications?.courseId === courseId ? applications.result : undefined
+  const [assessmentSearch, setAssessmentSearch] = useState('')
+  const [pageScope, setPageScope] = useState('')
   const [sourcePageId, setSourcePageId] = useState('')
 
   useEffect(() => {
@@ -262,12 +268,52 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     return () => { active = false }
   }, [courseId, listRetry])
 
-  const loadSourcePages = async () => {
+  const loadSourcePages = async (forAssessments = false) => {
     const unlock = actions.acquire()
     if (!unlock) return
     setBusy(true)
-    try { setPages((await knowledgeApi.getCourse(courseId)).pages) }
+    try {
+      const result = forAssessments ? await teachingCardsApi.applications(courseId) : undefined
+      if (result?.source !== 'commerce') setPages((await knowledgeApi.getCourse(courseId)).pages)
+      if (result) setApplications({ courseId, result })
+      setPageScope(courseId)
+    }
     catch (error) { message.error((error as Error).message) }
+    finally { setBusy(false); unlock() }
+  }
+
+  const toggleAssessment = async (page: PageNode, title: string, remove: boolean) => {
+    if (!selected || !access.canEdit || pageScope !== courseId || busy) return
+    const unlock = actions.acquire()
+    if (!unlock) return
+    setBusy(true)
+    try {
+      const fresh = await knowledgeApi.getCourse(courseId)
+      const source = fresh.pages.find(item => item.id === page.id)
+      const row = source && assessmentRows(source.contentMd, source.sectionTags ?? {}).find(q => !q.invalid && q.title === title)
+      if (!source || !row || source.contentMd !== page.contentMd || JSON.stringify(source.sectionTags) !== JSON.stringify(page.sectionTags)) {
+        setPages(fresh.pages)
+        message.warning(locale.startsWith('zh') ? '题目关联有变动，请核对' : 'The question changed. Review the links.')
+        return
+      }
+      const ids = row.ids.filter(id => id !== selected.id)
+      if (!remove) ids.push(selected.id)
+      const sectionTags = { ...source.sectionTags, [row.key || 'application:' + crypto.randomUUID()]: [title, ...ids] }
+      const store = useKnowledgeStore.getState()
+      if (store.draft?.pageId === page.id) {
+        if (store.draft.contentMd !== source.contentMd || JSON.stringify(store.draft.sectionTags) !== JSON.stringify(source.sectionTags ?? {})) {
+          message.warning(locale.startsWith('zh') ? '请先同步页面草稿' : 'Sync the page draft first.')
+          return
+        }
+        store.editDraft({ sectionTags })
+        if (!(await store.flushSave())) return
+      } else {
+        await knowledgeApi.updatePage(page.id, { sectionTags }, fresh.updatedAt)
+        await store.refreshDetail(courseId, true)
+      }
+      setPages((await knowledgeApi.getCourse(courseId)).pages)
+      setListRetry(value => value + 1)
+    } catch (error) { message.error((error as Error).message) }
     finally { setBusy(false); unlock() }
   }
 
@@ -285,7 +331,9 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     }
   }
 
-  const linksToSelected = (entry: TeachingEntry) => !!selected && (selected.draft.type === 'concept'
+  const linksToSelected = (entry: TeachingEntry) => !!selected && (selected.draft.type === 'misunderstanding'
+    ? entry.draft.approvedPayload.parentId === selected.id
+    : selected.draft.type === 'concept'
     ? entry.draft.approvedPayload.definitionIds?.includes(selected.id)
     : entry.draft.approvedPayload.followUps?.some(item => item.cardId === selected.id))
   const misunderstandings = entries.filter(entry => entry.draft.type === 'misunderstanding')
@@ -303,12 +351,10 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     const definitions = payload.definitionIds ?? []
     const followUps = payload.followUps ?? []
     const definition = selected.draft.type === 'concept'
-    if (remove && (definition ? definitions.length === 1 : followUps.length === 1)) {
-      message.warning(label(definition ? 'lastDefinition' : 'lastFollowUp'))
-      return
-    }
+    const successor = selected.draft.type === 'misunderstanding'
+    if (successor && payload.parentId && payload.parentId !== selected.id) return
     session.write(workKey, { stamp: work?.stamp ?? stamp, revision: work?.revision ?? entry?.revision ?? null, draft: {
-      ...current, approvedPayload: { ...payload, ...(definition
+      ...current, approvedPayload: { ...payload, ...(successor ? { parentId: remove ? undefined : selected.id } : definition
         ? { definitionIds: remove ? definitions.filter(item => item !== selected.id) : [...new Set([...definitions, selected.id])] }
         : { followUps: remove ? followUps.filter(item => item.cardId !== selected.id)
           : followUps.some(item => item.cardId === selected.id) ? followUps : [...followUps, { cardId: selected.id, depth: '' }] }) },
@@ -462,6 +508,12 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       const { blockers } = await (commit ? teachingCardsApi.deleteSelection : teachingCardsApi.deletionPreview)(courseId, items, stamp)
       if (!mounted.current) return
       if (!commit || blockers.length) {
+        if (rows.some(row => row.draft.type === 'misunderstanding')) {
+          try {
+            setPages((await knowledgeApi.getCourse(courseId)).pages)
+            setPageScope(courseId)
+          } catch (error) { message.warning((error as Error).message) }
+        }
         setDeletion({ rows, blockers })
         if (blockers.some(block => block.kind === 'changed')) setListRetry(n => n + 1)
         return
@@ -516,7 +568,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   }
   const currentCourse = courses.find(course => course.id === courseId)
   const entriesForTransfer = (kind: TeachingSheetKind) => entries.filter(({ draft: row }) =>
-    kind === 'concept' || kind === 'professor_qa'
+    kind === 'concept' || kind === 'professor_qa' || kind === 'misunderstanding'
       ? row.type === kind
       : row.type === 'ref_obj' && row.approvedPayload.refObjects?.[0]?.kind === kind,
   ).map(entry => ({ id: entry.id, title: entryTitle(entry.draft, locale) }))
@@ -718,8 +770,28 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             value: entry.id, label: entryTitle(entry.draft, locale),
           }))} />
         </>}
-        {selected && (draft.type === 'concept' || draft.type === 'professor_qa') && <section>
-          <div className="teaching-link-heading"><h4>{label('relatedMisunderstandings')}</h4>
+        {draft.type === 'misunderstanding' && <section>
+          <Button onClick={() => void loadSourcePages(true)} disabled={busy}>{locale.startsWith('zh') ? '管理关联应用题' : 'Manage linked assessments'}</Button>
+          {applicationChoices && <Input placeholder={locale.startsWith('zh') ? '按题干搜索' : 'Search questions'}
+            value={assessmentSearch} onChange={event => setAssessmentSearch(event.target.value)} />}
+          {applicationChoices?.source === 'commerce' && <CourseApplicationLinks items={applicationChoices.items}
+            links={payload?.applicationLinks ?? []} search={assessmentSearch} disabled={!editable || busy}
+            zh={locale.startsWith('zh')} change={applicationLinks => setPayload({ applicationLinks })} />}
+          {applicationChoices?.source === 'legacy' && !selected && <p>{locale.startsWith('zh') ? '请先保存误解卡，再关联旧版题目。' : 'Save this card before linking legacy questions.'}</p>}
+          {applicationChoices?.source === 'legacy' && selected && pages.filter(page => page.title.trim().toLowerCase() === 'application assessment').flatMap(page =>
+            assessmentRows(page.contentMd, page.sectionTags ?? {}).filter(row => !row.invalid &&
+              row.title.toLowerCase().includes(assessmentSearch.toLowerCase())).map(row => {
+              const linked = row.ids.includes(selected.id)
+              return <div key={page.id + ':' + row.number} className="teaching-link-row">
+                <span>Q{row.number} · {row.title}</span>
+                {access.canEdit && <Button disabled={busy} onClick={() => void toggleAssessment(page, row.title, linked)}>
+                  {label(linked ? 'unlinkEntry' : 'linkEntry')}
+                </Button>}
+              </div>
+            }))}
+        </section>}
+        {selected && (draft.type === 'concept' || draft.type === 'professor_qa' || draft.type === 'misunderstanding') && <section>
+          <div className="teaching-link-heading"><h4>{draft.type === 'misunderstanding' ? (locale.startsWith('zh') ? '后置误解' : 'Subsequent misunderstandings') : label('relatedMisunderstandings')}</h4>
             <Space wrap>
               {access.canEdit && <Button disabled={busy} onClick={() => { setReverseTarget(undefined); setReverseSlot(slot) }}>{label('linkEntry')}</Button>}
               {access.canCreate && <Button disabled={busy} onClick={() => editReverseLink()}>{label('createLinkedEntry')}</Button>}
@@ -754,7 +826,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         if (entry) editReverseLink(entry)
       }}>
       <Select aria-label={label('relatedMisunderstandings')} showSearch optionFilterProp="label" value={reverseTarget} onChange={setReverseTarget} style={{ width: '100%' }}
-        options={misunderstandings.filter(entry => !linksToSelected(entry)).map(entry => ({ value: entry.id, label: entryTitle(entry.draft, locale) }))} />
+        options={misunderstandings.filter(entry => !linksToSelected(entry) && (selected.draft.type !== 'misunderstanding' ||
+          (entry.id !== selected.id && !entry.draft.approvedPayload.parentId && entry.id !== selected.draft.approvedPayload.parentId))).map(entry => ({ value: entry.id, label: entryTitle(entry.draft, locale) }))} />
     </Modal>}
     {pickerSlot === slot && editable && (draft?.type === 'professor_qa' || draft?.type === 'misunderstanding') && payload &&
       <CourseReferencePicker courseId={courseId} onCancel={() => setPickerSlot(null)} onInsert={item => {
@@ -763,7 +836,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       }} />}
     {courseId && transferMode && (access.canEdit || transferMode === 'download') &&
       <TeachingTransferModal key={courseId + transferMode} mode={transferMode} courseId={courseId} courseTitle={currentCourse ? <CourseIdentityLabel course={currentCourse} /> : ''}
-        canCreate={access.canCreate} entriesFor={entriesForTransfer} close={closeTransfer} saved={refreshAfterImport} />}
+        canCreate={access.canCreate} legacyCount={entries.filter(entry => entry.draft.type === 'misreading').length} entriesFor={entriesForTransfer} close={closeTransfer} saved={refreshAfterImport} />}
     <Modal open={!!deletion} title={label('confirmDelete')} cancelText={text('common.cancel')} okText={label('deleteEntry')}
       confirmLoading={busy} okButtonProps={{ danger: true, disabled: !deletion || !!deletion.blockers.length }}
       onCancel={() => { if (!busy && !actions.isLocked()) setDeletion(null) }} onOk={() => deletion && void deleteRows(deletion.rows, true)}>
@@ -772,6 +845,9 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         const code = row.draft.approvedPayload.code
         return <li key={row.id}>
         {title} {code && !title.includes(code) && code}
+        {pageScope === courseId && pages.filter(page => page.title.trim().toLowerCase() === 'application assessment').flatMap(page =>
+          assessmentRows(page.contentMd, page.sectionTags ?? {}).filter(q => q.ids.includes(row.id)).map(q =>
+            <div key={page.id + ':' + q.number}>Application Assessment · Q{q.number} · {q.title}</div>))}
         {workingSlots(row.id).some(s => session.read(scope + 'copy.' + s)) && <strong> · {label('discardLocalHint')}</strong>}
         {deletion.blockers.filter(block => block.id === row.id).map((block, index) =>
           <div key={index}>{label('block_' + block.kind)} · {block.source}</div>)}

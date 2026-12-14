@@ -1,3 +1,4 @@
+import { CourseApplicationLinks } from '../src/components/knowledge/CourseApplicationLinks'
 import './support/dom'
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -47,6 +48,22 @@ test('the Markdown toolbar exposes course references next to its existing comman
   render(<MemoryRouter><MarkdownToolbar view={editor} onCourseReference={() => { opened = true }} /></MemoryRouter>)
   fireEvent.click(screen.getByRole('button', { name: 'Course reference' }))
   assert.ok(opened)
+})
+
+test('only the card editor links applications, without copying question text into the link', () => {
+  const editor = { dom: document.createElement('div'), state: EditorState.create() } as EditorView
+  render(<MemoryRouter><MarkdownToolbar view={editor} /></MemoryRouter>)
+  assert.equal(screen.queryByRole('button', { name: 'Link misunderstandings' }) === null, true)
+  const link = { courseId: 'hidden-id', lessonId: 'lesson-id', language: 'en-GB', questionHash: 'a'.repeat(64) }
+  const items = [{ ...link, code: 'L001', title: 'Which model?' }]
+  const changes: unknown[] = []
+  const picker = (links: typeof link[]) => <CourseApplicationLinks items={items} links={links} zh={false} search="model" disabled={false} change={next => changes.push(next)} />
+  const ui = render(picker([]))
+  fireEvent.click(screen.getByRole('checkbox', { name: /L001.*en-GB.*Which model/ }))
+  ui.rerender(picker([link]))
+  fireEvent.click(screen.getByRole('checkbox'))
+  assert.deepEqual(changes, [[link], []])
+  assert.equal(ui.container.textContent?.includes('hidden-id'), false)
 })
 
 const image = '/api/files/images/course/diagram.png'

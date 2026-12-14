@@ -11,19 +11,13 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const imageUrl = '/api/files/images/k1/diagram.png'
 const richTable = `<div class="joplin-table-wrapper"><table><tr><td><p>阅读时间</p><ol><li>虎先锋<img src="${imageUrl}"></li></ol></td><td>第21回</td></tr></table></div>`
 const course = { id: 'k1', title: '回归课程', externalId: null, description: null }
-let server, browser, base, spreadsheet
+let server, browser, base
 
 before(async () => {
   server = await createServer({ root, logLevel: 'error', server: { port: 0, host: '127.0.0.1' } })
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {})
-  const XLSX = serverRequire('xlsx')
-  const { MarkItDown } = serverRequire('markitdown-ts')
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['名称', '备注'], ['唐僧', 'first\nsecond'], ['悟空', 'A|B']]), '工作表')
-  const converted = await new MarkItDown().convertBuffer(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { file_extension: '.xlsx' })
-  spreadsheet = converted.markdown
 })
 
 after(async () => {
@@ -443,6 +437,94 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
   } finally { await context.close() }
 })
 
+test('misunderstanding download sends the exact reviewed dependency digest', async () => {
+  const { context, page, errors } = await open()
+  const draft = {
+    type: 'misunderstanding', topic: '*', conceptId: 'm', canonicalPoint: 'Count parts',
+    bilingual: { conceptLabel: { zh: '词元', en: 'Tokens' }, summary: { zh: '', en: '' }, triggers: { en: [], zh: [] } },
+    approvedPayload: { misunderstandingName: '词元数量', answerMd: 'Count parts', definitionIds: ['d'] },
+    useWhen: ['*'], doNotUseWhen: [], links: ['d'], evidence: [], priority: 10,
+  }
+  const requests = []
+  try {
+    await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: { success: true,
+      data: [{ id: 'm', revision: 1, approvedRevision: 1, draft, approved: draft }] } }))
+    await page.route('**/api/courses/k1/teaching-cards/export/workbook', route => {
+      const body = route.request().postDataJSON()
+      requests.push(body)
+      if (body.previewOnly) return route.fulfill({ json: { success: true, data: { digest: 'version-1', groups: [
+        { kind: 'misunderstanding', count: 1, manual: 1 }, { kind: 'concept', count: 1, manual: 0 },
+      ] } } })
+      return route.fulfill({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers: { 'Content-Disposition': 'attachment; filename="Entries.xlsx"' }, body: Buffer.from('fixture') })
+    })
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    await page.getByRole('button', { name: '下载', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '下载教学条目' })
+    await dialog.getByRole('checkbox', { name: '误解', exact: true }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.getByRole('checkbox', { name: '同时导出关联的教学条目' }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.getByText(/Definitions.*自动带出 1 条/).waitFor()
+    const downloaded = page.waitForEvent('download')
+    await dialog.getByRole('button', { name: '下载 2 条' }).click()
+    assert.equal((await downloaded).suggestedFilename(), 'Entries.xlsx')
+    const selection = { sheets: [{ kind: 'misunderstanding', ids: ['m'] }], includeRelated: true }
+    assert.deepEqual(requests, [{ ...selection, previewOnly: true }, { ...selection, digest: 'version-1' }])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('misunderstanding import rechecks ambiguous links and requires its selected question', async () => {
+  const { context, page, errors } = await open()
+  const url = '**/api/courses/k1/teaching-cards/transfer'
+  const result = data => ({ json: { success: true, data } })
+  let submitted
+  const review = selected => ({ stamp: 'stamp', skippedSheets: [], sheets: [
+    { kind: 'professor_qa', name: 'Professor Q&A', targets: [], rows: [
+      { row: 2, values: ['What is a token?', '', 'A unit.'], status: 'new', issues: [], targetId: null, choices: [] },
+    ] },
+    { kind: 'misunderstanding', name: 'Misunderstandings', targets: [], rows: [
+      { row: 2, values: ['Token count', '', 'Count the parts', 'Token', 'What is a token?', '', '', ''],
+        status: selected ? 'new' : 'invalid', targetId: null, binding: 'links', requires: [{ key: 'professor_qa:2', code: 'What is a token?' }],
+        choices: [{ key: 'misunderstanding:2:3:0', label: 'Token', options: [{ id: 'd', title: 'Token · v2' }], selected }],
+        issues: selected ? [] : [{ column: 3, cell: 'D2', code: 'ambiguousEntry', detail: 'Token' }] },
+    ] },
+  ] })
+  try {
+    await page.route(url, route => route.fulfill(result({ id: 'sheet', chunkSize: 5242880 })))
+    await page.route(url + '/sheet/chunks/0', route => route.fulfill(result({ received: 1 })))
+    await page.route(url + '/sheet/finish', route => route.fulfill(result({ state: 'reading' })))
+    await page.route(url + '/sheet', route => route.fulfill(result({ state: 'ready', review: review() })))
+    await page.route(url + '/sheet/review', route => route.fulfill(result(review(route.request().postDataJSON().targets['misunderstanding:2:3:0']))))
+    await page.route(url + '/sheet/apply', route => {
+      submitted = route.request().postDataJSON().selection
+      return route.fulfill(result({ saved: submitted.length }))
+    })
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    await page.getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '上传教学条目' })
+    await dialog.getByRole('checkbox', { name: '误解', exact: true }).check()
+    await dialog.getByRole('checkbox', { name: /教授问答/ }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'Entries.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from('fixture') })
+    await dialog.getByRole('button', { name: '预览文件' }).click()
+    await dialog.getByText(/D2.*Token/).waitFor()
+    await dialog.getByRole('combobox', { name: 'Token', exact: true }).click()
+    await page.locator('.ant-select-dropdown:visible').getByText('Token · v2').click()
+    const issue = dialog.getByRole('checkbox', { name: /Token count/ })
+    await issue.check()
+    const question = dialog.getByRole('checkbox', { name: /What is a token/ })
+    await question.uncheck()
+    assert.equal(await issue.isDisabled(), true)
+    await question.check()
+    await dialog.getByRole('button', { name: '导入 2 条' }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(submitted, [{ kind: 'professor_qa', row: 2 }, { kind: 'misunderstanding', row: 2, binding: 'links' }])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
 test('imports two selected reference sheets through a single Excel upload session', async () => {
   const { context, page } = await open()
   let submitted
@@ -563,6 +645,12 @@ test('slow page creation blocks repeated Enter and clicks until the request fini
 })
 
 test('real XLSX conversion survives ten triple-click and edit-exit cycles', async () => {
+  const XLSX = serverRequire('xlsx')
+  const { MarkItDown } = serverRequire('markitdown-ts')
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['名称', '备注'], ['唐僧', 'first\nsecond'], ['悟空', 'A|B']]), '工作表')
+  const converted = await new MarkItDown().convertBuffer(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { file_extension: '.xlsx' })
+  const spreadsheet = converted.markdown
   const { context, page, errors } = await open(`${spreadsheet}\n\n末尾`)
   try {
     const widths = []

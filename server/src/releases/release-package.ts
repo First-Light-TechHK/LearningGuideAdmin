@@ -1,3 +1,4 @@
+import { compileApplicationPlans } from '../ks/contract/application-plan';
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
@@ -251,6 +252,10 @@ export function translate(
         return lookup(m.cards, v);
       return prose(v);
     }
+    if (Array.isArray(v) && field.startsWith('application:'))
+      return v.map((item: unknown, i) =>
+        i && typeof item === 'string' ? lookup(m.cards, item) : item,
+      );
     if (Array.isArray(v)) return (v as unknown[]).map((x) => walk(x, field));
     if (v === null || typeof v !== 'object') return v;
     const obj = object(v);
@@ -300,6 +305,19 @@ export function translate(
     ...p,
     id: lookup(m.pages, p.id),
     contentMd: prose(p.contentMd),
+    sectionTags:
+      p.sectionTags &&
+      typeof p.sectionTags === 'object' &&
+      !Array.isArray(p.sectionTags)
+        ? Object.fromEntries(
+            Object.entries(p.sectionTags).map(([field, values]) => [
+              field,
+              field.startsWith('application:')
+                ? (walk(values, field) as Prisma.JsonValue)
+                : values,
+            ]),
+          )
+        : p.sectionTags,
   }));
   const cards = content.editor.cards.map((c) => ({
     ...c,
@@ -412,6 +430,7 @@ export function rebuild(
     return {
       pages,
       editor: content.editor,
+      ...compileApplicationPlans(courseId, pages, socraticPackage),
       ...(socraticPackage ? { socraticPackage } : {}),
       ...(content.teachingPackageBase
         ? { teachingPackageBase: content.teachingPackageBase }

@@ -197,6 +197,49 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.deepEqual(writes, [['lesson', 'stage-1', [{ kind: 'concept', row: 2 }, { kind: 'professor_qa', row: 2 }, { kind: 'book', row: 2 }]]])
 })
 
+test('downloads a misunderstanding with its reviewed dependencies and excludes legacy misreadings', async (t) => {
+  const course = { id: 'unit', title: 'Unit', description: null, externalId: null, createdAt: '', updatedAt: '' }
+  useKnowledgeStore.setState({ courses: [course] })
+  knowledgeApi.getCourse = async () => ({ ...course, pages: [] })
+  teachingCardsApi.list = async () => ['misunderstanding', 'misreading'].map((type, i) => ({
+    id: type, createdAt: null, additionPosition: i, revision: 2, approved: null, approvedRevision: null,
+    draft: { type, topic: '*', conceptId: type, canonicalPoint: 'Correction', evidence: [],
+      approvedPayload: { misunderstandingName: 'One word', answerMd: 'Try a tokenizer.' },
+      bilingual: { conceptLabel: { en: 'Legacy', zh: '' }, summary: { en: '', zh: '' }, triggers: { en: [], zh: [] } },
+      useWhen: ['*'], doNotUseWhen: [], links: [], priority: 10 },
+  }))
+  const sheets = [{ kind: 'misunderstanding', ids: ['misunderstanding'] }]
+  teachingCardsApi.previewDownload = async (id, selected) => {
+    assert.deepEqual([id, selected], ['unit', sheets])
+    return { digest: 'reviewed', groups: [{ kind: 'misunderstanding', count: 1, manual: 1 }, { kind: 'concept', count: 1, manual: 0 }] }
+  }
+  const calls: unknown[][] = []
+  teachingCardsApi.downloadWorkbook = async (...args) => {
+    calls.push(args)
+    return { blob: new Blob(['sheet']), filename: 'Teaching Entries.xlsx' }
+  }
+  t.mock.method(URL, 'createObjectURL', () => 'blob:teaching-transfer-test')
+  t.mock.method(HTMLAnchorElement.prototype, 'click', () => undefined)
+  render(<MemoryRouter initialEntries={['/en-GB/knowledge?tab=teaching']}><Routes>
+    <Route path="/:locale/knowledge" element={<ConfigProvider virtual={false} theme={{ token: { motion: false } }}><App>
+      <WorkspaceAccessContext.Provider value={buildAccess('ADMIN', 'knowledge')}><TeachingCardsPanel /></WorkspaceAccessContext.Provider>
+    </App></ConfigProvider>} />
+  </Routes></MemoryRouter>)
+  const download = await screen.findByRole('button', { name: 'Download' })
+  await waitFor(() => assert.equal((download as HTMLButtonElement).disabled, false))
+  fireEvent.click(download)
+  const dialog = within(await screen.findByRole('dialog', { name: 'Download teaching entries' }))
+  fireEvent.click(dialog.getByRole('checkbox', { name: 'Misunderstandings' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
+  assert.ok(dialog.getByRole('checkbox', { name: 'One word' }))
+  assert.equal(dialog.queryByRole('checkbox', { name: 'Legacy' }), null)
+  fireEvent.click(dialog.getByRole('checkbox', { name: 'Include related teaching entries' }))
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Next' })))
+  assert.ok(dialog.getByText('Definitions · 0 selected · 1 related'))
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Download 2 entries' })))
+  assert.deepEqual(calls, [['unit', sheets, 'reviewed']])
+})
+
 test('downloads the selected sheets and keeps selections across search, tabs, and pages', async (t) => {
   const course = { id: 'lesson', title: 'Lesson 3', description: null, externalId: null, createdAt: '', updatedAt: '' }
   useKnowledgeStore.setState({ courses: [course] })
@@ -327,7 +370,7 @@ test('saves a course-scoped teaching entry ready for release in one action', asy
     'Definition', 'Misunderstanding', 'Professor Q&A', 'Reference object',
   ])
   fireEvent.click(screen.getByRole('option', { name: 'Misunderstanding' }))
-  for (const name of ['Misunderstanding name', 'Common misunderstanding', 'Correction']) {
+  for (const name of ['Misunderstanding name', 'Correction']) {
     const requiredMark = screen.getByRole('textbox', { name }).closest('label')?.querySelector('.teaching-required')
     assert.equal(requiredMark?.textContent?.trim(), '*')
   }
@@ -335,7 +378,10 @@ test('saves a course-scoped teaching entry ready for release in one action', asy
   assert.equal(screen.queryByRole('combobox', { name: 'Source page' }), null)
   assert.equal(screen.queryByRole('textbox', { name: 'Linked passage' }), null)
   fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
-  assert.match(screen.getByRole('alert').textContent ?? '', /Related definitions.*Socratic follow-ups/)
+  assert.equal(screen.getByRole('textbox', { name: 'Common misunderstanding' }).hasAttribute('required'), false)
+  const notice = screen.getByRole('alert').textContent ?? ''
+  assert.match(notice, /Misunderstanding name.*Correction/)
+  assert.doesNotMatch(notice, /Related definitions|Common misunderstanding|Socratic follow-ups/)
   fireEvent.mouseDown(kind)
   fireEvent.click(await screen.findByRole('option', { name: 'Definition' }))
   for (const name of ['Chinese concept label', 'Chinese summary', 'English summary', 'English concept label']) {

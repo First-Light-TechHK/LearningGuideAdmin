@@ -210,6 +210,11 @@ export class ReleasesController {
     return entries;
   }
 
+  @Get('courses/:id/teaching-cards/applications')
+  listApplications(@Param('id') id: string) {
+    return this.teachingCards.listApplications(id);
+  }
+
   @Get('courses/:id/teaching-cards/import/deleted-codes')
   deletedReferenceCodes(@Param('id') id: string) {
     return this.teachingCards.deletedReferenceCodes(id);
@@ -256,10 +261,25 @@ export class ReleasesController {
     @Body('ids') ids: unknown,
     @Body('sheets') sheets: unknown,
     @Res() response: Response,
+    @Body('includeRelated') includeRelated?: boolean,
+    @Body('previewOnly') previewOnly?: boolean,
+    @Body('digest') digest?: string,
   ) {
     if (kind === 'workbook') {
+      if (previewOnly === true) {
+        const result = await this.teachingCards.previewDownload(id, sheets);
+        response.json({ success: true, data: result });
+        return;
+      }
+      if (includeRelated === true && typeof digest !== 'string')
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
       const { filename, buffer } =
-        await this.teachingCards.downloadTeachingWorkbook(id, sheets);
+        await this.teachingCards.downloadTeachingWorkbook(
+          id,
+          sheets,
+          includeRelated === true,
+          digest,
+        );
       sendTeachingFile(response, filename, buffer);
       return;
     }
@@ -358,6 +378,16 @@ export class ReleasesController {
     @Req() request: TeachingCardRequest,
   ) {
     return this.transfers().cancel(id, employeeId(request), token);
+  }
+
+  @Patch('courses/:id/teaching-cards/transfer/:token/review')
+  reviewWorkbook(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+    @Body('targets') targets: unknown,
+  ) {
+    return this.transfers().review(id, employeeId(request), token, targets);
   }
 
   @Post('courses/:id/teaching-cards/transfer/:token/apply')

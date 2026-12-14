@@ -52,6 +52,7 @@ type Upload = {
   writes: Set<number>;
   sheets?: WorkbookSheet[];
   review?: Review;
+  overrides?: Record<string, string>;
   issues?: TeachingImportIssue[];
   saved?: number;
   signature?: string;
@@ -295,6 +296,47 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     return { cancelled: true };
   }
 
+  async review(
+    courseId: string,
+    employeeId: string,
+    id: string,
+    targets: unknown,
+  ) {
+    const session = this.session(courseId, employeeId, id);
+    if (session.state !== 'ready' || !session.sheets || !session.review)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    if (
+      !targets ||
+      typeof targets !== 'object' ||
+      Array.isArray(targets) ||
+      Object.entries(targets).some(
+        ([key, value]) =>
+          !/^(concept|professor_qa|misunderstanding):\d+(?::\d+:\d+)?$/.test(
+            key,
+          ) ||
+          typeof value !== 'string' ||
+          value.length > 100,
+      )
+    )
+      throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+    const previous = session.review;
+    const overrides = targets as Record<string, string>;
+    const review = await this.cards.previewTeachingWorkbook(
+      courseId,
+      session.sheets,
+      overrides,
+    );
+    if (
+      session.state !== 'ready' ||
+      session.review !== previous ||
+      previous.stamp !== review.stamp
+    )
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    session.overrides = overrides;
+    session.review = { ...review, skippedSheets: previous.skippedSheets };
+    return session.review;
+  }
+
   async apply(
     courseId: string,
     employeeId: string,
@@ -409,6 +451,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         updatesOnly,
         employeeId,
         session.review.stamp,
+        session.overrides,
       );
       session.saved = saved;
       session.signature = signature;

@@ -15,6 +15,8 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
   const entries = groups.flatMap(group => group.entries)
   const [selected, setSelected] = useState(() => new Set(entries.map(entry => entry.id)))
   const [error, setError] = useState('')
+  const [includeRelated, setIncludeRelated] = useState(false)
+  const [plan, setPlan] = useState<Awaited<ReturnType<typeof teachingCardsApi.previewDownload>>>()
   const [activeKind, setActiveKind] = useState<TeachingSheetKind | undefined>(() => (groups.find(group => group.entries.length) ?? groups[0])?.kind)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
@@ -29,8 +31,27 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
   const visible = filtered.slice((currentPage - 1) * TEACHING_TRANSFER_PAGE_SIZE, currentPage * TEACHING_TRANSFER_PAGE_SIZE)
   const sheets = groups.map(({ kind, entries }) => ({ kind, ids: entries.filter(entry => selected.has(entry.id)).map(entry => entry.id) }))
 
+  const total = plan ? plan.groups.reduce((sum, item) => sum + item.count, 0) : selectedEntries.length
   function resetFiles() {
     setError('')
+    setPlan(undefined)
+  }
+
+  async function prepare() {
+    resetFiles()
+    if (!includeRelated || !sheets.some(item => item.kind === 'misunderstanding' && item.ids.length)) return confirm()
+    const unlock = actions.acquire()
+    if (!unlock) return
+    setBusy(true)
+    try {
+      setPlan(await teachingCardsApi.previewDownload(courseId, sheets))
+      confirm()
+    } catch (cause) {
+      setError(teachingImportErrors(text, cause).join('\n'))
+    } finally {
+      setBusy(false)
+      unlock()
+    }
   }
 
   function changeSelection(ids: string[], checked: boolean) {
@@ -52,7 +73,8 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
     setBusy(true)
     setError('')
     try {
-      saveFileDownload(await teachingCardsApi.downloadWorkbook(courseId, sheets))
+      saveFileDownload(plan ? await teachingCardsApi.downloadWorkbook(courseId, sheets, plan.digest) :
+        await teachingCardsApi.downloadWorkbook(courseId, sheets))
       close()
     } catch (cause) {
       setError(teachingImportErrors(text, cause).join('\n'))
@@ -64,12 +86,18 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
 
 
   if (stage === 'prepare') return <TeachingTransferStep back={back} close={close} scrollBody={false}
-    action={confirm} disabled={!selectedEntries.length} label={text('batchTeaching.stepNext')}>
+    action={() => void prepare()} disabled={!selectedEntries.length} label={text('batchTeaching.stepNext')}>
     <TeachingTransferSection title={text('batchTeaching.downloadableEntries')} actions={entries.length > 0 && <Space wrap>
       <span className="teaching-transfer-muted" role="status">{text('batchTeaching.selectedEntries', { count: selectedEntries.length, total: entries.length })}</span>
-      <Button size="small" onClick={() => { setSelected(new Set(entries.map(entry => entry.id))); resetFiles() }}>{text('batchTeaching.selectAll')}</Button>
-      <Button size="small" onClick={() => { setSelected(new Set()); resetFiles() }}>{text('refImport.clear')}</Button>
+      <Button size="small" disabled={busy} onClick={() => { setSelected(new Set(entries.map(entry => entry.id))); resetFiles() }}>{text('batchTeaching.selectAll')}</Button>
+      <Button size="small" disabled={busy} onClick={() => { setSelected(new Set()); resetFiles() }}>{text('refImport.clear')}</Button>
     </Space>}>
+      {groups.some(item => item.kind === 'misunderstanding') && <label className="teaching-transfer-choice">
+        <input type="checkbox" disabled={busy} checked={includeRelated} onChange={event => { resetFiles(); setIncludeRelated(event.target.checked) }} />
+        {text('batchTeaching.includeRelated')}
+      </label>}
+      {error && <p role="alert">{error}</p>}
+      <fieldset className="teaching-transfer-input" disabled={busy}>
       {entries.length ? <Tabs className="teaching-download-tabs" activeKey={activeKind}
         onChange={key => {
           setActiveKind(groups.find(group => group.kind === key)?.kind)
@@ -101,17 +129,20 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
             </> : <p className="teaching-transfer-inset">{text('batchTeaching.noSavedEntries')}</p>}
           </>,
         }))} /> : <p className="teaching-transfer-inset">{text('batchTeaching.noSavedEntries')}</p>}
+      </fieldset>
     </TeachingTransferSection>
   </TeachingTransferStep>
 
   return <TeachingTransferStep back={back} close={close} busy={busy} action={() => void download()}
-    label={text('batchTeaching.downloadCount', { count: selectedEntries.length })} disabled={!selectedEntries.length}>
+    label={text('batchTeaching.downloadCount', { count: total })} disabled={!selectedEntries.length}>
     <TeachingTransferSection title={text('batchTeaching.downloadContent')}>
       <dl className="teaching-transfer-inset teaching-transfer-summary">
         <div><dt className="teaching-transfer-muted">{text('batchTeaching.fileFormat')}</dt><dd>{text('batchTeaching.excelFormat')}</dd></div>
-        <div><dt className="teaching-transfer-muted">{text('batchTeaching.entryCount')}</dt><dd>{selectedEntries.length}</dd></div>
+        <div><dt className="teaching-transfer-muted">{text('batchTeaching.entryCount')}</dt><dd>{total}</dd></div>
       </dl>
-      {!!sheets.length && <div className="teaching-transfer-inset">
+      {plan ? <ul>{plan.groups.map(item => <li key={item.kind}>
+        {teachingSheetNames[item.kind]} · {text('batchTeaching.relatedCount', { manual: item.manual, auto: item.count - item.manual })}
+      </li>)}</ul> : !!sheets.length && <div className="teaching-transfer-inset">
         <p>{text('batchTeaching.workbookFileCount', { count: sheets.length })}</p>
         <ul>{sheets.map(({ kind, ids }) => <li key={kind}>{teachingSheetNames[kind]} · {text('batchTeaching.sheetRows', { count: ids.length })}</li>)}</ul>
       </div>}

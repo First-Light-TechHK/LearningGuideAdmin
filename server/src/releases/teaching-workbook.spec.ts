@@ -19,6 +19,62 @@ import {
   teachingWorkbookSheets,
 } from './teaching-import-files';
 
+it('reads required misunderstanding columns by heading and distinguishes missing from blank', async () => {
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    book,
+    XLSX.utils.aoa_to_sheet([
+      ['正确回答', '误解名称', '低深度追问'],
+      ['One word can have several tokens.', 'Token', ''],
+    ]),
+    'Misunderstandings',
+  );
+  const { sheets } = await readTeachingWorkbookSheets(
+    XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    ['misunderstanding'],
+  );
+  expect(sheets[0].rows[0]).toMatchObject({
+    values: [
+      'Token',
+      '',
+      'One word can have several tokens.',
+      '',
+      '',
+      '',
+      '',
+      '',
+    ],
+    cells: ['B2', null, 'A2', null, 'C2', null, null, null],
+  });
+});
+
+it('identifies a missing correction column and flags formula cells without losing valid rows', async () => {
+  const book = XLSX.utils.book_new();
+  const name = 'Misunderstandings';
+  XLSX.utils.book_append_sheet(
+    book,
+    XLSX.utils.aoa_to_sheet([['Misunderstanding name'], ['Token']]),
+    name,
+  );
+  const read = () =>
+    readTeachingWorkbookSheets(
+      XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    );
+  expect((await read()).sheets[0]).toMatchObject({
+    invalid: true,
+    issues: [{ code: 'headerMissing', field: 'Correction' }],
+  });
+  book.Sheets[name] = XLSX.utils.aoa_to_sheet([
+    ['Correction', 'Misunderstanding name'],
+    [{ t: 'n', f: '1+1', v: 2 }, 'Formula'],
+    ['One word may consist of several tokens.', 'Token'],
+  ]);
+  expect((await read()).sheets[0].rows).toMatchObject([
+    { row: 2, errors: [2] },
+    { row: 3, errors: [] },
+  ]);
+});
+
 const definition = {
   type: 'concept',
   evidence: ['A state describes a system.'],

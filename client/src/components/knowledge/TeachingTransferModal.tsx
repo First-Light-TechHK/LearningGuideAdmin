@@ -14,12 +14,13 @@ type Props = {
   courseId: string
   courseTitle: React.ReactNode
   canCreate: boolean
+  legacyCount: number
   entriesFor: (kind: TeachingSheetKind) => { id: string; title: string }[]
   close: () => void
   saved: (close?: boolean) => void
 }
 
-export function TeachingTransferModal({ mode, courseId, courseTitle, canCreate, entriesFor, close, saved }: Props) {
+export function TeachingTransferModal({ mode, courseId, courseTitle, canCreate, legacyCount, entriesFor, close, saved }: Props) {
   const { text } = useKText()
   const t = (key: string) => text('batchTeaching.' + key)
   const [step, setStep] = useState(0)
@@ -54,6 +55,8 @@ export function TeachingTransferModal({ mode, courseId, courseTitle, canCreate, 
             <small>{t('excelFormat')}</small>
           </label>)}
         </fieldset>
+        {!importing && legacyCount > 0 && selected.includes('misunderstanding') &&
+          <p className="teaching-transfer-muted">{text('batchTeaching.legacySkipped', { count: legacyCount })}</p>}
       </TeachingTransferSection>
     </TeachingTransferStep>}
     {!!selected.length && <div key={selected.join(':')} hidden={step === 0}>

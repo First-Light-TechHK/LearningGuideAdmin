@@ -103,6 +103,7 @@ export interface KnowledgeReleasePage {
 
 export interface KnowledgeRelease extends KnowledgeReleaseMeta {
   pages: KnowledgeReleasePage[];
+  applicationPlans?: import('./application-plan').ApplicationPlans;
   teachingPackage?: unknown;
   socraticPackage?: import('./socratic-package').SocraticPackage;
   indexedChunkCount?: number;
@@ -128,6 +129,16 @@ export interface ProfessorQaSearch {
 }
 
 export interface KnowledgeClient {
+  getPublishedApplication?(
+    courseId: string,
+    versionId: string,
+    lessonId: string,
+    language: string,
+  ): Promise<{
+    scenario: string;
+    referenceAnswer: string;
+    assessmentCriteria?: string | null;
+  } | null>;
   retrieveProfessorQa?(
     courseId: string,
     releaseId: string,

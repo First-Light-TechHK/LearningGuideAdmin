@@ -1,3 +1,4 @@
+import { applicationLinks, type ApplicationLink } from './application-link';
 import {
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
@@ -20,6 +21,7 @@ export interface SocraticMisunderstanding {
   description: string;
   answerMd: string;
   parentId?: string;
+  applicationLinks?: ApplicationLink[];
   definitions: Array<{
     id: string;
     name: string;
@@ -82,14 +84,16 @@ export function compileSocraticPackage(
   for (const [id, card] of approved) {
     if (card.type !== 'misunderstanding') continue;
     const payload = record(card.approvedPayload);
+    const ids = payload.definitionIds ?? [];
+    const followUps = payload.followUps ?? [];
+    const description = payload.misunderstandingDescription ?? '';
     if (
-      !Array.isArray(payload.definitionIds) ||
-      !payload.definitionIds.length ||
-      !Array.isArray(payload.followUps) ||
-      !payload.followUps.length
+      !Array.isArray(ids) ||
+      !Array.isArray(followUps) ||
+      typeof description !== 'string'
     )
-      throw new Error(`Socratic ${id}: missing definitions or questions`);
-    const definitions = payload.definitionIds.map((raw: unknown) => {
+      throw new Error(`Socratic ${id}: invalid optional fields`);
+    const definitions = ids.map((raw: unknown) => {
       const target = required(raw, id, 'definition id');
       const definition = approved.get(target);
       if (definition?.type !== 'concept')
@@ -111,7 +115,7 @@ export function compileSocraticPackage(
         }),
       };
     });
-    const questions = payload.followUps.map((raw: unknown) => {
+    const questions = followUps.map((raw: unknown) => {
       const link = record(raw);
       const target = required(link.cardId, id, 'question id');
       const question = approved.get(target);
@@ -141,14 +145,12 @@ export function compileSocraticPackage(
       questions.length
     )
       throw new Error(`Socratic ${id}: duplicate question`);
+    const links = applicationLinks(payload.applicationLinks);
     misunderstandings.push({
+      ...(links.length && { applicationLinks: links }),
       id,
       name: required(payload.misunderstandingName, id, 'name'),
-      description: required(
-        payload.misunderstandingDescription,
-        id,
-        'description',
-      ),
+      description: description.trim(),
       answerMd: required(payload.answerMd, id, 'correction'),
       ...(payload.parentId == null
         ? {}

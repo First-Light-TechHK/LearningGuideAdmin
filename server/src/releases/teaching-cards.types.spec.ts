@@ -64,7 +64,12 @@ function setup() {
   const tx = {
     $executeRaw: jest.fn(),
     page: { findMany: jest.fn().mockResolvedValue([page]) },
-    course: { findUnique: jest.fn().mockResolvedValue({ id: 'c' }) },
+    course: {
+      findUnique: jest.fn().mockResolvedValue({ id: 'c' }),
+      findUniqueOrThrow: jest
+        .fn()
+        .mockResolvedValue({ commerceCourseId: 'catalogue' }),
+    },
     tutorTeachingCard: cards,
   };
   const service = new TeachingCardsService({
@@ -142,6 +147,38 @@ describe('teaching entry types', () => {
     { id: 'question', draft: { type: 'professor_qa' } },
   ];
 
+  it('keeps only scoped application keys on the card and rejects a different course', async () => {
+    const { service, cards } = setup();
+    cards.findMany.mockResolvedValue(dependencies);
+    const link = {
+      courseId: 'catalogue',
+      lessonId: 'lesson',
+      language: 'en-GB',
+      questionHash: 'a'.repeat(64),
+    };
+    const save = (courseId: string) =>
+      service.save(
+        'c',
+        undefined,
+        undefined,
+        {
+          ...misunderstanding,
+          approvedPayload: {
+            ...misunderstanding.approvedPayload,
+            applicationLinks: [{ ...link, courseId, answer: 'discard' }],
+          },
+        },
+        'editor',
+      );
+    await save('catalogue');
+    const approved = cards.create.mock.calls[0][0].data.approved;
+    expect(approved).toMatchObject({
+      approvedPayload: { applicationLinks: [link] },
+    });
+    expect(JSON.stringify(approved)).not.toContain('discard');
+    await expect(save('other')).rejects.toThrow('INVALID_APPLICATION_LINK');
+  });
+
   it('allows editing an existing misunderstanding with a historical source', async () => {
     const { service, cards } = setup();
     const legacy = {
@@ -161,6 +198,45 @@ describe('teaching entry types', () => {
     });
   });
 
+  it.each([0, 1, 2, 3, 4, 5, 6, 7])(
+    'saves optional misconception fields (%i)',
+    async (mask) => {
+      const { service, cards } = setup();
+      cards.findMany.mockResolvedValue(dependencies);
+      const {
+        misunderstandingName,
+        answerMd,
+        misunderstandingDescription,
+        definitionIds,
+        followUps,
+      } = misunderstanding.approvedPayload;
+      await service.save(
+        'c',
+        undefined,
+        undefined,
+        {
+          type: 'misunderstanding',
+          approvedPayload: {
+            misunderstandingName,
+            answerMd,
+            ...(mask & 1 && { misunderstandingDescription }),
+            ...(mask & 2 && { definitionIds }),
+            ...(mask & 4 && { followUps }),
+          },
+        },
+        'editor',
+      );
+      expect(cards.create.mock.calls[0][0].data.approved).toMatchObject({
+        approvedPayload: {
+          misunderstandingDescription:
+            mask & 1 ? misunderstandingDescription : '',
+          definitionIds: mask & 2 ? definitionIds : [],
+          followUps: mask & 4 ? followUps : [],
+        },
+      });
+    },
+  );
+
   it('validates misunderstanding links, depth, and parent cycles before saving', async () => {
     const { service, cards } = setup();
     cards.findMany.mockResolvedValue(dependencies);
@@ -170,8 +246,10 @@ describe('teaching entry types', () => {
     });
     cards.create.mockClear();
     for (const patch of [
-      { definitionIds: [] },
-      { followUps: [] },
+      { definitionIds: 'definition' },
+      { followUps: 'question' },
+      { misunderstandingName: '' },
+      { answerMd: '' },
       { followUps: [{ cardId: 'question', depth: 'other' }] },
       { definitionIds: ['question'] },
       { parentId: 'definition' },
