@@ -32,7 +32,7 @@ export function MisunderstandingEditor({ courseId, draft, entries, selectedId, d
   missing: string[]; title: (draft: TeachingDraft) => string; update: (patch: Partial<TeachingDraft>) => void;
   open: (entry: TeachingEntry) => void; makeDraft: (type: LinkType) => TeachingDraft; insertReference: () => void;
 }) {
-  const { text, locale } = useKText()
+  const { text } = useKText()
   const label = (key: string) => text('teaching.' + key)
   const requiredMark = <span className="teaching-required" aria-hidden="true"> *</span>
   const payload = draft.approvedPayload
@@ -75,7 +75,7 @@ export function MisunderstandingEditor({ courseId, draft, entries, selectedId, d
     setNotice('')
   }
   const linkHeading = (kind: LinkType, key: string, required = false) => <div className="teaching-link-heading">
-    <h4>{kind === 'misunderstanding' ? (locale.startsWith('zh') ? '前置误解' : 'Prerequisite misunderstanding') : label(key)}{required && requiredMark}</h4>
+    <h4>{kind === 'misunderstanding' ? label('prerequisiteMisunderstanding') : label(key)}{required && requiredMark}</h4>
     {!disabled && <Space wrap>
       <Button onClick={() => { setTarget(undefined); setDepth(undefined); setPicker(kind) }}>{label(kind === 'misunderstanding' && payload.parentId ? 'changeLink' : 'linkEntry')}</Button>
       {canCreate && kind !== 'misunderstanding' && <Button onClick={() => { setDepth(undefined); setCreating(makeDraft(kind)) }}>{label('createLinkedEntry')}</Button>}

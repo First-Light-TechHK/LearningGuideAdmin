@@ -293,7 +293,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       const row = source && assessmentRows(source.contentMd, source.sectionTags ?? {}).find(q => !q.invalid && q.title === title)
       if (!source || !row || source.contentMd !== page.contentMd || JSON.stringify(source.sectionTags) !== JSON.stringify(page.sectionTags)) {
         setPages(fresh.pages)
-        message.warning(locale.startsWith('zh') ? '题目关联有变动，请核对' : 'The question changed. Review the links.')
+        message.warning(label('reviewQuestionLinks'))
         return
       }
       const ids = row.ids.filter(id => id !== selected.id)
@@ -302,7 +302,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       const store = useKnowledgeStore.getState()
       if (store.draft?.pageId === page.id) {
         if (store.draft.contentMd !== source.contentMd || JSON.stringify(store.draft.sectionTags) !== JSON.stringify(source.sectionTags ?? {})) {
-          message.warning(locale.startsWith('zh') ? '请先同步页面草稿' : 'Sync the page draft first.')
+          message.warning(label('syncPageFirst'))
           return
         }
         store.editDraft({ sectionTags })
@@ -771,13 +771,13 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
           }))} />
         </>}
         {draft.type === 'misunderstanding' && <section>
-          <Button onClick={() => void loadSourcePages(true)} disabled={busy}>{locale.startsWith('zh') ? '管理关联应用题' : 'Manage linked assessments'}</Button>
-          {applicationChoices && <Input placeholder={locale.startsWith('zh') ? '按题干搜索' : 'Search questions'}
+          <Button onClick={() => void loadSourcePages(true)} disabled={busy}>{label('manageAssessments')}</Button>
+          {applicationChoices && <Input placeholder={label('searchAssessments')}
             value={assessmentSearch} onChange={event => setAssessmentSearch(event.target.value)} />}
           {applicationChoices?.source === 'commerce' && <CourseApplicationLinks items={applicationChoices.items}
             links={payload?.applicationLinks ?? []} search={assessmentSearch} disabled={!editable || busy}
             zh={locale.startsWith('zh')} change={applicationLinks => setPayload({ applicationLinks })} />}
-          {applicationChoices?.source === 'legacy' && !selected && <p>{locale.startsWith('zh') ? '请先保存误解卡，再关联旧版题目。' : 'Save this card before linking legacy questions.'}</p>}
+          {applicationChoices?.source === 'legacy' && !selected && <p>{label('saveBeforeLinking')}</p>}
           {applicationChoices?.source === 'legacy' && selected && pages.filter(page => page.title.trim().toLowerCase() === 'application assessment').flatMap(page =>
             assessmentRows(page.contentMd, page.sectionTags ?? {}).filter(row => !row.invalid &&
               row.title.toLowerCase().includes(assessmentSearch.toLowerCase())).map(row => {
@@ -791,7 +791,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             }))}
         </section>}
         {selected && (draft.type === 'concept' || draft.type === 'professor_qa' || draft.type === 'misunderstanding') && <section>
-          <div className="teaching-link-heading"><h4>{draft.type === 'misunderstanding' ? (locale.startsWith('zh') ? '后置误解' : 'Subsequent misunderstandings') : label('relatedMisunderstandings')}</h4>
+          <div className="teaching-link-heading"><h4>{draft.type === 'misunderstanding' ? label('subsequentMisunderstandings') : label('relatedMisunderstandings')}</h4>
             <Space wrap>
               {access.canEdit && <Button disabled={busy} onClick={() => { setReverseTarget(undefined); setReverseSlot(slot) }}>{label('linkEntry')}</Button>}
               {access.canCreate && <Button disabled={busy} onClick={() => editReverseLink()}>{label('createLinkedEntry')}</Button>}
@@ -847,7 +847,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         {title} {code && !title.includes(code) && code}
         {pageScope === courseId && pages.filter(page => page.title.trim().toLowerCase() === 'application assessment').flatMap(page =>
           assessmentRows(page.contentMd, page.sectionTags ?? {}).filter(q => q.ids.includes(row.id)).map(q =>
-            <div key={page.id + ':' + q.number}>Application Assessment · Q{q.number} · {q.title}</div>))}
+            <div key={page.id + ':' + q.number}>{label('applicationAssessment')} · Q{q.number} · {q.title}</div>))}
         {workingSlots(row.id).some(s => session.read(scope + 'copy.' + s)) && <strong> · {label('discardLocalHint')}</strong>}
         {deletion.blockers.filter(block => block.id === row.id).map((block, index) =>
           <div key={index}>{label('block_' + block.kind)} · {block.source}</div>)}

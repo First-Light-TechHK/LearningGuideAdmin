@@ -1907,6 +1907,16 @@
       "remove": "Remove this candidate"
     },
     "teaching": {
+      "replacedQuestion": "Replaced or disabled question. Remove this link.",
+      "noPublishedMatches": "No matching published application tests.",
+      "prerequisiteMisunderstanding": "Prerequisite misunderstanding",
+      "reviewQuestionLinks": "The question changed. Review the links.",
+      "syncPageFirst": "Sync the page draft first.",
+      "manageAssessments": "Manage linked assessments",
+      "searchAssessments": "Search questions",
+      "saveBeforeLinking": "Save this card before linking legacy questions.",
+      "subsequentMisunderstandings": "Subsequent misunderstandings",
+      "applicationAssessment": "Application Assessment",
       "batchManage": "Manage selection",
       "selectedEntries": "Selected entries ({count})",
       "endBatch": "Finish selection",

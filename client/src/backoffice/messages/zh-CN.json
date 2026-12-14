@@ -1907,6 +1907,16 @@
       "remove": "移除此候选"
     },
     "teaching": {
+      "replacedQuestion": "原题已更换或停用，可解除关联",
+      "noPublishedMatches": "没有匹配的已发布应用测试。",
+      "prerequisiteMisunderstanding": "前置误解",
+      "reviewQuestionLinks": "题目关联有变动，请核对",
+      "syncPageFirst": "请先同步页面草稿",
+      "manageAssessments": "管理关联应用题",
+      "searchAssessments": "按题干搜索",
+      "saveBeforeLinking": "请先保存误解卡，再关联旧版题目。",
+      "subsequentMisunderstandings": "后置误解",
+      "applicationAssessment": "应用测试",
       "batchManage": "批量管理",
       "selectedEntries": "已选条目（{count}）",
       "endBatch": "结束批量管理",

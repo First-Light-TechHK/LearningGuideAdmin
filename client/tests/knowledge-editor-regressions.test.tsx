@@ -66,6 +66,15 @@ test('only the card editor links applications, without copying question text int
   assert.equal(ui.container.textContent?.includes('hidden-id'), false)
 })
 
+test('published application links localise empty and stale results', () => {
+  const props = { items: [], search: '', disabled: false, change: () => {} }
+  const stale = [{ courseId: 'c', lessonId: 'l', language: 'en-GB', questionHash: 'a'.repeat(64) }]
+  const ui = render(<CourseApplicationLinks {...props} links={[]} zh />)
+  assert.ok(screen.getByText('没有匹配的已发布应用测试。'))
+  ui.rerender(<CourseApplicationLinks {...props} links={stale} zh={false} />)
+  assert.ok(screen.getByRole('checkbox', { name: /Replaced or disabled question/ }))
+})
+
 const image = '/api/files/images/course/diagram.png'
 const html = `<div class="joplin-table-wrapper"><table><tr><td><p>阅读时间</p><ol><li>虎先锋<img src="${image}"></li></ol></td><td rowspan="2">第21回</td></tr></table></div>`
 
