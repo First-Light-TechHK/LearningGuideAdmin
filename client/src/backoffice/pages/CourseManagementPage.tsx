@@ -8,7 +8,7 @@ import type { CourseList } from '../contracts/course'
 import { useResizableColumns } from '../components/resizableColumns'
 import { Pagination } from '../components/Pagination';
 import { usePageSize } from '../components/paginationState';
-import { boRequest } from '../lib/api'
+import { boRequest, postJson } from '../lib/api'
 import { requestPublication } from '../lib/coursePublication'
 import { cachedAccountFeatures, cachedCapabilities } from '../lib/capabilities'
 import { useCoursePermissions } from '../lib/coursePermissions'
@@ -34,7 +34,7 @@ type JobView = {
   error: string | null
   courseId: string | null
   package: { courseCode: string; lessons: number; mediaFiles: number; incomplete: boolean } | null
-  conflict?: { existingCourseCode: string; existingCourseId: string; live: boolean } | null
+  conflict?: { existingCourseCode: string; existingCourseId: string; live: boolean; archived?: boolean } | null
   report: { errors: Array<{ code: string; message: string }>; warnings: Array<{ code: string; message: string }> }
 }
 
@@ -61,6 +61,12 @@ function uploadErrorText(locale: string, code: string, detail?: string, failure?
   }
   const reason = detail && detail.trim() ? serverText(detail, locale as Locale) : code
   return zh ? `导入失败：${reason}` : `Import failed: ${reason}`
+}
+
+function importFailure(locale: Locale, stage: string, code: string, detail?: string) {
+  const reason = detail && serverText(detail, locale)
+  const generic = t(locale, 'errors.serverGeneric')
+  return [stage, reason && reason !== generic && reason !== code ? reason : null, code].filter(Boolean).join(' · ')
 }
 
 function formatPart(value: string | null | undefined, locale: string, options: Intl.DateTimeFormatOptions): string {
@@ -233,7 +239,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   }
 
   // 轮询后台导入作业，直到校验完成 / 失败 / 取消（异步导入：上传即返回，处理在后台）。
-  // 分块通道（> 200 MB）complete 返回 PACKAGE_QUEUED/VALIDATING，必须继续轮询到 AWAITING_CONFIRM。
+  // 分块通道 complete 返回 PACKAGE_QUEUED/VALIDATING，必须继续轮询到 AWAITING_CONFIRM。
   async function pollImportJob(initial: JobView): Promise<JobView> {
     const outcome = await waitForImportJob<JobView>(initial, (job) => {
       setImportJob(job)
@@ -245,9 +251,10 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       if (outcome.reason === 'timeout') {
         setMessage(courseText(locale, 'course.list.importValidationTimeout'))
       } else {
-        setMessage(uploadErrorText(locale, outcome.code ?? 'INTERNAL_ERROR', outcome.message))
+        setMessage(importFailure(locale, courseText(locale, 'course.list.pollFailed'), outcome.code ?? 'INTERNAL_ERROR', outcome.message))
       }
     }
+    if (outcome.ok) setMessage(null)
     return outcome.job
   }
 
@@ -394,6 +401,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   }
 
   async function onPickFile(file: File) {
+    setConfirmNotice(null)
     setPackageFile(file)
     setShowImport(true)
     const lower = file.name.toLowerCase()
@@ -409,16 +417,34 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     setUploadPct(null)
     if (!result.success) {
       setBusy(false)
-      setMessage(uploadErrorText(locale, result.error, result.errorMessage))
+      setMessage(importFailure(locale, courseText(locale, 'course.list.uploadFailed'), result.error, result.errorMessage))
+      if (fileRef.current) fileRef.current.value = ''
       return
     }
-    // 上传接口返回时作业可能还在后台校验（> 200 MB 分块通道 complete 返回 PACKAGE_QUEUED/VALIDATING）：
+    // 上传接口返回时作业可能还在后台校验（分块通道 complete 返回 PACKAGE_QUEUED/VALIDATING）：
     // 直传通常已是终态，轮询会立即返回；分块则轮到 AWAITING_CONFIRM / FAILED / CANCELLED 才停。
     setImportJob(result.data)
     const job = await pollImportJob(result.data)
     setBusy(false)
     setImportJob(job)
-    if (job.status === 'FAILED') setMessage(job.error ? uploadErrorText(locale, '', job.error) : courseText(locale, 'course.list.importValidationFailed'))
+    if (job.status === 'FAILED') setMessage(`${courseText(locale, 'course.list.importValidationFailed')} · ${job.jobId}`)
+  }
+
+  async function restoreArchivedCourse() {
+    const conflict = importJob?.conflict
+    if (!canDelete || !conflict?.archived || !importJob) return
+    setBusy(true)
+    const result = await postJson(`/api/backoffice/courses/${conflict.existingCourseId}/unarchive`, {
+      reason: courseText(locale, 'course.list.restoreForImport'),
+    })
+    if (!result.success) {
+      setBusy(false)
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.restoreFailed'), result))
+      return
+    }
+    await boRequest(`/api/backoffice/courses/import/${importJob.jobId}/cancel`, { method: 'POST' })
+    setBusy(false)
+    openCourse(conflict.existingCourseId)
   }
 
   async function confirmImport(onConflict: string, overwriteDraft = false) {
@@ -432,7 +458,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     })
     setBusy(false)
     if (!result.success) {
-      setMessage(courseText(locale, 'course.list.confirmFailedReason', { reason: String(result.message ?? result.error) }))
+      setMessage(courseText(locale, 'course.list.confirmFailedReason', { reason: [result.message, result.code ?? result.error].filter(Boolean).join(' · ') }))
       return
     }
     const outcome = result.data
@@ -494,7 +520,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
               </button>
               {importMenuOpen && (
                 <div role="menu" aria-label={courseText(locale, 'course.list.import')} className="course-ui-importMenu">
-                  <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); setShowImport(true) }}>
+                  <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); setMessage(null); setShowImport(true) }}>
                     {courseText(locale, 'course.list.importCoursePackage')}
                   </button>
                   <button type="button" role="menuitem" className="button buttonGhost" onClick={() => { setImportMenuOpen(false); rawFileRef.current?.click() }}>
@@ -541,7 +567,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
         <button type="button" className="button buttonGhost buttonCompact" disabled={loading} onClick={() => void load()}>{courseText(locale, 'course.list.refresh')}</button>
       </div>
 
-      {message && (() => {
+      {message && !showImport && !importJob && (() => {
         const isError = /fail|error|失败|中断|invalid/i.test(message)
         return (
           <p className="cardBody" role="status" style={{ color: isError ? 'var(--color-danger, #d33)' : '#1E7A3C', background: isError ? '#FDECEC' : '#E7F6EC', borderRadius: 8, padding: '8px 12px', marginTop: 8 }}>
@@ -550,7 +576,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
         )
       })()}
 
-      {uploadPct !== null && (
+      {uploadPct !== null && !showImport && (
         <div className="cardBody" role="status" style={{ marginTop: 4, marginBottom: 4 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
             <span>{courseText(locale, 'course.list.uploading')}</span>
@@ -643,11 +669,14 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
             </div>
             <div className="course-ui-dRule" aria-hidden="true" />
 
+            {message && <p role="status" style={{ fontSize: 13 }}>{message}</p>}
+            {uploadPct !== null && <progress aria-label={courseText(locale, 'course.list.uploading')} value={uploadPct} max={100} style={{ width: '100%' }} />}
             {!importJob && (
               <div
                 onDragOver={(event) => event.preventDefault()}
                 onDrop={(event) => {
                   event.preventDefault()
+                  if (busy) return
                   const file = event.dataTransfer.files?.[0]
                   if (file) void onPickFile(file)
                 }}
@@ -675,6 +704,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                 busy={busy}
                 locale={locale}
                 notice={confirmNotice}
+                onRestore={canDelete ? restoreArchivedCourse : undefined}
                 onConfirm={confirmImport}
                 onIgnore={ignoreImport}
               />
@@ -944,6 +974,7 @@ function ImportPanel({
   locale,
   notice,
   onConfirm,
+  onRestore,
   onIgnore,
 }: {
   job: JobView
@@ -951,6 +982,7 @@ function ImportPanel({
   locale: Locale
   notice: { kind: 'overwrite' | 'refused'; courseCode?: string } | null
   onConfirm: (onConflict: string, overwriteDraft?: boolean) => void
+  onRestore?: () => void
   onIgnore: () => void
 }) {
   const zh = locale === 'zh-CN'
@@ -1019,7 +1051,16 @@ function ImportPanel({
       )}
       {job.status === 'AWAITING_CONFIRM' && (
         <div style={{ marginTop: 12 }}>
-          {effectiveNotice?.kind === 'overwrite' ? (
+          {job.conflict?.archived ? (
+            <div style={{ fontSize: 13, background: '#FFF6E5', padding: '10px 12px', borderRadius: 8 }}>
+              <p style={{ margin: 0 }}>{courseText(locale, 'course.list.archivedConflict', { courseCode: job.conflict.existingCourseCode })}</p>
+              {!onRestore && <p>{courseText(locale, 'course.list.restorePermission')}</p>}
+              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                {onRestore && <button className="button" disabled={busy} onClick={onRestore}>{courseText(locale, 'course.list.restoreAndOpen')}</button>}
+                <button className="button buttonGhost" disabled={busy} onClick={onIgnore}>{courseText(locale, 'course.list.cancel')}</button>
+              </div>
+            </div>
+          ) : effectiveNotice?.kind === 'overwrite' ? (
             <div style={{ fontSize: 13, background: '#FFF6E5', padding: '10px 12px', borderRadius: 8 }}>
               <p style={{ margin: 0, color: '#9A6B00' }}>
                 {zh
@@ -1038,9 +1079,7 @@ function ImportPanel({
           ) : effectiveNotice?.kind === 'refused' ? (
             <div style={{ fontSize: 13, color: '#b42318', background: '#FDECEC', padding: '10px 12px', borderRadius: 8 }}>
               <p style={{ margin: 0 }}>
-                {zh
-                  ? `课程 ${effectiveNotice?.courseCode} 已上线，导入被拒绝。只能覆盖状态为草稿（从未发布）的课程，已上线课程的内容不受影响。`
-                  : `Course ${effectiveNotice?.courseCode} is already live, so the import is refused. Only draft (never published) courses can be overwritten; live content is never affected.`}
+                {courseText(locale, 'course.list.publishedConflict', { courseCode: effectiveNotice.courseCode ?? job.package?.courseCode ?? '' })}
               </p>
               <button className="button buttonGhost" style={{ marginTop: 10 }} disabled={busy} onClick={onIgnore}>
                 {zh ? '知道了' : 'OK'}

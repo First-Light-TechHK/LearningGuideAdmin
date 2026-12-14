@@ -149,12 +149,13 @@ export interface JobView {
   conflicts: unknown;
   /**
    * 等待确认阶段预先判定的 Course ID 冲突（仅「从包新建」的导入作业）：
-   * 便于前端在点「导入课程」之前就提示「覆盖草稿 / 已上线拒绝」。
+   * 归档与发布记录独立，曾发布的课程也可能已归档。
    */
   conflict: {
     existingCourseCode: string;
     existingCourseId: string;
     live: boolean;
+    archived: boolean;
   } | null;
   report: JobReport;
 }
@@ -1279,7 +1280,7 @@ export class PackageJobsService {
 
   /**
    * 仅对「从包新建」的导入作业，在 Course ID 已存在时给出预判：
-   * live=true 表示已上线（应拒绝覆盖），否则为可覆盖的草稿。
+   * 只有未归档且从未发布的课程可以直接覆盖草稿。
    */
   private async detectCourseCodeConflict(
     job: { courseId: string | null; kind: string },
@@ -1288,6 +1289,7 @@ export class PackageJobsService {
     existingCourseCode: string;
     existingCourseId: string;
     live: boolean;
+    archived: boolean;
   } | null> {
     if (!manifest || job.courseId || job.kind !== 'IMPORT') return null;
     const existing = await this.prisma.commerceCourse.findFirst({
@@ -1298,7 +1300,8 @@ export class PackageJobsService {
     return {
       existingCourseCode: existing.code,
       existingCourseId: existing.id,
-      live: Boolean(existing.liveVersionId || existing.archivedAt),
+      live: Boolean(existing.liveVersionId),
+      archived: Boolean(existing.archivedAt),
     };
   }
 

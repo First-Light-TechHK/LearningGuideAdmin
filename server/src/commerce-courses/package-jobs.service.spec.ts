@@ -217,6 +217,51 @@ describe('PackageJobsService — 课程包分块会话（> 200 MB）', () => {
   });
 });
 
+describe('PackageJobsService.getJob — 课程编号冲突', () => {
+  it.each([
+    [new Date(), 'v1', true, true],
+    [new Date(), null, true, false],
+    [null, 'v1', false, true],
+    [null, null, false, false],
+  ])(
+    'archivedAt=%s liveVersionId=%s',
+    async (archivedAt, liveVersionId, archived, live) => {
+      const prisma = {
+        coursePackageJob: {
+          findUnique: jest.fn().mockResolvedValue({
+            kind: 'IMPORT',
+            status: 'AWAITING_CONFIRM',
+            manifest: { course: { code: 'SCI001' } },
+          }),
+        },
+        commerceCourse: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'c1',
+            code: 'SCI001',
+            archivedAt,
+            liveVersionId,
+          }),
+        },
+      };
+      const service = new PackageJobsService(
+        prisma as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+      expect((await service.getJob('j1')).conflict).toEqual({
+        existingCourseId: 'c1',
+        existingCourseCode: 'SCI001',
+        archived,
+        live,
+      });
+    },
+  );
+});
+
 describe('PackageJobsService — 分块拼包后直接校验（不做 Excel 转换）', () => {
   it('assembles chunks, hashes the package and starts validation', async () => {
     const job = {

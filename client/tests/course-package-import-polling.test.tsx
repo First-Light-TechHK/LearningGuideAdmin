@@ -1,4 +1,4 @@
-// B1：> 200 MB 课程包分块导入 complete 后作业仍在 VALIDATING（阶段 PACKAGE_QUEUED），
+// B1：课程包分块导入 complete 后作业仍在 VALIDATING（阶段 PACKAGE_QUEUED），
 // 前端必须继续轮询 GET /import/:jobId 到 AWAITING_CONFIRM / FAILED / CANCELLED：
 // 课程列表弹窗在 VALIDATING 不出现确认按钮，失败显示错误并可取消；
 // 版本页「导入课程包」必须先轮询到 AWAITING_CONFIRM 再 POST confirm（否则 409）。
@@ -14,7 +14,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
 import type { ApiFailure } from '../src/backoffice/lib/api'
 import { rememberAccountFeatures } from '../src/backoffice/lib/capabilities'
-import { IMPORT_POLL_INTERVAL_MS } from '../src/backoffice/lib/packageUpload'
+import { IMPORT_POLL_INTERVAL_MS, uploadCoursePackage } from '../src/backoffice/lib/packageUpload'
 import { CourseManagementPage } from '../src/backoffice/pages/CourseManagementPage'
 import { CourseVersionsSection } from '../src/backoffice/pages/course-editor/CourseVersionsSection'
 import { FailureProvider } from '../src/backoffice/pages/course-editor/feedback'
@@ -161,18 +161,19 @@ function fakeServer(): FakeServer {
   return server
 }
 
-function renderCourseManagement(locale = 'en-GB') {
+function renderCourseManagement(locale = 'en-GB', role: Parameters<typeof employee>[0] = 'ADMIN') {
   return render(
     <MemoryRouter initialEntries={[`/${locale}/course`]}>
       <Routes>
         <Route
           path="/:locale/course"
           element={
-            <EmployeeContext.Provider value={employee('ADMIN')}>
+            <EmployeeContext.Provider value={employee(role)}>
               <CourseManagementPage />
             </EmployeeContext.Provider>
           }
         />
+        <Route path="/:locale/course/:courseId" element={<div data-testid="original-course" />} />
       </Routes>
     </MemoryRouter>,
   )
@@ -185,6 +186,101 @@ function choosePackageFile(file: File, chinese = false) {
   assert.ok(input, 'package file input should be rendered')
   fireEvent.change(input, { target: { files: [file] } })
 }
+
+test('SCI001 大小的课程包分 31 块上传，小包仍直传', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/session', {
+    data: { jobId: 'job-1', chunkSize: 5 * 1024 * 1024 },
+  })
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', { data: AWAITING_JOB })
+  const file = new File(['zip'], 'SCI001_3.1.zip')
+  Object.defineProperty(file, 'size', { value: 160877067 })
+  const result = await uploadCoursePackage(file)
+  assert.equal(result.success, true)
+  assert.equal(xhrRequests.length, 31)
+  for (const [index, request] of xhrRequests.entries()) {
+    assert.deepEqual(request, { method: 'PUT', url: `/api/backoffice/courses/import/package/job-1/chunk?index=${index}` })
+  }
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/package/job-1/complete').length, 1)
+  await uploadCoursePackage(new File(['zip'], 'small.zip'))
+  assert.deepEqual(xhrRequests[31], { method: 'POST', url: '/api/backoffice/courses/import' })
+})
+
+test('网关未返回 JSON 时，中文导入弹窗仍显示失败阶段和 HTTP 状态码', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/session', () => new Response('Bad Gateway', { status: 502 }))
+  renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  assert.match(screen.getByRole('dialog').textContent ?? '', /课程包上传失败.*HTTP_502/)
+  assert.equal(xhrRequests.length, 0)
+})
+
+const archivedJob = {
+  ...AWAITING_JOB,
+  conflict: { existingCourseId: 'c1', existingCourseCode: 'SCI001', live: true, archived: true },
+}
+
+test('已发布后归档的课程提示恢复，恢复后打开原课，不自动写入草稿', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', { data: archivedJob })
+  fake.on('POST', '/api/backoffice/courses/c1/unarchive', { data: { liveStatus: 'OFFLINE' } })
+  fake.on('POST', '/api/backoffice/courses/import/job-1/cancel', { data: { status: 'CANCELLED' } })
+  renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  assert.ok(screen.getByText(/SCI001 已归档/))
+  assert.equal(screen.queryByTestId('import-confirm-overwrite'), null)
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/c1/unarchive').length, 0)
+  fireEvent.click(screen.getByRole('button', { name: '恢复并打开原课程' }))
+  await settle()
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/c1/unarchive').length, 1)
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-1/cancel').length, 1)
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-1/confirm').length, 0)
+  assert.ok(screen.getByTestId('original-course'))
+})
+
+test('未归档的已发布课程只引导到版本与发布，不提供恢复或覆盖', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', {
+    data: { ...archivedJob, conflict: { ...archivedJob.conflict, archived: false } },
+  })
+  renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  assert.ok(screen.getByText(/SCI001 已有发布记录.*版本与发布/))
+  assert.equal(screen.queryByRole('button', { name: '恢复并打开原课程' }), null)
+  assert.equal(screen.queryByTestId('import-confirm-overwrite'), null)
+})
+
+test('恢复失败时保留导入任务并在弹窗内提示', async () => {
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', { data: archivedJob })
+  fake.on('POST', '/api/backoffice/courses/c1/unarchive', { status: 409, error: 'COURSE_CHANGED' })
+  renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: '恢复并打开原课程' }))
+  await settle()
+  assert.match(screen.getByRole('dialog').textContent ?? '', /恢复课程失败/)
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-1/cancel').length, 0)
+  assert.equal(screen.queryByTestId('original-course'), null)
+})
+
+test('有导入权限但无删除权限时不能恢复或覆盖归档课程', async () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.import'] })
+  const fake = fakeServer()
+  fake.on('POST', '/api/backoffice/courses/import/package/job-1/complete', {
+    data: { ...archivedJob, conflict: { ...archivedJob.conflict, live: false } },
+  })
+  renderCourseManagement('en-GB', 'COURSE_CREATOR')
+  choosePackageFile(bigPackageFile())
+  await settle()
+  assert.ok(screen.getByText(/Ask an administrator/))
+  assert.equal(screen.queryByRole('button', { name: 'Restore and open original course' }), null)
+  assert.equal(screen.queryByTestId('import-confirm-overwrite'), null)
+  assert.equal(screen.queryByTestId('import-confirm'), null)
+})
 
 test('课程列表：分块导入 complete 返回 VALIDATING 时先轮询，AWAITING_CONFIRM 才出现确认按钮', async () => {
   const fake = fakeServer()
