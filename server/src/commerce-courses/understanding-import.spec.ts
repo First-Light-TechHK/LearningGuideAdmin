@@ -106,6 +106,7 @@ function makeTxMock(options?: {
       }),
     },
     applicationTest: {
+      findUnique: jest.fn().mockResolvedValue(null),
       findMany: jest.fn(() =>
         Promise.resolve(createdApps.map((row) => ({ code: row.code }))),
       ),
@@ -156,6 +157,65 @@ function makeTxMock(options?: {
   };
 }
 
+describe('CourseAuthoringService.saveApplicationTest', () => {
+  const body = {
+    enabled: true,
+    language: 'zh-CN',
+    scenario: 'Question',
+    referenceAnswer: 'Answer',
+  };
+
+  it('preserves multiline criteria and distinguishes clearing from an omitted field', async () => {
+    const { prisma, tx, createdApps, updatedApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const save = (assessmentCriteria?: string | null) =>
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        assessmentCriteria,
+      });
+    const text = '说明变量\n\n  接受 $x^2$ 的等价表达';
+    await save(text);
+    expect(createdApps[0]).toMatchObject({
+      ...body,
+      assessmentCriteria: text,
+    });
+    tx.applicationTest.findUnique.mockResolvedValue({ id: 'a1' });
+    await save('Updated');
+    expect(updatedApps[0]).toMatchObject({
+      where: { id: 'a1' },
+      data: { assessmentCriteria: 'Updated' },
+    });
+    await save();
+    expect(updatedApps[1].data).not.toHaveProperty('assessmentCriteria');
+    for (const blank of ['', '  \n', null]) {
+      await save(blank);
+      expect(updatedApps.at(-1)?.data).toMatchObject({
+        assessmentCriteria: null,
+      });
+    }
+  });
+
+  it('rejects non-text criteria before writing the test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        assessmentCriteria: [] as never,
+      }),
+    ).rejects.toMatchObject({ response: { code: 'VALIDATION_ERROR' } });
+    expect(createdApps).toHaveLength(0);
+  });
+});
+
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
   it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
@@ -168,9 +228,11 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     const csv = await service.downloadUnderstandingTemplate('course-1');
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
-    expect(lines[0]).toBe('Course ID,Lesson ID,Type,Question,Reference answer');
-    expect(lines[1]).toBe('C001,L001,,,');
-    expect(lines[2]).toBe('C001,L002,,,');
+    expect(lines[0]).toBe(
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
+    );
+    expect(lines[1]).toBe('C001,L001,,,,');
+    expect(lines[2]).toBe('C001,L002,,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
@@ -179,6 +241,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       'Type',
       'Question',
       'Reference answer',
+      'Assessment criteria',
     ]);
     expect(table.rows).toHaveLength(2);
   });
@@ -192,7 +255,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     );
     const template = await service.downloadUnderstandingTemplate('course-1');
     const [header, row, untouched] = template.trimEnd().split('\r\n');
-    const ids = row.replace(/,,,$/, '');
+    const ids = row.replace(/,,,,$/, '');
     const questions = Array.from(
       { length: 15 },
       (_, i) =>
@@ -202,7 +265,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       [
         header,
         ...questions,
-        `${ids},Application,Scenario,Model answer`,
+        `${ids},Application,Scenario,Model answer,"Model\nCheck"`,
         untouched,
       ].join('\r\n'),
     );
@@ -225,6 +288,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       lessonId: 'l1',
       scenario: 'Scenario',
       referenceAnswer: 'Model answer',
+      assessmentCriteria: 'Model\nCheck',
     });
   });
 
@@ -312,6 +376,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         where: { id: 'app-1' },
         data: {
           scenario: 'New scenario',
+          assessmentCriteria: null,
           referenceAnswer: 'New answer',
           enabled: true,
         },

@@ -54,6 +54,7 @@ type LessonRow = Lesson & {
   applicationTest: {
     scenario: string;
     referenceAnswer: string | null;
+    assessmentCriteria?: string | null;
     enabled: boolean;
   } | null;
   learningPoints: {
@@ -273,6 +274,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
           ? {
               enabled: lesson.applicationTest.enabled,
               scenario: lesson.applicationTest.scenario,
+              assessmentCriteria: lesson.applicationTest.assessmentCriteria,
               referenceAnswer:
                 lesson.applicationTest.referenceAnswer ?? undefined,
             }

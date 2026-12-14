@@ -27,10 +27,16 @@ type AggregateLesson = CourseAggregate['lessons'][number];
 function packageUnderstanding(understanding: SnapshotUnderstanding): Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'> {
   const questions = understanding.questions.filter(question => question.enabled)
     .map(({ code, question, referenceAnswer }) => ({ code, question, referenceAnswer: referenceAnswer ?? undefined }));
-  const applicationTest = understanding.applicationTest;
+  const applicationTest = understanding.applicationTest
+    ? {
+        ...understanding.applicationTest,
+        referenceAnswer:
+          understanding.applicationTest.referenceAnswer ?? undefined,
+      }
+    : undefined;
   return {
     knowledgeTest: { enabled: questions.length > 0, questions },
-    applicationTest: applicationTest ? { ...applicationTest, referenceAnswer: applicationTest.referenceAnswer ?? undefined } : undefined,
+    applicationTest,
   };
 }
 
@@ -386,6 +392,7 @@ export async function buildCoursePackageFromSnapshot(
             ? {
                 enabled: lesson.applicationTest.enabled,
                 scenario: lesson.applicationTest.scenario,
+                assessmentCriteria: lesson.applicationTest.assessmentCriteria,
                 referenceAnswer:
                   lesson.applicationTest.referenceAnswer ?? undefined,
               }

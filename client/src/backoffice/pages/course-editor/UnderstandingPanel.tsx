@@ -53,6 +53,7 @@ export function UnderstandingPanel({
   const [applicationEnabled, setApplicationEnabled] = useState(Boolean(lesson.applicationTest));
   const [applicationScenario, setApplicationScenario] = useState(lesson.applicationTest?.scenario ?? '');
   const [applicationAnswer, setApplicationAnswer] = useState(lesson.applicationTest?.referenceAnswer ?? '');
+  const [applicationCriteria, setApplicationCriteria] = useState(lesson.applicationTest?.assessmentCriteria ?? '');
   const [singleImportOpen, setSingleImportOpen] = useState(false);
   const [singleFile, setSingleFile] = useState<File | null>(null);
   const [singleResult, setSingleResult] = useState<{ added: number; errors: Array<{ row: number; message: string }> } | null>(null);
@@ -120,9 +121,11 @@ export function UnderstandingPanel({
     setApplicationEnabled(draft.applicationEnabled);
     setApplicationScenario(draft.applicationScenario);
     setApplicationAnswer(draft.applicationAnswer);
+    setApplicationCriteria(draft.applicationCriteria);
   };
 
   const serverDraft = understandingDraftOf(lesson);
+  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer, applicationCriteria };
   // 身份与 Study 一致：课程 + 课时 + 内容语言。
   const draftIdentity: DraftIdentity = { courseId, step: 'understanding', lessonId: lesson.id, language };
   const draftStorageIdentity = canEdit ? draftIdentity : null;
@@ -142,12 +145,10 @@ export function UnderstandingPanel({
     setDraftServerChanged(restored.restored && restored.serverChanged);
   } else if (draftSource.lesson !== lesson) {
     // 同身份重载（保存、导入等）：用户改过的字段保留，没改过的跟随服务器（P96）。
-    const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer };
     setDraftSource({ ...draftSource, lesson, snapshot: serverDraft });
     applyDraft(mergeUnderstandingDraft(currentDraft, draftSource.snapshot, serverDraft));
   }
 
-  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer };
   const draftBase = draftSource?.snapshot ?? serverDraft;
   useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty);
   // 草稿回到与服务器一致（保存后重载合并 / 用户改回原值）时视为无草稿，恢复提示随之消失。
@@ -188,17 +189,18 @@ export function UnderstandingPanel({
     const sentEnabled = applicationEnabled;
     const sentScenario = applicationScenario;
     const sentAnswer = applicationAnswer;
+    const sentCriteria = applicationCriteria;
     setBusy(true);
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
+      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria }),
     });
     setBusy(false);
     if (result.success) {
       // 服务器已接受应用测试：更新基线，这部分变 clean（知识测试的脏字段仍保留）。
       setDraftSource((current) =>
-        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationScenario: sentScenario, applicationAnswer: sentAnswer } } : current,
+        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationScenario: sentScenario, applicationAnswer: sentAnswer, applicationCriteria: sentCriteria } } : current,
       );
       onNotice(courseText(locale, 'course.assessment.applicationSaved'));
       await onSaved();
@@ -259,6 +261,7 @@ export function UnderstandingPanel({
   const applicationIssue = line('application');
   const applicationScenarioIssue = line('application.scenario');
   const applicationAnswerIssue = line('application.referenceAnswer');
+  const criteriaLabel = courseText(locale, 'course.assessment.criteria');
   const lessonTitle =
     lesson.localizations.find((item) => item.language === language)?.title?.trim() ||
     lesson.localizations.find((item) => item.title?.trim())?.title ||
@@ -394,6 +397,16 @@ export function UnderstandingPanel({
                 style={{ ...inputStyle, ...(applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
               />
               <IssueText>{applicationAnswerIssue}</IssueText>
+            </Field>
+            <Field label={criteriaLabel} hint={courseText(locale, 'course.assessment.criteriaHint')}>
+              <textarea
+                rows={5}
+                data-testid="application-criteria"
+                aria-label={criteriaLabel}
+                value={applicationCriteria}
+                onChange={(event) => setApplicationCriteria(event.target.value)}
+                style={inputStyle}
+              />
             </Field>
             <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{courseText(locale, 'course.assessment.saveApplication')}</button>
           </>

@@ -1,5 +1,14 @@
-import { canonicalJson, contentHash, snapshotAssetIds, snapshotContentHash } from './content-hash';
-import type { SnapshotLesson, VersionSnapshot } from './version-snapshot';
+import {
+  canonicalJson,
+  contentHash,
+  snapshotAssetIds,
+  snapshotContentHash,
+} from './content-hash';
+import {
+  captureVersionSnapshot,
+  type SnapshotLesson,
+  type VersionSnapshot,
+} from './version-snapshot';
 
 function lesson(overrides: Partial<SnapshotLesson> = {}): SnapshotLesson {
   return {
@@ -140,6 +149,37 @@ describe('contentHash', () => {
     const request = findMany.mock.lastCall?.[0];
     expect(request.where.courseId).toBe('current');
     expect(request.where.id.in).not.toContain('old');
+  });
+
+  it('tracks criteria changes and keeps the legacy hash for blank criteria', async () => {
+    const test = { scenario: 'Q', referenceAnswer: 'A', enabled: true };
+    const original = snapshot([
+      lesson({ applicationTest: test, triggers: [] }),
+    ]);
+    const capture = (assessmentCriteria: string | null) =>
+      captureVersionSnapshot(
+        {
+          commerceCourse: {
+            findUnique: () => ({
+              ...original.course,
+              lessons: [
+                {
+                  ...original.course.lessons[0],
+                  applicationTests: [
+                    { ...test, language: 'en-GB', assessmentCriteria },
+                  ],
+                },
+              ],
+            }),
+          },
+        } as never,
+        'course',
+      );
+    const blank = await capture(null);
+    expect(blank.course.lessons[0].applicationTest).toStrictEqual(test);
+    expect(contentHash(blank, byId)).toBe(contentHash(original, byId));
+    const filled = await capture('Check the model');
+    expect(contentHash(filled, byId)).not.toBe(contentHash(blank, byId));
   });
 
   it('is a 64-character sha256 hex digest', () => {

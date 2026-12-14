@@ -161,7 +161,12 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       'en-GB': { knowledge: [{ id: 'K-0101', prompt: 'What is a model?', referenceAnswer: 'A representation.' }], application: null },
       'zh-CN': {
         knowledge: [{ id: 'K-0102', prompt: '什么是模型？', referenceAnswer: '简化表示。' }],
-        application: { id: 'L001', paragraphs: ['比较降雨模型。'], reference: ['说明你的选择。'] },
+        application: {
+          id: 'L001',
+          revision: expect.stringMatching(/^[a-f0-9]{64}$/) as string,
+          paragraphs: ['比较降雨模型。'],
+          reference: ['说明你的选择。'],
+        },
       },
     });
     const lesson = detail!.sections[0].lessons[0] as any;

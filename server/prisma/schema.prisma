@@ -1329,6 +1329,7 @@ model ApplicationTest {
   code            String
   scenario        String         @db.Text
   referenceAnswer String?        @db.Text
+  assessmentCriteria String?     @db.Text
   enabled         Boolean        @default(true)
 
   @@unique([lessonId, language])

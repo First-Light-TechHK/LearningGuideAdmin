@@ -254,16 +254,18 @@ function parseKnowledge(
   return map;
 }
 
-function parseApplications(
-  rows: unknown[][],
-): Map<number, { scenario: string; referenceAnswer?: string }> {
-  const map = new Map<number, { scenario: string; referenceAnswer?: string }>();
+function parseApplications(rows: unknown[][]) {
+  const map = new Map<
+    number,
+    { scenario: string; referenceAnswer?: string; assessmentCriteria?: string }
+  >();
   for (const row of rows.slice(1)) {
     const m = /Lesson\s+(\d+)/i.exec(cell(row?.[0]));
     if (m)
       map.set(Number(m[1]), {
         scenario: cell(row[1]),
         referenceAnswer: cell(row[2]) || undefined,
+        assessmentCriteria: cell(row[3]) || undefined,
       });
   }
   return map;
@@ -953,13 +955,26 @@ async function buildNewTemplatePackage(
     const appRow = applicationRows.find(
       (row) => row && cell(row[0]).toUpperCase() === lessonId,
     );
-    const appTest = appRow
-      ? {
-          enabled: true,
-          scenario: cell(appRow[2]) || cell(appRow[4]),
-          referenceAnswer: cell(appRow[3]) || cell(appRow[5]) || undefined,
-        }
-      : undefined;
+    const applicationFor = (language: string) => {
+      if (!appRow) return;
+      const zh = language === 'zh-CN';
+      const scenario = cell(appRow[zh ? 4 : 2]);
+      if (!scenario) return;
+      return {
+        enabled: true,
+        scenario,
+        referenceAnswer: cell(appRow[zh ? 5 : 3]) || undefined,
+        assessmentCriteria: cell(appRow[zh ? 7 : 6]) || undefined,
+      };
+    };
+    const otherApplications = Object.fromEntries(
+      languages.flatMap((language) => {
+        const applicationTest = applicationFor(language);
+        return language !== defaultContentLanguage && applicationTest
+          ? [[language, { applicationTest }]]
+          : [];
+      }),
+    );
 
     pkgLessons.push({
       code: lessonId,
@@ -968,7 +983,10 @@ async function buildNewTemplatePackage(
       exhibits,
       recommendedReading: readings.length ? { 'en-GB': readings } : {},
       knowledgeTest: { enabled: questions.length > 0, questions },
-      applicationTest: appTest && appTest.scenario ? appTest : undefined,
+      applicationTest: applicationFor(defaultContentLanguage),
+      ...(Object.keys(otherApplications).length
+        ? { understandingByLanguage: otherApplications }
+        : {}),
     });
   }
 
@@ -1253,6 +1271,7 @@ async function buildLegacyPackage(
             enabled: true,
             scenario: appTest.scenario,
             referenceAnswer: appTest.referenceAnswer,
+            assessmentCriteria: appTest.assessmentCriteria,
           }
         : undefined,
     });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -5,15 +6,14 @@ import {
   isVersionSnapshot,
   snapshotCategoryId,
   snapshotUnderstanding,
-  snapshotToCompletenessInput,
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
-import { computeCompleteness } from './completeness';
 import { lessonProjection } from './lesson-projection';
+import { learnerSnapshot } from './published-applications';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 
@@ -66,36 +66,6 @@ function snapshotCoverAssetId(
  */
 function canProjectLiveStatus(status: string, enrolledAudience: boolean) {
   return status === 'ONLINE' || enrolledAudience && status === 'HIDDEN';
-}
-
-function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
-  let visible = snapshot.visibleStudyLessonIds;
-  if (!Array.isArray(visible)) {
-    // Legacy projections with a partial snapshot retain their existing shape.
-    // A complete publishable snapshot carries enough information to reapply the Study gate.
-    if (!snapshot.course.learningLanguages?.length || !snapshot.course.learningMode) return snapshot;
-    const completeness = computeCompleteness(snapshotToCompletenessInput(snapshot, {
-      trialEnabled: false,
-      trialRows: [],
-    }));
-    // Reconstruct the Study gate in effect before snapshots stored their visible IDs.
-    // New delivery limits block republishing but must not expose other unfinished lessons.
-    if (!completeness.steps.courseInformation.complete) return snapshot;
-    visible = completeness.steps.content.lessons
-      .filter((lesson) => !lesson.issues.some(({ part, code }) =>
-        (part === 'LESSON_INFO' || part === 'STUDY') &&
-        code !== 'LESSON_DELIVERY_LIMIT' &&
-        code !== 'DELIVERY_TEXT_TOO_LONG' &&
-        code !== 'DELIVERY_TEXT_INVALID',
-      ))
-      .map((lesson) => lesson.lessonId);
-    if (!visible.length) return snapshot;
-  }
-  const ids = new Set(visible);
-  return {
-    ...snapshot,
-    course: { ...snapshot.course, lessons: snapshot.course.lessons.filter((lesson) => ids.has(lesson.id)) },
-  };
 }
 
 @Injectable()
@@ -641,15 +611,43 @@ export class PortalProjectionService {
                 ];
               }),
             );
-            const assessmentByLanguage = Object.fromEntries([...requestedLanguages].map(language => {
-              const definition = snapshotUnderstanding(lesson, language, snapshot.course.defaultContentLanguage);
-              const questions = definition.questions.filter(question => question.enabled)
-                .map(({ code, question, referenceAnswer }) => ({ id: code, prompt: question, referenceAnswer: referenceAnswer ?? '' }));
-              const application = definition.applicationTest?.enabled
-                ? { id: lesson.code, paragraphs: [definition.applicationTest.scenario], reference: [definition.applicationTest.referenceAnswer ?? ''] }
-                : null;
-              return [language, { knowledge: questions, application }];
-            }));
+            const assessmentByLanguage = Object.fromEntries(
+              [...requestedLanguages].map((language) => {
+                const definition = snapshotUnderstanding(
+                  lesson,
+                  language,
+                  snapshot.course.defaultContentLanguage,
+                );
+                const questions = definition.questions
+                  .filter((question) => question.enabled)
+                  .map(({ code, question, referenceAnswer }) => ({
+                    id: code,
+                    prompt: question,
+                    referenceAnswer: referenceAnswer ?? '',
+                  }));
+                const application = definition.applicationTest?.enabled
+                  ? {
+                      id: lesson.code,
+                      paragraphs: [definition.applicationTest.scenario],
+                      reference: [
+                        definition.applicationTest.referenceAnswer ?? '',
+                      ],
+                      revision: createHash('sha256')
+                        .update(
+                          JSON.stringify([
+                            lesson.id,
+                            language,
+                            definition.applicationTest.scenario,
+                            definition.applicationTest.referenceAnswer,
+                            definition.applicationTest.assessmentCriteria,
+                          ]),
+                        )
+                        .digest('hex'),
+                    }
+                  : null;
+                return [language, { knowledge: questions, application }];
+              }),
+            );
             const hasAuthoredAssessments = Object.values(assessmentByLanguage).some(definition =>
               definition.knowledge.length || definition.application);
             return {

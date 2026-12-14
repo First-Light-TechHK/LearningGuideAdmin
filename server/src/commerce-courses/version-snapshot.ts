@@ -132,6 +132,7 @@ export interface SnapshotLesson {
   applicationTest: {
     scenario: string;
     referenceAnswer: string | null;
+    assessmentCriteria?: string | null;
     enabled: boolean;
   } | null;
   /** Additional content languages. Existing snapshots store only the default fields above. */
@@ -282,16 +283,15 @@ function capturedOtherLanguages(lesson: Parameters<typeof capturedUnderstanding>
 }
 
 function capturedTest(
-  test: {
-    scenario: string;
-    referenceAnswer: string | null;
-    enabled: boolean;
-  } | null,
+  test: SnapshotLesson['applicationTest'],
 ): SnapshotLesson['applicationTest'] {
   return test
     ? {
         scenario: test.scenario,
         referenceAnswer: test.referenceAnswer,
+        ...(test.assessmentCriteria
+          ? { assessmentCriteria: test.assessmentCriteria }
+          : {}),
         enabled: test.enabled,
       }
     : null;
@@ -570,6 +570,7 @@ export async function applyVersionSnapshotInTx(
           code: formatApplicationCode(lessonNo, applicationSequence),
           scenario: applicationTest.scenario,
           referenceAnswer: applicationTest.referenceAnswer,
+          assessmentCriteria: applicationTest.assessmentCriteria ?? null,
           enabled: applicationTest.enabled,
         },
       });

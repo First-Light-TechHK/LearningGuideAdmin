@@ -285,13 +285,41 @@ function validateLesson(
     seenLp.set(lang, new Set());
   }
 
-  for (const [language, variant] of Object.entries(lesson.understandingByLanguage ?? {})) {
+  if (
+    lesson.applicationTest?.assessmentCriteria != null &&
+    typeof lesson.applicationTest.assessmentCriteria !== 'string'
+  ) {
+    out.err(
+      'UNDERSTANDING_INVALID',
+      'Invalid assessment criteria.',
+      'lessons.' + lesson.code + '.applicationTest',
+    );
+  }
+  for (const [language, variant] of Object.entries(
+    lesson.understandingByLanguage ?? {},
+  )) {
     const path = `lessons.${lesson.code}.understandingByLanguage.${language}`;
-    if (!languages.includes(language) || !variant || typeof variant !== 'object' ||
-      (variant.knowledgeTest !== undefined && (!Array.isArray(variant.knowledgeTest?.questions) ||
-        variant.knowledgeTest.questions.some(question => typeof question?.question !== 'string' || !question.question.trim()))) ||
-      (variant.applicationTest !== undefined && typeof variant.applicationTest?.scenario !== 'string')) {
-      out.err('UNDERSTANDING_INVALID', 'Invalid localized test or learning language.', path);
+    if (
+      !languages.includes(language) ||
+      !variant ||
+      typeof variant !== 'object' ||
+      (variant.knowledgeTest !== undefined &&
+        (!Array.isArray(variant.knowledgeTest?.questions) ||
+          variant.knowledgeTest.questions.some(
+            (question) =>
+              typeof question?.question !== 'string' ||
+              !question.question.trim(),
+          ))) ||
+      (variant.applicationTest !== undefined &&
+        (typeof variant.applicationTest?.scenario !== 'string' ||
+          (variant.applicationTest.assessmentCriteria != null &&
+            typeof variant.applicationTest.assessmentCriteria !== 'string')))
+    ) {
+      out.err(
+        'UNDERSTANDING_INVALID',
+        'Invalid localized test or learning language.',
+        path,
+      );
     }
   }
 

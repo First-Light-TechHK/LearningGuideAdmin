@@ -10,6 +10,7 @@ export type UnderstandingDraft = {
   applicationEnabled: boolean;
   applicationScenario: string;
   applicationAnswer: string;
+  applicationCriteria: string;
 };
 
 function questionCode(code: string | null | undefined, index: number): string {
@@ -29,6 +30,7 @@ export function understandingDraftOf(lesson: Lesson): UnderstandingDraft {
     applicationEnabled: Boolean(lesson.applicationTest),
     applicationScenario: lesson.applicationTest?.scenario ?? '',
     applicationAnswer: lesson.applicationTest?.referenceAnswer ?? '',
+    applicationCriteria: lesson.applicationTest?.assessmentCriteria ?? '',
   };
 }
 
@@ -39,6 +41,7 @@ export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: U
     applicationEnabled: keepIfDirty(current.applicationEnabled, snapshot.applicationEnabled, server.applicationEnabled),
     applicationScenario: keepIfDirty(current.applicationScenario, snapshot.applicationScenario, server.applicationScenario),
     applicationAnswer: keepIfDirty(current.applicationAnswer, snapshot.applicationAnswer, server.applicationAnswer),
+    applicationCriteria: keepIfDirty(current.applicationCriteria, snapshot.applicationCriteria, server.applicationCriteria),
   };
 }
 
@@ -55,6 +58,7 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
   if (!isRecord(raw)) return null;
   if (typeof raw.knowledgeEnabled !== 'boolean' || typeof raw.applicationEnabled !== 'boolean') return null;
   if (!isString(raw.applicationScenario) || !isString(raw.applicationAnswer)) return null;
+  if (raw.applicationCriteria !== undefined && !isString(raw.applicationCriteria)) return null;
   if (!Array.isArray(raw.questions)) return null;
   const questions: UnderstandingQuestionDraft[] = [];
   for (const row of raw.questions) {
@@ -67,5 +71,6 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
     applicationEnabled: raw.applicationEnabled,
     applicationScenario: raw.applicationScenario,
     applicationAnswer: raw.applicationAnswer,
+    applicationCriteria: raw.applicationCriteria ?? '',
   };
 }

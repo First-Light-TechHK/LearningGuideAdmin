@@ -89,6 +89,7 @@ export interface PackageLesson {
     enabled: boolean;
     scenario: string;
     referenceAnswer?: string;
+    assessmentCriteria?: string | null;
   };
 }
 

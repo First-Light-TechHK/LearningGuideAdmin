@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mergeUnderstandingDraft, type UnderstandingDraft } from '../src/backoffice/pages/course-editor/drafts/understandingDraft'
+import { mergeUnderstandingDraft, parseUnderstandingDraft, type UnderstandingDraft } from '../src/backoffice/pages/course-editor/drafts/understandingDraft'
 
 const seed = Array.from({length: 6}, (_, i) => ({ code: 'K-010' + (i+1), question: 'original ' + i, referenceAnswer: 'answer ' + i }))
 const imported = ['2','5','8'].map((q,i) => ({ code: 'K-010' + (7+i), question: q, referenceAnswer: String(Number(q)+1) }))
-const base: UnderstandingDraft = {knowledgeEnabled: true, questions:seed, applicationEnabled:false, applicationScenario:'', applicationAnswer:''}
+const base: UnderstandingDraft = {knowledgeEnabled: true, questions:seed, applicationEnabled:false, applicationScenario:'', applicationAnswer:'', applicationCriteria:''}
 const fresh = {...base,questions:[...seed,...imported]}
 test('after three rows are imported, an empty unsaved draft keeps its local deletions and shows all three new questions', () => {
   const result = mergeUnderstandingDraft({...base,questions:[]},base,fresh)
@@ -16,4 +16,15 @@ test('import preserves edited existing rows, local additions and unsaved applica
   const result = mergeUnderstandingDraft(mine,base,fresh)
   assert.deepEqual(result.questions,[...mine.questions,...imported])
   assert.equal(result.applicationScenario,'local application')
+})
+
+test('legacy drafts keep their edits and inherit criteria only when unchanged locally', () => {
+  const legacy = parseUnderstandingDraft({...base, applicationCriteria: undefined, applicationAnswer: 'unsaved'})
+  assert.ok(legacy)
+  const server = {...base, applicationCriteria: 'First\nSecond'}
+  const merged = mergeUnderstandingDraft(legacy, base, server)
+  assert.equal(merged.applicationAnswer, 'unsaved')
+  assert.equal(merged.applicationCriteria, server.applicationCriteria)
+  assert.equal(mergeUnderstandingDraft({...merged, applicationCriteria: ''}, server, server).applicationCriteria, '')
+  assert.equal(parseUnderstandingDraft({...base, applicationCriteria: []}), null)
 })

@@ -39,7 +39,7 @@ import {
 } from './lesson-video-segments';
 import { convertDocxToHtml } from './docx-to-html';
 import { exhibitInUseMessage, textUsages, videoUsages } from './exhibit-usage';
-import { requireArray } from './input';
+import { optionalString, requireArray } from './input';
 import {
   checkReadingRows,
   missingReadingColumns,
@@ -66,6 +66,14 @@ import { parseLocalized } from '../common/i18n/localized';
 
 /** 读取可以走事务外的连接，也可以走写入事务里的连接。 */
 type Db = PrismaService | CourseTx;
+
+export type ApplicationTestBody = {
+  enabled: boolean;
+  scenario?: string;
+  referenceAnswer?: string;
+  assessmentCriteria?: string | null;
+  language?: string;
+};
 
 /** 推荐阅读只有一份英文列表（PRD L411）。 */
 const READING_LANGUAGE = 'en-GB';
@@ -694,44 +702,68 @@ export class CourseAuthoringService {
   async saveApplicationTest(
     courseId: string,
     lessonId: string,
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
+    body: ApplicationTestBody,
     revision?: LegacyRevision,
   ) {
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.understandingLanguageOf(courseId, body.language, tx);
-      if (!body.enabled) {
-        await tx.applicationTest.deleteMany({ where: { lessonId, language } });
-      } else {
-        // 过渡写法（B14 起改为按语言保存、关闭只隐藏）：首次创建时给 A-{课时号}{序号}。
-        const existing = await tx.applicationTest.findUnique({
-          where: { lessonId_language: { lessonId, language } },
-          select: { id: true },
-        });
-        const data = {
-          scenario: required(body.scenario, 'Application question is required.'),
-          referenceAnswer: required(
-            body.referenceAnswer,
-            'Application reference answer is required.',
-          ),
-          enabled: true,
-        };
-        if (existing) {
-          await tx.applicationTest.update({ where: { id: existing.id }, data });
-        } else {
-          await tx.applicationTest.create({
-            data: {
-              ...data,
-              lessonId,
-              courseId,
-              language,
-              code: await this.freeApplicationCode(courseId, lesson, tx),
-            },
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const language = await this.understandingLanguageOf(
+          courseId,
+          body.language,
+          tx,
+        );
+        if (!body.enabled) {
+          await tx.applicationTest.deleteMany({
+            where: { lessonId, language },
           });
+        } else {
+          // 过渡写法（B14 起改为按语言保存、关闭只隐藏）：首次创建时给 A-{课时号}{序号}。
+          const existing = await tx.applicationTest.findUnique({
+            where: { lessonId_language: { lessonId, language } },
+            select: { id: true },
+          });
+          const criteria = optionalString(
+            body.assessmentCriteria,
+            'assessmentCriteria',
+          );
+          const data = {
+            scenario: required(
+              body.scenario,
+              'Application question is required.',
+            ),
+            referenceAnswer: required(
+              body.referenceAnswer,
+              'Application reference answer is required.',
+            ),
+            ...(body.assessmentCriteria !== undefined
+              ? { assessmentCriteria: criteria?.trim() ? criteria : null }
+              : {}),
+            enabled: true,
+          };
+          if (existing) {
+            await tx.applicationTest.update({
+              where: { id: existing.id },
+              data,
+            });
+          } else {
+            await tx.applicationTest.create({
+              data: {
+                ...data,
+                lessonId,
+                courseId,
+                language,
+                code: await this.freeApplicationCode(courseId, lesson, tx),
+              },
+            });
+          }
         }
-      }
-      return { enabled: body.enabled };
-    }, revision);
+        return { enabled: body.enabled };
+      },
+      revision,
+    );
   }
 
   async parseDocx(
@@ -927,124 +959,142 @@ export class CourseAuthoringService {
       }
     }
 
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const importLanguage = await this.understandingLanguageOf(courseId, language, tx);
-      const lessons = await tx.lesson.findMany({
-        where: { courseId, archivedAt: null },
-        include: { applicationTests: true },
-      });
-      const lessonByUpperCode = new Map(
-        lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
-      );
-      const errors: Array<{ row: number; message: string }> = [];
-      const byLesson: Record<string, number> = {};
-      const applicationSeen = new Set<string>();
-      let added = 0;
-
-      for (const [index, row] of table.rows.entries()) {
-        const rowNo = index + 2;
-        const typeRaw = this.cell(row, 'Type');
-        const question = this.cell(row, 'Question');
-        const referenceAnswer = this.cell(
-          row,
-          'Reference answer',
-          'Reference Answer',
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const importLanguage = await this.understandingLanguageOf(
+          courseId,
+          language,
+          tx,
         );
-        // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
-        if (!typeRaw && !question && !referenceAnswer) continue;
+        const lessons = await tx.lesson.findMany({
+          where: { courseId, archivedAt: null },
+          include: { applicationTests: true },
+        });
+        const lessonByUpperCode = new Map(
+          lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
+        );
+        const errors: Array<{ row: number; message: string }> = [];
+        const byLesson: Record<string, number> = {};
+        const applicationSeen = new Set<string>();
+        let added = 0;
 
-        const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
-        const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
-        if (singleLessonId && lesson && lesson.id !== singleLessonId) continue;
-        if (!lesson) {
-          errors.push({
-            row: rowNo,
-            message: `Lesson ID ${rawLessonCode || '(empty)'} doesn't exist`,
-          });
-          continue;
-        }
-        const type = normalizeUnderstandingType(typeRaw);
-        if (!type) {
-          errors.push({
-            row: rowNo,
-            message: 'Type must be Knowledge or Application',
-          });
-          continue;
-        }
-        if (!question) {
-          errors.push({ row: rowNo, message: 'Question is empty' });
-          continue;
-        }
-        if (!referenceAnswer) {
-          errors.push({ row: rowNo, message: 'Reference answer is empty' });
-          continue;
-        }
-        if (type === 'Application') {
-          const existingApp = defaultLanguageTest(
-            lesson.applicationTests,
-            importLanguage,
+        for (const [index, row] of table.rows.entries()) {
+          const rowNo = index + 2;
+          const typeRaw = this.cell(row, 'Type');
+          const question = this.cell(row, 'Question');
+          const referenceAnswer = this.cell(
+            row,
+            'Reference answer',
+            'Reference Answer',
           );
-          if (
-            (existingApp && existingApp.enabled !== false) ||
-            applicationSeen.has(lesson.code)
-          ) {
+          // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
+          if (!typeRaw && !question && !referenceAnswer) continue;
+
+          const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
+          const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
+          if (singleLessonId && lesson && lesson.id !== singleLessonId)
+            continue;
+          if (!lesson) {
             errors.push({
               row: rowNo,
-              message: `${lesson.code} already has an Application Test`,
+              message: `Lesson ID ${rawLessonCode || '(empty)'} doesn't exist`,
             });
             continue;
           }
-          applicationSeen.add(lesson.code);
-          if (existingApp) {
-            await tx.applicationTest.update({
-              where: { id: existingApp.id },
-              data: {
-                scenario: question,
-                referenceAnswer,
-                enabled: true,
-              },
+          const type = normalizeUnderstandingType(typeRaw);
+          if (!type) {
+            errors.push({
+              row: rowNo,
+              message: 'Type must be Knowledge or Application',
             });
+            continue;
+          }
+          if (!question) {
+            errors.push({ row: rowNo, message: 'Question is empty' });
+            continue;
+          }
+          if (!referenceAnswer) {
+            errors.push({ row: rowNo, message: 'Reference answer is empty' });
+            continue;
+          }
+          if (type === 'Application') {
+            const assessmentCriteria =
+              this.cell(row, 'Assessment criteria', '评估准则') || null;
+            const existingApp = defaultLanguageTest(
+              lesson.applicationTests,
+              importLanguage,
+            );
+            if (
+              (existingApp && existingApp.enabled !== false) ||
+              applicationSeen.has(lesson.code)
+            ) {
+              errors.push({
+                row: rowNo,
+                message: `${lesson.code} already has an Application Test`,
+              });
+              continue;
+            }
+            applicationSeen.add(lesson.code);
+            if (existingApp) {
+              await tx.applicationTest.update({
+                where: { id: existingApp.id },
+                data: {
+                  scenario: question,
+                  referenceAnswer,
+                  assessmentCriteria,
+                  enabled: true,
+                },
+              });
+            } else {
+              await tx.applicationTest.create({
+                data: {
+                  lessonId: lesson.id,
+                  courseId,
+                  language: importLanguage,
+                  code: await this.freeApplicationCode(courseId, lesson, tx),
+                  scenario: question,
+                  referenceAnswer,
+                  assessmentCriteria,
+                  enabled: true,
+                },
+              });
+            }
           } else {
-            await tx.applicationTest.create({
+            const count = await tx.knowledgeQuestion.count({
+              where: { lessonId: lesson.id, language: importLanguage },
+            });
+            await tx.knowledgeQuestion.create({
               data: {
                 lessonId: lesson.id,
                 courseId,
                 language: importLanguage,
-                code: await this.freeApplicationCode(courseId, lesson, tx),
-                scenario: question,
+                code: await this.freeKnowledgeCode(courseId, lesson, tx),
+                question,
                 referenceAnswer,
-                enabled: true,
+                sortOrder: count,
               },
             });
           }
-        } else {
-          const count = await tx.knowledgeQuestion.count({
-            where: { lessonId: lesson.id, language: importLanguage },
-          });
-          await tx.knowledgeQuestion.create({
-            data: {
-              lessonId: lesson.id,
-              courseId,
-              language: importLanguage,
-              code: await this.freeKnowledgeCode(courseId, lesson, tx),
-              question,
-              referenceAnswer,
-              sortOrder: count,
-            },
-          });
+          byLesson[lesson.code] = (byLesson[lesson.code] ?? 0) + 1;
+          added++;
         }
-        byLesson[lesson.code] = (byLesson[lesson.code] ?? 0) + 1;
-        added++;
-      }
-      return { added, byLesson, errors };
-    }, revision);
+        return { added, byLesson, errors };
+      },
+      revision,
+    );
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {
     const { courseCode, lessons } = await this.templateIdentifiers(courseId);
-    const lines = ['Course ID,Lesson ID,Type,Question,Reference answer'];
+    const lines = [
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
+    ];
     for (const lesson of lessons) {
-      lines.push([courseCode, lesson.code, '', '', ''].map(csvField).join(','));
+      lines.push(
+        [courseCode, lesson.code, '', '', '', ''].map(csvField).join(','),
+      );
     }
     return `\uFEFF${lines.join('\r\n')}\r\n`;
   }

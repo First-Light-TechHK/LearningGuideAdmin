@@ -202,11 +202,14 @@ function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'ap
       code: question.code, question: question.question, referenceAnswer: question.referenceAnswer ?? null,
       sortOrder: index, enabled: true,
     })),
-    applicationTest: lesson.applicationTest?.enabled ? {
-      scenario: lesson.applicationTest.scenario,
-      referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-      enabled: true,
-    } : null,
+    applicationTest: lesson.applicationTest?.enabled
+      ? {
+          scenario: lesson.applicationTest.scenario,
+          referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
+          assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
+          enabled: true,
+        }
+      : null,
   };
 }
 

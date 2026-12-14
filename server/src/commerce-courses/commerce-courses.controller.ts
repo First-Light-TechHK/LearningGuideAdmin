@@ -38,7 +38,10 @@ import { parseChangeStatusBody, PublishingService } from './publishing.service';
 import { TrialService } from './trial.service';
 import { PricingService } from './pricing.service';
 import { PreviewService } from './preview.service';
-import { CourseAuthoringService } from './course-authoring.service';
+import {
+  type ApplicationTestBody,
+  CourseAuthoringService,
+} from './course-authoring.service';
 import { MediaUploadService } from './media-upload.service';
 import { PortalPreviewService } from './portal-preview.service';
 import { PortalProjectionService } from './portal-projection.service';
@@ -717,7 +720,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body()
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string; language?: string },
+    body: ApplicationTestBody,
     @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveApplicationTest(id, lessonId, body, revision);
