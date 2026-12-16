@@ -245,6 +245,11 @@ test('crossing existing links, images or paragraphs is rejected in either drag d
       const link = page.getByRole('button',{name:locale === 'zh-CN' ? '关联展品' : 'Link exhibit',exact:true});
       const video = page.getByRole('button',{name:locale === 'zh-CN' ? /视频/ : /Video/});
       async function drag(from, to) {
+        // A drag starting inside the preceding selection moves the highlighted
+        // content on Linux. Start each independent selection with a caret.
+        await editor.click({position:{x:6, y:6}});
+        assert.equal(await page.evaluate(() => window.getSelection().isCollapsed), true);
+        const before = await editor.innerHTML();
         const points = await editor.evaluate((el, [from,to]) => {
           const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
           const chars = [];
@@ -265,6 +270,9 @@ test('crossing existing links, images or paragraphs is rejected in either drag d
         await page.mouse.down();
         await page.mouse.move(points[1].x,points[1].y,{steps:15});
         await page.mouse.up();
+        assert.equal(await editor.innerHTML(), before, `drag ${from} to ${to} should only select`);
+        const selected = await page.evaluate(() => window.getSelection().toString().replace(/\s/g, ''));
+        assert.equal(selected, '甲乙丙丁戊己庚辛'.slice(Math.min(from,to),Math.max(from,to)+1));
       }
       const unchanged = await editor.innerHTML();
       for (const [from,to] of [[1,2],[2,1],[0,4],[4,0],[3,6],[6,3]]) {
