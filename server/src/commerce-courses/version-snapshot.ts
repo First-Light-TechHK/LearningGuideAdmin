@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import { lessonProjection } from './lesson-projection';
 import { courseImage, imageSources } from './inline-images';
 import { deliveryIssue, rewriteInlineImages } from './lesson-delivery';
@@ -42,6 +43,7 @@ export interface VersionSnapshot {
     localizations: Array<{
       language: string;
       title: string;
+      licensor?: string | null;
       shortDescription: string | null;
       overview: string | null;
       whatYouLearn: unknown;
@@ -109,6 +111,7 @@ export interface SnapshotLesson {
   }>;
   /** 展品和时间点都可以还没填（没填完也可以保存），读者按 null 处理为"未选 / 未填"。 */
   triggers: Array<{
+    endTimeSeconds?: number | null;
     exhibitCode: string | null;
     language: string;
     timeSeconds: number | null;
@@ -130,6 +133,7 @@ export interface SnapshotLesson {
     enabled: boolean;
   }>;
   applicationTest: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario: string;
     referenceAnswer: string | null;
     assessmentCriteria?: string | null;
@@ -193,6 +197,7 @@ export async function captureVersionSnapshot(
       localizations: course.localizations.map((loc) => ({
         language: loc.language,
         title: loc.title,
+        ...(loc.licensor ? { licensor: loc.licensor } : {}),
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: loc.whatYouLearn,
@@ -245,6 +250,7 @@ export async function captureVersionSnapshot(
               : null,
             language: trigger.language,
             timeSeconds: trigger.timeSeconds,
+            ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
             ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}),
           })),
           readings: lesson.readings.map((reading) => ({
@@ -265,12 +271,17 @@ export async function captureVersionSnapshot(
 
 function capturedUnderstanding(lesson: {
   questions: Array<SnapshotLesson['questions'][number] & { language: string }>;
-  applicationTests: Array<NonNullable<SnapshotLesson['applicationTest']> & { language: string }>;
+  applicationTests: Array<Omit<NonNullable<SnapshotLesson['applicationTest']>, 'questions'> & { language: string; questions?: unknown }>;
 }, language: string): SnapshotUnderstanding {
   return {
     questions: defaultLanguageRows(lesson.questions, language).map(({ code, question, referenceAnswer, sortOrder, enabled }) =>
       ({ code, question, referenceAnswer, sortOrder, enabled })),
-    applicationTest: capturedTest(defaultLanguageTest(lesson.applicationTests, language)),
+    applicationTest: (() => {
+      const test = defaultLanguageTest(lesson.applicationTests, language);
+      if (!test) return null;
+      const { questions, ...rest } = test;
+      return capturedTest({ ...rest, ...(questions != null ? { questions: applicationQuestions(test) } : {}) });
+    })(),
   };
 }
 
@@ -287,6 +298,7 @@ function capturedTest(
 ): SnapshotLesson['applicationTest'] {
   return test
     ? {
+        ...(test.questions != null ? { questions: test.questions } : {}),
         scenario: test.scenario,
         referenceAnswer: test.referenceAnswer,
         ...(test.assessmentCriteria
@@ -382,6 +394,7 @@ export async function applyVersionSnapshotInTx(
         courseId,
         language: loc.language,
         title: loc.title,
+        licensor: loc.licensor ?? null,
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
@@ -389,6 +402,7 @@ export async function applyVersionSnapshotInTx(
       },
       update: {
         title: loc.title,
+        licensor: loc.licensor ?? null,
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
@@ -491,6 +505,7 @@ export async function applyVersionSnapshotInTx(
             : null,
           language: trigger.language,
           timeSeconds: trigger.timeSeconds,
+          ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
           videoSegmentId: trigger.videoSegmentId,
         },
       });
@@ -568,6 +583,7 @@ export async function applyVersionSnapshotInTx(
           courseId,
           language,
           code: formatApplicationCode(lessonNo, applicationSequence),
+          ...(applicationTest.questions != null ? { questions: applicationTest.questions } : {}),
           scenario: applicationTest.scenario,
           referenceAnswer: applicationTest.referenceAnswer,
           assessmentCriteria: applicationTest.assessmentCriteria ?? null,
@@ -705,6 +721,7 @@ export function snapshotToCompletenessInput(
       language: trigger.language,
       exhibitCode: trigger.exhibitCode,
       timeSeconds: trigger.timeSeconds,
+      ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
       videoSegmentId: trigger.videoSegmentId,
     })),
     exhibits: (lesson.exhibits ?? []).map((exhibit) => ({

@@ -49,6 +49,32 @@ describe('Course write path (e2e)', () => {
     await app.close();
   });
 
+  it('keeps each language, order and answers across toggles, stale clients and rejected updates', async () => {
+    const course = await fixtures.createCourse(agent, { learningLanguages: ['en-GB', 'zh-CN'] });
+    const lesson = await fixtures.createLesson(agent, course.id);
+    const url = `/api/backoffice/courses/${course.id}/lessons/${lesson.id}/application-test`;
+    const save = (body: Record<string, unknown>, status = 200) =>
+      agent.put(url).send({ language: 'en-GB', enabled: true, ...body }).expect(status);
+    const read = (language: string) => prisma.applicationTest.findUniqueOrThrow({
+      where: { lessonId_language: { lessonId: lesson.id, language } },
+    });
+    const first = { id: 'legacy', question: 'First', referenceAnswer: 'A' };
+    const second = { id: 'second', question: 'Second', referenceAnswer: 'B' };
+    await save({ scenario: first.question, referenceAnswer: first.referenceAnswer });
+    await save({ language: 'zh-CN', scenario: '中文题', referenceAnswer: '答案' });
+    await save({ questions: [second, first] });
+    await save({ enabled: false });
+    expect(await read('en-GB')).toMatchObject({ enabled: false, questions: [second, first] });
+    await save({ enabled: true });
+    await save({ scenario: 'Old client', referenceAnswer: 'Stale answer' }, 409);
+    await save({ questions: [first, { ...second, referenceAnswer: ' ' }] }, 400);
+    await save({ questions: [second, second] }, 400);
+    expect(await read('en-GB')).toMatchObject({ enabled: true, questions: [second, first], scenario: 'Second', referenceAnswer: 'B' });
+    expect(await read('zh-CN')).toMatchObject({ scenario: '中文题', referenceAnswer: '答案' });
+    await save({ questions: [first] });
+    expect(await read('en-GB')).toMatchObject({ questions: [first] });
+  });
+
   async function saveReadings(
     courseId: string,
     lessonId: string,

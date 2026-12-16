@@ -52,6 +52,7 @@ export type CourseCompleteness = {
 export type CourseLocalization = {
   language: string;
   title: string;
+  licensor?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -101,7 +102,7 @@ export type Exhibit = {
 
 export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
-export type ApplicationTest = { scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
+export type ApplicationTest = { questions?: Array<{ id: string; question: string; referenceAnswer: string }>; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
 
 type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
 
@@ -128,7 +129,7 @@ export type Lesson = {
     sortOrder?: number;
     anchorHeading?: string | null;
   }>;
-  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number; videoSegmentId?: string | null }>;
+  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number; endTimeSeconds?: number | null; videoSegmentId?: string | null }>;
 };
 
 export type CoursePlan = {
@@ -287,7 +288,7 @@ export type PreviewLesson = {
   exhibits: Array<{ code: string; type: string; mediaAssetId: string | null; title: string; description: string | null }>;
   readings: Array<{ type: string; title: string; author: string | null; whyRecommended: string | null }>;
   knowledgeTest: { enabled: boolean; questions: Array<{ code: string; question: string }> };
-  applicationTest: { scenario: string } | null;
+  applicationTest: { scenario: string; questions?: Array<{ id: string; question: string }> } | null;
   trial: { videoCutoffSeconds: number | null; textCutoffLearningPointId: string | null; status: string } | null;
 };
 
@@ -302,6 +303,7 @@ export type PreviewCourse = {
   defaultContentLanguage: string;
   coverUrl: string | null;
   title: string;
+  licensor?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -344,6 +346,7 @@ export type PortalPreviewDetail = {
   title: string;
   titlesByLanguage?: Record<string, string>;
   subtitle: string | null;
+  licensor?: string | null;
   shortDescription: string | null;
   description: string | null;
   category: string | null;
@@ -358,6 +361,7 @@ export type PortalPreviewDetail = {
   whatYouLearn: unknown;
   provides: unknown;
   detailByLanguage?: Record<string, {
+    licensor?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;

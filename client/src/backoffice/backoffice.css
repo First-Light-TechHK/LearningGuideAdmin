@@ -3086,6 +3086,18 @@ button.course-ui-linkBtn:hover {
 }
 
 /* Text study editor: keep H1/H2/H3 visually distinct so learning-point headings stand out from body text. */
+.course-ui-textEditor [data-exhibit-id],
+.course-ui-textEditor [data-exhibit-code] {
+  outline: 1px dashed #4776ca;
+  background-color: #eef4ff;
+}
+
+.course-ui-textEditor img {
+  max-width: 100%;
+  height: auto;
+  cursor: pointer;
+}
+
 .course-ui-textEditor h1 {
   font-size: 20px;
   font-weight: 700;

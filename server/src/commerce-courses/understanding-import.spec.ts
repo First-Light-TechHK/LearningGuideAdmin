@@ -30,6 +30,7 @@ function makeTxMock(options?: {
       language: string;
       code: string;
       enabled: boolean;
+      questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     }>;
   }>;
 }) {
@@ -197,6 +198,35 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
         assessmentCriteria: null,
       });
     }
+  });
+
+  it('rejects a legacy single-question update of a multi-question test', async () => {
+    const { prisma, tx, updatedApps } = makeTxMock();
+    tx.applicationTest.findUnique.mockResolvedValue({ id: 'a1', questions: [
+      { id: 'one', question: 'Same', referenceAnswer: 'First' },
+      { id: 'two', question: 'Same', referenceAnswer: 'Second' },
+    ] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    await expect(service.saveApplicationTest('course-1', 'l1', body)).rejects.toMatchObject({ status: 409 });
+    expect(updatedApps).toHaveLength(0);
+    await service.saveApplicationTest('course-1', 'l1', { ...body, questions: [
+      { id: 'one', question: 'Same', referenceAnswer: 'First' },
+      { id: 'two', question: 'Same', referenceAnswer: 'Second' },
+    ] });
+    expect(updatedApps[0].data).toMatchObject({ questions: [
+      { id: 'one', referenceAnswer: 'First' }, { id: 'two', referenceAnswer: 'Second' },
+    ] });
+  });
+
+  it('rejects invalid question IDs even when disabling the test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    for (const id of ['', ' padded', 'padded ', 'x'.repeat(101)]) {
+      await expect(service.saveApplicationTest('course-1', 'l1', {
+        enabled: false, language: 'en-GB', questions: [{ id, question: 'Q', referenceAnswer: 'A' }],
+      })).rejects.toMatchObject({ status: 400 });
+    }
+    expect(createdApps).toHaveLength(0);
   });
 
   it('rejects non-text criteria before writing the test', async () => {
@@ -382,6 +412,40 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         },
       },
     ]);
+  });
+
+  it('rejects a legacy import over a disabled multi-question test', async () => {
+    const { prisma, updatedApps, createdApps } = makeTxMock({ lessons: [{
+      id: 'l1', code: 'L001', sortOrder: 1,
+      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
+        questions: [{ id: 'one', question: 'One', referenceAnswer: 'A' }, { id: 'two', question: 'Two', referenceAnswer: 'B' }] }],
+    }] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+    });
+    expect(result.added).toBe(0);
+    expect(result.errors).toEqual([{ row: 2, message: 'L001 already has an Application Test' }]);
+    expect(updatedApps).toHaveLength(0);
+    expect(createdApps).toHaveLength(0);
+  });
+
+  it('replaces the stored question when a legacy import re-enables a single JSON question', async () => {
+    const { prisma, updatedApps } = makeTxMock({ lessons: [{
+      id: 'l1', code: 'L001', sortOrder: 1,
+      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
+        questions: [{ id: 'old', question: 'Old', referenceAnswer: 'Old answer' }] }],
+    }] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+    });
+    expect(result.errors).toEqual([]);
+    expect(updatedApps[0].data).toMatchObject({ enabled: true, questions: [
+      { id: 'legacy', question: 'Replacement', referenceAnswer: 'Answer' },
+    ] });
   });
 
   it('imports explicit Chinese Knowledge and Application rows without modifying the English application', async () => {

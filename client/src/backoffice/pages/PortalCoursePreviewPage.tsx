@@ -190,6 +190,7 @@ export function PortalCoursePreviewPage() {
   const titleLanguage = detail.titlesByLanguage?.[requestedLanguage] ? requestedLanguage : detail.defaultContentLanguage || locale
   const detailLanguage = localized ? requestedLanguage : detail.defaultContentLanguage || locale
   const outcomes = textEntries(localized ? localized.whatYouLearn : detail.whatYouLearn)
+  const licensor = localized?.licensor?.trim()
   const provides = provideEntries(localized ? localized.provides : detail.provides)
   const lessons = detail.sections.flatMap((section) => section.lessons)
   const duration = learningLanguage === detail.defaultContentLanguage
@@ -384,13 +385,14 @@ export function PortalCoursePreviewPage() {
           <section style={CARD}>
             <h2 style={{ margin: 0, fontSize: 22 }}>{courseText(locale, 'course.portalPreview.courseProvides')}</h2>
             <ul style={{ margin: '20px 0 0', padding: 0, listStyle: 'none', display: 'grid', gap: 14 }}>
+              {licensor && <li style={{ overflowWrap: 'anywhere' }}><span style={{ display: 'block', color: '#5A6577' }}>{courseText(locale, 'course.info.licensor')}</span>{licensor}</li>}
               {(provides.length ? provides : []).map((item, index) => (
                 <li key={`${item.title}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 14 }}>
                   <span aria-hidden="true">{PROVIDE_ICON[item.key ?? ''] ?? '•'}</span>
                   <span>{item.title}</span>
                 </li>
               ))}
-              {provides.length === 0 && <li style={{ color: '#5A6577', fontSize: 13 }}>{courseText(locale, 'course.portalPreview.notProvidedYet')}</li>}
+              {!licensor && provides.length === 0 && <li style={{ color: '#5A6577', fontSize: 13 }}>{courseText(locale, 'course.portalPreview.notProvidedYet')}</li>}
             </ul>
           </section>
 

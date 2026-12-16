@@ -87,7 +87,16 @@ class LessonProjection {
     const { exhibits } = this.resources(lesson, language, courseId);
     const byCode = new Map(exhibits.map((item) => [item.code, item]));
     const references = new Set<string>();
-    const output = html.replace(
+    const linked = html.replace(/<[a-z][^>]*\bdata-exhibit-(?:id|code)=["'][^>]*>/gi, (tag) => {
+      if (/^<figure\b/i.test(tag)) return tag;
+      const id = /\bdata-exhibit-id=["']([^"']+)["']/i.exec(tag)?.[1];
+      const code = /\bdata-exhibit-code=["']([^"']+)["']/i.exec(tag)?.[1];
+      const exhibit = code ? byCode.get(code) : exhibits.find(item => item.id === id);
+      if (!exhibit) return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '');
+      references.add(exhibit.id);
+      return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '').replace(/\s*\/?>$/, ' data-exhibit-card="' + exhibit.id + '">');
+    });
+    const output = linked.replace(
       /<figure\b[^>]*?\bdata-exhibit-code=["']([^"']+)["'][^>]*>[\s\S]*?<\/figure>/gi,
       (figure, code: string) => {
         const exhibit = byCode.get(code);
@@ -159,6 +168,7 @@ class LessonProjection {
                       ),
                       ...this.exhibitFields(exhibit, loc.language, courseId),
                       triggerTime: trigger.timeSeconds,
+                      ...(trigger.endTimeSeconds != null ? { triggerEndTime: trigger.endTimeSeconds } : {}),
                     },
                   ]
                 : [];
@@ -339,12 +349,13 @@ class LessonProjection {
       type: string;
       url?: string;
       triggerTime: number;
+      triggerEndTime?: number;
     }> = [];
     for (const exhibit of lesson.exhibits) {
       const fields = this.exhibitFields(exhibit, language, courseId);
       const allTriggers = lesson.triggers.filter(
         (entry) =>
-          entry.exhibitCode === exhibit.code && entry.language === language,
+          entry.exhibitCode === exhibit.code && entry.language === language && entry.timeSeconds !== null,
       );
       const triggers = videoSegmentId
         ? allTriggers.filter(
@@ -359,14 +370,9 @@ class LessonProjection {
             id: uniqueId(exhibit.code),
             ...fields,
             triggerTime: Math.max(0, trigger.timeSeconds ?? 0),
+            ...(trigger.endTimeSeconds != null ? { triggerEndTime: trigger.endTimeSeconds } : {}),
           });
         }
-      } else if (allTriggers.length === 0) {
-        nodes.push({
-          id: uniqueId(exhibit.code),
-          ...fields,
-          triggerTime: 0,
-        });
       }
     }
     return nodes;

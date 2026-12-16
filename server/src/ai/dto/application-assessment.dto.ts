@@ -39,6 +39,7 @@ export class ApplicationAssessmentDto implements ApplicationAssessmentRequest {
   @MinLength(1)
   @MaxLength(100)
   lessonId?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(100) applicationQuestionId?: string;
   @ValidateIf(
     (o: ApplicationAssessmentDto, value) =>
       value !== undefined && !(value === null && o.courseVersionId),

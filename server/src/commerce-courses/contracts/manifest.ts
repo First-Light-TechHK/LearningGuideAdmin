@@ -23,6 +23,7 @@ export interface PackageTextLearningPoint {
 }
 
 export interface PackageExhibitTrigger {
+  endTimeSeconds?: number | null;
   timeSeconds: number;
   exhibitRef: string;
 }
@@ -86,6 +87,7 @@ export interface PackageLesson {
   understandingByLanguage?: Record<string, Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>>;
   knowledgeTest?: { enabled: boolean; questions: PackageKnowledgeQuestion[] };
   applicationTest?: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     enabled: boolean;
     scenario: string;
     referenceAnswer?: string;
@@ -95,6 +97,7 @@ export interface PackageLesson {
 
 export interface PackageCourseLocalization {
   title: string;
+  licensor?: string;
   shortDescription?: string;
   overview?: string;
   whatYouLearn?: string[];

@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { computeCompleteness } from './completeness';
@@ -172,8 +173,8 @@ export class PreviewService {
               }
             : { enabled: false, questions: [] },
           applicationTest:
-            lessonComplete?.understandingComplete && lesson.applicationTest
-              ? { scenario: lesson.applicationTest.scenario }
+            lessonComplete?.understandingComplete && lesson.applicationTest?.enabled
+              ? { scenario: lesson.applicationTest.scenario, questions: applicationQuestions(lesson.applicationTest).map(q => ({ id: q.id, question: q.question })) }
               : null,
           trial:
             trial.enabled && trialRow?.inTrial
@@ -210,6 +211,7 @@ export class PreviewService {
         ? `/api/backoffice/courses/${courseId}/cover`
         : null,
       title: selectedLoc?.title ?? content.slug,
+      licensor: content.localizations.find((loc) => loc.language === contentLanguage)?.licensor ?? null,
       shortDescription: selectedLoc?.shortDescription ?? null,
       overview: selectedLoc?.overview ?? null,
       whatYouLearn: selectedLoc?.whatYouLearn ?? [],

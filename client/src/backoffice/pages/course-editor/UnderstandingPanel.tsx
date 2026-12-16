@@ -51,6 +51,7 @@ export function UnderstandingPanel({
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(true);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [applicationEnabled, setApplicationEnabled] = useState(Boolean(lesson.applicationTest));
+  const [applicationQuestions, setApplicationQuestions] = useState<NonNullable<UnderstandingDraft['applicationQuestions']>>([]);
   const [applicationScenario, setApplicationScenario] = useState(lesson.applicationTest?.scenario ?? '');
   const [applicationAnswer, setApplicationAnswer] = useState(lesson.applicationTest?.referenceAnswer ?? '');
   const [applicationCriteria, setApplicationCriteria] = useState(lesson.applicationTest?.assessmentCriteria ?? '');
@@ -119,13 +120,14 @@ export function UnderstandingPanel({
     setKnowledgeEnabled(draft.knowledgeEnabled);
     setQuestions(draft.questions);
     setApplicationEnabled(draft.applicationEnabled);
+    setApplicationQuestions(draft.applicationQuestions ?? []);
     setApplicationScenario(draft.applicationScenario);
     setApplicationAnswer(draft.applicationAnswer);
     setApplicationCriteria(draft.applicationCriteria);
   };
 
   const serverDraft = understandingDraftOf(lesson);
-  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer, applicationCriteria };
+  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationQuestions, applicationScenario, applicationAnswer, applicationCriteria };
   // 身份与 Study 一致：课程 + 课时 + 内容语言。
   const draftIdentity: DraftIdentity = { courseId, step: 'understanding', lessonId: lesson.id, language };
   const draftStorageIdentity = canEdit ? draftIdentity : null;
@@ -187,20 +189,21 @@ export function UnderstandingPanel({
 
   async function saveApplication() {
     const sentEnabled = applicationEnabled;
-    const sentScenario = applicationScenario;
-    const sentAnswer = applicationAnswer;
+    const sentQuestions = applicationQuestions;
+    const sentScenario = sentQuestions[0]?.question ?? '';
+    const sentAnswer = sentQuestions[0]?.referenceAnswer ?? '';
     const sentCriteria = applicationCriteria;
     setBusy(true);
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria }),
+      body: JSON.stringify({ language, enabled: sentEnabled, ...(sentQuestions.length === 1 && sentQuestions[0].id === 'legacy' && lesson.applicationTest?.questions == null ? {} : { questions: sentQuestions }), scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria }),
     });
     setBusy(false);
     if (result.success) {
       // 服务器已接受应用测试：更新基线，这部分变 clean（知识测试的脏字段仍保留）。
       setDraftSource((current) =>
-        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationScenario: sentScenario, applicationAnswer: sentAnswer, applicationCriteria: sentCriteria } } : current,
+        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationQuestions: sentQuestions, applicationScenario: sentScenario, applicationAnswer: sentAnswer, applicationCriteria: sentCriteria } } : current,
       );
       onNotice(courseText(locale, 'course.assessment.applicationSaved'));
       await onSaved();
@@ -374,30 +377,26 @@ export function UnderstandingPanel({
         <IssueText>{applicationIssue}</IssueText>
         {applicationEnabled && (
           <>
-            <Field label={courseText(locale, 'course.assessment.question')}>
-              <textarea
-                rows={7}
-                data-testid="application-scenario"
-                data-issue-field="scenario"
-                aria-invalid={applicationScenarioIssue ? true : undefined}
-                value={applicationScenario}
-                onChange={(event) => setApplicationScenario(event.target.value)}
-                style={{ ...inputStyle, ...(applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
-              />
-              <IssueText>{applicationScenarioIssue}</IssueText>
-            </Field>
-            <Field label={courseText(locale, 'course.assessment.reference')} hint={courseText(locale, 'course.assessment.reviewHint')}>
-              <textarea
-                rows={7}
-                data-testid="application-answer"
-                data-issue-field="referenceAnswer"
-                aria-invalid={applicationAnswerIssue ? true : undefined}
-                value={applicationAnswer}
-                onChange={(event) => setApplicationAnswer(event.target.value)}
-                style={{ ...inputStyle, ...(applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
-              />
-              <IssueText>{applicationAnswerIssue}</IssueText>
-            </Field>
+            {applicationQuestions.map((row, index) => (
+              <div key={row.id} style={{ ...card, marginTop: 10 }}>
+                <Field label={`${courseText(locale, 'course.assessment.question')} ${index + 1}`}>
+                  <textarea rows={4} data-testid="application-scenario" data-issue-field="scenario" aria-invalid={Boolean(applicationScenarioIssue && !row.question.trim())} value={row.question} style={{ ...inputStyle, ...(!row.question.trim() && applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
+                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, question: event.target.value } : q))}/>
+                  {!row.question.trim() && <IssueText>{applicationScenarioIssue}</IssueText>}
+                </Field>
+                <Field label={courseText(locale, 'course.assessment.reference')}>
+                  <textarea rows={4} data-testid="application-answer" data-issue-field="referenceAnswer" aria-invalid={Boolean(applicationAnswerIssue && !row.referenceAnswer.trim())} value={row.referenceAnswer} style={{ ...inputStyle, ...(!row.referenceAnswer.trim() && applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
+                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, referenceAnswer: event.target.value } : q))}/>
+                  {!row.referenceAnswer.trim() && <IssueText>{applicationAnswerIssue}</IssueText>}
+                </Field>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" style={buttonStyle} disabled={index === 0} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })}>{t(locale as Locale, 'course.ui.moveUp')}</button>
+                  <button type="button" style={buttonStyle} disabled={index === applicationQuestions.length - 1} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; return next; })}>{t(locale as Locale, 'course.ui.moveDown')}</button>
+                  <button type="button" style={buttonStyle} onClick={() => setApplicationQuestions(current => current.filter(q => q.id !== row.id))}>{courseText(locale, 'course.assessment.remove')}</button>
+                </div>
+              </div>
+            ))}
+            <button type="button" style={primaryBtn} onClick={() => setApplicationQuestions(current => [...current, { id: crypto.randomUUID(), question: '', referenceAnswer: '' }])}>+ {courseText(locale, 'course.assessment.add')}</button>
             <Field label={criteriaLabel} hint={courseText(locale, 'course.assessment.criteriaHint')}>
               <textarea
                 rows={5}
@@ -408,9 +407,9 @@ export function UnderstandingPanel({
                 style={inputStyle}
               />
             </Field>
-            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{courseText(locale, 'course.assessment.saveApplication')}</button>
           </>
         )}
+            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{courseText(locale, 'course.assessment.saveApplication')}</button>
       </div>
 
       {singleImportOpen && (

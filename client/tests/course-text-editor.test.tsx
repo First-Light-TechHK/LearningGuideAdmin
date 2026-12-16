@@ -83,3 +83,30 @@ test('TextEditor uses clear English heading labels under en-GB locale', () => {
   assert.ok(screen.getByRole('button', { name: '• List' }))
   assert.ok(screen.getByRole('button', { name: '1. List' }))
 })
+
+test('links and unlinks a selected image without removing the image', () => {
+  const changes: string[] = []
+  render(<TextEditor locale="en-GB" courseId="course" language="en-GB"
+    value={'<p><img src="/api/backoffice/courses/course/media/picture" alt="Picture"></p>'}
+    exhibits={[{id:'exhibit-1',code:'E001',type:'IMAGE',media:null,thumbnail:null,localized:{'en-GB':{title:'Diagram'}}}]}
+    onChange={html => changes.push(html)} onImportDocx={async () => null} onNotice={() => {}} />)
+  const editor = screen.getByTestId('text-editor')
+  fireEvent.click(editor.querySelector('img')!)
+  fireEvent.click(screen.getByRole('button', {name:'Link exhibit'}))
+  fireEvent.click(screen.getByRole('button', {name:/Diagram/}))
+  assert.match(changes.at(-1) ?? '', /data-exhibit-id="exhibit-1"/)
+  fireEvent.click(screen.getByRole('button', {name:'Unlink exhibit'}))
+  assert.doesNotMatch(changes.at(-1) ?? '', /data-exhibit-/)
+  assert.match(changes.at(-1) ?? '', /<img /)
+})
+
+test('shows conversion warnings after loading a Word draft and never claims a clean import', async () => {
+  const notices: string[] = []
+  const { container } = render(<TextEditor locale="zh-CN" value="<p>Original</p>" language="zh-CN" exhibits={[]}
+    onChange={() => {}} onImportDocx={async () => ({ html: '<p>Imported</p>', hasWarnings: true })}
+    onNotice={notice => notices.push(notice)} />)
+  fireEvent.change(container.querySelector('input[accept=".docx"]')!, { target: { files: [new File([], 'input.docx')] } })
+  await screen.findByText('Imported')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0], /图片和排版/)
+})

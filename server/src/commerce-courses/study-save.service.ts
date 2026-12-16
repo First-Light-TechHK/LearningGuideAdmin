@@ -111,7 +111,7 @@ async function applyStudy(
   for (const field of ['points', 'triggers'] as const) {
     for (const row of patch[field] ?? []) {
       try {
-        validateVideoReference(segments, row);
+        validateVideoReference(segments, field === 'triggers' ? { ...row, timeSeconds: null } : row);
       } catch (error) {
         withStudyField(error, field);
       }
@@ -179,6 +179,7 @@ async function applyStudy(
         language,
         patch.triggers,
         new Set(lesson.exhibits.map((e) => e.id)),
+        segments,
       );
     } catch (error) {
       withStudyField(error, 'triggers');

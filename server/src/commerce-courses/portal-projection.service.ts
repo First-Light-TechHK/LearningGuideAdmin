@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -625,26 +626,15 @@ export class PortalProjectionService {
                     prompt: question,
                     referenceAnswer: referenceAnswer ?? '',
                   }));
-                const application = definition.applicationTest?.enabled
-                  ? {
-                      id: lesson.code,
-                      paragraphs: [definition.applicationTest.scenario],
-                      reference: [
-                        definition.applicationTest.referenceAnswer ?? '',
-                      ],
-                      revision: createHash('sha256')
-                        .update(
-                          JSON.stringify([
-                            lesson.id,
-                            language,
-                            definition.applicationTest.scenario,
-                            definition.applicationTest.referenceAnswer,
-                            definition.applicationTest.assessmentCriteria,
-                          ]),
-                        )
-                        .digest('hex'),
-                    }
-                  : null;
+                const rows = definition.applicationTest?.enabled ? applicationQuestions(definition.applicationTest) : [];
+                const valid = rows.length > 0 && rows.every(q => q.id && q.question.trim() && q.referenceAnswer.trim());
+                const application = valid ? {
+                  id: lesson.code,
+                  paragraphs: [rows[0].question],
+                  reference: [rows[0].referenceAnswer],
+                  ...(Array.isArray(definition.applicationTest?.questions) ? { questions: rows.map(q => ({ id: q.id, paragraphs: [q.question], reference: [q.referenceAnswer] })) } : {}),
+                  revision: createHash('sha256').update(JSON.stringify([lesson.id, language, rows, definition.applicationTest?.assessmentCriteria])).digest('hex'),
+                } : null;
                 return [language, { knowledge: questions, application }];
               }),
             );
@@ -686,6 +676,7 @@ export class PortalProjectionService {
 
   private localizedDetail(localization: VersionSnapshot['course']['localizations'][number]) {
     return {
+      ...(localization.licensor ? { licensor: localization.licensor } : {}),
       shortDescription: localization.shortDescription ?? null,
       overview: localization.overview ?? null,
       whatYouLearn: localization.whatYouLearn ?? [],

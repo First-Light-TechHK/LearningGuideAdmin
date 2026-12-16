@@ -468,6 +468,26 @@ describe('computeCompleteness', () => {
       expect(result.issues).toEqual([]);
     });
 
+    it('checks old drafts again against the published clip, including the exclusive end', () => {
+      const result = computeCompleteness(baseInput({
+        lessons: withLesson(lesson => {
+          lesson.triggers = [
+            { language: 'en-GB', exhibitCode: 'E001', timeSeconds: 600 },
+            { language: 'en-GB', exhibitCode: 'E001', timeSeconds: 599, endTimeSeconds: 601 },
+            { language: 'en-GB', exhibitCode: 'E001', timeSeconds: 10 },
+            { language: 'en-GB', exhibitCode: 'E002', timeSeconds: 15, endTimeSeconds: 20 },
+          ];
+        }),
+      }));
+      for (const [index, field, code] of [
+        [0, 'timeSeconds', 'INVALID_TRIGGER_WINDOW'],
+        [1, 'endTimeSeconds', 'INVALID_TRIGGER_WINDOW'],
+        [3, 'timeSeconds', 'OVERLAPPING_TRIGGER_WINDOWS'],
+      ] as const) {
+        expect(result.issues).toContainEqual(expect.objectContaining({ field: `triggers[${index}].${field}`, code }));
+      }
+    });
+
     it('flags a trigger with no exhibit, no time, or a time beyond the video', () => {
       const result = computeCompleteness(
         baseInput({
@@ -1055,4 +1075,19 @@ describe('trial publication checks across languages', () => {
       expect.objectContaining({ field: 'trial.cutoff.text', language: 'en-GB' }),
     ]);
   });
+});
+
+it('requires every enabled application question to have its own answer and retains disabled rows', () => {
+  const lessons = withLesson(lesson => {
+    lesson.applicationTest = { enabled: true, scenario: 'First', referenceAnswer: 'Answer', questions: [
+      { id: 'first', question: 'First', referenceAnswer: 'Answer' },
+      { id: 'second', question: 'Second', referenceAnswer: ' ' },
+    ] };
+  });
+  expect(computeCompleteness(baseInput({ lessons })).issues.some(i => i.field === 'application.referenceAnswer')).toBe(true);
+  lessons[0].applicationTest!.enabled = false;
+  expect(computeCompleteness(baseInput({ lessons })).issues.some(i => i.field === 'application.referenceAnswer')).toBe(false);
+  lessons[0].applicationTest!.enabled = true;
+  lessons[0].applicationTest!.questions = [];
+  expect(computeCompleteness(baseInput({ lessons })).issues.some(i => i.field === 'application')).toBe(true);
 });

@@ -1,3 +1,4 @@
+import { applicationQuestions } from '../commerce-courses/application-questions';
 import { publishedApplications } from '../commerce-courses/published-applications';
 import {
   applicationLinks,
@@ -954,15 +955,12 @@ export class TeachingCardsService {
         : null;
     return {
       source: 'commerce',
-      items: publishedApplications(version?.snapshotData).map(
-        ({ lessonId, language, code, test }) => ({
-          courseId: course.id,
-          lessonId,
-          language,
-          code,
-          questionHash: applicationQuestionHash(test.scenario),
-          title: test.scenario.trim().slice(0, 200),
-        }),
+      items: publishedApplications(version?.snapshotData).flatMap(
+        ({ lessonId, language, code, test }) => applicationQuestions(test).map(q => ({
+          courseId: course.id, lessonId, language, code,
+          questionHash: applicationQuestionHash(q.question),
+          title: q.question.trim().slice(0, 200),
+        })),
       ),
     };
   }

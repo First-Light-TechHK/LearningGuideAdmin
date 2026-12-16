@@ -235,10 +235,12 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
         </div>
       </div>
 
-      {providerItems(course.provides).length > 0 && (
+      {(course.licensor?.trim() || providerItems(course.provides).length > 0) && (
         <div style={{ marginTop: 28 }}>
           <h2 style={{ fontSize: 20 }}>{courseText(locale, 'course.preview.courseProvides')}</h2>
-          <ul style={{ lineHeight: 1.9 }}>{providerItems(course.provides).map((item, index) => <li key={index}>{item.title}</li>)}</ul>
+          <ul style={{ lineHeight: 1.9, overflowWrap: 'anywhere' }}>
+            {course.licensor?.trim() && <li>{courseText(locale, 'course.info.licensor')} {course.licensor}</li>}
+            {providerItems(course.provides).map((item, index) => <li key={index}>{item.title}</li>)}</ul>
         </div>
       )}
 
@@ -322,7 +324,7 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
           {activeLesson.applicationTest && (
             <div style={{ marginTop: 20 }}>
               <h3>{courseText(locale, 'course.preview.applicationTest')}</h3>
-              <p style={{ whiteSpace: 'pre-wrap' }}>{activeLesson.applicationTest.scenario}</p>
+              {(activeLesson.applicationTest.questions ?? [{ id: 'legacy', question: activeLesson.applicationTest.scenario }]).map(q => <p key={q.id} style={{ whiteSpace: 'pre-wrap' }}>{q.question}</p>)}
             </div>
           )}
         </div>

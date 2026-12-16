@@ -1,3 +1,4 @@
+import { exhibitWindowIssues } from './exhibit-windows';
 /**
  * 课程完成度（PRD §10 / §15 / §20）。
  *
@@ -42,6 +43,7 @@ export interface ContentLearningPoint {
 
 /** 展品触发点：展品和时间点都可以还没填。 */
 export interface ContentTrigger {
+  endTimeSeconds?: number | null;
   language: string;
   exhibitCode?: string | null;
   timeSeconds?: number | null;
@@ -89,6 +91,7 @@ export interface ContentLesson {
     referenceAnswer?: string | null;
   }>;
   applicationTest?: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario?: string | null;
     referenceAnswer?: string | null;
     enabled?: boolean;
@@ -466,6 +469,21 @@ function lessonIssues(
       const languageTriggers = triggers.filter(
         (trigger) => trigger.language === language,
       );
+      const windows = languageTriggers.map(trigger => {
+        const clip = trigger.videoSegmentId ? byId.get(trigger.videoSegmentId) : segments[0];
+        return {
+          segment: clip?.id ?? trigger.videoSegmentId, duration: clip?.durationSeconds,
+          exhibit: trigger.exhibitCode, start: trigger.timeSeconds, end: trigger.endTimeSeconds,
+          legacy: trigger.endTimeSeconds == null,
+        };
+      });
+      for (const issue of exhibitWindowIssues(windows)) {
+        const { start, duration } = windows[issue.index];
+        // timeIssue below already gives the precise duration for out-of-range points.
+        if (issue.field === 'timeSeconds' && duration && start != null && start > duration) continue;
+        add('STUDY', issue.code, `triggers[${issue.index}].${issue.field}`, issue.message,
+          { language, rowKey: String(issue.index) });
+      }
       for (const [index, trigger] of languageTriggers.entries()) {
         const base = `triggers[${index}]`;
         if (!trigger.exhibitCode)
@@ -612,15 +630,12 @@ function lessonIssues(
       lesson.applicationEnabled === true ||
       application.enabled !== false
     ) {
-      if (!text(application.scenario))
-        add('UNDERSTANDING', 'REQUIRED', 'application.scenario', REQUIRED);
-      if (!text(application.referenceAnswer))
-        add(
-          'UNDERSTANDING',
-          'REFERENCE_ANSWER_MISSING',
-          'application.referenceAnswer',
-          'Reference answer missing',
-        );
+      const rows = application.questions ?? [{ id: 'legacy', question: application.scenario, referenceAnswer: application.referenceAnswer }];
+      if (!rows.length) add('UNDERSTANDING', 'APPLICATION_MISSING', 'application', REQUIRED);
+      for (const row of rows) {
+        if (!text(row.question)) add('UNDERSTANDING', 'REQUIRED', 'application.scenario', REQUIRED);
+        if (!text(row.referenceAnswer)) add('UNDERSTANDING', 'REFERENCE_ANSWER_MISSING', 'application.referenceAnswer', 'Reference answer missing');
+      }
     }
   }
   return issues;

@@ -334,6 +334,64 @@ describe('Video learning points and exhibit triggers (e2e)', () => {
       expect(await triggerRows(lesson.id)).toHaveLength(2);
     });
 
+    it('preserves unchanged historical overlaps but rejects newly overlapping default windows', async () => {
+      const { course, lesson } = await lessonWithVideo(120);
+      const first = await exhibit(course.id, lesson.id);
+      const second = await exhibit(course.id, lesson.id);
+      const historical = [
+        { exhibitId: first.id, timeSeconds: 10 },
+        { exhibitId: second.id, timeSeconds: 20 },
+      ];
+      // An old client cannot introduce two conflicting new windows.
+      expect((await saveTriggers(course.id, lesson.id, historical)).status).toBe(400);
+      await prisma.exhibitTrigger.createMany({
+        data: historical.map((row, sortOrder) => ({ ...row, lessonId: lesson.id, language: 'en-GB', sortOrder })),
+      });
+      const edited = historical.map(row => ({ ...row, endTimeSeconds: null }));
+      expect((await saveTriggers(course.id, lesson.id, [
+        ...edited, { exhibitId: first.id, timeSeconds: 60, endTimeSeconds: null },
+      ])).status).toBe(200);
+      expect((await saveTriggers(course.id, lesson.id, [
+        edited[0], { ...edited[1], timeSeconds: 15 },
+      ])).status).toBe(400);
+      expect((await triggerRows(lesson.id)).map(row => row.timeSeconds)).toEqual([10, 20, 60]);
+    });
+
+    it('saves windows, rejects overlapping different exhibits, and keeps explicit ends for legacy clients', async () => {
+      const { course, lesson } = await lessonWithVideo(30);
+      const first = await exhibit(course.id, lesson.id);
+      const second = await exhibit(course.id, lesson.id);
+      const saved = await saveTriggers(course.id, lesson.id, [
+        { exhibitId: first.id, timeSeconds: 5, endTimeSeconds: 12 },
+        { exhibitId: second.id, timeSeconds: 12, endTimeSeconds: 20 },
+        { exhibitId: first.id, timeSeconds: 21, endTimeSeconds: 30 },
+      ]);
+      expect(saved.status).toBe(200);
+      expect((await triggerRows(lesson.id)).map((row) => row.endTimeSeconds)).toEqual([12, 20, 30]);
+      const overlap: ErrorResponse = await saveTriggers(course.id, lesson.id, [
+        { exhibitId: first.id, timeSeconds: 5, endTimeSeconds: 12 },
+        { exhibitId: second.id, timeSeconds: 11, endTimeSeconds: 20 },
+      ]);
+      expect(overlap.status).toBe(400);
+      expect(overlap.body.error.code).toBe('OVERLAPPING_TRIGGER_WINDOWS');
+      expect((await triggerRows(lesson.id)).map((row) => row.endTimeSeconds)).toEqual([12, 20, 30]);
+      const invalid: ErrorResponse = await saveTriggers(course.id, lesson.id, [
+        { exhibitId: first.id, timeSeconds: 5, endTimeSeconds: 31 },
+      ]);
+      expect(invalid.status).toBe(400);
+      expect(invalid.body.error.code).toBe('INVALID_TRIGGER_WINDOW');
+      // A legacy client omits the end field. It must not erase an existing end.
+      expect((await saveTriggers(course.id, lesson.id, [
+        { exhibitId: first.id, timeSeconds: 5 },
+      ])).status).toBe(200);
+      expect((await triggerRows(lesson.id))[0].endTimeSeconds).toBe(12);
+      // An explicit null is an intentional return to the default duration.
+      expect((await saveTriggers(course.id, lesson.id, [
+        { exhibitId: first.id, timeSeconds: 5, endTimeSeconds: null },
+      ])).status).toBe(200);
+      expect((await triggerRows(lesson.id))[0].endTimeSeconds).toBeNull();
+    });
+
     it('answers 400 DUPLICATE_TRIGGER for the same exhibit at the same time', async () => {
       const { course, lesson } = await lessonWithVideo();
       const shown = await exhibit(course.id, lesson.id);

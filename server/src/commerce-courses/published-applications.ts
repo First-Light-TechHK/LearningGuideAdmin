@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import { computeCompleteness } from './completeness';
 import {
   type VersionSnapshot,
@@ -65,8 +66,8 @@ export function publishedApplications(snapshot: unknown) {
       ).applicationTest;
       if (
         !test?.enabled ||
-        !test.scenario?.trim() ||
-        !test.referenceAnswer?.trim()
+        !applicationQuestions(test).length ||
+        !applicationQuestions(test).every(q => q.question.trim() && q.referenceAnswer.trim())
       )
         return [];
       return [
@@ -74,7 +75,7 @@ export function publishedApplications(snapshot: unknown) {
           lessonId: lesson.id,
           code: lesson.code,
           language,
-          test: { ...test, referenceAnswer: test.referenceAnswer },
+          test: { ...test, referenceAnswer: test.referenceAnswer ?? '' },
         },
       ];
     });

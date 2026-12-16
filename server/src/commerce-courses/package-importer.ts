@@ -196,18 +196,19 @@ function effectiveVideoDuration(
   return probed ?? null;
 }
 
-function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
+export function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
   return {
     questions: (lesson.knowledgeTest?.questions ?? []).map((question, index) => ({
       code: question.code, question: question.question, referenceAnswer: question.referenceAnswer ?? null,
       sortOrder: index, enabled: true,
     })),
-    applicationTest: lesson.applicationTest?.enabled
+    applicationTest: lesson.applicationTest
       ? {
+          ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
           scenario: lesson.applicationTest.scenario,
           referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
           assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
-          enabled: true,
+          enabled: lesson.applicationTest.enabled,
         }
       : null,
   };
@@ -572,6 +573,7 @@ export class PackageImporter {
           ([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -637,6 +639,7 @@ export class PackageImporter {
                     exhibitCode: trigger.exhibitRef,
                     language,
                     timeSeconds: trigger.timeSeconds,
+                    endTimeSeconds: trigger.endTimeSeconds ?? null,
                     videoSegmentId: trigger.segmentId,
                   })),
               ),
@@ -914,6 +917,7 @@ export class PackageImporter {
           create: Object.entries(course.localized).map(([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -1055,6 +1059,7 @@ export class PackageImporter {
                 language,
                 videoSegmentId: trigger.segmentId,
                 timeSeconds: trigger.timeSeconds,
+                endTimeSeconds: trigger.endTimeSeconds ?? null,
               },
             });
           }

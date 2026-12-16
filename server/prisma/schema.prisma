@@ -1138,6 +1138,7 @@ model CourseLocalization {
   overview         String?        @db.Text
   whatYouLearn     Json?
   provides         Json?
+  licensor         String?        @db.Text
 
   @@unique([courseId, language])
 }
@@ -1279,6 +1280,7 @@ model ExhibitTrigger {
   language    String
   /// null = 还没填时间点
   timeSeconds Int?
+  endTimeSeconds Int?
   videoSegmentId String?
   sortOrder   Int      @default(0)
 
@@ -1330,6 +1332,8 @@ model ApplicationTest {
   scenario        String         @db.Text
   referenceAnswer String?        @db.Text
   assessmentCriteria String?     @db.Text
+  /// Ordered question list. Null denotes a legacy single-question assessment.
+  questions       Json?
   enabled         Boolean        @default(true)
 
   @@unique([lessonId, language])

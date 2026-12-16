@@ -110,6 +110,7 @@ export function acceptedDraft({ accepted }: StudyResult): Partial<LessonDraft> {
         exhibitId: row.exhibitId ?? '',
         ...(row.videoSegmentId && { videoSegmentId: row.videoSegmentId }),
         timeText: fmtTimeInput(Number.isInteger(row.timeSeconds) ? Number(row.timeSeconds) : null),
+        endTimeText: fmtTimeInput(Number.isInteger(row.endTimeSeconds) ? Number(row.endTimeSeconds) : null),
       })),
     }),
     ...(readings && {

@@ -50,7 +50,7 @@ export function lessonDraftOf(lesson: Lesson | undefined, language: string): Les
       .map((point) => ({ id: point.id, code: point.code, title: point.title, ...(point.videoSegmentId ? { videoSegmentId: point.videoSegmentId } : {}), timeText: fmtTimeInput(point.timeSeconds) })),
     triggerRows: (lesson.triggers ?? [])
       .filter((trigger) => trigger.language === language)
-      .map((trigger) => ({ exhibitId: trigger.exhibitId ?? '', ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}), timeText: fmtTimeInput(trigger.timeSeconds) })),
+      .map((trigger) => ({ exhibitId: trigger.exhibitId ?? '', ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}), timeText: fmtTimeInput(trigger.timeSeconds), endTimeText: fmtTimeInput(trigger.endTimeSeconds ?? null) })),
     readingRows: lesson.readings.map((reading) => ({
       id: reading.id,
       type: reading.type,
@@ -112,7 +112,7 @@ export function parseLessonDraft(raw: unknown): LessonDraft | null {
   const triggerRows: TriggerDraft[] = [];
   for (const row of raw.triggerRows) {
     if (!isRecord(row) || !isString(row.exhibitId) || !isString(row.timeText)) return null;
-    triggerRows.push({ exhibitId: row.exhibitId, timeText: row.timeText, ...(typeof row.videoSegmentId === 'string' ? { videoSegmentId: row.videoSegmentId } : {}) });
+    triggerRows.push({ exhibitId: row.exhibitId, timeText: row.timeText, ...(typeof row.endTimeText === 'string' ? { endTimeText: row.endTimeText } : {}), ...(typeof row.videoSegmentId === 'string' ? { videoSegmentId: row.videoSegmentId } : {}) });
   }
   const readingRows: ReadingDraft[] = [];
   for (const [index, row] of raw.readingRows.entries()) {

@@ -77,6 +77,8 @@ export function CourseInfoSection({
   const [categoryId, setCategoryId] = useState(course.categoryId ?? '');
   const [titleEn, setTitleEn] = useState('');
   const [titleZh, setTitleZh] = useState('');
+  const [licensorEn, setLicensorEn] = useState('');
+  const [licensorZh, setLicensorZh] = useState('');
   const [descEn, setDescEn] = useState('');
   const [descZh, setDescZh] = useState('');
   const [overviewEn, setOverviewEn] = useState('');
@@ -101,6 +103,8 @@ export function CourseInfoSection({
     setCategoryId(draft.categoryId);
     setTitleEn(draft.titleEn);
     setTitleZh(draft.titleZh);
+    setLicensorEn(draft.licensorEn);
+    setLicensorZh(draft.licensorZh);
     setDescEn(draft.descEn);
     setDescZh(draft.descZh);
     setOverviewEn(draft.overviewEn);
@@ -109,6 +113,19 @@ export function CourseInfoSection({
     setProvidesRows(draft.providesRows);
   };
 
+  const currentDraft: InfoDraft = {
+    categoryId,
+    titleEn,
+    titleZh,
+    licensorEn,
+    licensorZh,
+    descEn,
+    descZh,
+    overviewEn,
+    overviewZh,
+    learnRows,
+    providesRows,
+  };
   const serverDraft = infoDraftOf(course);
   // 课程信息按课程整体编辑（身份 = courseId）；只读账号不读不写不提示。
   const draftIdentity: DraftIdentity = { courseId: course.id, step: 'info' };
@@ -129,32 +146,10 @@ export function CourseInfoSection({
     setDraftServerChanged(restored.restored && restored.serverChanged);
   } else if (draftSource.course !== course) {
     // 同一课程被重新载入（保存、上传封面、添加语言等）：保留用户改过的字段，其余跟随服务器（P96）。
-    const currentDraft: InfoDraft = {
-      categoryId,
-      titleEn,
-      titleZh,
-      descEn,
-      descZh,
-      overviewEn,
-      overviewZh,
-      learnRows,
-      providesRows,
-    };
     setDraftSource({ ...draftSource, course, snapshot: serverDraft });
     applyInfoDraft(mergeInfoDraft(currentDraft, draftSource.snapshot, serverDraft));
   }
 
-  const currentDraft: InfoDraft = {
-    categoryId,
-    titleEn,
-    titleZh,
-    descEn,
-    descZh,
-    overviewEn,
-    overviewZh,
-    learnRows,
-    providesRows,
-  };
   const draftBase = draftSource?.snapshot ?? serverDraft;
   useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty);
   // 草稿回到与服务器一致（保存后重载合并 / 用户改回原值 / 上传封面等非保存重载把已存字段变 clean）时提示消失。
@@ -301,7 +296,7 @@ export function CourseInfoSection({
 
   async function save(next: boolean) {
     // 保存的是点击这一刻的草稿；保存期间新打的字与这份不同，仍会对新基线保持 dirty，不会被清除。
-    const sent: InfoDraft = { categoryId, titleEn, titleZh, descEn, descZh, overviewEn, overviewZh, learnRows, providesRows };
+    const sent = currentDraft;
     setBusy(true);
     // 一个请求、一个事务：分类和两种语言的内容一起保存，要么全保存要么都不保存；
     // 失败时页面上输入的内容保持不动。
@@ -615,6 +610,9 @@ export function CourseInfoSection({
               <>
                 <div>
                   <label style={labelStyle}>{courseText(locale, 'course.info.english')}</label>
+                  <Field label={courseText(locale, 'course.info.licensorOptional')}>
+                    <input data-testid="info-licensor-en" value={licensorEn} onChange={(event) => setLicensorEn(event.target.value)} style={inputStyle} />
+                  </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleEn.length} / 30`}>
                     <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-en" />
                     <IssueText>{titleEnIssue}</IssueText>
@@ -630,6 +628,9 @@ export function CourseInfoSection({
                 </div>
                 <div>
                   <label style={labelStyle}>{courseText(locale, 'course.info.chinese')}</label>
+                  <Field label={courseText(locale, 'course.info.licensorOptional')}>
+                    <input data-testid="info-licensor-zh" value={licensorZh} onChange={(event) => setLicensorZh(event.target.value)} style={inputStyle} />
+                  </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleZh.length} / 14`}>
                     <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-zh" />
                     <IssueText>{titleZhIssue}</IssueText>

@@ -28,6 +28,7 @@ export interface DocxHtmlResult {
   html: string;
   headings: DocxHeading[];
   warnings: string[];
+  imageFailed?: boolean;
 }
 
 const NUMBERED_HEADING = /^\s*(\d+(?:\.\d+)*)[.、]?\s+(\S[\s\S]*)$/;
@@ -120,20 +121,20 @@ export async function convertDocxToHtml(
 ): Promise<DocxHtmlResult> {
   let html: string;
   const warnings: string[] = [];
+  let imageFailed = false;
   try {
     const save = options.saveImage;
-    let failed = false;
     const convertImage = save && mammoth.images.imgElement(async image => {
       try {
         return { src: await save(await image.readAsBuffer(), image.contentType) };
       } catch (error) {
-        failed = true;
+        imageFailed = true;
         throw error;
       }
     });
     const result = await mammoth.convertToHtml({ buffer: bytes }, convertImage ? { convertImage } : {});
     // Mammoth reports callback errors in messages and can still return partial HTML.
-    if (failed || result.messages.some(message => message.type === 'error')) {
+    if (imageFailed || result.messages.some(message => message.type === 'error')) {
       throw new Error('Word document conversion failed.');
     }
     html = normalizeDocxHtml(result.value, options);
@@ -144,6 +145,7 @@ export async function convertDocxToHtml(
     const detail = error instanceof Error ? error.message : String(error);
     return {
       html: '',
+      ...(imageFailed ? { imageFailed } : {}),
       headings: [],
       warnings: [`文本课件 DOCX 解析失败：${detail}`],
     };

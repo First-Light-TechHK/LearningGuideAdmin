@@ -478,4 +478,23 @@ describe('student handoff', () => {
     const other = {...lesson, id:'different'};
     expect(lessonProjection.resources(other,'zh-CN','owner').exhibits[0].id).not.toBe(resources.exhibits[0].id);
   });
+  it('projects repeated text and image links without adding standalone cards', () => {
+    const draft = snapshot(course => {
+      const lesson = course.lessons[0];
+      lesson.exhibits.push({code:'E001', type:'IMAGE', mediaAssetId:'diagram',
+        thumbnailAssetId:null,sourceText:null,localized:{'en-GB':{title:'Diagram'}}});
+      lesson.localizations[0].textHtml = '<p><span data-exhibit-id="admin-id" data-exhibit-code="E001">Read</span>' +
+        '<img src="/api/backoffice/courses/owner/media/picture" data-exhibit-id="admin-id" data-exhibit-code="E001">' +
+        '<span data-exhibit-code="missing">Missing</span></p>';
+    });
+    const lesson = draft.course.lessons[0];
+    const text = (lessonProjection.rebuildContents(lesson,draft,'owner','en-GB') as {type:string;html:string;nodes:{id:string}[]}[]).find(item => item.type === 'text')!;
+    const id = lessonProjection.resources(lesson,'en-GB','owner').exhibits[0].id;
+    expect(text.html.match(new RegExp('data-exhibit-card="' + id + '"', 'g'))).toHaveLength(2);
+    expect(text.html).not.toContain('data-exhibit-id');
+    expect(text.html).not.toContain('data-exhibit-code');
+    expect(text.html).toContain('>Missing</span>');
+    expect(text.nodes.filter(node => node.id === id)).toHaveLength(1);
+  });
+
 });

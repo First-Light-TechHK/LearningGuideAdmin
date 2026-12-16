@@ -138,13 +138,18 @@ export async function assessmentSource(
     ref?.source !== 'commerce'
   )
     throw new ConflictException('ASSESSMENT_SOURCE_INVALID');
-  const test = await knowledge.getPublishedApplication?.(
+  const published = await knowledge.getPublishedApplication?.(
     ref.key,
     courseVersionId,
     lessonId,
     contentLanguage,
   );
   const canonical = (s: string) => s.replace(/\r\n?/g, '\n').trim();
+  if (input.applicationQuestionId && !published?.questions) throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
+  const matches = published?.questions?.filter(q => (input.applicationQuestionId ? q.id === input.applicationQuestionId : canonical(q.question) === canonical(question)));
+  if (matches && matches.length !== 1) throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
+  const test = matches ? { ...published!, scenario: matches[0].question, referenceAnswer: matches[0].referenceAnswer } : published;
+
   if (
     !test?.referenceAnswer.trim() ||
     canonical(test.scenario) !== canonical(question)
@@ -167,6 +172,7 @@ export async function assessmentSource(
         canonical(test.scenario),
         test.referenceAnswer,
         assessmentCriteria,
+        ...(input.applicationQuestionId ? [input.applicationQuestionId] : []),
       ]),
     )
     .digest('hex');

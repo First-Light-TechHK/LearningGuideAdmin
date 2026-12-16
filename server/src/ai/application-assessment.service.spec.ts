@@ -109,6 +109,25 @@ const input = {
 };
 
 describe('application reference selection', () => {
+  it('selects the reference by question ID when prompts are identical', async () => {
+    const { service, knowledge } = setup();
+    Object.assign(knowledge, { getPublishedApplication: jest.fn().mockResolvedValue({
+      scenario: question, referenceAnswer: 'First answer',
+      questions: [
+        { id: 'first', question, referenceAnswer: 'First answer' },
+        { id: 'second', question, referenceAnswer: 'Second answer' },
+      ],
+    }) });
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    const args = { ...input, courseVersionId: 'v1', lessonId: 'lesson', contentLanguage: 'en-GB',
+      attempt: 0, attemptId: 'prep', accepted: [] };
+    const first = await service.step({ ...args, applicationQuestionId: 'first' }, undefined, ref);
+    const second = await service.step({ ...args, applicationQuestionId: 'second' }, undefined, ref);
+    expect(first).toMatchObject({ referenceAnswer: { contentMarkdown: 'First answer' } });
+    expect(second).toMatchObject({ referenceAnswer: { contentMarkdown: 'Second answer' } });
+    await expect(service.step({ ...args, applicationQuestionId: 'missing' }, undefined, ref)).rejects.toMatchObject({ status: 409 });
+  });
+
   it('pins the published lesson and ignores the conflicting KS answer and plan', async () => {
     const { service, knowledge, completeStructured } = setup();
     const source = jest.fn().mockResolvedValue({

@@ -320,6 +320,7 @@ export async function buildCoursePackageFromSnapshot(
                   )
                   .map((trigger) => ({
                     timeSeconds: trigger.timeSeconds as number,
+                    endTimeSeconds: trigger.endTimeSeconds ?? undefined,
                     exhibitRef: trigger.exhibitCode as string,
                   })),
               }
@@ -343,7 +344,7 @@ export async function buildCoursePackageFromSnapshot(
               })),
               videoExhibitTriggers: lesson.triggers.flatMap((trigger) =>
                 trigger.language === loc.language && trigger.timeSeconds !== null && trigger.exhibitCode ? [{
-                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds,
+                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds, endTimeSeconds: trigger.endTimeSeconds ?? undefined,
                   segmentId: trigger.videoSegmentId ?? firstSegment.id,
                 }] : [],
               ),
@@ -390,6 +391,7 @@ export async function buildCoursePackageFromSnapshot(
           },
           applicationTest: lesson.applicationTest
             ? {
+                ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
                 enabled: lesson.applicationTest.enabled,
                 scenario: lesson.applicationTest.scenario,
                 assessmentCriteria: lesson.applicationTest.assessmentCriteria,
@@ -496,6 +498,7 @@ export async function buildCoursePackageFromSnapshot(
   for (const loc of snapshot.course.localizations) {
     courseLocalized[loc.language] = {
       title: loc.title,
+      licensor: loc.licensor?.trim() || undefined,
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],

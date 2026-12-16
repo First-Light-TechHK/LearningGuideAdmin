@@ -2,7 +2,7 @@ import './support/dom'
 
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import { PortalCoursePreviewPage } from '../src/backoffice/pages/PortalCoursePreviewPage'
@@ -216,6 +216,7 @@ for (const source of ['draft', 'version'] as const) {
       await screen.findByText('Before')
       const prefix = '/api/backoffice/courses/course/portal-preview/media/'
       assert.equal(screen.getByAltText('Diagram').getAttribute('src'), prefix + 'diagram?token=local%2Bpreview')
+      fireEvent.click(screen.getByRole('button', { name: 'Sea & <sky>' }))
       assert.equal(screen.getByAltText('Sea & <sky>').getAttribute('src'), prefix + 'sky?token=local%2Bpreview')
       assert.ok(screen.getByText('Authored caption'))
       assert.ok(screen.getByText('After'))

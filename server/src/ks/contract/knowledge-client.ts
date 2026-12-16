@@ -138,6 +138,7 @@ export interface KnowledgeClient {
     scenario: string;
     referenceAnswer: string;
     assessmentCriteria?: string | null;
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
   } | null>;
   retrieveProfessorQa?(
     courseId: string,

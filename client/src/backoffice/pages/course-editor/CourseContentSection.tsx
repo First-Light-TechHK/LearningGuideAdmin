@@ -136,7 +136,7 @@ export function CourseContentSection({
   // 服务器退回的行级错误（details.row 从 1 起），挂在对应的那一行上。
   const [rowErrors, setRowErrors] = useState<{
     points: Record<number, string>;
-    triggers: Record<number, { text: string; field?: 'exhibitId' | 'timeSeconds' }>;
+    triggers: Record<number, { text: string; field?: 'exhibitId' | 'timeSeconds' | 'endTimeSeconds' }>;
     readings: Record<number, string>;
   }>({ points: {}, triggers: {}, readings: {} });
   const [rowErrorIdentity, setRowErrorIdentity] = useState('');
@@ -345,17 +345,22 @@ export function CourseContentSection({
     await onReload();
   };
 
-  async function importDocx(file: File): Promise<string | null> {
+  async function importDocx(file: File) {
     setBusy(true);
-    const form = new FormData();
-    form.append('file', file);
-    const result = await boRequest<{ html: string }>(`/api/backoffice/courses/${course.id}/docx`, { method: 'POST', body: form });
-    setBusy(false);
-    if (!result.success) {
-      reportFailure(courseText(locale, 'course.content.wordImportFailed'), result);
-      return null;
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const result = await boRequest<{ html: string; messages?: { type: string }[] }>(
+        `/api/backoffice/courses/${course.id}/docx`, { method: 'POST', body: form },
+      );
+      if (!result.success) {
+        reportFailure(courseText(locale, 'course.content.wordImportFailed'), result);
+        return null;
+      }
+      return { html: result.data.html, hasWarnings: Boolean(result.data.messages?.length) };
+    } finally {
+      setBusy(false);
     }
-    return result.data.html;
   }
 
   /** 保存时服务器退回的行错误（details.row 从 1 起）挂到对应的那一行。 */
@@ -363,7 +368,7 @@ export function CourseContentSection({
     const found = rowFailure(locale, failure);
     if (!found) return;
     if (kind === 'triggers') {
-      const field = found.code === 'EXHIBIT_NOT_IN_LESSON' ? 'exhibitId' : 'timeSeconds';
+      const field = found.code === 'EXHIBIT_NOT_IN_LESSON' ? 'exhibitId' : String(failure.details?.field ?? '').endsWith('endTimeSeconds') ? 'endTimeSeconds' : 'timeSeconds';
       setRowErrors((current) => ({ ...current, triggers: { ...current.triggers, [found.row - 1]: { text: found.text, field } } }));
       return;
     }
@@ -1022,7 +1027,7 @@ export function CourseContentSection({
                     <div style={{ marginTop: 16 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <strong style={{ fontSize: 14 }}>{courseText(locale, 'course.content.exhibitTriggers')}</strong>
-                        <button type="button" style={buttonStyle} onClick={() => setTriggerRows((rows) => [...rows, { exhibitId: '', timeText: '' }])}>+ {courseText(locale, 'course.content.addTrigger')}</button>
+                        <button type="button" style={buttonStyle} onClick={() => setTriggerRows((rows) => [...rows, { exhibitId: '', timeText: '', endTimeText: '' }])}>+ {courseText(locale, 'course.content.addTrigger')}</button>
                       </div>
                       {triggerRows.map((trigger, index) => {
                         const triggerRowErr = visibleRowErrors.triggers[index] ?? null;
@@ -1031,13 +1036,15 @@ export function CourseContentSection({
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `triggers[${index}].timeSeconds` && item.language === contentLanguage);
                         const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH' ? beyondVideoLengthHint(locale, trigger.timeText, currentVideoDuration) : null;
                         const exhibitErrorText = triggerRowErr?.field === 'exhibitId' ? triggerRowErr.text : exhibitIssue;
-                        const timeRowErr = triggerRowErr && triggerRowErr.field !== 'exhibitId' ? triggerRowErr.text : null;
+                        const timeRowErr = triggerRowErr?.field === 'timeSeconds' ? triggerRowErr.text : null;
+                        const endIssue = lessonLine(`triggers[${index}].endTimeSeconds`, contentLanguage);
+                        const endErrorText = triggerRowErr?.field === 'endTimeSeconds' ? triggerRowErr.text : endIssue;
                         const timeErrorText = timeRowErr ?? beyondHint?.text ?? timeIssue;
                         const timeTone = !timeRowErr && beyondHint?.neutral ? 'neutral' : 'error';
                         const timeInvalid = Boolean(timeRowErr || (timeIssue && !beyondHint?.neutral));
                         const triggerIssueBase = `video-trigger-${index}-${contentLanguage}`.replace(/[^a-zA-Z0-9_-]/g, '-');
                         return (
-                        <div key={index} data-testid="trigger-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
+                        <div key={index} data-testid="trigger-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
                           {visibleSegments.length > 1 && <select aria-label={courseText(locale, 'course.content.triggerVideo')} value={trigger.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
                               {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? courseText(locale, 'course.content.video')}</option>)}
                             </select>}
@@ -1045,9 +1052,10 @@ export function CourseContentSection({
                             <option value="">{courseText(locale, 'course.content.chooseExhibit')}</option>
                             {exhibits.map((exhibit) => <option key={exhibit.id} value={exhibit.id}>{exhibit.localized?.[contentLanguage]?.title ?? exhibit.code}</option>)}
                           </select>
-                          <TypedTimeInput testId="trigger-time" issueField="timeSeconds" text={trigger.timeText} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} style={inputStyle} />
+                          <div style={{ minWidth: 0 }}><small>{courseText(locale, 'course.content.triggerStartTime')}</small><TypedTimeInput testId="trigger-time" ariaLabel={courseText(locale, 'course.content.triggerStartTime')} issueField="timeSeconds" text={trigger.timeText} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} style={inputStyle} /></div>
+                          <div style={{ minWidth: 0 }}><small>{courseText(locale, 'course.content.triggerEndTime')}</small><TypedTimeInput testId="trigger-end-time" ariaLabel={courseText(locale, 'course.content.triggerEndTime')} issueField="endTimeSeconds" text={trigger.endTimeText ?? ''} invalid={Boolean(endErrorText)} describedBy={endErrorText ? `${triggerIssueBase}-end-error` : undefined} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, endTimeText: text } : item))} style={inputStyle} /></div>
                           <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setTriggerRows((rows) => rows.filter((_, i) => i !== index))}>×</button>
-                          <div style={{ gridColumn: '1 / -1' }}><IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText><IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText></div>
+                          <div style={{ gridColumn: '1 / -1' }}><IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText><IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText><IssueText id={endErrorText ? `${triggerIssueBase}-end-error` : undefined}>{endErrorText}</IssueText></div>
                         </div>
                         );
                       })}
@@ -1061,6 +1069,7 @@ export function CourseContentSection({
                       <strong data-testid="text-learning-points-title">{courseText(locale, 'course.content.textLearningPoints')} · {languageLabel(locale, contentLanguage)}</strong>
                     </div>
                     <TextEditor
+                      courseId={course.id}
                       key={currentDraftIdentity}
                       locale={locale}
                       value={textHtml}

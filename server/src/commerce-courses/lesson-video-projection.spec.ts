@@ -14,7 +14,7 @@ const snapshot = { course: {
     ],
     learningPoints: [{ language: 'en-GB', code: 'V1', title: 'Start of second clip', source: 'VIDEO', timeSeconds: 5, videoSegmentId: 'second' }],
     exhibits: [{ code: 'E01', type: 'IMAGE', mediaAssetId: 'image', localized: { 'en-GB': { title: 'Segment two map' } } }],
-    triggers: [{ language: 'en-GB', videoSegmentId: 'second', timeSeconds: 10, exhibitCode: 'E01' }],
+    triggers: [{ language: 'en-GB', videoSegmentId: 'second', timeSeconds: 10, endTimeSeconds: 18, exhibitCode: 'E01' }],
   }],
 } };
 function service(snapshotData: typeof snapshot = snapshot) {
@@ -42,7 +42,7 @@ it('projects each published language, cumulative offsets and segment-local point
           durationSeconds: 60, videoCutoffSeconds: 30,
           contents: [
             { videoSegment: { id: 'first', offsetSeconds: 0 }, nodes: [] },
-            { videoSegment: { id: 'second', offsetSeconds: 20 }, nodes: [{ triggerTime: 10, title: 'Segment two map' }] },
+            { videoSegment: { id: 'second', offsetSeconds: 20 }, nodes: [{ triggerTime: 10, triggerEndTime: 18, title: 'Segment two map' }] },
             { videoSegment: { id: 'second', offsetSeconds: 20 }, startSeconds: 5, nodes: [{ title: 'Segment two map' }] },
           ],
         },
@@ -68,8 +68,8 @@ it('preserves legacy learner bookmark IDs and keeps later segment exhibits off t
     { code: 'E02', type: 'IMAGE', mediaAssetId: 'second-image', localized: { 'en-GB': { title: 'E02' } } },
   ];
   lesson.triggers = [
-    { language: 'en-GB', videoSegmentId: 'legacy:loc-en', timeSeconds: 7, exhibitCode: 'E01' },
-    { language: 'en-GB', videoSegmentId: 'second', timeSeconds: 11, exhibitCode: 'E02' },
+    { language: 'en-GB', videoSegmentId: 'legacy:loc-en', timeSeconds: 7, endTimeSeconds: 12, exhibitCode: 'E01' },
+    { language: 'en-GB', videoSegmentId: 'second', timeSeconds: 11, endTimeSeconds: 19, exhibitCode: 'E02' },
   ];
   const projection = service(source);
   const result: unknown = await projection.getCourseById('course');
@@ -83,4 +83,22 @@ it('uses the live snapshot media set and refuses draft-only same-course media', 
   const projection = service();
   expect(await projection.getMediaBytes('course', 'b')).not.toBeNull();
   expect(await projection.getMediaBytes('course', 'draft-only')).toBeNull();
+});
+
+
+it('does not synthesize a zero-time trigger for an unconfigured legacy exhibit', async () => {
+  const source = structuredClone(snapshot);
+  source.course.lessons[0].localizations[0].videoSegments = [];
+  source.course.lessons[0].triggers = [];
+  const empty: unknown = await service(source).getCourseById('course');
+  expect(empty).toMatchObject({ sections: [{ lessons: [{ mediaByLanguage: {
+    'en-GB': { contents: [{ nodes: [] }] },
+  } }] }] });
+  source.course.lessons[0].triggers = [
+    { language: 'en-GB', videoSegmentId: 'legacy:l1:en-GB', timeSeconds: 0, endTimeSeconds: 5, exhibitCode: 'E01' },
+  ];
+  const zero: unknown = await service(source).getCourseById('course');
+  expect(zero).toMatchObject({ sections: [{ lessons: [{ mediaByLanguage: {
+    'en-GB': { contents: [{ nodes: [{ triggerTime: 0, triggerEndTime: 5 }] }] },
+  } }] }] });
 });
