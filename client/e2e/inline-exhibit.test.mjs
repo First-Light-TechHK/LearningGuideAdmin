@@ -19,7 +19,7 @@ async function getBundle() {
 }
 test("isolated editor links, replaces and unlinks images and selected text", async () => {
   const bundle = await getBundle();
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({args:['--mute-audio']});
   const log = [];
   await mkdir("test-results/inline-exhibit", {recursive:true});
   try {
@@ -74,7 +74,7 @@ test("isolated editor links, replaces and unlinks images and selected text", asy
 
 test("staff preview filters executable markup and opens only known exhibits", async () => {
   const bundle = await getBundle();
-  const browser=await chromium.launch();
+  const browser=await chromium.launch({args:['--mute-audio']});
   try {
     const page=await browser.newPage();
     await page.route("**/*",route=>route.fulfill({contentType:"text/html",body:'<div id="root"></div>'}));
@@ -92,7 +92,7 @@ test("staff preview filters executable markup and opens only known exhibits", as
 
 test('late image upload cannot overwrite a changed selection or another language', async () => {
   const bundle=await getBundle();
-  const browser=await chromium.launch();
+  const browser=await chromium.launch({args:['--mute-audio']});
   try {
     const page=await browser.newPage();
     let release;
@@ -127,5 +127,132 @@ test('late image upload cannot overwrite a changed selection or another language
     release();
     await response;
     assert.equal(await page.getByTestId('text-editor').locator('img[src$="/late"]').count(),0);
+  } finally { await browser.close(); }
+});
+
+test('text and image targets stay separate during rapid switching and reopening', async () => {
+  const bundle = await getBundle();
+  const browser = await chromium.launch({ args: ['--mute-audio'] });
+  try {
+    const page = await browser.newPage();
+    await page.route('**/*', route => route.fulfill({contentType:'text/html', body:'<div id="root"></div>'}));
+    await page.goto('http://inline-editor.test');
+    await page.addScriptTag({content:bundle});
+    for (const locale of ['en-GB', 'zh-CN']) {
+      await page.evaluate(locale => window.mount(locale), locale);
+      const editor = page.getByTestId('text-editor');
+      const zh = locale === 'zh-CN';
+      const link = page.getByRole('button', {name:zh ? '关联展品' : 'Link exhibit', exact:true});
+      const video = page.getByRole('button', {name:zh ? /视频/ : /Video/});
+      const diagram = page.getByRole('button', {name:zh ? /图示/ : /Diagram/});
+      async function dragText(text) {
+        const paragraph = editor.getByText(text, {exact:true});
+        await paragraph.scrollIntoViewIfNeeded();
+        const points = await paragraph.evaluate(el => {
+          const node = el.firstChild;
+          const range = document.createRange();
+          const rect = (start, end) => {
+            range.setStart(node, start); range.setEnd(node, end);
+            const r = range.getBoundingClientRect();
+            return {x:r.x, right:r.right, y:r.y + r.height / 2};
+          };
+          const first = rect(0, 1), last = rect(node.textContent.length - 1, node.textContent.length);
+          return {start:{x:first.x + 0.1, y:first.y}, end:{x:last.right - 0.1, y:last.y}};
+        });
+        await page.mouse.move(points.start.x, points.start.y);
+        await page.mouse.down();
+        await page.mouse.move(points.end.x, points.end.y, {steps:12});
+        await page.mouse.up();
+        assert.equal(await page.evaluate(() => window.getSelection().toString()), text);
+      }
+      await dragText('Read this passage.');
+      await link.click(); await video.click();
+      // Clicking an image may leave the previous text range selected in Chromium.
+      await editor.locator('img').click();
+      await link.click(); await diagram.click();
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').count(), 1);
+      assert.equal(await editor.locator('img[data-exhibit-id="e1"]').count(), 1);
+      await dragText('Compare the diagram.');
+      await link.click(); await video.click();
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').count(), 2);
+      assert.equal(await editor.locator('img[data-exhibit-id="e1"]').count(), 1);
+      // Cancelling the picker must not change any existing association.
+      const saved = await page.evaluate(() => window.savedHtml);
+      assert.equal(await editor.innerHTML(), saved);
+      await editor.locator('img').click(); await link.click();
+      await page.getByRole('dialog').waitFor({state:'visible'});
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog').waitFor({state:'hidden'});
+      assert.equal(await editor.innerHTML(), saved);
+      await page.evaluate(({locale, saved}) => window.mount(locale, saved), {locale, saved});
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').count(), 2);
+      assert.equal(await editor.locator('img[data-exhibit-id="e1"]').count(), 1);
+      await page.evaluate(locale => window.mount(locale), zh ? 'en-GB' : 'zh-CN');
+      assert.equal(await editor.locator('[data-exhibit-id]').count(), 0);
+    }
+  } finally { await browser.close(); }
+});
+
+test('crossing existing links, images or paragraphs is rejected in either drag direction', async () => {
+  const bundle = await getBundle();
+  const browser = await chromium.launch({args:['--mute-audio']});
+  try {
+    const page = await browser.newPage({viewport:{width:1200,height:900}});
+    await page.route('**/*', route => route.fulfill({contentType:'text/html',body:'<div id="root"></div>'}));
+    await page.goto('http://inline-editor.test');
+    await page.addScriptTag({content:bundle});
+    for (const locale of ['en-GB','zh-CN']) {
+      const initial = '<p><span data-exhibit-id="e1" data-exhibit-code="E001">甲乙</span>丙丁</p><p>戊己</p><p><img src="/image" alt="Picture"></p><p>庚辛</p>';
+      await page.evaluate(({locale,initial}) => {window.notices=[];window.savedHtml=undefined;window.mount(locale,initial)}, {locale,initial});
+      const editor = page.getByTestId('text-editor');
+      const link = page.getByRole('button',{name:locale === 'zh-CN' ? '关联展品' : 'Link exhibit',exact:true});
+      const video = page.getByRole('button',{name:locale === 'zh-CN' ? /视频/ : /Video/});
+      async function drag(from, to) {
+        const points = await editor.evaluate((el, [from,to]) => {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const chars = [];
+          while (walker.nextNode()) {
+            const node = walker.currentNode;
+            for (let i=0;i<node.textContent.length;i++) chars.push({node,i});
+          }
+          function point(index, trailing) {
+            const {node,i} = chars[index];
+            const range = document.createRange();
+            range.setStart(node,i); range.setEnd(node,i+1);
+            const r = range.getBoundingClientRect();
+            return {x:trailing?r.right-0.1:r.left+0.1,y:r.y+r.height/2};
+          }
+          return [point(from,from>to),point(to,from<to)];
+        }, [from,to]);
+        await page.mouse.move(points[0].x,points[0].y);
+        await page.mouse.down();
+        await page.mouse.move(points[1].x,points[1].y,{steps:15});
+        await page.mouse.up();
+      }
+      const unchanged = await editor.innerHTML();
+      for (const [from,to] of [[1,2],[2,1],[0,4],[4,0],[3,6],[6,3]]) {
+        await drag(from,to);
+        const count = await page.evaluate(() => window.notices.length);
+        await link.click();
+        assert.equal(await page.getByRole('dialog').count(),0);
+        assert.equal(await page.evaluate(() => window.notices.length),count+1);
+        assert.equal(await editor.innerHTML(),unchanged);
+        assert.equal(await page.evaluate(() => window.savedHtml),undefined);
+      }
+      // A neighbouring plain selection is safe, and selecting within an old
+      // link replaces only that link. Both changes reach onChange.
+      await drag(2,3);
+      await link.click(); await video.click();
+      assert.equal(await editor.locator('span[data-exhibit-id="e1"]').textContent(),'甲乙');
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').textContent(),'丙丁');
+      assert.match(await page.evaluate(() => window.savedHtml),/data-exhibit-id="e2"/);
+      await drag(0,1);
+      await link.click(); await video.click();
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').count(),2);
+      assert.equal(await editor.locator('span span').count(),0);
+      const saved = await page.evaluate(() => window.savedHtml);
+      await page.evaluate(({locale,saved}) => window.mount(locale,saved), {locale,saved});
+      assert.equal(await editor.locator('span[data-exhibit-id="e2"]').count(),2);
+    }
   } finally { await browser.close(); }
 });

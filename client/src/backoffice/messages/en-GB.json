@@ -1128,6 +1128,7 @@
       "chooseImage": "Choose an image file.",
       "imageUploadDraftChanged": "The draft or selection changed during upload. Select the insertion point and try again.",
       "imageUploadFailed": "Image upload failed.",
+      "unsupportedExhibitSelection": "Select text within one paragraph without crossing an exhibit or image.",
       "selectExhibitContent": "Select text or an image first.",
       "linkExhibit": "Link exhibit",
       "insertImage": "Insert image",

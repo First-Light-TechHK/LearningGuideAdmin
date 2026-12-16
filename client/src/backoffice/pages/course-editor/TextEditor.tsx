@@ -47,6 +47,7 @@ export function TextEditor({
   const [busyImage, setBusyImage] = useState(false);
   const [viewing, setViewing] = useState<Exhibit | null>(null);
   const imageTarget = useRef<HTMLImageElement | null>(null);
+  const imageSelection = useRef<Range | null>(null);
   const linkTarget = useRef<HTMLElement | null>(null);
   const [selectionKind, setSelectionKind] = useState<'none' | 'image' | 'linked-image' | 'linked-text'>('none');
 
@@ -68,10 +69,51 @@ export function TextEditor({
     return editor;
   }
 
+  function inspectTextRange(range: Range, editor: HTMLElement): 'invalid' | HTMLElement | null {
+    if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return 'invalid';
+    const elementFor = (node: Node) => node instanceof Element ? node : node.parentElement;
+    const start = elementFor(range.startContainer);
+    const end = elementFor(range.endContainer);
+    const selector = '[data-exhibit-id], [data-exhibit-code]';
+    const startLink = start?.closest<HTMLElement>(selector);
+    const endLink = end?.closest<HTMLElement>(selector);
+    const contents = range.cloneContents();
+    if (contents.querySelector('img,figure')) return 'invalid';
+    if (startLink && startLink === endLink && editor.contains(startLink)) return startLink;
+    if (startLink || endLink) return 'invalid';
+    const blocks = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,div,figure';
+    if (start?.closest(blocks) !== end?.closest(blocks)) return 'invalid';
+    // A range can start and end in plain text while enclosing an existing link
+    // or image. Wrapping it would create nested links or move the image.
+    if (contents.querySelector(selector + ',' + blocks)) return 'invalid';
+    return null;
+  }
+
   function updateSelection() {
     rememberSelection();
+    // Clicking an image can leave the previous text range in the browser.
+    // The explicitly clicked image takes precedence over that stale range.
+    const image = imageTarget.current;
     const selection = window.getSelection();
-    if (selection && !selection.isCollapsed) imageTarget.current = null;
+    const currentRange = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    const previousRange = imageSelection.current;
+    const newTextSelection = Boolean(currentRange && !currentRange.collapsed && (
+      !previousRange || currentRange.startContainer !== previousRange.startContainer ||
+      currentRange.startOffset !== previousRange.startOffset || currentRange.endContainer !== previousRange.endContainer ||
+      currentRange.endOffset !== previousRange.endOffset
+    ));
+    if (image && editorRef.current?.contains(image) && !newTextSelection) {
+      linkTarget.current = image.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]');
+      updateSelectionKind();
+      return;
+    }
+    imageTarget.current = null;
+    if (currentRange && !currentRange.collapsed && editorRef.current?.contains(currentRange.commonAncestorContainer)) {
+      const target = inspectTextRange(currentRange, editorRef.current);
+      linkTarget.current = target === 'invalid' ? null : target;
+      updateSelectionKind();
+      return;
+    }
     const node = selection?.anchorNode;
     const element = node instanceof Element ? node : node?.parentElement;
     const link = element?.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]');
@@ -173,6 +215,16 @@ export function TextEditor({
     setPickerOpen(false);
     const editor = restoreSelection();
     if (!editor) return;
+    const selection = window.getSelection();
+    if (!imageTarget.current && selection?.rangeCount && !selection.isCollapsed &&
+      editor.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+      const selected = inspectTextRange(selection.getRangeAt(0), editor);
+      if (selected === 'invalid') {
+        onNotice(courseText(locale, 'course.textEditor.unsupportedExhibitSelection'));
+        return;
+      }
+      linkTarget.current = selected;
+    }
     const target = linkTarget.current || imageTarget.current;
     if (target && editor.contains(target)) {
       target.setAttribute('data-exhibit-id', exhibit.id);
@@ -334,7 +386,18 @@ export function TextEditor({
           type="button"
           style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }}
           onMouseDown={keepEditorSelection}
-          onClick={() => { updateSelection(); setSearch(''); setPickerOpen(true); }}
+          onClick={() => {
+            updateSelection();
+            const selection = window.getSelection();
+            const editor = editorRef.current;
+            if (!imageTarget.current && editor && selection?.rangeCount && !selection.isCollapsed &&
+              editor.contains(selection.getRangeAt(0).commonAncestorContainer) &&
+              inspectTextRange(selection.getRangeAt(0), editor) === 'invalid') {
+              onNotice(courseText(locale, 'course.textEditor.unsupportedExhibitSelection'));
+              return;
+            }
+            setSearch(''); setPickerOpen(true);
+          }}
         >
           {courseText(locale, 'course.textEditor.linkExhibit')}
         </button>
@@ -382,11 +445,18 @@ export function TextEditor({
           interactionRevision.current += 1;
           const target = event.target;
           imageTarget.current = target instanceof HTMLImageElement ? target : null;
+          const selection = window.getSelection();
+          imageSelection.current = imageTarget.current && selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
           linkTarget.current = target instanceof Element ? target.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]') : null;
           updateSelectionKind();
         }}
         onKeyUp={() => { interactionRevision.current += 1; imageTarget.current = null; updateSelection(); }}
-        onMouseUp={() => { rememberSelection(); }}
+        onMouseUp={() => {
+          if (window.getSelection()?.isCollapsed === false) {
+            imageTarget.current = null;
+            updateSelection();
+          } else rememberSelection();
+        }}
         style={{ minHeight: 280, border: '1px solid #E8EDF5', borderTop: 0, borderRadius: '0 0 10px 10px', padding: 16, background: '#fff', fontSize: 14, lineHeight: 1.55, outline: 'none' }}
       />
 

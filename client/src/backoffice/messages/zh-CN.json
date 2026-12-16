@@ -1128,6 +1128,7 @@
       "chooseImage": "请选择图片文件。",
       "imageUploadDraftChanged": "上传期间草稿或选区已变更，请重新选择位置后重试。",
       "imageUploadFailed": "图片上传失败。",
+      "unsupportedExhibitSelection": "请选择同一段内的文字，避免跨越已有展品关联或图片。",
       "selectExhibitContent": "请先选中文字或图片。",
       "linkExhibit": "关联展品",
       "insertImage": "插入图片",

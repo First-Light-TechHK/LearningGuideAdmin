@@ -153,6 +153,8 @@ jobs:
       - name: Install Chromium for course layout tests
         run: npx --no-install playwright install --with-deps chromium
       - run: npm run test:e2e:course-layout
+      - name: Verify text and image exhibit linking in Chromium
+        run: npm run test:e2e:inline-exhibit
       - name: Check navigation, publishing and bilingual course exports
         run: npm run test:e2e:environment-frame
       - name: Compare configured UI languages in Chromium
