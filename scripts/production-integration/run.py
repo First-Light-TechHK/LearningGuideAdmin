@@ -26,6 +26,7 @@ COURSE_E2E = (
     'test/course-write.e2e-spec.ts',
     'test/publishing-lifecycle-races.e2e-spec.ts',
     'test/course-readings.e2e-spec.ts',
+    'test/course-study-points.e2e-spec.ts',
     'test/course-package-qa-20261120.e2e-spec.ts',
 )
 # Same source scopes as each repository's reviewed build identity writer.

@@ -35,7 +35,7 @@ directory. It compares the two delivery contracts and follows both languages
 from the publication check through the Portal reader, including legacy rows.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
-Both modes run five Nest E2E suites in the dedicated test
+Both modes run six Nest E2E suites in the dedicated test
 database with private media and package directories. These fixtures provision
 employees and must stay separate from the browser's first-login setup.
 The command in the archived server directory is
@@ -44,11 +44,12 @@ The command in the archived server directory is
 npm run test:e2e -- --runInBand --ci --runTestsByPath \
   test/commerce-courses-workflow.e2e-spec.ts test/course-write.e2e-spec.ts \
   test/publishing-lifecycle-races.e2e-spec.ts test/course-readings.e2e-spec.ts \
+  test/course-study-points.e2e-spec.ts \
   test/course-package-qa-20261120.e2e-spec.ts \
   --json --outputFile "$PRIVATE_REPORT"
 ```
 
-The runner requires a successful process, exactly these five report paths,
+The runner requires a successful process, exactly these six report paths,
 nonempty passing assertions in every suite and matching Jest totals. Missing,
 duplicate, interrupted, failed, pending, skipped and todo results fail the run.
 The temporary report stays private. The summary includes only the additional
