@@ -4265,16 +4265,9 @@
     "paymentAttemptAt": "Latest payment attempt (UTC)",
     "amountDue": "Amount due",
     "processingStage": "Payment progress",
-    "processingStages": {
-      "provider": "Waiting for Stripe",
-      "synchronising": "Payment confirmed by Stripe, synchronising"
-    },
+    "processingStages": { "provider": "Waiting for Stripe", "synchronising": "Payment confirmed by Stripe, synchronising" },
     "failureReason": "Failure reason",
-    "failureReasons": {
-      "insufficient_funds": "Insufficient funds",
-      "card_declined": "Card declined",
-      "payment_failed": "Payment failed"
-    },
+    "failureReasons": { "insufficient_funds": "Insufficient funds", "card_declined": "Card declined", "payment_failed": "Payment failed" },
     "retryCheckout": "Retry this Checkout",
     "retryAvailable": "Student can retry with a different payment method",
     "retryUnavailable": "This Checkout is closed",
