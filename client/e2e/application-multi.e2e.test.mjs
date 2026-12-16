@@ -34,6 +34,13 @@ test('edit, reorder, disable, reopen and validate application questions in Chrom
   await page.goto(base + '/e2e/fixtures/application-multi/');
   const add = page.getByRole('button', { name: '+ Add' });
   const save = page.getByRole('button', { name: 'Save application test' });
+  async function saveAndCheck(status) {
+    const response = page.waitForResponse(r => r.url().endsWith('/application-test') && r.request().method() === 'PUT');
+    const readback = status === 200 ? page.waitForResponse(r => r.url().endsWith('/api/fixture')) : null;
+    await save.click();
+    assert.equal((await response).status(), status);
+    if (readback) assert.equal((await readback).status(), 200);
+  }
   await add.last().click();
   const questions = page.getByTestId('application-scenario');
   const answers = page.getByTestId('application-answer');
@@ -42,15 +49,29 @@ test('edit, reorder, disable, reopen and validate application questions in Chrom
   await page.getByRole('button', { name: 'Move up' }).last().click();
   assert.equal(await questions.first().inputValue(), 'Second question');
   await page.getByTestId('application-enabled').uncheck();
-  await save.click();
+  await saveAndCheck(200);
+  assert.equal(lesson.applicationTest.enabled, false);
+  assert.deepEqual(lesson.applicationTest.questions.map(q => q.question), ['Second question', 'First question']);
+  const secondId = lesson.applicationTest.questions[0].id;
   await page.getByTestId('application-enabled').check();
   assert.equal(await questions.first().inputValue(), 'Second question');
   await questions.first().fill('Edited second');
-  await save.click();
+  await saveAndCheck(200);
+  assert.equal(lesson.applicationTest.questions[0].question, 'Edited second');
+  const lastSaved = structuredClone(lesson.applicationTest);
   await page.getByRole('button', { name: 'Delete question' }).last().click();
   assert.equal(await questions.count(), 1);
   await add.last().click();
-  await save.click();
-  assert.equal(lesson.applicationTest.questions.length, 2);
+  await saveAndCheck(400);
+  assert.deepEqual(lesson.applicationTest, lastSaved);
+  assert.equal(await questions.first().inputValue(), 'Edited second');
+  assert.equal(await questions.last().inputValue(), '');
+  await questions.last().fill('Replacement question');
+  await answers.last().fill('Replacement answer');
+  await saveAndCheck(200);
+  assert.equal(lesson.applicationTest.questions[0].id, secondId);
+  assert.deepEqual(lesson.applicationTest.questions.map(q => q.question), ['Edited second', 'Replacement question']);
+  assert.equal(lesson.applicationTest.questions[1].referenceAnswer, 'Replacement answer');
+  assert.notEqual(lesson.applicationTest.questions[1].id, 'first');
   await context.close();
 });

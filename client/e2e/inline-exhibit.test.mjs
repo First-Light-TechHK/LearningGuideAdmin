@@ -193,6 +193,43 @@ test('text and image targets stay separate during rapid switching and reopening'
   } finally { await browser.close(); }
 });
 
+test('dragging outside the editor cannot reassign a link even if Chromium clips the selection', async () => {
+  const browser = await chromium.launch({args:['--mute-audio']});
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<p id="outside">Outside the editor</p><div id="root"></div>');
+    await page.addScriptTag({content:await getBundle()});
+    const initial = '<p><span data-exhibit-id="e1">Original link</span> plain text</p>';
+    await page.evaluate(html => window.mount('en-GB', html), initial);
+    const editor = page.getByTestId('text-editor');
+    const link = page.getByRole('button', {name:'Link exhibit', exact:true});
+    const original = editor.locator('[data-exhibit-id="e1"]');
+    const inside = await original.boundingBox();
+    const outside = await page.locator('#outside').boundingBox();
+    await page.mouse.move(inside.x + inside.width / 2, inside.y + inside.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(outside.x + 10, outside.y + outside.height / 2, {steps:16});
+    await page.mouse.up();
+    await link.click();
+    assert.equal(await page.getByRole('dialog').count(), 0);
+    assert.equal(await page.evaluate(() => window.notices.length), 1);
+    // A real Range can also cross the editor without any pointer events.
+    await original.click();
+    await original.evaluate(el => {
+      window.getSelection().setBaseAndExtent(el.firstChild, 2, document.querySelector('#outside').firstChild, 3);
+    });
+    await link.click();
+    assert.equal(await page.getByRole('dialog').count(), 0);
+    assert.equal(await page.evaluate(() => window.notices.length), 2);
+    assert.equal(await editor.innerHTML(), initial);
+    // A fresh intentional click may edit the original link.
+    await original.click();
+    await link.click();
+    await page.getByRole('button', {name:/Video/}).click();
+    assert.equal(await editor.locator('[data-exhibit-id="e2"]').textContent(), 'Original link');
+  } finally { await browser.close(); }
+});
+
 test('crossing existing links, images or paragraphs is rejected in either drag direction', async () => {
   const bundle = await getBundle();
   const browser = await chromium.launch({args:['--mute-audio']});

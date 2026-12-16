@@ -1,5 +1,5 @@
 import { courseText } from '../../lib/i18n/courseText';
-import { useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 type Asset = { id: string };
@@ -40,6 +40,7 @@ export function TextEditor({
 }) {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const rangeRef = useRef<Range | null>(null);
+  const crossedEditor = useRef(false);
   const interactionRevision = useRef(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -50,6 +51,38 @@ export function TextEditor({
   const imageSelection = useRef<Range | null>(null);
   const linkTarget = useRef<HTMLElement | null>(null);
   const [selectionKind, setSelectionKind] = useState<'none' | 'image' | 'linked-image' | 'linked-text'>('none');
+
+  // Chromium clamps a drag to the contenteditable boundary. The resulting
+  // Range alone can look identical to a deliberate selection inside one link.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const doc = editor.ownerDocument;
+    let startedInside = false;
+    const start = (event: PointerEvent) => {
+      if (event.isPrimary) startedInside = editor.contains(event.target as Node);
+    };
+    const finish = (event: PointerEvent) => {
+      if (!event.isPrimary) return;
+      const endedInside = editor.contains(event.target as Node);
+      if (startedInside || endedInside) {
+        crossedEditor.current = startedInside !== endedInside;
+        if (crossedEditor.current) {
+          rangeRef.current = null;
+          imageTarget.current = null;
+          linkTarget.current = null;
+          setSelectionKind('none');
+        }
+      }
+      startedInside = false;
+    };
+    doc.addEventListener('pointerdown', start, true);
+    doc.addEventListener('pointerup', finish, true);
+    return () => {
+      doc.removeEventListener('pointerdown', start, true);
+      doc.removeEventListener('pointerup', finish, true);
+    };
+  }, []);
 
   function updateSelectionKind() {
     const image = imageTarget.current;
@@ -89,7 +122,7 @@ export function TextEditor({
     return null;
   }
 
-  function updateSelection() {
+  function updateSelection(): 'invalid' | void {
     rememberSelection();
     // Clicking an image can leave the previous text range in the browser.
     // The explicitly clicked image takes precedence over that stale range.
@@ -102,16 +135,21 @@ export function TextEditor({
       currentRange.startOffset !== previousRange.startOffset || currentRange.endContainer !== previousRange.endContainer ||
       currentRange.endOffset !== previousRange.endOffset
     ));
-    if (image && editorRef.current?.contains(image) && !newTextSelection) {
+    if (!crossedEditor.current && image && editorRef.current?.contains(image) && !newTextSelection) {
       linkTarget.current = image.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]');
       updateSelectionKind();
       return;
     }
     imageTarget.current = null;
-    if (currentRange && !currentRange.collapsed && editorRef.current?.contains(currentRange.commonAncestorContainer)) {
-      const target = inspectTextRange(currentRange, editorRef.current);
+    if (crossedEditor.current || (currentRange && !currentRange.collapsed)) {
+      const target = !crossedEditor.current && currentRange && editorRef.current
+        ? inspectTextRange(currentRange, editorRef.current) : 'invalid';
       linkTarget.current = target === 'invalid' ? null : target;
       updateSelectionKind();
+      if (target === 'invalid') {
+        rangeRef.current = null;
+        return 'invalid';
+      }
       return;
     }
     const node = selection?.anchorNode;
@@ -216,8 +254,7 @@ export function TextEditor({
     const editor = restoreSelection();
     if (!editor) return;
     const selection = window.getSelection();
-    if (!imageTarget.current && selection?.rangeCount && !selection.isCollapsed &&
-      editor.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+    if (!imageTarget.current && selection?.rangeCount && !selection.isCollapsed) {
       const selected = inspectTextRange(selection.getRangeAt(0), editor);
       if (selected === 'invalid') {
         onNotice(courseText(locale, 'course.textEditor.unsupportedExhibitSelection'));
@@ -387,12 +424,7 @@ export function TextEditor({
           style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }}
           onMouseDown={keepEditorSelection}
           onClick={() => {
-            updateSelection();
-            const selection = window.getSelection();
-            const editor = editorRef.current;
-            if (!imageTarget.current && editor && selection?.rangeCount && !selection.isCollapsed &&
-              editor.contains(selection.getRangeAt(0).commonAncestorContainer) &&
-              inspectTextRange(selection.getRangeAt(0), editor) === 'invalid') {
+            if (updateSelection() === 'invalid') {
               onNotice(courseText(locale, 'course.textEditor.unsupportedExhibitSelection'));
               return;
             }
@@ -450,7 +482,7 @@ export function TextEditor({
           linkTarget.current = target instanceof Element ? target.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]') : null;
           updateSelectionKind();
         }}
-        onKeyUp={() => { interactionRevision.current += 1; imageTarget.current = null; updateSelection(); }}
+        onKeyUp={() => { interactionRevision.current += 1; crossedEditor.current = false; imageTarget.current = null; updateSelection(); }}
         onMouseUp={() => {
           if (window.getSelection()?.isCollapsed === false) {
             imageTarget.current = null;
