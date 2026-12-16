@@ -1,6 +1,6 @@
 import { applicationQuestions } from './application-questions';
 import { createHash } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   captureVersionSnapshot,
@@ -42,9 +42,14 @@ function withReadableExhibits(lesson: SnapshotLesson): SnapshotLesson {
 function titleMap(localizations: Array<{ language: string; title: string }>) {
   return Object.fromEntries(
     localizations
-      .map(({ language, title }) => [language, title.trim()] as const)
+      .map(({ language, title }) => [language, typeof title === 'string' ? title.trim() : ''] as const)
       .filter(([, title]) => title.length > 0),
   );
+}
+
+function readableTitle(loc: { title: string } | undefined, entries: Array<{ title: string }>, fallback: string) {
+  return (typeof loc?.title === 'string' && loc.title.trim()) ||
+    entries.find(entry => typeof entry?.title === 'string' && entry.title.trim())?.title.trim() || fallback;
 }
 
 function snapshotCoverAssetId(
@@ -71,7 +76,94 @@ function canProjectLiveStatus(status: string, enrolledAudience: boolean) {
 
 @Injectable()
 export class PortalProjectionService {
+  private readonly logger = new Logger(PortalProjectionService.name);
   constructor(private readonly prisma: PrismaService) {}
+
+  private async optionalCovers(ids: string[]) {
+    if (!ids.length) return [];
+    return this.optionalCoverRead(
+      () => this.prisma.courseMediaAsset.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, courseId: true, storageKey: true },
+      }),
+      [],
+    );
+  }
+
+  private async optionalCoverRead<T>(load: () => Promise<T>, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        load(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('cover timeout')), 1500);
+        }),
+      ]);
+    } catch {
+      this.logger.warn('Course cover decoration unavailable');
+      return fallback;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async listCourseSnapshot(limit = 50, pagination: { afterId?: string; includeHidden?: boolean } = {}) {
+    const rows = await this.prisma.commerceCourse.findMany({
+      where: {
+        liveStatus: pagination.includeHidden ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE',
+        archivedAt: null,
+        ...(pagination.afterId ? { id: { gt: pagination.afterId } } : {}),
+      },
+      orderBy: { id: 'asc' }, take: limit,
+    });
+    const versions = rows.length ? await this.prisma.courseVersion.findMany({
+      where: { id: { in: rows.map(row => row.liveVersionId).filter((id): id is string => Boolean(id)) } },
+      select: { id: true, courseId: true, snapshotData: true },
+    }) : [];
+    const byId = new Map(versions.map(version => [version.id, version]));
+    const unavailableIds: string[] = [];
+    const entries: Array<{ row: typeof rows[number]; snapshot: VersionSnapshot }> = [];
+    for (const row of rows) {
+      const version = byId.get(row.liveVersionId ?? '');
+      if (!version || version.courseId !== row.id || !isVersionSnapshot(version.snapshotData)) {
+        unavailableIds.push(row.id);
+        continue;
+      }
+      entries.push({ row, snapshot: version.snapshotData });
+    }
+    const categoryIds = [...new Set(entries.map(({ row, snapshot }) => snapshotCategoryId(snapshot, row.categoryId)).filter((id): id is string => Boolean(id)))];
+    const coverIds = [...new Set(entries.map(({ row, snapshot }) => snapshotCoverAssetId(snapshot, row.coverAssetId)).filter((id): id is string => Boolean(id)))];
+    const [categories, covers] = await Promise.all([
+      categoryIds.length ? this.prisma.courseCatalogueEntry.findMany({
+        where: { id: { in: categoryIds } }, select: { id: true, name: true, localized: true },
+      }) : [],
+      this.optionalCovers(coverIds),
+    ]);
+    const categoryById = new Map(categories.map(category => [category.id, category]));
+    const coverById = new Map(covers.map(cover => [`${cover.courseId}:${cover.id}`, cover]));
+    const courses = [];
+    for (const { row, snapshot } of entries) {
+      const categoryId = snapshotCategoryId(snapshot, row.categoryId);
+      const coverId = snapshotCoverAssetId(snapshot, row.coverAssetId);
+      if (categoryId && !categoryById.has(categoryId)) {
+        unavailableIds.push(row.id);
+        continue;
+      }
+      try {
+        courses.push(this.toSummary({
+          ...row, category: categoryId ? categoryById.get(categoryId) ?? null : null,
+          cover: coverId ? coverById.get(`${row.id}:${coverId}`) ?? null : null,
+        }, learnerSnapshot(snapshot)));
+      } catch {
+        unavailableIds.push(row.id);
+        this.logger.warn('Course snapshot projection unavailable');
+      }
+    }
+    return {
+      courses, completeness: unavailableIds.length ? 'partial' as const : 'complete' as const,
+      unavailableIds, nextAfterId: rows.length === limit ? rows[rows.length - 1].id : null,
+    };
+  }
 
   async listCourses(limit = 50, pagination?: { afterId?: string; includeHidden?: boolean }) {
     const summaries: ReturnType<PortalProjectionService['toSummary']>[] = [];
@@ -80,7 +172,7 @@ export class PortalProjectionService {
       const take = limit - summaries.length;
       const rows = await this.prisma.commerceCourse.findMany({
         where: {
-          liveStatus: pagination?.includeHidden ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE', liveVersionId: { not: null }, archivedAt: null,
+          liveStatus: pagination?.includeHidden ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE', archivedAt: null,
           ...(pagination?.afterId ? { id: { gt: pagination.afterId } } : {}),
         },
         orderBy: pagination ? { id: 'asc' } : [{ updatedAt: 'desc' }, { id: 'desc' }],
@@ -95,9 +187,9 @@ export class PortalProjectionService {
       const byId = new Map(versions.map(version => [version.id, version]));
       const entries = rows.flatMap((row) => {
         const version = byId.get(row.liveVersionId ?? '');
-        if (!version || version.courseId !== row.id) return [];
+        if (!version || version.courseId !== row.id) throw new ServiceUnavailableException('Course snapshot unavailable');
         const snapshot = version.snapshotData;
-        if (!isVersionSnapshot(snapshot)) return [];
+        if (!isVersionSnapshot(snapshot)) throw new ServiceUnavailableException('Course snapshot unavailable');
         return [{ row, snapshot: learnerSnapshot(snapshot) }];
       });
       const categoryIds = [
@@ -125,12 +217,7 @@ export class PortalProjectionService {
               select: { id: true, name: true, localized: true },
             })
           : [],
-        coverIds.length
-          ? this.prisma.courseMediaAsset.findMany({
-              where: { id: { in: coverIds } },
-              select: { id: true, courseId: true, storageKey: true },
-            })
-          : [],
+        this.optionalCovers(coverIds),
       ]);
       const categoryById = new Map(
         categories.map((category) => [category.id, category]),
@@ -140,6 +227,7 @@ export class PortalProjectionService {
       );
       for (const { row, snapshot } of entries) {
         const categoryId = snapshotCategoryId(snapshot, row.categoryId);
+        if (categoryId && !categoryById.has(categoryId)) throw new ServiceUnavailableException('Course category unavailable');
         const coverAssetId = snapshotCoverAssetId(snapshot, row.coverAssetId);
         const category = categoryId
           ? (categoryById.get(categoryId) ?? null)
@@ -178,17 +266,17 @@ export class PortalProjectionService {
     if (
       !row ||
       !canProjectLiveStatus(row.liveStatus, enrolledAudience) ||
-      row.archivedAt ||
-      !row.liveVersionId
+      row.archivedAt
     )
       return null;
+    if (!row.liveVersionId) throw new ServiceUnavailableException('Course snapshot unavailable');
     const version = await this.prisma.courseVersion.findUnique({
       where: { id: row.liveVersionId },
       select: { courseId: true, snapshotData: true },
     });
-    if (!version || version.courseId !== row.id) return null;
+    if (!version || version.courseId !== row.id) throw new ServiceUnavailableException('Course snapshot unavailable');
     const snapshot = version.snapshotData;
-    if (!isVersionSnapshot(snapshot)) return null;
+    if (!isVersionSnapshot(snapshot)) throw new ServiceUnavailableException('Course snapshot unavailable');
     const { category, cover } = await this.snapshotPresentation(
       row.id,
       snapshot,
@@ -385,7 +473,8 @@ export class PortalProjectionService {
     fallback?: string | null,
   ) {
     const coverAssetId = snapshotCoverAssetId(snapshot, fallback);
-    return coverAssetId ? this.coverById(courseId, coverAssetId) : null;
+    if (!coverAssetId) return null;
+    return this.optionalCoverRead(() => this.coverById(courseId, coverAssetId), null);
   }
 
   private async coverById(courseId: string, assetId: string) {
@@ -424,7 +513,7 @@ export class PortalProjectionService {
       ...(row.liveStatus === 'HIDDEN' ? { liveStatus: 'HIDDEN' as const } : {}),
       slug: snapshot.course.slug ?? row.slug,
       code: snapshot.course.code ?? row.code,
-      title: loc?.title ?? row.slug,
+      title: readableTitle(loc, snapshot.course.localizations, row.slug),
       publishedVersionId: row.liveVersionId,
       titlesByLanguage: titleMap(snapshot.course.localizations),
       shortDescriptionsByLanguage: Object.fromEntries(snapshot.course.localizations
@@ -508,7 +597,7 @@ export class PortalProjectionService {
       id: row.id,
       slug: snapshot.course.slug ?? row.slug,
       code: snapshot.course.code ?? row.code,
-      title: loc?.title ?? row.slug,
+      title: readableTitle(loc, snapshot.course.localizations, row.slug),
       titlesByLanguage: titleMap(snapshot.course.localizations),
       shortDescriptionsByLanguage: Object.fromEntries(snapshot.course.localizations
         .map(loc => [loc.language, loc.shortDescription ?? ''])),
@@ -565,17 +654,27 @@ export class PortalProjectionService {
             const defaultLanguage = snapshot.course.defaultContentLanguage;
             const draftPoints = row.lessons?.find((item) => item.id === lesson.id)?.learningPoints ?? [];
             const textCutoff = (language: string) => {
+              const stable = trialRow && 'cutoffs' in trialRow
+                ? trialRow.cutoffs as Record<string, { textLpCode?: string | null }> | null : null;
+              if (stable?.[language] && Object.prototype.hasOwnProperty.call(stable[language], 'textLpCode')) {
+                const requested = isPublic ? stable[language].textLpCode ?? null : null;
+                const points = lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === requested);
+                const code = points.length === 1 ? requested : null;
+                const matches = code ? draftPoints.filter(point => point.language === language && point.code === code) : [];
+                return { id: matches.length === 1 ? matches[0].id : null, code };
+              }
               const configured = trialRow?.textCutoffByLanguage as Record<string, string | null> | undefined;
               const id = !isPublic ? null : configured && Object.prototype.hasOwnProperty.call(configured, language)
                 ? configured[language]
                 : language === defaultLanguage ? trialRow?.textCutoffLearningPointId ?? null : null;
-              const confirmedCode = language === defaultLanguage && id === trialRow?.textCutoffLearningPointId
+              const confirmedCode = language === defaultLanguage
                 ? trialRow?.confirmedTextCutoffCode
                 : null;
               const code = id
                 ? confirmedCode ?? draftPoints.find((point) => point.id === id && point.language === language)?.code ?? null
                 : null;
-              return { id, code };
+              const matches = lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === code);
+              return { id: matches.length === 1 ? id : null, code: matches.length === 1 ? code : null };
             };
             const defaultTextCutoff = textCutoff(lessonLoc?.language ?? defaultLanguage);
             const requestedLanguages = snapshot.course.learningLanguages?.length

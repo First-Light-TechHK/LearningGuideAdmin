@@ -14,6 +14,7 @@ const { LESSON_COPY_LIMITS, deliveryIssue, lessonCopyIssue } = require(path.join
 const { toProductCourseDetail, lessonForLanguage } = require(path.join(portal, 'lib/adminCourseAdapter.ts'));
 const { courseExploration } = require(path.join(portal, 'lib/lessonResources.ts'));
 const { buildTextLessonPreview } = require(path.join(portal, 'services/textLessonPreview.ts'));
+const { readCatalogueSnapshot, listCourses } = require(path.join(portal, 'services/adminCatalogue.ts'));
 
 const courseId = '00000000-0000-4000-9000-000000000001';
 const languages = ['en-GB', 'zh-CN'];
@@ -115,3 +116,78 @@ for (const language of languages) {
     });
   }
 }
+
+function catalogueFixture(t) {
+  const rows = Array.from({ length: 201 }, (_, i) => ({
+    id: 'c' + String(i).padStart(3, '0'), liveStatus: 'ONLINE', liveVersionId: 'v' + i,
+    categoryId: 'cat', coverAssetId: null, archivedAt: null,
+  }));
+  const snapshots = new Map(rows.map(row => [row.liveVersionId, fixture()]));
+  let broken = false, withdrawn = false;
+  const projection = new PortalProjectionService({
+    commerceCourse: { findMany: async ({ where, take }) => rows.filter(row =>
+      (!withdrawn || row.id !== 'c199') && (!where.id?.gt || row.id > where.id.gt)).slice(0, take) },
+    courseVersion: { findMany: async ({ where }) => rows.filter(row => where.id.in.includes(row.liveVersionId))
+      .map(row => ({ id: row.liveVersionId, courseId: row.id,
+        snapshotData: broken && row.id === 'c199' ? {} : snapshots.get(row.liveVersionId) })) },
+    courseCatalogueEntry: { findMany: async () => [{ id: 'cat', name: 'Science' }] },
+    courseMediaAsset: { findMany: async () => [] },
+  });
+  const previous = Object.fromEntries(['PORTAL_COURSE_SOURCE', 'ADMIN_PORTAL_BASE_URL', 'ADMIN_PORTAL_API_TOKEN']
+    .map(key => [key, process.env[key]]));
+  Object.assign(process.env, { PORTAL_COURSE_SOURCE: 'admin', ADMIN_PORTAL_BASE_URL: 'http://catalogue.invalid',
+    ADMIN_PORTAL_API_TOKEN: 'fixture' });
+  t.after(() => { for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  } });
+  const cursors = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(String(input));
+    assert.equal(url.hostname, 'catalogue.invalid');
+    assert.equal(url.searchParams.get('paged'), '1');
+    assert.equal(url.searchParams.get('limit'), '200');
+    const afterId = url.searchParams.get('afterId') || undefined;
+    cursors.push(afterId);
+    try {
+      const data = url.searchParams.get('snapshot') === '1'
+        ? await projection.listCourseSnapshot(200, { afterId, includeHidden: url.searchParams.get('audience') === 'enrolled' })
+        : await projection.listCourses(200, { afterId });
+      return Response.json({ success: true, data });
+    } catch { return new Response(null, { status: 503 }); }
+  });
+  return { cursors, breakPage: () => { broken = true; }, recover: () => { broken = false; },
+    withdraw: () => { withdrawn = true; } };
+}
+
+test('snapshot pagination crosses a partial page and retains the following course', async t => {
+  const fixture = catalogueFixture(t);
+  fixture.breakPage();
+  const result = await readCatalogueSnapshot(true);
+  assert.equal(result.completeness, 'partial');
+  assert.deepEqual(result.unavailableIds, ['c199']);
+  assert.equal(result.courses.at(-1).id, 'c200');
+  assert.deepEqual(fixture.cursors, [undefined, 'c199']);
+});
+
+test('snapshot recovery and withdrawal produce complete authoritative scans', async t => {
+  const fixture = catalogueFixture(t);
+  fixture.breakPage();
+  await readCatalogueSnapshot();
+  fixture.recover();
+  const recovered = await readCatalogueSnapshot();
+  assert.equal(recovered.completeness, 'complete');
+  assert.equal(recovered.courses.length, 201);
+  fixture.withdraw();
+  const withdrawn = await readCatalogueSnapshot();
+  assert.equal(withdrawn.completeness, 'complete');
+  assert.equal(withdrawn.courses.length, 200);
+  assert.equal(withdrawn.courses.some(course => course.id === 'c199'), false);
+});
+
+test('legacy catalogue fails instead of silently omitting a broken course', async t => {
+  const fixture = catalogueFixture(t);
+  fixture.breakPage();
+  await assert.rejects(listCourses());
+  fixture.recover();
+  assert.equal((await listCourses()).length, 201);
+});

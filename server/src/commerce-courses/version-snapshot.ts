@@ -341,6 +341,8 @@ export async function applyVersionSnapshotInTx(
       learningMode: true,
       code: true,
       slug: true,
+      defaultContentLanguage: true,
+      liveVersionId: true,
     },
   });
   if (!course) throw new Error(`Course ${courseId} not found`);
@@ -357,6 +359,56 @@ export async function applyVersionSnapshotInTx(
     where: { courseId },
     select: { id: true, code: true },
   });
+  // Learning-point IDs are regenerated below. Preserve only references that
+  // can be resolved unambiguously within this course, lesson and language.
+  const trialRows = await tx.trialSetting.findMany({ where: { courseId } });
+  const points = await tx.learningPoint.findMany({
+    where: { lessonId: { in: existingLessons.map(lesson => lesson.id) }, source: 'TEXT' },
+    select: { id: true, lessonId: true, language: true, code: true },
+  });
+  for (const trial of trialRows) {
+    const saved = (trial.cutoffs && typeof trial.cutoffs === 'object' && !Array.isArray(trial.cutoffs)
+      ? { ...trial.cutoffs } : {}) as Record<string, { textLpCode?: string | null; videoSeconds?: number | null }>;
+    const ids = (trial.textCutoffByLanguage && typeof trial.textCutoffByLanguage === 'object' && !Array.isArray(trial.textCutoffByLanguage)
+      ? { ...trial.textCutoffByLanguage } : {}) as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(ids, course.defaultContentLanguage))
+      ids[course.defaultContentLanguage] = trial.textCutoffLearningPointId;
+    let changed = false;
+    for (const [language, id] of Object.entries(ids)) {
+      if (saved[language] && Object.prototype.hasOwnProperty.call(saved[language], 'textLpCode')) continue;
+      // The legacy confirmation is the last approved boundary. A draft ID
+      // may now refer to a different point after authoring changes.
+      if (language === course.defaultContentLanguage && typeof id === 'string' && trial.confirmedTextCutoffCode) {
+        const draftPoint = points.find(point => point.id === id && point.lessonId === trial.lessonId && point.language === language);
+        if (draftPoint?.code !== trial.confirmedTextCutoffCode) {
+          const live = course.liveVersionId ? await tx.courseVersion.findUnique({
+            where: { id: course.liveVersionId }, select: { courseId: true, snapshotData: true },
+          }) : null;
+          const liveSnapshot = live?.courseId === courseId && isVersionSnapshot(live.snapshotData) ? live.snapshotData : null;
+          const lessonCode = existingLessons.find(lesson => lesson.id === trial.lessonId)?.code;
+          const matches = liveSnapshot?.course.lessons.filter(lesson => lesson.code === lessonCode)
+            .flatMap(lesson => lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)) ?? [];
+          if (matches.length !== 1) {
+            saved[language] = { ...saved[language], textLpCode: null };
+            await tx.trialSetting.update({ where: { id: trial.id }, data: { status: 'RE_CONFIRM' } });
+            changed = true;
+            continue;
+          }
+        }
+        saved[language] = { ...saved[language], textLpCode: trial.confirmedTextCutoffCode };
+        changed = true;
+        continue;
+      }
+      if (typeof id !== 'string') continue;
+      const matches = points.filter(point => point.id === id && point.lessonId === trial.lessonId && point.language === language);
+      if (matches.length !== 1) continue;
+      saved[language] = { ...saved[language], textLpCode: matches[0].code };
+      changed = true;
+    }
+    if (changed) await tx.trialSetting.update({
+      where: { id: trial.id }, data: { cutoffs: saved },
+    });
+  }
   const idByCode = new Map(
     existingLessons.map((lesson) => [lesson.code, lesson.id]),
   );

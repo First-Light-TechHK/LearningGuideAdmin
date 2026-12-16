@@ -130,6 +130,10 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       },
     };
     snapshot.course.localizations.push({ language: 'zh-CN', title: '职场沟通', shortDescription: '提升结构化沟通能力。', overview: '中文课程介绍', whatYouLearn: [], provides: [] });
+    snapshot.course.lessons[0].learningPoints.push(
+      { language: 'en-GB', code: 'T1', title: 'First', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 0 },
+      { language: 'zh-CN', code: 'T2-ZH', title: '第二节', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 1 },
+    );
     snapshot.course.lessons[0].localizations.push({
       language: 'zh-CN',
       title: '第 1 课',
@@ -502,7 +506,7 @@ describe('published Study & Exploration visibility', () => {
         findUnique: async () => version,
         findFirst: async () => version,
       },
-      courseCatalogueEntry: { findMany: async () => [], findUnique: async () => null },
+      courseCatalogueEntry: { findMany: async () => [{ id: 'cat-1', name: 'Category', localized: {} }], findUnique: async () => null },
       courseMediaAsset: {
         findMany: async () => [],
         findFirst: async () => ({ storageKey: 'file.mp4', extension: 'mp4', size: 42 }),

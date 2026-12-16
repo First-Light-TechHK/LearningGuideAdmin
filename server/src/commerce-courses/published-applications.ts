@@ -8,6 +8,14 @@ import {
 } from './version-snapshot';
 
 export function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
+  // Older imported snapshots can contain null localization entries.
+  // Drop only malformed display entries without altering the stored snapshot.
+  snapshot = { ...snapshot, course: { ...snapshot.course,
+    localizations: snapshot.course.localizations.filter(loc => loc && typeof loc.language === 'string'),
+    lessons: snapshot.course.lessons.filter(Boolean).map(lesson => ({ ...lesson,
+      localizations: (lesson.localizations ?? []).filter(loc => loc && typeof loc.language === 'string'),
+    })),
+  } };
   let visible = snapshot.visibleStudyLessonIds;
   if (!Array.isArray(visible)) {
     // Legacy projections with a partial snapshot retain their existing shape.

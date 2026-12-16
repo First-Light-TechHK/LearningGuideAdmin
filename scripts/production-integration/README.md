@@ -33,6 +33,9 @@ extension with a live query.
 Paired mode runs `scripts/check-lesson-delivery.cjs` from the installed Portal
 directory. It compares the two delivery contracts and follows both languages
 from the publication check through the Portal reader, including legacy rows.
+It also exercises real Admin pagination and Portal catalogue readers over
+controlled in-memory transport, covering partial pages, recovery, withdrawal
+and legacy failure. At least ten tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
 Both modes run six Nest E2E suites in the dedicated test

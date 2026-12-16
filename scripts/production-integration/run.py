@@ -374,7 +374,7 @@ def main():
             delivery_tap = run([node, '--require', './scripts/register-tsconfig-paths.cjs', '--import', 'tsx',
                                 '--test', '--test-reporter=tap', delivery], cwd=portal)
             delivery_count = count_passing_tests(delivery_tap)
-            check(delivery_count >= 7, 'missing bilingual lesson delivery checks')
+            check(delivery_count >= 10, 'missing bilingual lesson delivery or catalogue checks')
             print(f'lesson-delivery-contract: {delivery_count} passed, no skipped tests', file=sys.stderr)
         stage = 'course-e2e-tests'
         e2e_passed = run_course_e2e(run, npm, admin / 'server', root, e2edb)
