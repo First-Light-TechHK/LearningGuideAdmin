@@ -758,7 +758,7 @@ export function NotificationEditor({
           </div>
         </div>
 
-        <NotificationPreview template={template} copy={copy} channel={channel} locale={locale} />
+        <NotificationPreview template={template} copy={copy} channel={channel} locale={locale} messageLocale={language === 'zh' ? 'zh-CN' : 'en-GB'} />
       </div>
     </div>
   )

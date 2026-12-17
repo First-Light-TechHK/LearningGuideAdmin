@@ -56,9 +56,10 @@ test('Recommended reading card provides an inline Import button next to Download
     assert.equal(modalTemplateLink.getAttribute('href'), `/api/backoffice/courses/${id}/readings/template`)
     assert.match(document.body.textContent ?? '', /课时 ID/)
 
+    assert.match(document.querySelector('.modalBackdrop')?.textContent ?? '', /第 3 列 Type/)
     const fileInput = document.querySelector<HTMLInputElement>('.modalBackdrop input[type="file"]')!
     assert.ok(fileInput, 'import modal should contain a file input')
-    const file = new File(['Course ID,Lesson ID,Lesson title,Type,Title,Author,Why we recommend it\n'], 'readings.csv', {
+    const file = new File(['Course ID,Lesson ID,Type,Title,Author,Why we recommend it\n'], 'readings.csv', {
       type: 'text/csv',
     })
     fireEvent.change(fileInput, { target: { files: [file] } })

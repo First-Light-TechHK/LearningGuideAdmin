@@ -6,6 +6,9 @@ import {
 import { qaParts } from '../knowledge/professor-qa-parts';
 import { KsInternalController } from '../ks/ks-internal.controller';
 import type { PrismaKnowledgeClient } from '../ks/prisma-knowledge.client';
+import type { Prisma } from '@prisma/client';
+import { expandReferenceCard } from './reference-card-content';
+import { mergeApprovedCards } from './teaching-card-publication';
 import {
   contentOf,
   makeMapping,
@@ -39,6 +42,223 @@ function content(markdown: string) {
     },
   });
 }
+
+it('keeps Word math metadata in the editor only when publishing and rebuilding a release', () => {
+  const formula = {
+    type: 'ref_obj',
+    approvedPayload: {
+      kind: 'latex',
+      code: 'L1-F01',
+      name: 'Square',
+      explanation: 'Square of x.',
+      value: 'x^2',
+    },
+    referenceWordMath: { value: 'x^2', xml: '<m:oMath>...</m:oMath>' },
+  };
+  const row = {
+    id: 'formula-1',
+    draft: formula,
+    approved: formula,
+    revision: 1,
+    approvedRevision: 1,
+    reviewerId: 'editor',
+    deletedAt: null,
+    createdAt: null,
+    additionPosition: 0,
+  };
+  const authored = mergeApprovedCards(undefined, [row]) as Prisma.JsonObject;
+  const base = content('[Square](refobj:formula-1)');
+  const input = { ...origin, snapshot: { pages: base.editor.pages }, authored };
+  expect(compileTeachingPackage(input).cards[0].approvedPayload).toMatchObject({
+    refObjects: [{ kind: 'latex', value: 'x^2' }],
+  });
+  expect(row.approved.referenceWordMath.xml).toContain('<m:oMath>');
+
+  const expanded = expandReferenceCard(formula, row.id);
+  const cards = [{ ...row, draft: expanded, approved: expanded }];
+  const restored = rebuild(
+    {
+      ...base,
+      editor: { ...base.editor, cards },
+      teachingPackageInput: authored,
+    },
+    origin.courseId,
+    origin.releaseId,
+    compileTeachingPublication,
+  );
+  expect(restored.editor.cards[0].approved).toHaveProperty(
+    'wordMathFingerprint',
+  );
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [{ cardId: row.id }],
+  });
+
+  const approved = { ...expanded, unexpected: true };
+  expect(() =>
+    compileTeachingPackage({
+      ...input,
+      authored: mergeApprovedCards(undefined, [{ ...row, approved }])!,
+    }),
+  ).toThrow('INVALID_CARD');
+});
+
+it('remaps linked books on restore while preserving the recommendation and URL', () => {
+  const reason =
+    'First paragraph.\n\nThe second paragraph includes [a literal marker](refobj:book-1).';
+  const draft = {
+    type: 'ref_obj',
+    approvedPayload: {
+      kind: 'book',
+      code: 'BK-1',
+      name: 'Course Reader',
+      author: 'A. Author',
+      explanation: reason,
+      value: reason,
+      sourceUrl: 'https://example.com/reader',
+    },
+  };
+  const cards = [
+    {
+      id: 'book-1',
+      draft,
+      approved: draft,
+      revision: 1,
+      approvedRevision: 1,
+      reviewerId: 'editor',
+      deletedAt: null,
+      createdAt: null,
+      additionPosition: 0,
+    },
+  ];
+  const base = content('Read [Course Reader](refobj:book-1) for more.');
+  const original = {
+    ...base,
+    editor: { ...base.editor, cards },
+    teachingPackageInput: mergeApprovedCards(
+      undefined,
+      cards,
+    ) as Prisma.JsonObject,
+  };
+  const ids = makeMapping(original, origin, 'target');
+  const restored = rebuild(
+    translate(original, origin.courseId, 'target', ids, new Set()),
+    'target',
+    'r2',
+    compileTeachingPublication,
+  );
+  expect(restored.pages[0].contentMd).toContain(
+    '(refobj:' + ids.cards['book-1'] + ')',
+  );
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [
+      {
+        cardId: ids.cards['book-1'],
+        approvedPayload: {
+          refObjects: [
+            {
+              id: ids.cards['book-1'],
+              value: reason,
+              sourceUrl: 'https://example.com/reader',
+            },
+          ],
+        },
+      },
+    ],
+  });
+});
+
+it('rebuilds the approved Socratic package after remapping Release ZIP links', () => {
+  const label = { en: 'Trajectory', zh: '' };
+  const entry = (
+    id: string,
+    type: string,
+    approvedPayload: Prisma.JsonObject,
+  ) => {
+    const approved = {
+      type,
+      approvedPayload,
+      conceptId: id,
+      topic: '*',
+      canonicalPoint: 'A trajectory is a curve.',
+      bilingual: {
+        conceptLabel: label,
+        summary: label,
+        triggers: { en: [], zh: [] },
+      },
+      evidence: [],
+      useWhen: ['*'],
+      doNotUseWhen: [],
+      links: [],
+      priority: 10,
+    };
+    return {
+      id,
+      draft: approved,
+      approved,
+      revision: 1,
+      approvedRevision: 1,
+      reviewerId: 'editor',
+      deletedAt: null,
+      createdAt: null,
+      additionPosition: 0,
+    };
+  };
+  const issue = (id: string, parentId?: string) =>
+    entry(id, 'misunderstanding', {
+      misunderstandingName: id,
+      misunderstandingDescription: 'Shape determines speed.',
+      answerMd: '**Shape alone is insufficient.**',
+      definitionIds: ['definition'],
+      followUps: [{ cardId: 'question', depth: 'low' }],
+      ...(parentId ? { parentId } : {}),
+    });
+  const cards = [
+    entry('definition', 'concept', {
+      definitionName: 'Trajectory',
+      answerMd: 'A trajectory is a curve.',
+    }),
+    entry('question', 'professor_qa', {
+      question: 'What else do we measure?',
+      answerMd: 'Record elapsed time.',
+      socraticOnly: true,
+    }),
+    issue('child', 'parent'),
+    issue('parent'),
+  ];
+  const base = content('Course text.');
+  const original = {
+    ...base,
+    editor: { ...base.editor, cards },
+    teachingPackageInput: mergeApprovedCards(
+      undefined,
+      cards,
+    ) as Prisma.JsonObject,
+  };
+  const ids = makeMapping(original, origin, 'target');
+  const restored = rebuild(
+    translate(original, origin.courseId, 'target', ids, new Set()),
+    'target',
+    'r2',
+    compileTeachingPublication,
+  );
+  expect(restored.socraticPackage?.misunderstandings[0]).toMatchObject({
+    id: ids.cards.child,
+    parentId: ids.cards.parent,
+    answerMd: '**Shape alone is insufficient.**',
+    definitions: [{ id: ids.cards.definition }],
+    questions: [
+      {
+        id: ids.cards.question,
+        depth: 'low',
+        question: 'What else do we measure?',
+        answerMd: 'Record elapsed time.',
+      },
+    ],
+  });
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [{ cardId: ids.cards.definition }],
+  });
+});
 
 it('migrates a release with 2,000 entries and sends the entire QA and teaching candidate sets to retrieval', async () => {
   const label = { en: 'State', zh: '' };

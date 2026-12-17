@@ -9,6 +9,7 @@ export interface EvaluationQuestion {
 }
 export interface EvaluationResult extends EvaluationQuestion {
   lectureTrace?: string;
+  socraticTrace?: string;
   mode: EvaluationMode;
   status: 'pending' | 'running' | 'success' | 'failed';
   answer: string;

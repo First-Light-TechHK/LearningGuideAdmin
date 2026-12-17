@@ -38,6 +38,7 @@ type AutosaveState<T> = {
   draft: T;
   base: T;
   dirty: (draft: T, base: T) => boolean;
+  conflicts?: readonly string[];
 };
 
 /**
@@ -52,13 +53,14 @@ export function useDraftAutosave<T>(
   base: T,
   dirty: (draft: T, base: T) => boolean,
   debounceMs = 500,
+  conflicts?: readonly string[],
 ): void {
   const latest = useRef<AutosaveState<T> | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const persist = (state: AutosaveState<T> | null) => {
     if (!state || !state.identity) return;
-    if (state.dirty(state.draft, state.base)) writeDraft(state.identity, { base: state.base, draft: state.draft });
+    if (state.dirty(state.draft, state.base)) writeDraft(state.identity, { base: state.base, draft: state.draft, conflicts: state.conflicts });
     else removeDraft(state.identity);
   };
 
@@ -74,9 +76,9 @@ export function useDraftAutosave<T>(
       }
       persist(previous);
     }
-    latest.current = { identity, draft, base, dirty };
+    latest.current = { identity, draft, base, dirty, conflicts };
     if (!identity) return;
-    if (previous && sameIdentity && sameValue(previous.draft, draft) && sameValue(previous.base, base)) return;
+    if (previous && sameIdentity && sameValue(previous.draft, draft) && sameValue(previous.base, base) && sameValue(previous.conflicts, conflicts)) return;
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = setTimeout(() => {
       timer.current = null;

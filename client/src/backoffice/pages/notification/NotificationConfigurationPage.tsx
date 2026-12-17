@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import '../../students.css'
 import '../../notification.css'
@@ -70,34 +70,40 @@ function NotificationConfigurationInner() {
   const [subpage, setSubpage] = useState<Subpage>({ kind: 'system' })
   const [templates, setTemplates] = useState<NotificationTemplate[]>([])
   const [templateError, setTemplateError] = useState<string | null>(null)
-  const [templateLoading, setTemplateLoading] = useState(true)
+  const [templateRequest, requestTemplates] = useState(0)
+  const [completed, setCompleted] = useState<{ locale: string; request: number } | null>(null)
+  const [broadcastRequest, requestBroadcasts] = useState(0)
+  const templateLoading = completed?.locale !== locale || completed.request !== templateRequest
   const [broadcasts, setBroadcasts] = useState<NotificationBroadcast[]>([])
   const [refreshKey, setRefreshKey] = useState(0)
   const [pageNotice, setPageNotice] = useState<string | null>(null)
 
-  const loadTemplates = useCallback(async () => {
-    setTemplateLoading(true)
-    const result = await notificationsApi.templates()
-    setTemplateLoading(false)
-    if (result.success) {
-      setTemplates(result.data.templates)
-      setTemplateError(null)
-    } else {
-      setTemplateError(
-        notificationErrorText((key) => t(locale, key), result),
-      )
-    }
-  }, [locale])
-
-  const loadBroadcastOptions = useCallback(async () => {
-    const result = await notificationsApi.broadcasts(1)
-    if (result.success) setBroadcasts(result.data.broadcasts)
-  }, [])
+  function reloadTemplates() {
+    requestTemplates(value => value + 1)
+  }
 
   useEffect(() => {
-    void loadTemplates()
-    void loadBroadcastOptions()
-  }, [loadTemplates, loadBroadcastOptions])
+    let current = true
+    void notificationsApi.templates().then(result => {
+      if (!current) return
+      if (result.success) {
+        setTemplates(result.data.templates)
+        setTemplateError(null)
+      } else {
+        setTemplateError(notificationErrorText(key => t(locale, key), result))
+      }
+      setCompleted({ locale, request: templateRequest })
+    })
+    return () => { current = false }
+  }, [templateRequest, locale])
+
+  useEffect(() => {
+    let current = true
+    void notificationsApi.broadcasts(1).then(result => {
+      if (current && result.success) setBroadcasts(result.data.broadcasts)
+    })
+    return () => { current = false }
+  }, [broadcastRequest, locale])
 
   const tab: Tab =
     subpage.kind === 'broadcasts' ||
@@ -140,11 +146,11 @@ function NotificationConfigurationInner() {
         <NotificationEditor
           template={editorTemplate}
           onBack={() => setSubpage({ kind: 'system' })}
-          onReload={() => void loadTemplates()}
+          onReload={reloadTemplates}
           onSaved={() => {
             setPageNotice(t(locale, 'notification.editor.saved'))
             setSubpage({ kind: 'system' })
-            void loadTemplates()
+            reloadTemplates()
           }}
         />
       </section>
@@ -161,7 +167,7 @@ function NotificationConfigurationInner() {
             setPageNotice(notice)
             setRefreshKey((value) => value + 1)
             setSubpage({ kind: 'broadcasts' })
-            void loadBroadcastOptions()
+            requestBroadcasts(value => value + 1)
           }}
         />
       </section>
@@ -215,7 +221,7 @@ function NotificationConfigurationInner() {
           templates={templates}
           loading={templateLoading}
           errorMessage={templateError}
-          onReload={() => void loadTemplates()}
+          onReload={reloadTemplates}
           onEdit={(id) => {
             setPageNotice(null)
             setSubpage({ kind: 'template', id })

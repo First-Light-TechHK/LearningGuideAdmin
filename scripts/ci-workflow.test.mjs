@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // CI must actually run the HelpDesk suites: the client node:test files and the server
 // PostgreSQL specs (they skip without HELPDESK_TEST_DATABASE_URL). Job names stay as they
@@ -29,17 +32,35 @@ test("the client job runs the client tests after the build", () => {
   assert.ok(tests > build, "client job must run npm test after npm run build");
 });
 
+function serverTestStep() {
+  const step = job("server").split(/\n {6}- /).find(step => step.includes("npm test -- --runInBand"));
+  assert.ok(step, "full server Jest run missing");
+  return step;
+}
+
 test("the server job runs the HelpDesk PostgreSQL specs against a postgres service", () => {
   const server = job("server");
-  assert.match(server, /\n {4}services:\n {6}postgres:\n {8}image: postgres:16\n/);
+  assert.match(server, /\n {4}services:\n {6}postgres:\n {8}image: pgvector\/pgvector:\d+\.\d+\.\d+-pg16@sha256:[a-f0-9]{64}\n/);
   assert.match(server, /--health-cmd pg_isready/);
   assert.match(server, /- 5432:5432/);
-  const step = server.slice(server.indexOf("- run: npm test -- --runInBand"));
+  assert.doesNotMatch(server, /--passWithNoTests/);
   assert.match(
-    step,
-    /^- run: npm test -- --runInBand --passWithNoTests\n {8}env:\n {10}HELPDESK_TEST_DATABASE_URL: postgresql:\/\/postgres:postgres@localhost:5432\/helpdesk_test\n/,
+    serverTestStep(),
+    /\n {8}env:\n {10}HELPDESK_TEST_DATABASE_URL: postgresql:\/\/postgres:postgres@localhost:5432\/helpdesk_test\n/,
   );
   assert.match(server, /POSTGRES_DB: helpdesk_test/);
+});
+
+test("server migrations and non-HelpDesk specs use a separate database in the disposable service", () => {
+  const step = serverTestStep();
+  assert.ok(step.includes('POSTGRES_CONTAINER: ${{ job.services.postgres.id }}'));
+  assert.doesNotMatch(step, /secrets\./);
+  for (const name of ["DATABASE_URL", "RELEASE_WORKSPACE_TEST_DATABASE_URL", "PROFESSOR_QA_TEST_DATABASE_URL"]) {
+    assert.ok(step.includes(`\n          ${name}: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest\n`), name);
+  }
+  const create = step.indexOf('docker exec "$POSTGRES_CONTAINER" createdb -U postgres admin_jest');
+  const migrate = step.indexOf("npx --no-install prisma migrate deploy");
+  assert.ok(create >= 0 && migrate > create && step.indexOf("npm test -- --runInBand") > migrate);
 });
 
 // v5 Part G5: a free gate (no model, no key) for the data flywheel. It runs the retrieval-only
@@ -64,4 +85,107 @@ test("the HelpDesk eval gate job runs the free retrieval, guard and scrubber cor
   );
   // free: never a model key in this job
   assert.doesNotMatch(gate, /OPENROUTER_API_KEY|secrets\./);
+});
+
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), "admin-ci-check-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("the actual server Jest command rejects an empty tree and checks a fresh report for every run", (t) => {
+  const rootDir = scratch(t);
+  const step = serverTestStep();
+  const commands = step.trimEnd().split("\n").slice(-3).map(line => line.trim());
+  assert.deepEqual(commands, [
+    'report=$(mktemp "$RUNNER_TEMP/admin-jest.XXXXXXXX")',
+    'npm test -- --runInBand --json --outputFile="$report"',
+    'python3 -B ../scripts/production-integration/check_server_jest.py "$report"',
+  ]);
+  const reports = scratch(t);
+  const run = () => spawnSync("bash", ["-eu", "-c", `${commands[0]}\n${commands[1]} --config "$1"`, "jest-fixture", JSON.stringify({ rootDir })], {
+    cwd: new URL("../server/", import.meta.url),
+    env: { ...process.env, FORCE_COLOR: "0", RUNNER_TEMP: reports },
+    encoding: "utf8",
+  });
+  const empty = run();
+  assert.equal(empty.status, 1);
+  assert.match(empty.stdout + empty.stderr, /No tests found/);
+  const [previous] = readdirSync(reports);
+  assert.ok(previous);
+  writeFileSync(join(reports, previous), "stale report");
+  writeFileSync(join(rootDir, "discovered.spec.js"), 'test("discovered", () => expect(1).toBe(1));');
+  const discovered = run();
+  assert.equal(discovered.status, 0, discovered.stdout + discovered.stderr);
+  assert.match(discovered.stdout + discovered.stderr, /1 passed/);
+  assert.equal(readFileSync(join(reports, previous), "utf8"), "stale report");
+  const files = readdirSync(reports).filter(file => file !== previous);
+  assert.equal(files.length, 1);
+  const report = JSON.parse(readFileSync(join(reports, files[0]), "utf8"));
+  assert.equal(report.numPassedTests, 1);
+  assert.equal(report.testResults[0].assertionResults[0].title, "discovered");
+});
+
+test("the workflow compares the full initial push, later pushes, dev and PRs to their correct bases", (t) => {
+  const client = job("client");
+  assert.match(client, /fetch-depth: 0/);
+  assert.ok(client.includes("PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}"));
+  assert.ok(client.includes("PUSH_BEFORE_SHA: ${{ github.event.before }}"));
+  assert.ok(client.includes("I18N_BASE: ${{ steps.i18n_base.outputs.sha }}"));
+  assert.ok(client.includes('run: npm run audit:i18n -- --base "$I18N_BASE"'));
+  const step = client.split("id: i18n_base")[1].split("\n      - name:")[0];
+  const script = step.split("run: |\n")[1].replace(/^ {10}/gm, "");
+  assert.ok(!script.includes("${{"), "event values must be passed through the environment");
+
+  const cwd = scratch(t);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "--quiet", "--initial-branch=dev");
+  const commit = (file, content) => {
+    writeFileSync(join(cwd, file), content);
+    git("add", file);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgSign=false", "commit", "-qm", file);
+    return git("rev-parse", "HEAD");
+  };
+  const root = commit("config", "original");
+  git("switch", "--quiet", "-c", "candidate");
+  const earlier = commit("Page.tsx", "export const Page = () => <p>New hardcoded copy</p>;");
+  commit("unrelated", "later change");
+  git("switch", "--quiet", "dev");
+  const dev = commit("other", "dev advanced");
+  git("update-ref", "refs/remotes/origin/dev", dev);
+  git("switch", "--quiet", "candidate");
+
+  const output = join(cwd, "step-output");
+  const resolve = (event, before, prBase = "") => {
+    writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", script], {
+      cwd, encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output,
+        PUSH_BEFORE_SHA: before, PR_BASE_SHA: prBase },
+    });
+    const text = readFileSync(output, "utf8").trim();
+    if (result.status !== 0) {
+      assert.equal(text, "");
+      return null;
+    }
+    assert.match(text, /^sha=[0-9a-f]{40}$/);
+    return text.slice(4);
+  };
+  const zero = "0".repeat(40);
+  const initial = resolve("push", zero);
+  assert.equal(initial, root);
+  assert.match(git("diff", initial, "HEAD"), /New hardcoded copy/);
+  assert.doesNotMatch(git("diff", "HEAD^", "HEAD"), /New hardcoded copy/);
+  assert.equal(resolve("push", earlier), earlier);
+  assert.equal(resolve("pull_request", zero, dev), dev);
+  assert.equal(resolve("push", "f".repeat(40)), null);
+  assert.equal(resolve("push", "HEAD^"), null);
+  assert.equal(resolve("pull_request", earlier, ""), null);
+  git("update-ref", "refs/remotes/origin/dev", "HEAD");
+  assert.equal(resolve("push", zero), null);
+  git("update-ref", "-d", "refs/remotes/origin/dev");
+  assert.equal(resolve("push", zero), null);
+  git("switch", "--quiet", "dev");
+  assert.equal(resolve("push", root), root);
 });

@@ -26,6 +26,7 @@ export type StoredDraft<T> = {
   base: T;
   /** 用户当前草稿（只含可序列化的白名单字段）。 */
   draft: T;
+  conflicts?: readonly string[];
 };
 
 /** 所有草稿 key 的公共前缀（版本无关，退出登录 / 清理时按它扫）。 */
@@ -141,6 +142,7 @@ export function readDraft<T>(identity: DraftIdentity, parse: (raw: unknown) => T
     updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
     base,
     draft,
+    ...(Array.isArray(value.conflicts) && { conflicts: value.conflicts.filter((field): field is string => typeof field === 'string') }),
   };
 }
 
@@ -203,11 +205,11 @@ function safeSet(storage: Storage, key: string, serialized: string): boolean {
 }
 
 /** 写入一条草稿；序列化失败 / 超过单条上限 / 存储不可用时返回 false（不抛）。 */
-export function writeDraft<T>(identity: DraftIdentity, value: { base: T; draft: T }, now = Date.now()): boolean {
+export function writeDraft<T>(identity: DraftIdentity, value: { base: T; draft: T; conflicts?: readonly string[] }, now = Date.now()): boolean {
   if (!validIdentity(identity) || persistenceDisabled) return false;
   const storage = getStorage();
   if (!storage) return false;
-  const payload: StoredDraft<T> = { v: 1, identity, updatedAt: now, base: value.base, draft: value.draft };
+  const payload: StoredDraft<T> = { v: 1, identity, updatedAt: now, base: value.base, draft: value.draft, ...(value.conflicts?.length && {conflicts:value.conflicts}) };
   let serialized: string;
   try {
     serialized = JSON.stringify(payload);

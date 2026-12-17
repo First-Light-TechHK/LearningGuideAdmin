@@ -1,0 +1,91 @@
+import { applicationQuestions } from './application-questions';
+import { computeCompleteness } from './completeness';
+import {
+  type VersionSnapshot,
+  snapshotToCompletenessInput,
+  isVersionSnapshot,
+  snapshotUnderstanding,
+} from './version-snapshot';
+
+export function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
+  // Older imported snapshots can contain null localization entries.
+  // Drop only malformed display entries without altering the stored snapshot.
+  snapshot = { ...snapshot, course: { ...snapshot.course,
+    localizations: snapshot.course.localizations.filter(loc => loc && typeof loc.language === 'string'),
+    lessons: snapshot.course.lessons.filter(Boolean).map(lesson => ({ ...lesson,
+      localizations: (lesson.localizations ?? []).filter(loc => loc && typeof loc.language === 'string'),
+    })),
+  } };
+  let visible = snapshot.visibleStudyLessonIds;
+  if (!Array.isArray(visible)) {
+    // Legacy projections with a partial snapshot retain their existing shape.
+    // A complete publishable snapshot carries enough information to reapply the Study gate.
+    if (
+      !snapshot.course.learningLanguages?.length ||
+      !snapshot.course.learningMode
+    )
+      return snapshot;
+    const completeness = computeCompleteness(
+      snapshotToCompletenessInput(snapshot, {
+        trialEnabled: false,
+        trialRows: [],
+      }),
+    );
+    // Reconstruct the Study gate in effect before snapshots stored their visible IDs.
+    // New delivery limits block republishing but must not expose other unfinished lessons.
+    if (!completeness.steps.courseInformation.complete) return snapshot;
+    visible = completeness.steps.content.lessons
+      .filter(
+        (lesson) =>
+          !lesson.issues.some(
+            ({ part, code }) =>
+              (part === 'LESSON_INFO' || part === 'STUDY') &&
+              code !== 'LESSON_DELIVERY_LIMIT' &&
+              code !== 'DELIVERY_TEXT_TOO_LONG' &&
+              code !== 'DELIVERY_TEXT_INVALID',
+          ),
+      )
+      .map((lesson) => lesson.lessonId);
+    if (!visible.length) return snapshot;
+  }
+  const ids = new Set(visible);
+  return {
+    ...snapshot,
+    course: {
+      ...snapshot.course,
+      lessons: snapshot.course.lessons.filter((lesson) => ids.has(lesson.id)),
+    },
+  };
+}
+
+export function publishedApplications(snapshot: unknown) {
+  if (!isVersionSnapshot(snapshot)) return [];
+  const { lessons, defaultContentLanguage, learningLanguages } =
+    learnerSnapshot(snapshot).course;
+  const languages = [
+    ...new Set([defaultContentLanguage, ...(learningLanguages ?? [])]),
+  ];
+  return lessons.flatMap((lesson) => {
+    return languages.flatMap((language) => {
+      const test = snapshotUnderstanding(
+        lesson,
+        language,
+        defaultContentLanguage,
+      ).applicationTest;
+      if (
+        !test?.enabled ||
+        !applicationQuestions(test).length ||
+        !applicationQuestions(test).every(q => q.question.trim() && q.referenceAnswer.trim())
+      )
+        return [];
+      return [
+        {
+          lessonId: lesson.id,
+          code: lesson.code,
+          language,
+          test: { ...test, referenceAnswer: test.referenceAnswer ?? '' },
+        },
+      ];
+    });
+  });
+}

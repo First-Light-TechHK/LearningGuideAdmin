@@ -10,9 +10,13 @@ export class CatalogueSourceService {
 
   async listCourses(
     db: Pick<Prisma.TransactionClient, 'commerceCourse'> = this.prisma,
+    includeOffline = false,
   ): Promise<CatalogueCourse[]> {
     const rows = await db.commerceCourse.findMany({
-      where: { archivedAt: null, liveStatus: 'ONLINE' },
+      where: {
+        archivedAt: null,
+        liveStatus: includeOffline ? { in: ['ONLINE', 'OFFLINE'] } : 'ONLINE',
+      },
       orderBy: { code: 'asc' },
       select: {
         ...commerceIdentitySelect,
@@ -24,7 +28,7 @@ export class CatalogueSourceService {
       legacyExternalId: row.ksCourse?.externalId ?? undefined,
       title: catalogueIdentity(row).displayTitle ?? '',
       courseCode: row.code,
-      courseStatus: 'active',
+      courseStatus: row.liveStatus === 'OFFLINE' ? 'offline' : 'active',
       localCourseId: row.ksCourse?.id ?? null,
       lessons: [],
     }));

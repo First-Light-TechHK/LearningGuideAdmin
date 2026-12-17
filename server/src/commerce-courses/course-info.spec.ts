@@ -202,3 +202,13 @@ describe('assertCategoryBinding', () => {
     });
   });
 });
+
+describe('optional localized licensor', () => {
+  it('keeps punctuation, clears blank input and preserves omitted fields in old patches', () => {
+    const value = '學院 & Co. / Dr. X (教研組) ' + 'A'.repeat(500);
+    expect(localizationData(parseLocalizationPatch({ licensor: ' ' + value }))).toEqual({ licensor: value });
+    expect(localizationData(parseLocalizationPatch({ licensor: '  ' }))).toEqual({ licensor: null });
+    expect(localizationData(parseLocalizationPatch({ title: 'T' }))).not.toHaveProperty('licensor');
+    expect(() => parseLocalizationPatch({ licensor: true })).toThrow(BadRequestException);
+  });
+});

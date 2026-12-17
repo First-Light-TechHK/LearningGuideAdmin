@@ -25,7 +25,7 @@ type MarkdownNode = {
   children?: MarkdownNode[]
 }
 
-function resolveCourseReferences(courseId: string, references: TeachingRef[], unavailable: (id: string) => string) {
+function resolveCourseReferences(courseId: string, references: TeachingRef[], unavailable: (id: string) => string, bookSource: string) {
   const byId = new Map(references.map((reference) => [reference.id, reference]))
   return () => (tree: MarkdownNode) => {
     const replace = (node: MarkdownNode): MarkdownNode => {
@@ -34,6 +34,18 @@ function resolveCourseReferences(courseId: string, references: TeachingRef[], un
         const object = byId.get(id)
         const withCaption = (content: MarkdownNode): MarkdownNode => object?.code
           ? { type: 'emphasis', children: [{ type: 'text', value: object.label + ' ' }, content] } : content
+        if (object?.kind === 'book') {
+          const caption = [object.title ?? object.label, object.author].filter(Boolean).join(' · ')
+          return { type: 'emphasis', data: { hName: 'span' }, children: [
+            { type: 'strong', children: [{ type: 'text', value: caption }] },
+            { type: 'break' },
+            { type: 'text', value: object.value },
+            ...(object.sourceUrl ? [
+              { type: 'break' },
+              { type: 'link', url: object.sourceUrl, children: [{ type: 'text', value: bookSource }] },
+            ] : []),
+          ] }
+        }
         if (object?.kind === 'image') {
           const url = courseReferenceImageUrl(courseId, object.value)
           return withCaption({ type: 'image', url, alt: object.label })
@@ -64,7 +76,7 @@ export function KnowledgeMarkdown({ source, courseId, references }: {
 }) {
   const { text } = useKText()
   const plugins = useMemo(() => courseId && references
-    ? [...remarkPlugins, resolveCourseReferences(courseId, references, (id) => text('teaching.refUnavailable', { id }))]
+    ? [...remarkPlugins, resolveCourseReferences(courseId, references, (id) => text('teaching.refUnavailable', { id }), text('teaching.bookSource'))]
     : remarkPlugins, [courseId, references, text])
   return <MDEditor.Markdown source={source} remarkPlugins={plugins} rehypePlugins={rehypePlugins}
     urlTransform={previewUrl} style={{ background: 'transparent', fontSize: tokens.fontSize.xl }} />

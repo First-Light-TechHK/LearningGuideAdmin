@@ -74,6 +74,13 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
   // 这几种的服务器句子带具体的位置或名字（"Question 1 is required."），英文界面直接用；中文界面用本地句子。
   if (l === 'en-GB' && MESSAGE_FIRST.has(code) && failure.message?.trim()) return failure.message.trim();
   switch (code) {
+    case 'COURSE_SLUG_CONFLICT':
+      return t(l, key, {
+        courseCode: String(details.courseCode ?? '?'),
+        slug: String(details.slug ?? '?'),
+        conflictingCode: String(details.conflictingCode ?? '?'),
+        versionLabel: String(details.versionLabel ?? '?'),
+      });
     case 'COURSE_STALE': {
       const name = typeof details.updatedByName === 'string' && details.updatedByName.trim() ? details.updatedByName.trim() : null;
       return name ? t(l, 'course.errors.COURSE_STALE', { name }) : t(l, 'course.errors.COURSE_STALE_UNKNOWN');
@@ -88,6 +95,11 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
     }
     case 'VALIDATION_ERROR':
       return t(l, key, { field: typeof details.field === 'string' ? details.field : '' });
+    case 'INVALID_TRIGGER_WINDOW':
+    case 'TRIGGER_END_REQUIRED':
+    case 'TRIGGER_END_WITHOUT_START':
+    case 'OVERLAPPING_TRIGGER_WINDOWS':
+      return t(l, key);
     case 'INVALID_TIME':
     case 'DUPLICATE_TRIGGER':
     case 'EXHIBIT_NOT_IN_LESSON':
@@ -109,7 +121,7 @@ export function failureNeedsReload(failure: CourseFailure): boolean {
 }
 
 export function isStale(failure: CourseFailure): boolean {
-  return failureCode(failure) === 'COURSE_STALE';
+  return ['COURSE_STALE', 'LESSON_LIST_STALE'].includes(failureCode(failure));
 }
 
 /** 行级错误：只有带行号的那几种错误会挂到某一行上。 */

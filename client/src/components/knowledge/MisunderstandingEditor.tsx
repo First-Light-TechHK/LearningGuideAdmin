@@ -69,17 +69,13 @@ export function MisunderstandingEditor({ courseId, draft, entries, selectedId, d
     setNotice('')
   }
   function unlink(kind: LinkType, id: string) {
-    if ((kind === 'concept' && definitions.length === 1) || (kind === 'professor_qa' && followUps.length === 1)) {
-      setNotice(label(kind === 'concept' ? 'lastDefinition' : 'lastFollowUp'))
-      return
-    }
     const links = kind === 'concept' ? { definitionIds: definitions.filter(value => value !== id) }
       : kind === 'professor_qa' ? { followUps: followUps.filter(value => value.cardId !== id) } : { parentId: undefined }
     update({ approvedPayload: { ...payload, ...links }, relatedCreates: pending.filter(item => item.key !== id) })
     setNotice('')
   }
-  const linkHeading = (kind: LinkType, key: string, required = true) => <div className="teaching-link-heading">
-    <h4>{label(key)}{required && requiredMark}</h4>
+  const linkHeading = (kind: LinkType, key: string, required = false) => <div className="teaching-link-heading">
+    <h4>{kind === 'misunderstanding' ? label('prerequisiteMisunderstanding') : label(key)}{required && requiredMark}</h4>
     {!disabled && <Space wrap>
       <Button onClick={() => { setTarget(undefined); setDepth(undefined); setPicker(kind) }}>{label(kind === 'misunderstanding' && payload.parentId ? 'changeLink' : 'linkEntry')}</Button>
       {canCreate && kind !== 'misunderstanding' && <Button onClick={() => { setDepth(undefined); setCreating(makeDraft(kind)) }}>{label('createLinkedEntry')}</Button>}
@@ -110,8 +106,9 @@ export function MisunderstandingEditor({ courseId, draft, entries, selectedId, d
     <section>{linkHeading('concept', 'relatedDefinitions')}
       {definitions.map(id => <div className="teaching-link-row" key={id}>{link('concept', id)}</div>)}
     </section>
-    <label>{label('misunderstandingDescription')}{requiredMark}<Input.TextArea aria-label={label('misunderstandingDescription')} maxLength={4000} rows={3} required disabled={disabled}
+    <label>{label('misunderstandingDescription')}<Input.TextArea aria-label={label('misunderstandingDescription')} maxLength={4000} rows={3} disabled={disabled}
       value={payload.misunderstandingDescription ?? ''} onChange={event => patch({ misunderstandingDescription: event.target.value })} /></label>
+    <small>{label('misunderstandingExamplesHint')}</small>
     <label>{label('correction')}{requiredMark}<Input.TextArea aria-label={label('correction')} maxLength={12000} rows={3} required disabled={disabled} value={payload.answerMd}
       onChange={event => patch({ answerMd: event.target.value })} /></label>
     {!disabled && <Button className="teaching-answer-insert" onClick={insertReference}>{label('insert')}</Button>}

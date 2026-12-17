@@ -20,7 +20,7 @@ export function SyncButtons() {
       if (updated) changes.push(text('sync.titleUpdated', { n: updated }))
       if (changes.length) {
         message.success(text('sync.done', { detail: changes.join(text('listSeparator')) }))
-      } else if (useKnowledgeStore.getState().externalCourses.length) {
+      } else if (useKnowledgeStore.getState().externalCourses.some(course => course.courseStatus !== 'offline')) {
         message.success(text('sync.catalogueRefreshed'))
       } else {
         message.info(text('sync.catalogueEmpty'))

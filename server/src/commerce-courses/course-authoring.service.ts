@@ -1,3 +1,4 @@
+import { deliveryIssue } from './lesson-delivery';
 import {
   BadRequestException,
   ConflictException,
@@ -17,23 +18,33 @@ import {
   lessonNumber,
 } from './code-allocator';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
-import { parseLanguage } from './course-info';
-import { runCourseWrite, type CourseTx } from './course-write';
+import { parseLanguage, parseLearningLanguages, parseOptionalLanguage } from './course-info';
+import { writeStudyReadings } from './study-write';
+import { runCourseWrite, type LegacyRevision, type CourseTx } from './course-write';
 import {
   parseTriggers,
   parseVideoPoints,
   saveTriggersInTx,
   saveVideoPointsInTx,
 } from './study-points';
+import { checkLessonListVersion, lessonListVersion } from './lesson-list-version';
 import { defaultLanguageTest } from './lesson-tests';
+import {
+  lessonVideoRevision,
+  parseVideoSegmentRequests,
+  planLessonVideoSegments,
+  readLessonVideoSegments,
+  validateVideoReference,
+  type LessonVideoSegment,
+} from './lesson-video-segments';
 import { convertDocxToHtml } from './docx-to-html';
 import { exhibitInUseMessage, textUsages, videoUsages } from './exhibit-usage';
-import { requireArray } from './input';
+import { optionalString, requireArray } from './input';
 import {
   checkReadingRows,
   missingReadingColumns,
   parseReadingList,
-  readingTemplateCsv,
+  readingTemplateWorkbook,
 } from './reading-import';
 import {
   normalizeHeader,
@@ -41,7 +52,7 @@ import {
   sheetCell,
   type SheetTable,
 } from './sheet-table';
-import { mp4DurationSeconds } from './media-duration';
+import { probeVideoDurationSeconds } from './media-duration';
 import {
   MediaValidationError,
   validateMediaFile,
@@ -49,11 +60,22 @@ import {
   type ValidatedMedia,
 } from './media-validate';
 import { CourseStorageService } from './storage.service';
-import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
+import { listCourseCategories } from './course-categories';
+import { EXHIBIT_FIELDS } from './localized-fields';
+import { applicationQuestions, validApplicationQuestionId } from './application-questions';
 import { parseLocalized } from '../common/i18n/localized';
 
 /** 读取可以走事务外的连接，也可以走写入事务里的连接。 */
 type Db = PrismaService | CourseTx;
+
+export type ApplicationTestBody = {
+  questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+  enabled: boolean;
+  scenario?: string;
+  referenceAnswer?: string;
+  assessmentCriteria?: string | null;
+  language?: string;
+};
 
 /** 推荐阅读只有一份英文列表（PRD L411）。 */
 const READING_LANGUAGE = 'en-GB';
@@ -80,12 +102,7 @@ export class CourseAuthoringService {
   ) {}
 
   async listCategories() {
-    const rows = await this.prisma.courseCatalogueEntry.findMany({
-      where: { parentId: null, status: 'ACTIVE' },
-      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-      select: { id: true, name: true, localized: true },
-    });
-    return rows.map((row) => categoryRef(row));
+    return listCourseCategories(this.prisma);
   }
 
   async uploadMedia(
@@ -129,6 +146,9 @@ export class CourseAuthoringService {
       validated.extension,
     );
     await this.storage.putMedia(storageKey, file.buffer);
+    const durationSeconds = validated.kind === 'VIDEO'
+      ? probeVideoDurationSeconds(validated.extension, file.buffer)
+      : null;
     try {
       const asset = await this.prisma.courseMediaAsset.create({
         data: {
@@ -141,6 +161,7 @@ export class CourseAuthoringService {
           size: validated.size,
           storageKey,
           checksum: CourseStorageService.sha256(file.buffer),
+          durationSeconds,
         },
         select: {
           id: true,
@@ -151,17 +172,7 @@ export class CourseAuthoringService {
           size: true,
         },
       });
-      // 时长解析需要整份文件：刚上传时 Buffer 就在手上，顺手算好并缓存，
-      // 绑定到课时（setLessonVideo）时就不必再从存储下载一遍几百 MB 的视频。
-      let durationSeconds: number | null = null;
-      if (
-        validated.kind === 'VIDEO' &&
-        ['mp4', 'mov'].includes(validated.extension)
-      ) {
-        durationSeconds =
-          Math.max(0, Math.round(mp4DurationSeconds(file.buffer) ?? 0)) || null;
-        this.rememberVideoDuration(asset.id, durationSeconds);
-      }
+      this.rememberVideoDuration(asset.id, durationSeconds);
       return { ...asset, durationSeconds };
     } catch (error) {
       await this.storage.removeMedia(storageKey).catch(() => undefined);
@@ -185,6 +196,7 @@ export class CourseAuthoringService {
     courseId: string,
     file:
       { originalname: string; mimetype?: string; buffer: Buffer } | undefined,
+    revision?: LegacyRevision,
   ) {
     const asset = await this.uploadMedia(courseId, file, 'COVER');
     try {
@@ -193,7 +205,7 @@ export class CourseAuthoringService {
           where: { id: courseId },
           data: { coverAssetId: asset.id },
         });
-      });
+      }, revision);
     } catch (error) {
       // 封面没绑上：刚传的文件和资产行不留下孤儿。
       await this.discardUploadedAsset(courseId, asset);
@@ -214,14 +226,127 @@ export class CourseAuthoringService {
       .catch(() => undefined);
   }
 
-  async deleteCover(courseId: string) {
+  async deleteCover(courseId: string, revision?: LegacyRevision) {
     await runCourseWrite(this.prisma, courseId, async (tx) => {
       await tx.commerceCourse.update({
         where: { id: courseId },
         data: { coverAssetId: null },
       });
-    });
+    }, revision);
     return { deleted: true };
+  }
+
+  async getLessonVideoSegments(courseId: string, lessonId: string, language: unknown) {
+    const lang = parseLanguage(language, 'language');
+    const lesson = await this.requireLesson(courseId, lessonId);
+    const localization = lesson.localizations.find((row) => row.language === lang);
+    const segments = readLessonVideoSegments(lessonId, lang, localization);
+    return this.lessonVideoList(courseId, segments);
+  }
+
+  private async lessonVideoList(courseId: string, segments: readonly LessonVideoSegment[]) {
+    const assets = segments.length ? await this.prisma.courseMediaAsset.findMany({
+      where: { courseId, id: { in: segments.map(({ assetId }) => assetId) } },
+      select: { id: true, originalName: true },
+    }) : [];
+    const names = new Map(assets.map((asset) => [asset.id, asset.originalName]));
+    return {
+      segments: segments.map((segment) => ({ ...segment, originalName: names.get(segment.assetId) ?? null })),
+      videoRevision: lessonVideoRevision(segments),
+    };
+  }
+
+  async setLessonVideoSegments(
+    courseId: string,
+    lessonId: string,
+    input: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+    revision?: LegacyRevision,
+  ) {
+    const lang = parseLanguage(input.language, 'language');
+    const requests = parseVideoSegmentRequests(input.segments);
+    const durations = new Map<string, number | null>();
+    // Each media asset is immutable. Read legacy metadata before taking the
+    // course lock, and process large files sequentially.
+    for (const { assetId } of requests) {
+      if (!durations.has(assetId)) {
+        const asset = await this.requireAsset(courseId, assetId);
+        durations.set(assetId, await this.measureVideoAsset(asset));
+      }
+    }
+
+    const saved = await runCourseWrite(this.prisma, courseId, async (tx) => {
+      const lesson = await this.requireLesson(courseId, lessonId, tx);
+      const existing = lesson.localizations.find((row) => row.language === lang);
+      const current = readLessonVideoSegments(lessonId, lang, existing);
+      if (input.expectedVideoRevision !== lessonVideoRevision(current)) {
+        throw new ConflictException({
+          code: 'LESSON_VIDEO_STALE',
+          message: 'The lesson video list changed. Reload before saving.',
+        });
+      }
+      const currentById = new Map(current.map((segment) => [segment.id, segment]));
+      const segments: LessonVideoSegment[] = requests.map(({ id, assetId }) => {
+        const previous = id ? currentById.get(id) : undefined;
+        if (id && !previous) {
+          throw new BadRequestException({
+            code: 'VIDEO_SEGMENT_NOT_IN_LESSON',
+            message: 'This video segment does not belong to the lesson and language.',
+          });
+        }
+        const durationSeconds = durations.get(assetId) ?? (previous?.assetId === assetId ? previous.durationSeconds : null);
+        if (durationSeconds === null && previous?.assetId !== assetId) {
+          throw new BadRequestException({
+            code: 'VIDEO_DURATION_UNREADABLE',
+            message: 'Could not read the duration of this video. Choose a playable file.',
+          });
+        }
+        return { id: id ?? randomUUID(), assetId, durationSeconds };
+      });
+      const { legacySegmentId } = planLessonVideoSegments(current, segments, [
+        ...lesson.learningPoints.filter((point) => point.language === lang && point.source === 'VIDEO'),
+        ...lesson.triggers.filter((trigger) => trigger.language === lang),
+      ].map((row) => ({ segmentId: row.videoSegmentId, timeSeconds: row.timeSeconds, ...("endTimeSeconds" in row ? { endTimeSeconds: row.endTimeSeconds } : {}) })));
+
+      const first = segments[0];
+      const mirror = { videoAssetId: first?.assetId ?? null, videoDurationSeconds: first?.durationSeconds ?? null };
+      const { id: localizationId } = await tx.lessonLocalization.upsert({
+        where: { lessonId_language: { lessonId, language: lang } },
+        create: { lessonId, language: lang, title: existing?.title ?? lesson.code, ...mirror },
+        update: mirror,
+        select: { id: true },
+      });
+      await tx.lessonVideoSegment.deleteMany({ where: { localizationId } });
+      if (segments.length) {
+        await tx.lessonVideoSegment.createMany({
+          data: segments.map((segment, sortOrder) => ({ ...segment, localizationId, sortOrder })),
+        });
+      }
+      if (legacySegmentId) {
+        await tx.learningPoint.updateMany({
+          where: { lessonId, language: lang, source: 'VIDEO', videoSegmentId: null },
+          data: { videoSegmentId: legacySegmentId },
+        });
+        await tx.exhibitTrigger.updateMany({
+          where: { lessonId, language: lang, videoSegmentId: null },
+          data: { videoSegmentId: legacySegmentId },
+        });
+      }
+      return segments;
+    }, revision);
+    return this.lessonVideoList(courseId, saved);
+  }
+
+  private async measureVideoAsset(asset: {
+    id: string; kind: string; extension: string; storageKey: string; durationSeconds: number | null;
+  }): Promise<number | null> {
+    if (asset.kind !== 'VIDEO') {
+      throw new BadRequestException({ code: 'VIDEO_REQUIRED', message: 'Choose a video asset.' });
+    }
+    const known = asset.durationSeconds ?? this.videoDurationCache.get(asset.id);
+    if (known !== undefined && known !== null) return known;
+    const duration = probeVideoDurationSeconds(asset.extension.toLowerCase(), await this.storage.getMedia(asset.storageKey));
+    this.rememberVideoDuration(asset.id, duration);
+    return duration;
   }
 
   async setLessonVideo(
@@ -229,34 +354,23 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     assetId: string,
+    revision?: LegacyRevision,
   ) {
     // 下载、解析时长都放在事务外：事务里只做写入，不拿着课程锁等存储。
     await this.requireLesson(courseId, lessonId);
     const asset = await this.requireAsset(courseId, assetId);
-    if (asset.kind !== 'VIDEO') {
-      throw new BadRequestException({
-        code: 'VIDEO_REQUIRED',
-        message: 'Choose a video asset.',
-      });
-    }
-    const cachedDuration = this.videoDurationCache.get(assetId);
-    const duration =
-      cachedDuration ??
-      (asset.extension.toLowerCase() === 'mp4'
-        ? Math.max(
-            0,
-            Math.round(
-              mp4DurationSeconds(
-                await this.storage.getMedia(asset.storageKey),
-              ) ?? 0,
-            ),
-          ) || null
-        : null);
+    const duration = await this.measureVideoAsset(asset);
     await runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
       const existing = lesson.localizations.find(
         (loc) => loc.language === language,
       );
+      if (existing?.videoSegments?.length) {
+        throw new ConflictException({
+          code: 'VIDEO_SEGMENTS_REQUIRED',
+          message: 'Use the lesson video list to edit this lesson.',
+        });
+      }
       await tx.lessonLocalization.upsert({
         where: { lessonId_language: { lessonId, language } },
         create: {
@@ -270,7 +384,7 @@ export class CourseAuthoringService {
         },
         update: { videoAssetId: assetId, videoDurationSeconds: duration },
       });
-    });
+    }, revision);
     return { assetId, durationSeconds: duration };
   }
 
@@ -279,13 +393,16 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     input: unknown,
+    revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseVideoPoints(input);
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      await this.requireLesson(courseId, lessonId, tx);
+      const lesson = await this.requireLesson(courseId, lessonId, tx);
+      const segments = readLessonVideoSegments(lessonId, lang, lesson.localizations.find((loc) => loc.language === lang));
+      for (const row of rows) validateVideoReference(segments, row);
       return { points: await saveVideoPointsInTx(tx, lessonId, lang, rows) };
-    });
+    }, revision);
   }
 
   async saveTriggers(
@@ -293,14 +410,17 @@ export class CourseAuthoringService {
     lessonId: string,
     language: string,
     input: unknown,
+    revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseTriggers(input);
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
+      const segments = readLessonVideoSegments(lessonId, lang, lesson.localizations.find((loc) => loc.language === lang));
+      for (const row of rows) validateVideoReference(segments, { ...row, timeSeconds: null });
       const exhibitIds = new Set(lesson.exhibits.map((exhibit) => exhibit.id));
-      return saveTriggersInTx(tx, lessonId, lang, rows, exhibitIds);
-    });
+      return saveTriggersInTx(tx, lessonId, lang, rows, exhibitIds, segments);
+    }, revision);
   }
 
   /**
@@ -319,6 +439,7 @@ export class CourseAuthoringService {
       sourceText?: string | null;
       localized?: unknown;
     },
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
@@ -353,7 +474,7 @@ export class CourseAuthoringService {
           localized: parseLocalized(body.localized, EXHIBIT_FIELDS),
         },
       });
-    });
+    }, revision);
   }
 
   async updateExhibit(
@@ -367,6 +488,7 @@ export class CourseAuthoringService {
       sourceText?: string | null;
       localized?: unknown;
     },
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
@@ -409,10 +531,10 @@ export class CourseAuthoringService {
             : {}),
         },
       });
-    });
+    }, revision);
   }
 
-  async deleteExhibit(courseId: string, lessonId: string, exhibitId: string) {
+  async deleteExhibit(courseId: string, lessonId: string, exhibitId: string, revision?: LegacyRevision) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
       const exhibit = lesson.exhibits.find((row) => row.id === exhibitId);
@@ -441,14 +563,14 @@ export class CourseAuthoringService {
       }
       await tx.exhibit.delete({ where: { id: exhibitId } });
       return { deleted: true };
-    });
+    }, revision);
   }
 
   /**
    * 展品排序：要给出本课时全部展品的新顺序，缺一个或多一个都不写（400）；
    * 不是本课时的展品 id 整批拒绝（404）。位置重新编成 1..N。
    */
-  async reorderExhibits(courseId: string, lessonId: string, input: unknown) {
+  async reorderExhibits(courseId: string, lessonId: string, input: unknown, revision?: LegacyRevision) {
     const ids = requireArray(input, 'exhibitIds', {
       code: 'EXHIBIT_ORDER_INVALID',
     });
@@ -495,7 +617,7 @@ export class CourseAuthoringService {
           sortOrder: index + 1,
         })),
       };
-    });
+    }, revision);
   }
 
   /**
@@ -509,65 +631,15 @@ export class CourseAuthoringService {
     lessonId: string,
     language: unknown,
     input: unknown,
+    expectedVersion?: string | null,
+    revision?: LegacyRevision,
   ) {
     void language;
     const rows = parseReadingList(input);
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       await this.requireLesson(courseId, lessonId, tx);
-      const existing = await tx.recommendedReading.findMany({
-        where: { lessonId },
-        select: { id: true },
-      });
-      const existingIds = new Set(existing.map((row) => row.id));
-      const taken = new Set<string>();
-      const found = rows.map((row) => {
-        if (!row.id || !existingIds.has(row.id) || taken.has(row.id)) {
-          return null;
-        }
-        taken.add(row.id);
-        return row.id;
-      });
-      const stale = existing
-        .filter((row) => !taken.has(row.id))
-        .map((row) => row.id);
-      if (stale.length > 0) {
-        await tx.recommendedReading.deleteMany({
-          where: { id: { in: stale } },
-        });
-      }
-
-      const readings: Array<{
-        id: string;
-        type: string;
-        title: string;
-        author: string;
-        whyRecommended: string;
-        sortOrder: number;
-      }> = [];
-      for (const [index, row] of rows.entries()) {
-        const data = {
-          language: READING_LANGUAGE,
-          type: row.type as ReadingType,
-          title: row.title,
-          author: row.author,
-          whyRecommended: row.whyRecommended,
-          sortOrder: index,
-        };
-        const id = found[index];
-        const saved = id
-          ? await tx.recommendedReading.update({ where: { id }, data })
-          : await tx.recommendedReading.create({ data: { lessonId, ...data } });
-        readings.push({
-          id: saved.id,
-          type: row.type,
-          title: row.title,
-          author: row.author,
-          whyRecommended: row.whyRecommended,
-          sortOrder: index,
-        });
-      }
-      return { count: readings.length, readings };
-    });
+      return writeStudyReadings(tx, lessonId, rows, expectedVersion);
+    }, revision);
   }
 
   async saveKnowledgeTest(
@@ -575,10 +647,17 @@ export class CourseAuthoringService {
     lessonId: string,
     enabled: boolean,
     rows: Array<{ code?: string; question: string; referenceAnswer: string }>,
+    expectedVersion?: string | null,
+    requestedLanguage?: string,
+    revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.defaultLanguageOf(courseId, tx);
+      const language = await this.understandingLanguageOf(courseId, requestedLanguage, tx);
+      if (expectedVersion !== undefined) {
+        const current = await tx.knowledgeQuestion.findMany({ where: { lessonId, language } });
+        checkLessonListVersion(expectedVersion, lessonListVersion(language, current));
+      }
       await tx.knowledgeQuestion.deleteMany({ where: { lessonId, language } });
       if (enabled) {
         // 过渡写法（B14 起改为 id/code 就地更新与计数器分配）：K-{课时号}{序号}，遇到本课程里已有的编号就顺延。
@@ -619,64 +698,70 @@ export class CourseAuthoringService {
         }
       }
       return { count: enabled ? rows.length : 0 };
-    });
+    }, revision);
   }
 
   async saveApplicationTest(
     courseId: string,
     lessonId: string,
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string },
+    body: ApplicationTestBody,
+    revision?: LegacyRevision,
   ) {
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.defaultLanguageOf(courseId, tx);
-      if (!body.enabled) {
-        await tx.applicationTest.deleteMany({ where: { lessonId, language } });
-      } else {
-        // 过渡写法（B14 起改为按语言保存、关闭只隐藏）：首次创建时给 A-{课时号}{序号}。
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const language = await this.understandingLanguageOf(
+          courseId,
+          body.language,
+          tx,
+        );
         const existing = await tx.applicationTest.findUnique({
           where: { lessonId_language: { lessonId, language } },
-          select: { id: true },
         });
-        const code = existing
-          ? undefined
-          : await this.freeApplicationCode(courseId, lesson, tx);
-        await tx.applicationTest.upsert({
-          where: { lessonId_language: { lessonId, language } },
-          create: {
-            lessonId,
-            courseId,
-            language,
-            code: code as string,
-            scenario: required(
-              body.scenario,
-              'Application question is required.',
-            ),
-            referenceAnswer: required(
-              body.referenceAnswer,
-              'Application reference answer is required.',
-            ),
-            enabled: true,
-          },
-          update: {
-            scenario: required(
-              body.scenario,
-              'Application question is required.',
-            ),
-            referenceAnswer: required(
-              body.referenceAnswer,
-              'Application reference answer is required.',
-            ),
-            enabled: true,
-          },
-        });
-      }
-      return { enabled: body.enabled };
-    });
+        const supplied = body.questions;
+        if (supplied === undefined && Array.isArray(existing?.questions) && existing.questions.length > 1 &&
+          (body.scenario !== undefined || body.referenceAnswer !== undefined))
+          throw new ConflictException({ code: 'COURSE_STALE', message: 'Reload the application questions before saving.' });
+        if (supplied !== undefined && (!Array.isArray(supplied) || supplied.some(q => !q || !validApplicationQuestionId(q.id) || typeof q.question !== 'string' || typeof q.referenceAnswer !== 'string') || new Set(supplied.map(q => q.id)).size !== supplied.length))
+          throw new BadRequestException({ code: 'INVALID', message: 'Invalid application questions.' });
+        const rows = supplied ?? (body.scenario !== undefined || body.referenceAnswer !== undefined
+          ? [{ id: 'legacy', question: body.scenario ?? '', referenceAnswer: body.referenceAnswer ?? '' }]
+          : undefined);
+        if (body.enabled && rows !== undefined && (!rows.length || rows.some(q => !q.question.trim() || !q.referenceAnswer.trim())))
+          throw new BadRequestException({ code: 'REQUIRED', message: 'Every application question requires a reference answer.' });
+        if (body.enabled && !existing && !rows?.length)
+          throw new BadRequestException({ code: 'REQUIRED', message: 'Application question is required.' });
+        if (body.enabled && rows === undefined && existing) {
+          const saved = applicationQuestions(existing);
+          if (!saved.length || saved.some(q => !q.question.trim() || !q.referenceAnswer.trim()))
+            throw new BadRequestException({ code: 'REQUIRED', message: 'Every application question requires a reference answer.' });
+        }
+        const criteria = optionalString(body.assessmentCriteria, 'assessmentCriteria');
+        const data = {
+          enabled: body.enabled,
+          ...(rows !== undefined ? {
+            ...(supplied !== undefined || existing?.questions != null ? { questions: rows } : {}),
+            scenario: rows[0]?.question ?? '',
+            referenceAnswer: rows[0]?.referenceAnswer ?? null,
+          } : {}),
+          ...(body.assessmentCriteria !== undefined ? { assessmentCriteria: criteria?.trim() ? criteria : null } : {}),
+        };
+        if (existing) await tx.applicationTest.update({ where: { id: existing.id }, data });
+        else await tx.applicationTest.create({ data: {
+          ...data, scenario: data.scenario ?? '', lessonId, courseId, language,
+          code: await this.freeApplicationCode(courseId, lesson, tx),
+        } });
+        return { enabled: body.enabled };
+      },
+      revision,
+    );
   }
 
   async parseDocx(
     file: { originalname: string; buffer: Buffer } | undefined,
+    courseId: string,
   ): Promise<{
     html: string;
     messages: Array<{ type: string; message: string }>;
@@ -693,8 +778,35 @@ export class CourseAuthoringService {
         message: 'Use a .docx file.',
       });
     }
+    const uploaded: Array<{ id: string; extension: string }> = [];
+    const images = new Map<string, Promise<string>>();
     try {
-      const result = await convertDocxToHtml(file.buffer);
+      const result = await convertDocxToHtml(file.buffer, {
+        saveImage: (bytes, contentType) => {
+          const digest = CourseStorageService.sha256(bytes);
+          const cached = images.get(digest);
+          if (cached) return cached;
+          const extension = new Map([['image/jpeg','jpg'],['image/png','png'],['image/webp','webp'],['image/gif','gif']]).get(contentType);
+          if (!extension) throw new Error('Unsupported Word image type');
+          const pending = this.uploadMedia(courseId, {
+            originalname: 'word-' + digest + '.' + extension, buffer: bytes, mimetype: contentType,
+          }, 'IMAGE').then(asset => {
+            uploaded.push(asset);
+            return '/api/backoffice/courses/' + courseId + '/media/' + asset.id;
+          });
+          images.set(digest, pending);
+          return pending;
+        },
+      });
+      if (result.imageFailed) {
+        throw new BadRequestException({
+          code: 'DOCX_IMAGE_FAILED',
+          message: 'A Word image could not be imported. The current draft is unchanged.',
+        });
+      }
+      if (deliveryIssue([{html: result.html}])) {
+        throw new BadRequestException({code:'LESSON_DELIVERY_LIMIT', message:'Word content exceeds the lesson size limit.'});
+      }
       if (!result.html) {
         throw new BadRequestException({
           code: 'DOCX_INVALID',
@@ -709,6 +821,8 @@ export class CourseAuthoringService {
         })),
       };
     } catch (error) {
+      await Promise.allSettled(images.values());
+      await Promise.all(uploaded.map(asset => this.discardUploadedAsset(courseId, asset)));
       if (error instanceof BadRequestException) throw error;
       throw new BadRequestException({
         code: 'DOCX_INVALID',
@@ -725,6 +839,7 @@ export class CourseAuthoringService {
   async importReadings(
     courseId: string,
     file: { originalname: string; buffer: Buffer } | undefined,
+    revision?: LegacyRevision,
   ) {
     const table = this.readTable(file);
     const missing = missingReadingColumns(table.headers);
@@ -786,11 +901,11 @@ export class CourseAuthoringService {
           })),
         errors: check.errors,
       };
-    });
+    }, revision);
   }
 
-  /** 推荐阅读导入模板（CSV，BOM 开头）：每个启用课时一行，预填 Course ID、Lesson ID 和英文课时名。 */
-  async downloadReadingTemplate(courseId: string): Promise<string> {
+  /** Both templates use the same ordered, active lesson IDs, independent of display language. */
+  private async templateIdentifiers(courseId: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { code: true },
@@ -804,27 +919,23 @@ export class CourseAuthoringService {
     const lessons = await this.prisma.lesson.findMany({
       where: { courseId, archivedAt: null },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-      include: { localizations: true },
+      select: { code: true },
     });
-    return readingTemplateCsv(
-      course.code,
-      lessons.map((lesson) => ({
-        code: lesson.code,
-        title:
-          lesson.localizations
-            .find((loc) => loc.language === READING_LANGUAGE)
-            ?.title.trim() ?? '',
-      })),
-    );
+    return { courseCode: course.code, lessons };
+  }
+
+  async downloadReadingTemplate(courseId: string): Promise<Buffer> {
+    const { courseCode, lessons } = await this.templateIdentifiers(courseId);
+    return readingTemplateWorkbook(courseCode, lessons);
   }
 
   async importUnderstanding(
     courseId: string,
-    language: string,
+    language: string | undefined,
     file: { originalname: string; buffer: Buffer } | undefined,
     singleLessonId?: string,
+    revision?: LegacyRevision,
   ) {
-    void language;
     const table = this.readTable(file);
     const requiredColumns = [
       ['Lesson ID', 'LessonID'],
@@ -847,153 +958,135 @@ export class CourseAuthoringService {
       }
     }
 
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const defaultLanguage = await this.defaultLanguageOf(courseId, tx);
-      const lessons = await tx.lesson.findMany({
-        where: { courseId, archivedAt: null },
-        include: { applicationTests: true },
-      });
-      const lessonByUpperCode = new Map(
-        lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
-      );
-      const errors: Array<{ row: number; message: string }> = [];
-      const byLesson: Record<string, number> = {};
-      const applicationSeen = new Set<string>();
-      let added = 0;
-
-      for (const [index, row] of table.rows.entries()) {
-        const rowNo = index + 2;
-        const typeRaw = this.cell(row, 'Type');
-        const question = this.cell(row, 'Question');
-        const referenceAnswer = this.cell(
-          row,
-          'Reference answer',
-          'Reference Answer',
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const importLanguage = await this.understandingLanguageOf(
+          courseId,
+          language,
+          tx,
         );
-        // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
-        if (!typeRaw && !question && !referenceAnswer) continue;
+        const lessons = await tx.lesson.findMany({
+          where: { courseId, archivedAt: null },
+          include: { applicationTests: true },
+        });
+        const lessonByUpperCode = new Map(
+          lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
+        );
+        const errors: Array<{ row: number; message: string }> = [];
+        const byLesson: Record<string, number> = {};
+        const applicationSeen = new Map<string, { id: string; rows: Array<{ id: string; question: string; referenceAnswer: string; order: number }> }>();
+        let added = 0;
 
-        const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
-        const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
-        if (singleLessonId && lesson && lesson.id !== singleLessonId) continue;
-        if (!lesson) {
-          errors.push({
-            row: rowNo,
-            message: `Lesson ID ${rawLessonCode || '(empty)'} doesn't exist`,
-          });
-          continue;
-        }
-        const type = normalizeUnderstandingType(typeRaw);
-        if (!type) {
-          errors.push({
-            row: rowNo,
-            message: 'Type must be Knowledge or Application',
-          });
-          continue;
-        }
-        if (!question) {
-          errors.push({ row: rowNo, message: 'Question is empty' });
-          continue;
-        }
-        if (!referenceAnswer) {
-          errors.push({ row: rowNo, message: 'Reference answer is empty' });
-          continue;
-        }
-        if (type === 'Application') {
-          const existingApp = defaultLanguageTest(
-            lesson.applicationTests,
-            defaultLanguage,
+        for (const [index, row] of table.rows.entries()) {
+          const rowNo = index + 2;
+          const typeRaw = this.cell(row, 'Type');
+          const question = this.cell(row, 'Question');
+          const referenceAnswer = this.cell(
+            row,
+            'Reference answer',
+            'Reference Answer',
           );
-          if (
-            (existingApp && existingApp.enabled !== false) ||
-            applicationSeen.has(lesson.code)
-          ) {
+          // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
+          if (!typeRaw && !question && !referenceAnswer) continue;
+
+          const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
+          const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
+          if (singleLessonId && lesson && lesson.id !== singleLessonId)
+            continue;
+          if (!lesson) {
             errors.push({
               row: rowNo,
-              message: `${lesson.code} already has an Application Test`,
+              message: `Lesson ID ${rawLessonCode || '(empty)'} doesn't exist`,
             });
             continue;
           }
-          applicationSeen.add(lesson.code);
-          if (existingApp) {
-            await tx.applicationTest.update({
-              where: { id: existingApp.id },
-              data: {
-                scenario: question,
-                referenceAnswer,
-                enabled: true,
-              },
+          const type = normalizeUnderstandingType(typeRaw);
+          if (!type) {
+            errors.push({
+              row: rowNo,
+              message: 'Type must be Knowledge or Application',
             });
+            continue;
+          }
+          if (!question) {
+            errors.push({ row: rowNo, message: 'Question is empty' });
+            continue;
+          }
+          if (!referenceAnswer) {
+            errors.push({ row: rowNo, message: 'Reference answer is empty' });
+            continue;
+          }
+          if (type === 'Application') {
+            const assessmentCriteria =
+              this.cell(row, 'Assessment criteria', '评估准则') || null;
+            const existingApp = defaultLanguageTest(
+              lesson.applicationTests,
+              importLanguage,
+            );
+            const seen = applicationSeen.get(lesson.code);
+            const orderText = this.cell(row, 'Question order', '题目顺序');
+            const order = orderText ? Number(orderText) : 0;
+            if (orderText && (!Number.isSafeInteger(order) || order < 1 || seen?.rows.some(q => q.order === order))) {
+              errors.push({ row: rowNo, message: 'Question order must be a unique positive integer' });
+              continue;
+            }
+            if (!seen && !order && existingApp && applicationQuestions(existingApp).length > 1) {
+              errors.push({ row: rowNo, message: `${lesson.code} already has an Application Test` });
+              continue;
+            }
+            if ((!seen && existingApp && existingApp.enabled !== false) || (seen && (!order || seen.rows.some(q => !q.order)))) {
+              errors.push({ row: rowNo, message: `${lesson.code} already has an Application Test` });
+              continue;
+            }
+            const rows = [...(seen?.rows ?? []), { id: existingApp && !seen ? 'legacy' : randomUUID(), question, referenceAnswer, order }].sort((a, b) => a.order - b.order);
+            const questions = rows.map(({ id, question, referenceAnswer }) => ({ id, question, referenceAnswer }));
+            const data = { scenario: rows[0].question, referenceAnswer: rows[0].referenceAnswer, assessmentCriteria, enabled: true,
+              ...(order || Array.isArray(existingApp?.questions) ? { questions } : {}) };
+            if (seen) {
+              await tx.applicationTest.update({ where: { id: seen.id }, data });
+              applicationSeen.set(lesson.code, { ...seen, rows });
+            } else {
+              const saved = existingApp
+                ? await tx.applicationTest.update({ where: { id: existingApp.id }, data })
+                : await tx.applicationTest.create({ data: { ...data, lessonId: lesson.id, courseId, language: importLanguage,
+                    code: await this.freeApplicationCode(courseId, lesson, tx) } });
+              applicationSeen.set(lesson.code, { id: existingApp?.id ?? saved.id, rows });
+            }
           } else {
-            await tx.applicationTest.create({
+            const count = await tx.knowledgeQuestion.count({
+              where: { lessonId: lesson.id, language: importLanguage },
+            });
+            await tx.knowledgeQuestion.create({
               data: {
                 lessonId: lesson.id,
                 courseId,
-                language: defaultLanguage,
-                code: await this.freeApplicationCode(courseId, lesson, tx),
-                scenario: question,
+                language: importLanguage,
+                code: await this.freeKnowledgeCode(courseId, lesson, tx),
+                question,
                 referenceAnswer,
-                enabled: true,
+                sortOrder: count,
               },
             });
           }
-        } else {
-          const count = await tx.knowledgeQuestion.count({
-            where: { lessonId: lesson.id, language: defaultLanguage },
-          });
-          await tx.knowledgeQuestion.create({
-            data: {
-              lessonId: lesson.id,
-              courseId,
-              language: defaultLanguage,
-              code: await this.freeKnowledgeCode(courseId, lesson, tx),
-              question,
-              referenceAnswer,
-              sortOrder: count,
-            },
-          });
+          byLesson[lesson.code] = (byLesson[lesson.code] ?? 0) + 1;
+          added++;
         }
-        byLesson[lesson.code] = (byLesson[lesson.code] ?? 0) + 1;
-        added++;
-      }
-      return { added, byLesson, errors };
-    });
+        return { added, byLesson, errors };
+      },
+      revision,
+    );
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { code: true, defaultContentLanguage: true },
-    });
-    if (!course) {
-      throw new NotFoundException({
-        code: 'COURSE_NOT_FOUND',
-        message: 'Course not found',
-      });
-    }
-    const lessons = await this.prisma.lesson.findMany({
-      where: { courseId, archivedAt: null },
-      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-      include: { localizations: true },
-    });
-    const header = [
-      'Course ID',
-      'Lesson ID',
-      'Lesson title',
-      'Type',
-      'Question',
-      'Reference answer',
+    const { courseCode, lessons } = await this.templateIdentifiers(courseId);
+    const lines = [
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
     ];
-    const lines = [header.join(',')];
     for (const lesson of lessons) {
-      const title =
-        lesson.localizations
-          .find((loc) => loc.language === course.defaultContentLanguage)
-          ?.title.trim() ||
-        lesson.localizations.find((loc) => loc.title.trim())?.title.trim() ||
-        lesson.code;
       lines.push(
-        [course.code, lesson.code, title, '', '', ''].map(csvField).join(','),
+        [courseCode, lesson.code, '', '', '', ''].map(csvField).join(','),
       );
     }
     return `\uFEFF${lines.join('\r\n')}\r\n`;
@@ -1016,15 +1109,20 @@ export class CourseAuthoringService {
       });
   }
 
-  private async defaultLanguageOf(
-    courseId: string,
-    db: Db = this.prisma,
-  ): Promise<string> {
-    const course = await db.commerceCourse.findUnique({
+  private async understandingLanguageOf(courseId: string, language: unknown, db: Db) {
+    const requested = parseOptionalLanguage(language, 'language');
+    const course = await db.commerceCourse.findUniqueOrThrow({
       where: { id: courseId },
-      select: { defaultContentLanguage: true },
+      select: { defaultContentLanguage: true, learningLanguages: true },
     });
-    return course?.defaultContentLanguage ?? 'en-GB';
+    const languages = parseLearningLanguages(course.learningLanguages) ?? [course.defaultContentLanguage];
+    if (requested && !languages.includes(requested)) {
+      throw new BadRequestException({
+        code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE',
+        message: 'Choose a learning language enabled for this course.',
+      });
+    }
+    return requested ?? course.defaultContentLanguage;
   }
 
   /** 过渡用：本课程里还没被占用的 A-{课时号}{序号}。 */
@@ -1075,7 +1173,7 @@ export class CourseAuthoringService {
     const lesson = await db.lesson.findFirst({
       where: { id: lessonId, courseId, archivedAt: null },
       include: {
-        localizations: true,
+        localizations: { include: { videoSegments: { orderBy: { sortOrder: 'asc' } } } },
         learningPoints: true,
         exhibits: true,
         triggers: true,

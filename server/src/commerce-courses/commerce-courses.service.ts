@@ -9,7 +9,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
 import { pickSummaryLocalization, summaryTitle } from './course-summary';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
-import { syncTextPointsInTx } from './text-points';
+import { writeLessonFields } from './study-write';
+import type { LegacyLessonEdit, LegacyRevision } from './course-write';
 import { lockCourse, runCourseWrite, type CourseTx } from './course-write';
 import {
   assertCategoryBinding,
@@ -29,6 +30,7 @@ import {
   type LearningMode,
   type LocalizationPatch,
 } from './course-info';
+import { lessonVideoDuration } from './lesson-video-segments';
 import { categoryRef } from './localized-fields';
 import {
   allocate,
@@ -38,6 +40,7 @@ import {
   peekCourseCode,
 } from './code-allocator';
 import { optionalString } from './input';
+import { lessonListVersion } from './lesson-list-version';
 import { withDefaultLanguageTests } from './lesson-tests';
 
 /** 新建请求体：新写法带 `titles`；旧写法 `title` + `language` 照常接受。 */
@@ -269,7 +272,16 @@ export class CommerceCoursesService {
   }
 
   async detail(id: string) {
-    const course = await this.prisma.commerceCourse.findUnique({
+    // Prisma includes, the lesson-list hashes and completeness must describe
+    // one committed revision, even if a writer commits between SELECTs.
+    return this.prisma.$transaction(
+      tx => this.readDetail(tx, id),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 60_000 },
+    );
+  }
+
+  private async readDetail(tx: CourseTx, id: string) {
+    const course = await tx.commerceCourse.findUnique({
       where: { id },
       include: {
         category: true,
@@ -281,7 +293,7 @@ export class CommerceCoursesService {
           where: { archivedAt: null },
           orderBy: { sortOrder: 'asc' },
           include: {
-            localizations: { include: { video: true } },
+            localizations: { include: { video: true, videoSegments: { select: { id: true, assetId: true, durationSeconds: true } } } },
             exhibits: {
               include: { media: true, thumbnail: true },
               orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
@@ -303,12 +315,26 @@ export class CommerceCoursesService {
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
       });
-    // 测试按语言保存；在 B14 之前页面仍只认默认内容语言的那一份（lesson.applicationTest）。
+    // Retain the default-language fields for older BackOffice clients.
     const shaped = withDefaultLanguageTests(course);
     // 完成度和 Publish 门禁用同一条路径（先拍快照再算），详情里看到的就是发布时会判的。
-    const completeness = await this.publishing.completenessForDraft(course.id);
+    const completeness = await this.publishing.completenessForDraft(course.id, tx);
     return {
       ...shaped,
+      lessons: shaped.lessons.map((lesson, index) => ({
+        ...lesson,
+        localizations: lesson.localizations.map(({ videoSegments, ...loc }) => ({
+          ...loc,
+          lessonVideoDurationSeconds: lessonVideoDuration(lesson.id, loc.language, { ...loc, videoSegments }),
+        })),
+        readingListVersion: lessonListVersion(lesson.id, lesson.readings),
+        knowledgeListVersion: lessonListVersion(course.defaultContentLanguage, lesson.questions),
+        understandingByLanguage: Object.fromEntries((parseLearningLanguages(course.learningLanguages) ?? [course.defaultContentLanguage]).map(language => {
+          const questions = course.lessons[index].questions.filter(question => question.language === language);
+          const applicationTest = lesson.applicationTests.find(test => test.language === language) ?? null;
+          return [language, { questions, applicationTest, knowledgeListVersion: lessonListVersion(language, questions) }];
+        })),
+      })),
       category: categoryRef(course.category),
       completeness,
     };
@@ -330,7 +356,11 @@ export class CommerceCoursesService {
    * 软删除课程（PRD §22 / §8）：置 liveStatus=OFFLINE + archivedAt，清理运营位并写审计历史；
    * 不物理删除且不复用 Course ID，已存在的 Portal 历史记录仍可解析。
    */
-  async archiveCourse(id: string, actorEmployeeId: string | null) {
+  async archiveCourse(
+    id: string,
+    actorEmployeeId: string | null,
+    reason?: string,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       // Knowledge writers lock their course before acquiring the source course lock.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
@@ -370,7 +400,10 @@ export class CommerceCoursesService {
         data: {
           courseId: id,
           actorEmployeeId,
-          action: HISTORY_ACTIONS.DELETE_COURSE,
+          action: reason
+            ? HISTORY_ACTIONS.ARCHIVE
+            : HISTORY_ACTIONS.DELETE_COURSE,
+          ...(reason ? { reason } : {}),
           detail: {
             courseCode: course.code,
             fromLiveStatus: course.liveStatus,
@@ -384,6 +417,44 @@ export class CommerceCoursesService {
         code: course.code,
         archivedAt: archivedAt.toISOString(),
       };
+    });
+  }
+
+  async unarchiveCourse(
+    id: string,
+    actorEmployeeId: string | null,
+    reason: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      // The source-state trigger can update knowledge courses in this transaction.
+      await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "CommerceCourse" WHERE id = ${id} FOR UPDATE`;
+      const course = await tx.commerceCourse.findUnique({
+        where: { id },
+        select: { archivedAt: true, liveStatus: true },
+      });
+      if (!course) {
+        throw new NotFoundException({
+          code: 'COURSE_NOT_FOUND',
+          message: 'Course not found',
+        });
+      }
+      if (!course.archivedAt) return course;
+      const result = await tx.commerceCourse.update({
+        where: { id },
+        data: { archivedAt: null, liveStatus: 'OFFLINE' },
+        select: { archivedAt: true, liveStatus: true },
+      });
+      await tx.courseAuthoringActivity.create({
+        data: {
+          courseId: id,
+          actorEmployeeId,
+          action: HISTORY_ACTIONS.UNARCHIVE,
+          reason,
+          detail: { from: course.liveStatus, to: result.liveStatus },
+        },
+      });
+      return result;
     });
   }
 
@@ -517,11 +588,15 @@ export class CommerceCoursesService {
     id: string,
     body: CourseUpdateBody,
     actorEmployeeId: string | null = null,
+    revision?: LegacyRevision,
   ) {
     const patch = this.parseCourseUpdate(body);
     try {
-      await runCourseWrite(this.prisma, id, (tx) =>
-        this.applyCourseUpdate(tx, id, patch, actorEmployeeId),
+      await runCourseWrite(
+        this.prisma,
+        id,
+        (tx) => this.applyCourseUpdate(tx, id, patch, actorEmployeeId),
+        revision,
       );
     } catch (error) {
       if (
@@ -712,11 +787,14 @@ export class CommerceCoursesService {
     });
   }
 
-  async updateLocalization(id: string, language: string, body: unknown) {
+  async updateLocalization(id: string, language: string, body: unknown, revision?: LegacyRevision) {
     const courseLanguage = parseLanguage(language, 'language');
     const patch = parseLocalizationPatch(body);
-    await runCourseWrite(this.prisma, id, (tx) =>
-      this.saveLocalization(tx, id, courseLanguage, patch),
+    await runCourseWrite(
+      this.prisma,
+      id,
+      (tx) => this.saveLocalization(tx, id, courseLanguage, patch),
+      revision,
     );
     return this.detail(id);
   }
@@ -729,6 +807,7 @@ export class CommerceCoursesService {
     id: string,
     body: unknown,
     actorEmployeeId: string | null,
+    revision?: LegacyRevision,
   ) {
     const input = parseInformation(body);
     await runCourseWrite(this.prisma, id, async (tx) => {
@@ -759,7 +838,7 @@ export class CommerceCoursesService {
       for (const [language, patch] of input.localizations) {
         await this.saveLocalization(tx, id, language, patch);
       }
-    });
+    }, revision);
     return this.detail(id);
   }
 
@@ -782,7 +861,7 @@ export class CommerceCoursesService {
    * 两种语言的课时信息各一行。课时名没填就留空，完整性规则报 Required，不替用户编一个。
    * 旧请求体的 `title` + `language` 照常接受；`code` 不再由调用方指定。
    */
-  async createLesson(id: string, body: LessonCreateBody) {
+  async createLesson(id: string, body: LessonCreateBody, revision?: LegacyRevision) {
     const titles = parseTitles(body.titles);
     const legacyTitle = optionalString(body.title, 'title');
     const requestedLanguage = parseOptionalLanguage(body.language, 'language');
@@ -820,7 +899,7 @@ export class CommerceCoursesService {
             },
           },
         });
-      });
+      }, revision);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -840,12 +919,16 @@ export class CommerceCoursesService {
    * 改课时：Lesson ID 和位置不能通过编辑改（改位置用 reorder），发来的 `sortOrder` 忽略；
    * 发来的 `code` 与现有的不同就整个请求 400，什么都不写。课时名清空就保持为空。
    */
-  async updateLesson(id: string, lessonId: string, body: LessonUpdateBody) {
+  async updateLesson(id: string, lessonId: string, body: LessonUpdateBody, revision?: LegacyRevision) {
     const code = optionalString(body.code, 'code');
     const title = optionalString(body.title, 'title');
     const description = nullableText(body.description, 'description');
     const textHtml = nullableText(body.textHtml, 'textHtml');
     const requestedLanguage = parseOptionalLanguage(body.language, 'language');
+    const fields: LegacyLessonEdit['fields'] = [];
+    if (title !== undefined) fields.push('title');
+    if (description !== undefined) fields.push('description');
+    if (textHtml !== undefined) fields.push('textHtml');
     try {
       await runCourseWrite(this.prisma, id, async (tx) => {
         const lesson = await tx.lesson.findUnique({
@@ -871,37 +954,19 @@ export class CommerceCoursesService {
         }
         const course = await tx.commerceCourse.findUniqueOrThrow({
           where: { id },
-          select: { defaultContentLanguage: true },
+          select: { defaultContentLanguage: true, revision: true },
         });
         const language = requestedLanguage ?? course.defaultContentLanguage;
-        if (
-          title !== undefined ||
-          description !== undefined ||
-          textHtml !== undefined
-        ) {
-          // 只写本次提交的字段：先读后整行写回会在并发保存（例如标题与正文
-          // 同时提交）时用旧值互相覆盖，把正文 textHtml 清空并连带删除文本学习点。
-          await tx.lessonLocalization.upsert({
-            where: { lessonId_language: { lessonId, language } },
-            create: {
-              lessonId,
-              language,
-              title: title ?? '',
-              description: description ?? null,
-              textHtml: textHtml ?? null,
-            },
-            update: {
-              ...(title !== undefined ? { title } : {}),
-              ...(description !== undefined ? { description } : {}),
-              ...(textHtml !== undefined ? { textHtml } : {}),
-            },
+        await writeLessonFields(tx, lessonId, language, { title, description, textHtml });
+        if (fields.length) {
+          const stamp = { revision: course.revision, language, fields };
+          await tx.lessonLegacyWrite.upsert({
+            where: { lessonId },
+            create: { lessonId, ...stamp },
+            update: stamp,
           });
-          if (textHtml !== undefined) {
-            // 盖章后的正文在同一事务里存好；detail() 读回的就是盖过章的那份
-            await syncTextPointsInTx(tx, lessonId, language, textHtml);
-          }
         }
-      });
+      }, revision, { lessonId, fields, language: requestedLanguage });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -917,9 +982,12 @@ export class CommerceCoursesService {
     return this.detail(id);
   }
 
-  async deleteLesson(id: string, lessonId: string) {
-    await runCourseWrite(this.prisma, id, (tx) =>
-      this.removeLesson(tx, id, lessonId),
+  async deleteLesson(id: string, lessonId: string, revision?: LegacyRevision) {
+    await runCourseWrite(
+      this.prisma,
+      id,
+      (tx) => this.removeLesson(tx, id, lessonId),
+      revision,
     );
     return this.detail(id);
   }
@@ -964,7 +1032,7 @@ export class CommerceCoursesService {
     }
   }
 
-  async reorderLessons(id: string, lessonIds: string[]) {
+  async reorderLessons(id: string, lessonIds: string[], revision?: LegacyRevision) {
     if (
       !Array.isArray(lessonIds) ||
       lessonIds.some((lessonId) => typeof lessonId !== 'string') ||
@@ -1002,7 +1070,7 @@ export class CommerceCoursesService {
           data: { sortOrder: index + 1 },
         });
       }
-    });
+    }, revision);
     return this.detail(id);
   }
 

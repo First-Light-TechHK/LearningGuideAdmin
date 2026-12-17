@@ -19,6 +19,7 @@ export function NotificationPreview({
   channel,
   label,
   locale,
+  messageLocale = locale,
   sample = true,
 }: {
   template?: NotificationTemplate
@@ -26,6 +27,7 @@ export function NotificationPreview({
   channel: NotificationChannel
   label?: string
   locale: Locale
+  messageLocale?: Locale
   sample?: boolean
 }) {
   const content = previewContent(copy, channel)
@@ -42,26 +44,25 @@ export function NotificationPreview({
     return (
       <div className="notificationPreviewPanel" data-testid="notification-preview">
         {head}
-        <div className="notificationMailInbox">
+        <div className="notificationMailInbox" lang={messageLocale}>
           <span className="notificationMailFrom">Learning Guide &lt;no-reply@…&gt;</span>
           <span className="notificationMailSubject">
-            {content.subject || t(locale, 'notification.preview.subjectPlaceholder')}
+            {content.subject || t(messageLocale, 'notification.preview.subjectPlaceholder')}
           </span>
         </div>
-        <div className="notificationMailBody">
+        <div className="notificationMailBody" lang={messageLocale}>
           <div className="notificationMailBrand">
             <span className="notificationMailLogo">LG</span>
             <strong>Learning Guide</strong>
           </div>
           <p className="notificationMailText">
-            {content.body || t(locale, 'notification.preview.emailBodyPlaceholder')}
+            {content.body || t(messageLocale, 'notification.preview.emailBodyPlaceholder')}
           </p>
           {content.buttonText ? (
             <span className="notificationPreviewButton">{content.buttonText}</span>
           ) : null}
           <p className="notificationMailFooter">
-            You're receiving this email because you have a Learning Guide subscription.
-            Learning Guide Ltd · Privacy policy
+            {t(messageLocale, 'notification.preview.emailFooter')}
           </p>
         </div>
       </div>

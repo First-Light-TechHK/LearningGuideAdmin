@@ -44,7 +44,7 @@ export type CourseCompleteness = {
   completedSteps: number;
   canPublish: boolean;
   publishBlockers: string[];
-  publishBlockerCodes?: Array<'COURSE_INFORMATION' | 'LESSON_STUDY'>;
+  publishBlockerCodes?: Array<'COURSE_INFORMATION' | 'LESSON_STUDY' | 'LESSON_DELIVERY_LIMIT'>;
   issues?: CourseIssue[];
   incompleteLessons?: IncompleteLesson[];
 };
@@ -52,6 +52,7 @@ export type CourseCompleteness = {
 export type CourseLocalization = {
   language: string;
   title: string;
+  licensor?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -73,6 +74,8 @@ export type LessonLocalization = {
     createdAt?: string | null;
   } | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; assetId: string; durationSeconds: number | null; originalName?: string | null }>;
+  lessonVideoDurationSeconds?: number | null;
 };
 
 export type ExhibitMedia = {
@@ -99,16 +102,21 @@ export type Exhibit = {
 
 export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
-export type ApplicationTest = { scenario: string; referenceAnswer: string | null; enabled?: boolean };
+export type ApplicationTest = { questions?: Array<{ id: string; question: string; referenceAnswer: string }>; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
+
+type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
 
 export type Lesson = {
+  understandingByLanguage?: Record<string, LessonUnderstanding>;
   id: string;
   code: string;
   sortOrder: number;
   localizations: LessonLocalization[];
   exhibits: Exhibit[];
   readings: Reading[];
+  readingListVersion?: string;
   questions: Question[];
+  knowledgeListVersion?: string;
   applicationTest: ApplicationTest | null;
   learningPoints: Array<{
     id?: string;
@@ -117,10 +125,11 @@ export type Lesson = {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     sortOrder?: number;
     anchorHeading?: string | null;
   }>;
-  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number }>;
+  triggers?: Array<{ id?: string; language: string; exhibitId: string; timeSeconds: number; endTimeSeconds?: number | null; videoSegmentId?: string | null }>;
 };
 
 export type CoursePlan = {
@@ -174,6 +183,7 @@ export type CourseCategory = {
 };
 
 export type CourseDetail = {
+  revision?: number;
   id: string;
   code: string;
   slug: string;
@@ -272,12 +282,13 @@ export type PreviewLesson = {
   description: string | null;
   videoAssetId: string | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; assetId: string; durationSeconds: number | null }>;
   textHtml: string | null;
-  learningPoints: Array<{ code: string; title: string; source: string; timeSeconds: number | null }>;
+  learningPoints: Array<{ code: string; title: string; source: string; timeSeconds: number | null; videoSegmentId?: string | null }>;
   exhibits: Array<{ code: string; type: string; mediaAssetId: string | null; title: string; description: string | null }>;
   readings: Array<{ type: string; title: string; author: string | null; whyRecommended: string | null }>;
   knowledgeTest: { enabled: boolean; questions: Array<{ code: string; question: string }> };
-  applicationTest: { scenario: string } | null;
+  applicationTest: { scenario: string; questions?: Array<{ id: string; question: string }> } | null;
   trial: { videoCutoffSeconds: number | null; textCutoffLearningPointId: string | null; status: string } | null;
 };
 
@@ -292,6 +303,7 @@ export type PreviewCourse = {
   defaultContentLanguage: string;
   coverUrl: string | null;
   title: string;
+  licensor?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -314,13 +326,27 @@ export type PortalPreviewLink = {
   versionId: string | null;
 };
 
+export type PortalPreviewContent = {
+  id: string;
+  title?: string;
+  type: string;
+  mode?: string;
+  url?: string;
+  startSeconds?: number | null;
+  videoSegment?: { id: string; index: number; offsetSeconds: number; durationSeconds: number | null };
+  html?: string;
+  nodes?: Array<{ id: string; title: string; description?: string; thumbnail?: string; triggerTime?: number; url?: string; type?: string }>;
+};
+
 /** Admin 自建 Portal 风格预览页读取的投影详情（与 Portal v1 投影同构）。 */
 export type PortalPreviewDetail = {
   id: string;
   slug: string;
   code: string;
   title: string;
+  titlesByLanguage?: Record<string, string>;
   subtitle: string | null;
+  licensor?: string | null;
   shortDescription: string | null;
   description: string | null;
   category: string | null;
@@ -334,6 +360,13 @@ export type PortalPreviewDetail = {
   defaultContentLanguage: string | null;
   whatYouLearn: unknown;
   provides: unknown;
+  detailByLanguage?: Record<string, {
+    licensor?: string | null;
+    shortDescription: string | null;
+    overview: string | null;
+    whatYouLearn: unknown;
+    provides: unknown;
+  }>;
   lessonCount: number;
   totalDurationSeconds: number;
   trial?: { enabled: boolean; lessonIds: string[] };
@@ -360,15 +393,13 @@ export type PortalPreviewDetail = {
         textCutoffLearningPointId: string | null;
         textCutoffCode: string | null;
       } | null;
-      contents: Array<{
-        id: string;
-        title?: string;
-        type: string;
-        mode?: string;
-        url?: string;
-        startSeconds?: number | null;
-        html?: string;
-        nodes?: Array<{ id: string; title: string; triggerTime?: number; url?: string; type?: string }>;
+      titlesByLanguage?: Record<string, string>;
+      contents: PortalPreviewContent[];
+      mediaByLanguage?: Record<string, {
+        summary?: string | null;
+        durationSeconds: number | null;
+        contents: PortalPreviewContent[];
+        videoCutoffSeconds?: number | null;
       }>;
     }>;
   }>;

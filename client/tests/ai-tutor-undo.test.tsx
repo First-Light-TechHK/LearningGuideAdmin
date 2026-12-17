@@ -73,9 +73,10 @@ test('取消撤回保留输入草稿和对话', async () => {
 })
 
 test('用户消息保留原有 Markdown 展示，不抽取回答来源', async () => {
-  await openChat('Question [Source: private note]')
+  await openChat('**Question** [Source: private note]')
   const bubble = document.querySelector('.chat-bubble-user')
   assert.match(bubble?.textContent ?? '', /Question \[Source: private note\]/)
   assert.ok(bubble?.querySelector('.wmde-markdown'))
+  assert.equal(bubble?.querySelector('strong')?.textContent, 'Question')
   assert.equal(bubble?.querySelector('.tutor-answer'), null)
 })

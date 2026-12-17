@@ -26,6 +26,8 @@ export type InfoDraft = {
   categoryId: string;
   titleEn: string;
   titleZh: string;
+  licensorEn?: string;
+  licensorZh?: string;
   descEn: string;
   descZh: string;
   overviewEn: string;
@@ -41,6 +43,7 @@ export type InfoDraft = {
 export function informationBody(draft: InfoDraft, addLearningLanguages: string[] = []) {
   const side = (language: 'en' | 'zh') => ({
     title: (language === 'en' ? draft.titleEn : draft.titleZh).trim(),
+    licensor: (language === 'en' ? draft.licensorEn : draft.licensorZh)?.trim() || null,
     shortDescription: (language === 'en' ? draft.descEn : draft.descZh).trim(),
     overview: (language === 'en' ? draft.overviewEn : draft.overviewZh).trim(),
     whatYouLearn: draft.learnRows.map((row) => row[language].trim()),
@@ -65,7 +68,7 @@ export function understandingImportForm(file: Blob, language: string, lessonId?:
   return form;
 }
 
-export type PointDraft = { id?: string; code?: string; clientId?: string; title: string; timeText: string };
+export type PointDraft = { id?: string; code?: string; clientId?: string; videoSegmentId?: string; title: string; timeText: string };
 
 /**
  * 时间输入框里的文字 → 要发给服务器的值：
@@ -90,18 +93,19 @@ export function videoPointsBody(language: string, rows: PointDraft[]) {
     points: rows.map((row) => ({
       ...(row.id ? { id: row.id } : {}),
       ...(row.code ? { code: row.code } : {}),
+      ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}),
       title: row.title,
       timeSeconds: timeToSend(row.timeText),
     })),
   };
 }
 
-export type TriggerDraft = { exhibitId: string; timeText: string };
+export type TriggerDraft = { exhibitId: string; timeText: string; endTimeText?: string; videoSegmentId?: string };
 
 export function triggersBody(language: string, rows: TriggerDraft[]) {
   return {
     language,
-    triggers: rows.map((row) => ({ exhibitId: row.exhibitId || null, timeSeconds: timeToSend(row.timeText) })),
+    triggers: rows.map((row) => ({ exhibitId: row.exhibitId || null, timeSeconds: timeToSend(row.timeText), ...(row.endTimeText !== undefined ? { endTimeSeconds: timeToSend(row.endTimeText) } : {}), ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}) })),
   };
 }
 

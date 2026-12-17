@@ -1,7 +1,10 @@
+import { useCourseExport } from '../../lib/useCourseExport';
+import { courseText, courseUiLocale } from '../../lib/i18n/courseText';
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { CourseDetail, CourseIssue, CourseVersion, HistoryPage, IncompleteLesson, PortalPreviewLink } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
+import { requestPublication } from '../../lib/coursePublication';
 import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities';
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
 import { fadeIn, runPublishMotion } from './versionMotion';
@@ -14,7 +17,7 @@ import { serverText } from '../../lib/i18n/serverText';
 import { formatCourseIssue, type IssueFormatCourse } from '../../lib/courseIssues';
 import { useResizableColumns } from '../../components/resizableColumns';
 import { Field, Modal } from './shared';
-import { L, buttonStyle, dangerBtn, fmtDate, inputStyle, liveStatusLabel, primaryBtn } from './shared-utils';
+import { buttonStyle, dangerBtn, fmtDate, inputStyle, liveStatusLabel, primaryBtn } from './shared-utils';
 import { historyActionLabel, historyDetailText } from './versionHistory';
 
 
@@ -26,7 +29,6 @@ function fmtDay(value: string, locale: string): string {
   return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' }).format(date);
 }
 
-const asLoc = (locale: string): 'zh-CN' | 'en-GB' => (locale.startsWith('zh') ? 'zh-CN' : 'en-GB');
 
 function publishIssueDetails(
   locale: string,
@@ -38,7 +40,7 @@ function publishIssueDetails(
   if (issues.length === 0) return null;
   return (
     <div style={{ marginTop: 8, borderTop: danger ? '1px solid #F1C6B6' : '1px solid #E7D9B5', paddingTop: 8 }}>
-      <strong>{L(locale, '具体需要处理的内容', 'Specific items to review')}</strong>
+      <strong>{courseText(locale, 'course.versionHistory.specificItemsReview')}</strong>
       <div
         data-testid={danger ? 'publish-blocked-issue-list' : 'publish-issue-detail-list'}
         style={{ maxHeight: 220, overflowY: 'auto', marginTop: 4, paddingRight: 4 }}
@@ -73,6 +75,7 @@ function versionSourceLabel(version: CourseVersion, locale: string): string {
 export function CourseVersionsSection({
   locale,
   course,
+  selectedContentLanguage,
   versions: versionsProp,
   history,
   historyPage,
@@ -85,6 +88,7 @@ export function CourseVersionsSection({
 }: {
   locale: string;
   course: CourseDetail;
+  selectedContentLanguage?: string | null;
   versions: CourseVersion[];
   history: HistoryPage | null;
   historyPage: number;
@@ -119,7 +123,8 @@ export function CourseVersionsSection({
   const [importBusy, setImportBusy] = useState(false);
   const [importProgress, setImportProgress] = useState<number | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportBusy, setExportBusy] = useState(false);
+  const { run: runExport, exportingId } = useCourseExport(course.id);
+  const exportBusy = exportingId !== null;
 
   // 导出完成后本地把线上版本标成已导出（服务端 worker 已写 exportedAt；不再多发一次请求）；props 一变就作废。
   const [exportedLocally, setExportedLocally] = useState<{ source: CourseVersion[]; id: string; at: string } | null>(null);
@@ -142,7 +147,7 @@ export function CourseVersionsSection({
   const motionPending = useRef<Pending | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const [tethers, setTethers] = useState<{ draft: string | null; live: string | null }>({ draft: null, live: null });
-  const tt = (key: string, vars?: Record<string, string>) => t(asLoc(locale), `course.ui.versions.${key}`, vars);
+  const tt = (key: string, vars?: Record<string, string>) => t(courseUiLocale(locale), `course.ui.versions.${key}`, vars);
   /** 把句子里的 {v} 渲染成加粗的版本名。 */
   const withStrong = (key: string, v: string, vars: Record<string, string> = {}) => {
     const parts = tt(key, { ...vars, v: '\u0001' }).split('\u0001');
@@ -156,17 +161,14 @@ export function CourseVersionsSection({
     // 能不能发布由服务器说了算：点了就发请求，被拒时（PUBLISH_BLOCKED）按服务器给的原因列出来。
     setBusy(true);
     setBlocked(null);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/publish`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ notifyLearners }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/publish`, { notifyLearners }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setPublishOpen(false);
       // 动效只在重载后“线上版本变了”时播放（重载失败 / 被服务端拒绝都不播）
       motionPending.current = { kind: 'publish', previousLiveId: liveVersion?.id ?? null, name: nextName ?? '' };
-      onNotice(L(locale, '发布成功。', 'Published successfully.'));
+      onNotice(courseText(locale, 'course.versionHistory.publishedSuccessfully'));
       await onReload();
     } else if (failureCode(result) === 'PUBLISH_BLOCKED') {
       const details = result.details ?? {};
@@ -176,7 +178,7 @@ export function CourseVersionsSection({
       setBlocked({ codes, lessons, issues });
     } else {
       setPublishOpen(false);
-      reportFailure(L(locale, '发布失败', 'Publish failed'), result);
+      reportFailure(courseText(locale, 'course.versionHistory.publishFailed'), result);
     }
   }
 
@@ -187,11 +189,11 @@ export function CourseVersionsSection({
     if (result.success) {
       setDeleteOpen(false);
       motionPending.current = { kind: 'draft' };
-      onNotice(L(locale, '草稿已删除。', 'Draft deleted.'));
+      onNotice(courseText(locale, 'course.versionHistory.draftDeleted'));
       await onReload();
     } else {
       setDeleteOpen(false);
-      reportFailure(L(locale, '删除草稿失败', 'Delete draft failed'), result);
+      reportFailure(courseText(locale, 'course.versionHistory.deleteDraftFailed'), result);
     }
   }
 
@@ -207,34 +209,31 @@ export function CourseVersionsSection({
     if (result.success) {
       setRestoreVersion(null);
       motionPending.current = { kind: 'restore', id: restoreVersion.id };
-      onNotice(L(locale, '版本已恢复到草稿。', 'Version restored to the draft.'));
+      onNotice(courseText(locale, 'course.versionHistory.versionRestoredDraft'));
       await onReload();
     } else {
       setRestoreVersion(null);
-      reportFailure(L(locale, '恢复失败', 'Restore failed'), result);
+      reportFailure(courseText(locale, 'course.versionHistory.restoreFailed'), result);
     }
   }
 
   async function changeStatus() {
     if (!statusReason.trim()) {
-      onNotice(L(locale, '请填写原因。', 'Reason is required.'));
+      onNotice(courseText(locale, 'course.versionHistory.reasonRequired'));
       return;
     }
     setBusy(true);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/live-status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: statusTarget, reason: statusReason }),
-    });
+    const result = await requestPublication(`/api/backoffice/courses/${course.id}/live-status`, { status: statusTarget, reason: statusReason }, locale);
     setBusy(false);
+    if (!result) return;
     if (result.success) {
       setStatusOpen(false);
       setStatusReason('');
-      onNotice(L(locale, '状态已更新。', 'Status updated.'));
+      onNotice(courseText(locale, 'course.versionHistory.statusUpdated'));
       await onReload();
     } else {
       setStatusOpen(false);
-      reportFailure(L(locale, '状态更新失败', 'Status update failed'), result);
+      reportFailure(courseText(locale, 'course.versionHistory.statusUpdateFailed'), result);
     }
   }
 
@@ -247,7 +246,7 @@ export function CourseVersionsSection({
     if (!uploaded.success) {
       setImportBusy(false);
       setImportOpen(false);
-      reportFailure(L(locale, '导入失败', 'Import failed'), {
+      reportFailure(courseText(locale, 'course.versionHistory.importFailed'), {
         success: false,
         data: null,
         error: 'INTERNAL_ERROR',
@@ -265,7 +264,7 @@ export function CourseVersionsSection({
     const failImport = (message: string) => {
       setImportBusy(false);
       setImportOpen(false);
-      reportFailure(L(locale, '导入失败', 'Import failed'), {
+      reportFailure(courseText(locale, 'course.versionHistory.importFailed'), {
         success: false,
         data: null,
         error: 'INTERNAL_ERROR',
@@ -275,21 +274,21 @@ export function CourseVersionsSection({
     if (!outcome.ok) {
       failImport(
         outcome.reason === 'timeout'
-          ? L(locale, '课程包校验超时，请稍后重试。', 'Package validation timed out. Try again later.')
-          : outcome.message ?? L(locale, '无法读取课程包校验进度，请稍后重试。', 'Could not read the package validation status. Try again later.'),
+          ? courseText(locale, 'course.versionHistory.packageValidationTimedOutTry')
+          : outcome.message ?? courseText(locale, 'course.versionHistory.couldNotReadPackageValidation'),
       );
       return;
     }
     if (outcome.job.status === 'FAILED') {
       failImport(
         outcome.job.error
-          ? serverText(outcome.job.error, asLoc(locale))
-          : L(locale, '课程包校验失败，请修正后重新上传。', 'Package validation failed. Fix it and upload again.'),
+          ? serverText(outcome.job.error, courseUiLocale(locale))
+          : courseText(locale, 'course.versionHistory.packageValidationFailedFixUpload'),
       );
       return;
     }
     if (outcome.job.status !== 'AWAITING_CONFIRM') {
-      failImport(L(locale, '导入已取消，请重新上传课程包。', 'The import was cancelled. Upload the package again.'));
+      failImport(courseText(locale, 'course.versionHistory.importWasCancelledUploadPackage'));
       return;
     }
     const confirm = await boRequest(`/api/backoffice/courses/import/${uploaded.data.jobId}/confirm`, {
@@ -302,50 +301,36 @@ export function CourseVersionsSection({
       setImportOpen(false);
       setImportFile(null);
       motionPending.current = { kind: 'draft' };
-      onNotice(L(locale, '课程包已导入草稿。', 'Package imported into the draft.'));
+      onNotice(courseText(locale, 'course.versionHistory.packageImportedIntoDraft'));
       await onReload();
     } else {
       setImportOpen(false);
-      reportFailure(L(locale, '导入失败', 'Import failed'), confirm);
+      reportFailure(courseText(locale, 'course.versionHistory.importFailed'), confirm);
     }
   }
 
-  async function exportPackage() {
-    // PRD §16.2：只导出当前线上版本；导出前由服务端再次校验 3 步完整。
-    setExportBusy(true);
-    const start = await boRequest<{ jobId: string }>(`/api/backoffice/courses/${course.id}/export`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ version: 'live' }),
-    });
-    if (!start.success) {
-      setExportBusy(false);
+  function exportPackage() {
+    return runExport(course.id, result => {
       setExportOpen(false);
-      reportFailure(L(locale, '导出失败', 'Export failed'), start);
-      return;
-    }
-    for (let attempt = 0; attempt < 120; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const status = await boRequest<{ status: string; progress: number; error?: string }>(`/api/backoffice/courses/export/${start.data.jobId}`);
-      if (!status.success) continue;
-      if (status.data.status === 'READY') {
-        if (liveVersion) setExportedLocally({ source: versionsProp, id: liveVersion.id, at: new Date().toISOString() });
-        window.location.href = `/api/backoffice/courses/export/${start.data.jobId}/download`;
-        setExportBusy(false);
-        setExportOpen(false);
-        onNotice(L(locale, '课程包正在下载。', 'Course package is downloading.'));
-        return;
+      const action = courseText(locale, 'course.versionHistory.exportFailed');
+      switch (result.kind) {
+        case 'ready': {
+          const id = result.versionId ?? liveVersion?.id;
+          if (id) setExportedLocally({ source: versionsProp, id, at: result.at });
+          onNotice(courseText(locale, 'course.versionHistory.coursePackageDownloading'));
+          return;
+        }
+        case 'error':
+          reportFailure(action, result.failure);
+          return;
+        case 'failed':
+          reportFailure(action, { success: false, data: null, error: 'INTERNAL_ERROR', status: 500,
+            message: result.detail ? serverText(result.detail, courseUiLocale(locale)) : undefined });
+          return;
+        case 'timeout':
+          onNotice(courseText(locale, 'course.versionHistory.exportTimedOut'));
       }
-      if (status.data.status === 'FAILED') {
-        setExportBusy(false);
-        setExportOpen(false);
-        reportFailure(L(locale, '导出失败', 'Export failed'), { success: false, data: null, error: 'INTERNAL_ERROR', message: status.data.error ? serverText(status.data.error, locale.startsWith('zh') ? 'zh-CN' : 'en-GB') : undefined, status: 500 });
-        return;
-      }
-    }
-    setExportBusy(false);
-    setExportOpen(false);
-    onNotice(L(locale, '导出超时。', 'Export timed out.'));
+    });
   }
 
   // 能不能发布服务器已经在课程详情里说了：打开对话框就列出原因（不自己判断）；被拒时（竞争）用 PUBLISH_BLOCKED 的内容。
@@ -355,26 +340,28 @@ export function CourseVersionsSection({
   const shownBlocked = blocked ?? serverBlocked;
   const publishableIssues = course.completeness.issues ?? [];
   const gaps = [
-    !course.completeness.steps.courseInformation.complete ? L(locale, '课程信息', 'Course Information') : null,
+    !course.completeness.steps.courseInformation.complete ? courseText(locale, 'course.versionHistory.courseInformation') : null,
     ...(course.completeness.incompleteLessons ?? []).map(
-      (lesson) => `${L(locale, '课程内容', 'Course Content')}: ${t(asLoc(locale), 'course.ui.blockedLesson', {
+      (lesson) => `${courseText(locale, 'course.versionHistory.courseContent')}: ${t(courseUiLocale(locale), 'course.ui.blockedLesson', {
         position: String(lesson.position),
         code: lesson.code,
-        parts: lesson.parts.map((part) => t(asLoc(locale), `course.ui.part${part}`)).join(locale.startsWith('zh') ? '、' : ', '),
+        parts: lesson.parts.map((part) => t(courseUiLocale(locale), `course.ui.part${part}`)).join(locale.startsWith('zh') ? '、' : ', '),
       })}`,
     ),
-    !course.completeness.steps.trial.complete ? L(locale, '试看设置', 'Trial') : null,
+    !course.completeness.steps.trial.complete ? courseText(locale, 'course.versionHistory.trial') : null,
   ].filter(Boolean) as string[];
 
   async function openVersionPreview(version: CourseVersion) {
+    const query = new URLSearchParams({ versionId: version.id });
+    if (selectedContentLanguage) query.set('contentLanguage', selectedContentLanguage);
     if (previewEntry !== 'portal') {
-      navigate(`/${locale}/course/${course.id}/preview?versionId=${version.id}`);
+      navigate(`/${locale}/course/${course.id}/preview?${query.toString()}`);
       return;
     }
     // portal 模式：带 versionId 生成短时效预览链接并在新标签打开（与编辑器顶部预览同一套逻辑）。
     setPreviewOpeningId(version.id);
     const popup = window.open('about:blank', '_blank');
-    const query = new URLSearchParams({ locale, versionId: version.id });
+    query.set('locale', locale);
     const result = await boRequest<PortalPreviewLink>(
       `/api/backoffice/courses/${course.id}/portal-preview?${query.toString()}`,
     );
@@ -382,7 +369,7 @@ export function CourseVersionsSection({
     if (!result.success) {
       popup?.close();
       onNotice(
-        `${L(locale, '无法生成 Portal 预览链接。', 'Could not create Portal preview link.')} ${result.message ?? result.error}`,
+        `${courseText(locale, 'course.versionHistory.couldNotCreatePortalPreview')} ${result.message ?? result.error}`,
       );
       return;
     }
@@ -429,9 +416,9 @@ export function CourseVersionsSection({
   const statusDotClass = course.liveStatus === 'ONLINE' ? 'isOnline' : course.liveStatus === 'HIDDEN' ? 'isHidden' : 'isOffline';
   const incomplete = course.completeness.incompleteLessons ?? [];
   const stepItems = [
-    { id: 'info', label: L(locale, '课程信息', 'Course Information'), complete: course.completeness.steps.courseInformation.complete },
-    { id: 'content', label: L(locale, '课程内容', 'Course Content'), complete: course.completeness.steps.content.complete },
-    { id: 'trial', label: L(locale, '试看设置', 'Trial'), complete: course.completeness.steps.trial.complete },
+    { id: 'info', label: courseText(locale, 'course.versionHistory.courseInformation'), complete: course.completeness.steps.courseInformation.complete },
+    { id: 'content', label: courseText(locale, 'course.versionHistory.courseContent'), complete: course.completeness.steps.content.complete },
+    { id: 'trial', label: courseText(locale, 'course.versionHistory.trial'), complete: course.completeness.steps.trial.complete },
   ];
   const draftOrigin = (() => {
     if (!hasDraft) return null;
@@ -446,23 +433,11 @@ export function CourseVersionsSection({
   })();
 
   /** 列表行：下一次发布（虚线）→ 各版本；沙盒里已导出系列的较早版本折叠成一行。 */
-  type Row = { kind: 'version'; version: CourseVersion } | { kind: 'fold'; series: number; labels: string[] };
-  const rows = useMemo<Row[]>(() => {
-    const out: Row[] = [];
-    const newestSeries = newest?.versionSeries;
-    const exportedSeries = new Set(sortedVersions.filter((v) => v.exportedAt).map((v) => v.versionSeries));
-    const folded = (v: CourseVersion) => mode === 'sandbox' && v.versionSeries !== newestSeries && exportedSeries.has(v.versionSeries) && !v.exportedAt && !v.isLive;
-    const seenFold = new Set<number>();
-    for (const version of sortedVersions) {
-      if (!folded(version)) { out.push({ kind: 'version', version }); continue; }
-      if (!seenFold.has(version.versionSeries)) {
-        seenFold.add(version.versionSeries);
-        out.push({ kind: 'fold', series: version.versionSeries, labels: sortedVersions.filter((x) => x.versionSeries === version.versionSeries && folded(x)).map((x) => x.versionLabel) });
-      }
-      if (openFolds.has(version.versionSeries)) out.push({ kind: 'version', version });
-    }
-    return out;
-  }, [sortedVersions, openFolds, mode, newest]);
+  const sandbox = mode === 'sandbox';
+  const rows = useMemo(
+    () => versionRows(sortedVersions, openFolds, sandbox),
+    [sortedVersions, openFolds, sandbox],
+  );
   const anyExported = versions.some((version) => version.exportedAt);
 
   // 拴线：虚线从草稿板到“下次发布”节点，实线从线上板到灯；只在两栏布局画。
@@ -516,16 +491,16 @@ export function CourseVersionsSection({
       motionPending.current = null;
       fadeIn(...Array.from(draftPlate?.children ?? []).slice(1), grid.querySelector('[data-testid="version-next"]'));
     }
-  }, [versionsProp, hasDraft]);
+  }, [versionsProp, hasDraft, locale, liveVersion]);
 
   // 导出完成：线上行的节点实心化、Exported 日期从左向右显出
   useLayoutEffect(() => {
-    if (!exportedLocally || !liveVersion) return;
+    if (!exportedLocally || exportedLocally.source !== versionsProp || exportedLocally.id !== liveVersion?.id) return;
     const row = gridRef.current?.querySelector(`[data-testid="version-row-${liveVersion.id}"]`);
     row?.classList.add('course-ui-sealed');
     const timer = window.setTimeout(() => row?.classList.remove('course-ui-sealed'), 400);
     return () => window.clearTimeout(timer);
-  }, [exportedLocally]);
+  }, [exportedLocally, liveVersion, versionsProp]);
 
   const versionCells = (version: CourseVersion) => {
     const origin = versionSourceLabel(version, locale);
@@ -558,9 +533,9 @@ export function CourseVersionsSection({
             </header>
 
             <article className="course-ui-plate isDraft" data-testid="versions-current-draft">
-              <div className="course-ui-plateTop"><span className="course-ui-capLabel">{L(locale, '草稿', 'DRAFT')}</span></div>
+              <div className="course-ui-plateTop"><span className="course-ui-capLabel">{courseText(locale, 'course.versionHistory.draft')}</span></div>
               <div className="course-ui-plateState">
-                <strong>{hasDraft ? (course.draftSourceType === 'IMPORT' ? L(locale, '从课程包导入', 'Imported') : L(locale, '未发布', 'Not published')) : L(locale, '无草稿', 'No draft')}</strong>
+                <strong>{hasDraft ? (course.draftSourceType === 'IMPORT' ? courseText(locale, 'course.versionHistory.imported') : courseText(locale, 'course.versionHistory.notPublished')) : courseText(locale, 'course.versionHistory.noDraft')}</strong>
               </div>
               {hasDraft && (
                 <div className="course-ui-steps" data-testid="versions-draft-steps">
@@ -592,17 +567,17 @@ export function CourseVersionsSection({
               )}
               {(canPublish || canImport) && (
                 <div className="course-ui-plateActions">
-                  {canPublish && actionButton('publish', L(locale, '发布', 'Publish'), {
+                  {canPublish && actionButton('publish', courseText(locale, 'course.versionHistory.publish'), {
                     style: primaryBtn, testId: 'publish-open', disabled: busy, reason: hasDraft ? null : tt('hintNoDraft'),
                     onClick: () => { setBlocked(null); setPublishOpen(true); },
                   })}
-                  {canPublish && actionButton('delete', L(locale, '删除草稿', 'Delete draft'), {
+                  {canPublish && actionButton('delete', courseText(locale, 'course.versionHistory.deleteDraft'), {
                     style: dangerBtn, disabled: busy, reason: !hasDraft ? tt('hintNothingToDelete') : !live ? tt('hintPublishFirst') : null,
                     onClick: () => setDeleteOpen(true),
                   })}
                   {canImport && (
                     <button type="button" style={{ ...buttonStyle, marginLeft: 'auto' }} disabled={busy} onClick={() => setImportOpen(true)}>
-                      {L(locale, '导入课程包', 'Import package')}
+                      {courseText(locale, 'course.versionHistory.importPackage')}
                     </button>
                   )}
                 </div>
@@ -611,7 +586,7 @@ export function CourseVersionsSection({
 
             <article className="course-ui-plate isLive" data-testid="versions-current-live">
               <div className="course-ui-plateTop">
-                <span className="course-ui-capLabel">{L(locale, '线上', 'LIVE')}</span>
+                <span className="course-ui-capLabel">{courseText(locale, 'course.versionHistory.live')}</span>
                 {live && <span>{live.publishedBy ? tt('publishedBy', { date: fmtDate(live.wentLiveAt ?? live.createdAt, locale), name: live.publishedBy }) : tt('publishedOn', { date: fmtDate(live.wentLiveAt ?? live.createdAt, locale) })}</span>}
               </div>
               <div className="course-ui-plateState" data-testid="versions-live-state">
@@ -622,7 +597,7 @@ export function CourseVersionsSection({
                     <span>{versionName(locale, live.versionLabel)}</span>
                   </>
                 ) : (
-                  <strong>{L(locale, '从未发布', 'Not published')}</strong>
+                  <strong>{courseText(locale, 'course.versionHistory.neverPublished')}</strong>
                 )}
               </div>
               {live && (
@@ -637,11 +612,11 @@ export function CourseVersionsSection({
               )}
               {(canPublish || canExport) && (
                 <div className="course-ui-plateActions">
-                  {canPublish && actionButton('status', L(locale, '更改状态', 'Change status'), {
+                  {canPublish && actionButton('status', courseText(locale, 'course.versionHistory.changeStatus'), {
                     style: buttonStyle, disabled: busy, reason: live ? null : tt('hintPublishFirst'),
                     onClick: () => { setStatusTarget(course.liveStatus === 'ONLINE' ? 'HIDDEN' : 'ONLINE'); setStatusOpen(true); },
                   })}
-                  {canExport && actionButton('export', exportBusy ? L(locale, '导出中…', 'Exporting…') : L(locale, '导出课程包', 'Export package'), {
+                  {canExport && actionButton('export', exportBusy ? courseText(locale, 'course.versionHistory.exporting') : courseText(locale, 'course.versionHistory.exportPackage'), {
                     style: buttonStyle, testId: 'export-open', disabled: busy || exportBusy, reason: live ? null : tt('hintPublishFirst'),
                     onClick: () => setExportOpen(true),
                   })}
@@ -669,10 +644,10 @@ export function CourseVersionsSection({
                 <thead>
                   <tr>
                     <th aria-label={tt('legendPublished')} />
-                    <th>{L(locale, '版本', 'Version')}{versionsTable.resizeHandle(1)}</th>
-                    <th>{L(locale, '发布时间', 'Published')}{versionsTable.resizeHandle(2)}</th>
-                    <th>{L(locale, '来源', 'Source')}{versionsTable.resizeHandle(3)}</th>
-                    <th>{L(locale, '操作', 'Actions')}</th>
+                    <th>{courseText(locale, 'course.versionHistory.version')}{versionsTable.resizeHandle(1)}</th>
+                    <th>{courseText(locale, 'course.versionHistory.published')}{versionsTable.resizeHandle(2)}</th>
+                    <th>{courseText(locale, 'course.versionHistory.source')}{versionsTable.resizeHandle(3)}</th>
+                    <th>{courseText(locale, 'course.versionHistory.actions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -723,16 +698,16 @@ export function CourseVersionsSection({
                       <td>
                         <div className="course-ui-rowActions">
                           <button type="button" className="course-ui-linkBtn" disabled={previewOpeningId === row.version.id} onClick={() => void openVersionPreview(row.version)}>
-                            {previewOpeningId === row.version.id ? L(locale, '打开中…', 'Opening…') : L(locale, '查看', 'View')}
+                            {previewOpeningId === row.version.id ? courseText(locale, 'course.versionHistory.opening') : courseText(locale, 'course.versionHistory.view')}
                           </button>
                           {canPublish && !row.version.isLive
-                            ? <button type="button" className="course-ui-linkBtn" disabled={busy} onClick={() => setRestoreVersion(row.version)}>{L(locale, '恢复', 'Restore')}</button>
+                            ? <button type="button" className="course-ui-linkBtn" disabled={busy} onClick={() => setRestoreVersion(row.version)}>{courseText(locale, 'course.versionHistory.restore')}</button>
                             : <span className="course-ui-linkBtn" aria-hidden="true" />}
                         </div>
                       </td>
                     </tr>
                   ))}
-                  {rows.length === 0 && !hasDraft && <tr><td colSpan={5} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{L(locale, '暂无版本。', 'No versions yet.')}</td></tr>}
+                  {rows.length === 0 && !hasDraft && <tr><td colSpan={5} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{courseText(locale, 'course.versionHistory.noVersionsYet')}</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -753,17 +728,17 @@ export function CourseVersionsSection({
         <section className="course-ui-vHistory" id="versions-block-history" data-testid="versions-history">
           <header className="course-ui-bHead">
             <h2 className="course-ui-blockTitle" tabIndex={-1}>{tt('historyTitle')}</h2>
-            <span className="course-ui-bNote">{L(locale, '只读 —— 每次发布、导入、导出、恢复与状态变更。', 'Read-only — every publish, import, export, restore and status change.')}</span>
+            <span className="course-ui-bNote">{courseText(locale, 'course.versionHistory.readOnlyEveryPublishImport')}</span>
           </header>
           <div className="course-ui-vTableWrap" data-testid="versions-history-scroll">
             <table className="table course-ui-vTable" style={historyTable.tableStyle}>
               {historyTable.colGroup}
               <thead>
                 <tr>
-                  <th>{L(locale, '时间', 'Time')}{historyTable.resizeHandle(0)}</th>
-                  <th>{L(locale, '操作人', 'Operator')}{historyTable.resizeHandle(1)}</th>
-                  <th>{L(locale, '操作', 'Action')}{historyTable.resizeHandle(2)}</th>
-                  <th style={{ textAlign: 'left' }}>{L(locale, '详情', 'Detail')}{historyTable.resizeHandle(3)}</th>
+                  <th>{courseText(locale, 'course.versionHistory.time')}{historyTable.resizeHandle(0)}</th>
+                  <th>{courseText(locale, 'course.versionHistory.operator')}{historyTable.resizeHandle(1)}</th>
+                  <th>{courseText(locale, 'course.versionHistory.action')}{historyTable.resizeHandle(2)}</th>
+                  <th style={{ textAlign: 'left' }}>{courseText(locale, 'course.versionHistory.detail')}{historyTable.resizeHandle(3)}</th>
                 </tr>
               </thead>
               <tbody>
@@ -775,7 +750,7 @@ export function CourseVersionsSection({
                     <td className="cellWrap" style={{ color: 'var(--cl-text-2)' }}>{historyDetailText(item, locale)}</td>
                   </tr>
                 ))}
-                {(history?.items.length ?? 0) === 0 && <tr><td colSpan={4} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{L(locale, '暂无记录。', 'No history yet.')}</td></tr>}
+                {(history?.items.length ?? 0) === 0 && <tr><td colSpan={4} style={{ textAlign: 'center', padding: 18, opacity: 0.7 }}>{courseText(locale, 'course.versionHistory.noHistoryYet')}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -791,13 +766,13 @@ export function CourseVersionsSection({
 
       {publishOpen && (
         <Modal
-          title={nextName ? t(asLoc(locale), 'course.ui.confirm.publishTitle', { v: nextName }) : t(asLoc(locale), 'course.ui.confirm.publishTitleUnknown')}
+          title={nextName ? t(courseUiLocale(locale), 'course.ui.confirm.publishTitle', { v: nextName }) : t(courseUiLocale(locale), 'course.ui.confirm.publishTitleUnknown')}
           onClose={() => setPublishOpen(false)}
           width={476}
         >
           {nextName && (
             <div className="course-ui-dFlow" aria-hidden="true">
-              <span className="course-ui-dChip isDraft">{t(asLoc(locale), 'course.ui.confirm.flowDraft')}</span>
+              <span className="course-ui-dChip isDraft">{t(courseUiLocale(locale), 'course.ui.confirm.flowDraft')}</span>
               <span>⇢</span>
               <span className="course-ui-dChip isVersion">{nextName}</span>
             </div>
@@ -805,37 +780,37 @@ export function CourseVersionsSection({
           <p style={{ margin: 0 }}>
             {nextName
               ? liveVersion
-                ? t(asLoc(locale), 'course.ui.confirm.publishBody', { v: nextName, status: liveStatusLabel(locale, course.liveStatus) })
-                : t(asLoc(locale), 'course.ui.confirm.publishBodyFirst', { v: nextName })
-              : t(asLoc(locale), 'course.ui.confirm.publishBodyUnknown')}
+                ? t(courseUiLocale(locale), 'course.ui.confirm.publishBody', { v: nextName, status: liveStatusLabel(locale, course.liveStatus) })
+                : t(courseUiLocale(locale), 'course.ui.confirm.publishBodyFirst', { v: nextName })
+              : t(courseUiLocale(locale), 'course.ui.confirm.publishBodyUnknown')}
           </p>
           <dl className="course-ui-dl">
-            {liveVersion && <><dt>{t(asLoc(locale), 'course.ui.confirm.replaces')}</dt><dd>{versionName(locale, liveVersion.versionLabel)}</dd></>}
-            <dt>{t(asLoc(locale), 'course.ui.confirm.content')}</dt>
-            <dd>{L(locale, `已完成 ${course.completeness.completedSteps}/3 步`, `${course.completeness.completedSteps} of 3 steps complete`)}</dd>
+            {liveVersion && <><dt>{t(courseUiLocale(locale), 'course.ui.confirm.replaces')}</dt><dd>{versionName(locale, liveVersion.versionLabel)}</dd></>}
+            <dt>{t(courseUiLocale(locale), 'course.ui.confirm.content')}</dt>
+            <dd>{courseText(locale, 'course.versionHistory.completedsteps3StepsComplete', { completedSteps: String(course.completeness.completedSteps) })}</dd>
           </dl>
           {!shownBlocked && (gaps.length > 0 || publishableIssues.length > 0) && (
             <div className="course-ui-dNote">
-              <strong>{L(locale, '部分课程内容需要处理', 'Some course content needs attention')}</strong>
+              <strong>{courseText(locale, 'course.versionHistory.someCourseContentNeedsAttention')}</strong>
               {gaps.map((gap) => <div key={gap}>{gap}</div>)}
               {publishIssueDetails(locale, publishableIssues, (issue) => { setPublishOpen(false); onNavigateToIssue(issue); }, false, course)}
-              <div style={{ marginTop: 4 }}>{L(locale, '仍可发布。', 'You can still publish.')}</div>
+              <div style={{ marginTop: 4 }}>{courseText(locale, 'course.versionHistory.canStillPublish')}</div>
             </div>
           )}
           {shownBlocked && (
             <div data-testid="publish-blocked" className="course-ui-dNote isDanger">
-              <strong>{t(asLoc(locale), 'course.ui.publishBlockedTitle')}</strong>
+              <strong>{t(courseUiLocale(locale), 'course.ui.publishBlockedTitle')}</strong>
               {shownBlocked.codes.map((code) => {
                 const key = `course.ui.blocker${code}`;
-                return <div key={code} data-testid="publish-blocker">{t(asLoc(locale), key) === key ? code : t(asLoc(locale), key)}</div>;
+                return <div key={code} data-testid="publish-blocker">{t(courseUiLocale(locale), key) === key ? code : t(courseUiLocale(locale), key)}</div>;
               })}
-              {shownBlocked.lessons.length > 0 && <div style={{ marginTop: 6, fontWeight: 600 }}>{t(asLoc(locale), 'course.ui.blockedLessonsTitle')}</div>}
+              {shownBlocked.lessons.length > 0 && <div style={{ marginTop: 6, fontWeight: 600 }}>{t(courseUiLocale(locale), 'course.ui.blockedLessonsTitle')}</div>}
               {shownBlocked.lessons.map((lesson) => (
                 <div key={lesson.lessonId} data-testid="publish-blocked-lesson">
-                  {t(asLoc(locale), 'course.ui.blockedLesson', {
+                  {t(courseUiLocale(locale), 'course.ui.blockedLesson', {
                     position: String(lesson.position),
                     code: lesson.code,
-                    parts: lesson.parts.map((part) => t(asLoc(locale), `course.ui.part${part}`)).join(locale.startsWith('zh') ? '、' : ', '),
+                    parts: lesson.parts.map((part) => t(courseUiLocale(locale), `course.ui.part${part}`)).join(locale.startsWith('zh') ? '、' : ', '),
                   })}
                 </div>
               ))}
@@ -843,42 +818,42 @@ export function CourseVersionsSection({
             </div>
           )}
           <label style={{ display: 'block', fontSize: 13 }}>
-            <input type="checkbox" checked={notifyLearners} onChange={(event) => setNotifyLearners(event.target.checked)} /> {t(asLoc(locale), 'course.ui.confirm.notify')}
+            <input type="checkbox" checked={notifyLearners} onChange={(event) => setNotifyLearners(event.target.checked)} /> {t(courseUiLocale(locale), 'course.ui.confirm.notify')}
           </label>
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setPublishOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish()}>{L(locale, '发布', 'Publish')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setPublishOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void publish()}>{courseText(locale, 'course.versionHistory.publish')}</button>
           </div>
         </Modal>
       )}
 
       {deleteOpen && (
-        <Modal title={L(locale, '删除草稿', 'Delete draft')} onClose={() => setDeleteOpen(false)} width={476}>
-          <p style={{ fontSize: 13 }}>{L(locale, '草稿被删除，包括导入的课程包。网站继续使用当前线上版本。此操作不可撤销。', 'The draft is deleted, including any imported package. The website keeps the live version. This cannot be undone.')}</p>
+        <Modal title={courseText(locale, 'course.versionHistory.deleteDraft')} onClose={() => setDeleteOpen(false)} width={476}>
+          <p style={{ fontSize: 13 }}>{courseText(locale, 'course.versionHistory.draftDeletedIncludingAnyImported')}</p>
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setDeleteOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={dangerBtn} disabled={busy} onClick={() => void deleteDraft()}>{L(locale, '删除草稿', 'Delete draft')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setDeleteOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={dangerBtn} disabled={busy} onClick={() => void deleteDraft()}>{courseText(locale, 'course.versionHistory.deleteDraft')}</button>
           </div>
         </Modal>
       )}
 
       {restoreVersion && (
-        <Modal title={L(locale, '恢复版本', 'Restore version')} onClose={() => setRestoreVersion(null)} width={476}>
-          <p style={{ fontSize: 13 }}>{L(locale, '旧版本内容复制到草稿，替换当前草稿。发布后才会生效。', 'The old version is copied into the draft and replaces the current draft. It goes live only after publish.')}</p>
+        <Modal title={courseText(locale, 'course.versionHistory.restoreVersion')} onClose={() => setRestoreVersion(null)} width={476}>
+          <p style={{ fontSize: 13 }}>{courseText(locale, 'course.versionHistory.oldVersionCopiedIntoDraft')}</p>
           <div style={{ fontSize: 12, color: '#5A6577', marginTop: 8 }}>
-            <div>{L(locale, '恢复版本', 'Restore')}: {restoreVersion.versionLabel}</div>
-            <div>{L(locale, '发布为', 'Goes live as')}: {L(locale, '新版本', 'a new version')}</div>
+            <div>{courseText(locale, 'course.versionHistory.restoreVersion2')}: {restoreVersion.versionLabel}</div>
+            <div>{courseText(locale, 'course.versionHistory.goesLiveAs')}: {courseText(locale, 'course.versionHistory.newVersion')}</div>
           </div>
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setRestoreVersion(null)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void restore()}>{L(locale, '恢复', 'Restore')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setRestoreVersion(null)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={busy} onClick={() => void restore()}>{courseText(locale, 'course.versionHistory.restore')}</button>
           </div>
         </Modal>
       )}
 
       {statusOpen && (
-        <Modal title={L(locale, '更改状态', 'Change status')} onClose={() => setStatusOpen(false)} width={476}>
-          <p style={{ fontSize: 13 }}>{L(locale, '更改状态不生成版本。', 'Changing the status does not create a version.')}</p>
+        <Modal title={courseText(locale, 'course.versionHistory.changeStatus')} onClose={() => setStatusOpen(false)} width={476}>
+          <p style={{ fontSize: 13 }}>{courseText(locale, 'course.versionHistory.changingStatusDoesNotCreate')}</p>
           <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
             {(['ONLINE', 'HIDDEN', 'OFFLINE'] as const).map((status) => (
               <button key={status} type="button" onClick={() => setStatusTarget(status)} style={{ ...buttonStyle, borderColor: statusTarget === status ? '#2B58C8' : '#d9e0ea', color: statusTarget === status ? '#2B58C8' : '#25314C', fontWeight: statusTarget === status ? 700 : 400 }}>
@@ -886,51 +861,47 @@ export function CourseVersionsSection({
               </button>
             ))}
           </div>
-          <Field label={L(locale, '原因 *', 'Reason *')}>
+          <Field label={courseText(locale, 'course.versionHistory.reason')}>
             <textarea rows={3} value={statusReason} onChange={(event) => setStatusReason(event.target.value)} style={inputStyle} />
           </Field>
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setStatusOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={primaryBtn} disabled={busy || !statusReason.trim()} onClick={() => void changeStatus()}>{L(locale, '更改状态', 'Change status')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setStatusOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={busy || !statusReason.trim()} onClick={() => void changeStatus()}>{courseText(locale, 'course.versionHistory.changeStatus')}</button>
           </div>
         </Modal>
       )}
 
       {exportOpen && (
-        <Modal title={t(asLoc(locale), 'course.ui.confirm.exportTitle', { v: versionName(locale, liveVersion?.versionLabel ?? '') })} onClose={() => setExportOpen(false)} width={476}>
+        <Modal title={t(courseUiLocale(locale), 'course.ui.confirm.exportTitle', { v: versionName(locale, liveVersion?.versionLabel ?? '') })} onClose={() => setExportOpen(false)} width={476}>
           <p style={{ margin: 0 }}>
-            {L(
-              locale,
-              '只导出当前线上版本，不会导出草稿。',
-              'Only the current live version is exported; drafts are never exported.',
-            )}
+            {courseText(locale, 'course.versionHistory.onlyCurrentLiveVersionExported')}
           </p>
           <dl className="course-ui-dl">
-            <dt>{t(asLoc(locale), 'course.ui.confirm.rowVersion')}</dt>
+            <dt>{t(courseUiLocale(locale), 'course.ui.confirm.rowVersion')}</dt>
             <dd>{versionName(locale, liveVersion?.versionLabel ?? '')}</dd>
-            <dt>{t(asLoc(locale), 'course.ui.confirm.rowFile')}</dt>
+            <dt>{t(courseUiLocale(locale), 'course.ui.confirm.rowFile')}</dt>
             <dd className="course-ui-mono">{course.code}_{liveVersion?.versionLabel ?? 'live'}.zip</dd>
           </dl>
           {mode && liveVersion && (
             <p className="course-ui-dHint">
               {mode === 'production'
-                ? t(asLoc(locale), 'course.ui.confirm.exportHintProduction', { v: nextName ?? '' })
+                ? t(courseUiLocale(locale), 'course.ui.confirm.exportHintProduction', { v: nextName ?? '' })
                 : liveVersion.exportedAt
-                  ? t(asLoc(locale), 'course.ui.confirm.exportHintAlready', { date: fmtDate(liveVersion.exportedAt, locale) })
-                  : t(asLoc(locale), 'course.ui.confirm.exportHintSandbox', { v: versionName(locale, nextVersionLabel('sandbox', { ...liveVersion, exportedAt: 'x' })) })}
+                  ? t(courseUiLocale(locale), 'course.ui.confirm.exportHintAlready', { date: fmtDate(liveVersion.exportedAt, locale) })
+                  : t(courseUiLocale(locale), 'course.ui.confirm.exportHintSandbox', { v: versionName(locale, nextVersionLabel('sandbox', { ...liveVersion, exportedAt: 'x' })) })}
             </p>
           )}
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} disabled={exportBusy} onClick={() => setExportOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={primaryBtn} data-testid="export-confirm" disabled={exportBusy} onClick={() => void exportPackage()}>{exportBusy ? L(locale, '导出中…', 'Exporting…') : L(locale, '导出', 'Export')}</button>
+            <button type="button" style={buttonStyle} disabled={exportBusy} onClick={() => setExportOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={primaryBtn} data-testid="export-confirm" disabled={exportBusy} onClick={() => void exportPackage()}>{exportBusy ? courseText(locale, 'course.versionHistory.exporting') : courseText(locale, 'course.versionHistory.export')}</button>
           </div>
         </Modal>
       )}
 
       {importOpen && (
-        <Modal title={L(locale, '导入课程包', 'Import package')} onClose={() => setImportOpen(false)} width={476}>
-          <p style={{ fontSize: 13 }}>{L(locale, '课程包替换当前课程的草稿。线上版本不变，直到发布。', 'The package replaces the draft of this course. What is live does not change until you publish.')}</p>
-          <Field label={L(locale, '上传 .zip', 'Upload .zip')}>
+        <Modal title={courseText(locale, 'course.versionHistory.importPackage')} onClose={() => setImportOpen(false)} width={476}>
+          <p style={{ fontSize: 13 }}>{courseText(locale, 'course.versionHistory.packageReplacesDraftCourseWhat')}</p>
+          <Field label={courseText(locale, 'course.versionHistory.uploadZip')}>
             <input
               ref={importFileRef}
               type="file"
@@ -941,23 +912,47 @@ export function CourseVersionsSection({
           {importFile && (
             <div style={{ fontSize: 12, opacity: 0.75, marginTop: 6 }} data-testid="import-file-info">
               {importFile.name} · {(importFile.size / (1024 * 1024)).toFixed(2)} MB
-              {importBusy && ` · ${L(locale, '上传中…', 'Uploading…')}`}
+              {importBusy && ` · ${courseText(locale, 'course.versionHistory.uploading')}`}
               <button type="button" className="button buttonGhost" style={{ marginLeft: 8 }} disabled={importBusy} onClick={() => importFileRef.current?.click()}>
-                {L(locale, '更换文件', 'Replace file')}
+                {courseText(locale, 'course.versionHistory.replaceFile')}
               </button>
             </div>
           )}
           {importBusy && importProgress !== null && (
             <div data-testid="import-validation-progress" style={{ fontSize: 12, color: '#5A6577', marginTop: 6 }}>
-              {L(locale, `正在校验课程包…（${importProgress}%）`, `Validating the package… (${importProgress}%)`)}
+              {courseText(locale, 'course.versionHistory.validatingPackageProgress', { progress: String(importProgress) })}
             </div>
           )}
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setImportOpen(false)}>{L(locale, '取消', 'Cancel')}</button>
-            <button type="button" style={primaryBtn} disabled={!importFile || importBusy} onClick={() => void importPackage()}>{importBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
+            <button type="button" style={buttonStyle} onClick={() => setImportOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={primaryBtn} disabled={!importFile || importBusy} onClick={() => void importPackage()}>{importBusy ? courseText(locale, 'course.versionHistory.importing') : courseText(locale, 'course.versionHistory.import')}</button>
           </div>
         </Modal>
       )}
     </div>
   );
+}
+
+type Row = { kind: 'version'; version: CourseVersion } | { kind: 'fold'; series: number; labels: string[] };
+
+function versionRows(versions: CourseVersion[], open: ReadonlySet<number>, sandbox: boolean): Row[] {
+  const rows: Row[] = [];
+  const newest = versions[0]?.versionSeries;
+  const exported = new Set(versions.filter(v => v.exportedAt).map(v => v.versionSeries));
+  const labelsBySeries = new Map<number, string[]>();
+  for (const version of versions) {
+    const series = version.versionSeries;
+    if (sandbox && series !== newest && exported.has(series) && !version.exportedAt && !version.isLive) {
+      let labels = labelsBySeries.get(series);
+      if (!labels) {
+        labels = [];
+        labelsBySeries.set(series, labels);
+        rows.push({ kind: 'fold', series, labels });
+      }
+      labels.push(version.versionLabel);
+      if (!open.has(series)) continue;
+    }
+    rows.push({ kind: 'version', version });
+  }
+  return rows;
 }

@@ -15,6 +15,7 @@ import type {
 } from '../contracts/notifications'
 
 const BASE = '/api/backoffice/notifications'
+const SEND_LOG_SCOPE = { category: 'subscription', channel: 'in_app' } as const
 
 function patchJson<T>(url: string, body: unknown): Promise<ApiResult<T>> {
   return boRequest<T>(url, {
@@ -78,15 +79,15 @@ export const notificationsApi = {
   },
 
   sendLog(query: Record<string, string | number | undefined>): Promise<ApiResult<SendLogResponse>> {
-    const params = new URLSearchParams()
+    const params = new URLSearchParams(SEND_LOG_SCOPE)
     for (const [key, value] of Object.entries(query)) {
-      if (value === undefined || value === '') continue
+      if (key in SEND_LOG_SCOPE || value === undefined || value === '') continue
       params.set(key, String(value))
     }
     return boRequest<SendLogResponse>(`${BASE}/send-log?${params.toString()}`)
   },
 
   sendLogDetail(id: string): Promise<ApiResult<SendLogDetailResponse>> {
-    return boRequest<SendLogDetailResponse>(`${BASE}/send-log/${encodeURIComponent(id)}?category=subscription`)
+    return boRequest<SendLogDetailResponse>(`${BASE}/send-log/${encodeURIComponent(id)}?${new URLSearchParams(SEND_LOG_SCOPE).toString()}`)
   },
 }

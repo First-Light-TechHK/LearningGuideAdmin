@@ -4,12 +4,13 @@ import {
   Controller,
   Get,
   Post,
+  Query,
 } from '@nestjs/common';
 import { SyncService } from './sync.service';
 import { SyncRequestDto } from './dto/sync-request.dto';
 /**
  * 同步接口（§5.1.5 / §3.2.2 外部源接管模型）。
- * 课程目录只读展示 Backoffice 已上线的课程。
+ * 课程目录可查看下线课程，标题同步仍取已上线课程。
  */
 @Controller('sync')
 export class SyncController {
@@ -17,8 +18,8 @@ export class SyncController {
 
   /** 同步目标课程列表 + 同步状态（供前端选择器） */
   @Get('external-courses')
-  listExternalCourses() {
-    return this.syncService.listExternalCourses();
+  listExternalCourses(@Query('includeOffline') includeOffline = 'false') {
+    return this.syncService.listExternalCourses(includeOffline === 'true');
   }
 
   @Post('course-titles')

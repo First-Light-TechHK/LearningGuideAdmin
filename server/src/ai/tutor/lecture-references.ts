@@ -4,6 +4,42 @@ export {
   type LectureReference,
 } from '../../ks/contract/teaching-references';
 
+function literalMarkdown(value: string) {
+  return value.replace(
+    /[\\`*_{}[\]<>#+!|~$&［］【】]/g,
+    (character) => '&#' + character.charCodeAt(0) + ';',
+  );
+}
+
+function bookMarkdown(object: LectureReference) {
+  const title = literalMarkdown(object.title ?? object.label);
+  const author = literalMarkdown(object.author ?? '');
+  const reason = object.value
+    .split(/\r?\n/)
+    .map(
+      (line) =>
+        '> ' +
+        literalMarkdown(line).replace(
+          /^(\s*)([-+]|\d+[.)])(?=\s)/,
+          (_match, indent: string, marker: string) =>
+            indent +
+            marker.replace(
+              /[.()+-]/g,
+              (character) => '&#' + character.charCodeAt(0) + ';',
+            ),
+        ),
+    )
+    .join('\n');
+  const url = object.sourceUrl ? new URL(object.sourceUrl) : undefined;
+  return [
+    '**' + title + '** · ' + author,
+    reason,
+    url && '[' + literalMarkdown(url.hostname) + '](<' + url.href + '>)',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function imageUrl(
   object: LectureReference,
   courseId: string,
@@ -22,6 +58,7 @@ export function lectureReferenceMarkdown(
   releaseId?: string,
   precedingText = '',
 ) {
+  if (object.kind === 'book') return bookMarkdown(object);
   let caption = object.code ? object.label + '\n\n' : '';
   if (caption && object.kind === 'image' && precedingText) {
     const before = precedingText.trimEnd();
@@ -224,7 +261,7 @@ export function createLectureReferenceStream(
               proseTail = '';
             }
             if (!object || objectIds.has(object.id)) continue;
-            if (object.code && releaseId)
+            if ((object.code && releaseId) || object.kind === 'book')
               requestedObjects.set(object.id, object);
             else {
               objectIds.add(object.id);

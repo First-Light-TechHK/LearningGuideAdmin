@@ -273,12 +273,23 @@ describe('Course lessons (e2e)', () => {
       const one = await fixtures.createLesson(agent, course.id, {
         titles: { 'en-GB': 'One', 'zh-CN': '一' },
       });
-      await fixtures.createLesson(agent, course.id, {
+      const two = await fixtures.createLesson(agent, course.id, {
         titles: { 'en-GB': 'Two', 'zh-CN': '二' },
       });
       const spy = jest
         .spyOn(app.get(PublishingService), 'completenessForDraft')
-        .mockResolvedValue({ canPublish: true, publishBlockers: [] } as never);
+        .mockResolvedValue({
+          canPublish: true,
+          publishBlockers: [],
+          steps: {
+            content: {
+              lessons: [one, two].map(({ id }) => ({
+                lessonId: id,
+                studyComplete: true,
+              })),
+            },
+          },
+        } as never);
       try {
         await agent
           .post(`/api/backoffice/courses/${course.id}/publish`)

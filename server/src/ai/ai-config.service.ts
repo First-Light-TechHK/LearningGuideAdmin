@@ -13,7 +13,9 @@ import { ConfigService } from '@nestjs/config';
 import { CourseAiConfig } from '@prisma/client';
 import {
   KNOWLEDGE_CLIENT,
+  findLearnerTutor,
   type KnowledgeClient,
+  type TutorCourseRef,
 } from '../ks/contract/knowledge-client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CryptoService } from './crypto.service';
@@ -72,7 +74,7 @@ export interface AiConfigView {
   lecture: AiModeView;
   /** Socratic 模式的 System Prompt */
   socratic: AiModeView;
-  /** Assessment 模式的 System Prompt（2026-10-27 新增；仅配置，不参与学员端对话） */
+  /** Application Test 原始作答的测评指导，独立于后续辅导。 */
   assessment: AiModeView;
 }
 
@@ -100,8 +102,9 @@ export interface AiTutorListView {
 
 /** Portal 学员侧可见的 AI Tutor（2026-10-22） */
 export interface LearnerTutorView {
-  /** Portal course.slug */
+  /** Unscoped callers use the Portal slug. */
   externalId: string;
+  courseRef?: TutorCourseRef;
   courseId: string;
   title: string;
   /** 课程级 Online 开关 */
@@ -419,7 +422,26 @@ export class AiConfigService implements OnModuleInit {
    * 返回所有已映射 Portal 的课程；`available` = online && 有上线 Release。
    * Portal 依据 `available` 决定是否展示入口。不做缓存，开关切换后立即生效。
    */
-  async listOnlineTutorsForUser(): Promise<LearnerTutorView[]> {
+  async listOnlineTutorsForUser(
+    ref?: TutorCourseRef,
+  ): Promise<LearnerTutorView[]> {
+    if (ref) {
+      const course = await findLearnerTutor(this.knowledge, ref.key, ref);
+      return course
+        ? [
+            {
+              externalId: ref.key,
+              courseRef: ref,
+              courseId: course.id,
+              title: course.title,
+              online: course.aiTutorOnline,
+              available:
+                course.aiTutorOnline && Boolean(course.currentReleaseId),
+            },
+          ]
+        : [];
+    }
+
     const courses = await this.knowledge.listCourses({ mappedOnly: true });
     const linkedSlugs = new Set(courses.map((course) => course.learnerSlug));
 
@@ -447,8 +469,9 @@ export class AiConfigService implements OnModuleInit {
   async resolveLearnerWelcome(
     externalId: string,
     locale: WelcomeLocale = 'zh-CN',
+    ref?: TutorCourseRef,
   ): Promise<{ welcome: string }> {
-    const course = await this.knowledge.getCourseByExternalId(externalId);
+    const course = await findLearnerTutor(this.knowledge, externalId, ref);
     if (!course) throw new NotFoundException('课程不存在');
     if (!course.aiTutorOnline) {
       throw new ForbiddenException('该课程 AI 导师未开放');
@@ -584,12 +607,14 @@ export class AiConfigService implements OnModuleInit {
   /** 同一轮使用同一份配置，避免并发 Save 混合模型与 Prompt。 */
   async resolveTutorRun(
     courseId: string,
-    releaseId: string,
-    mode: 'LECTURE' | 'SOCRATIC',
+    releaseId: string | null,
+    mode: PromptMode,
   ) {
-    const cfg = await this.prisma.courseAiConfig.findUnique({
-      where: { courseId_releaseId: { courseId, releaseId } },
-    });
+    const cfg = releaseId
+      ? await this.prisma.courseAiConfig.findUnique({
+          where: { courseId_releaseId: { courseId, releaseId } },
+        })
+      : null;
     const { systemPrompt, welcomeMsg, basePrompt, modePrompt } =
       await this.promptsFromConfig(cfg, mode);
     return {

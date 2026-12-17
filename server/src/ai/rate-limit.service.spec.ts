@@ -3,8 +3,93 @@ import { MemoryRateLimitStore, RateLimitService } from './rate-limit.service';
 
 const create = () => new RateLimitService(new MemoryRateLimitStore());
 
-/** §4.4.3 / §2 红线：同一 courseId 每分钟最多 10 次 */
+/** 仅缺少身份的兼容请求保留旧的课程窗口。 */
 describe('RateLimitService', () => {
+  it('V6.2 A10 replays 2cbd969c-f87a-4161-ba35-5954917ebd25 and its recovery without the old 429', async () => {
+    jest.useFakeTimers();
+    const svc = create();
+    try {
+      const turns = [
+        '16:56',
+        '17:01',
+        '17:09',
+        '17:13',
+        '17:17',
+        '17:22',
+        '17:26',
+        '17:29',
+        '17:34',
+        '17:38',
+        '17:42',
+        '20:01',
+        '20:11',
+        '20:16',
+      ];
+      for (const at of turns) {
+        jest.setSystemTime(new Date('2026-12-17T13:' + at + '+08:00'));
+        await svc.assertAllowed(
+          'SCI001',
+          'assessment-tutor',
+          'student',
+          at === '16:56',
+        );
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['socratic', 30],
+    ['assessment-tutor', 30],
+    ['lecture', 15],
+    ['admin-test', 30],
+    ['study-group', 30],
+    ['batch-test', 20],
+  ] as const)(
+    'V6.2 %s isolates trusted identities and expires precisely',
+    async (channel, limit) => {
+      jest.useFakeTimers({ now: 0 });
+      const svc = create();
+      try {
+        for (let i = 0; i < limit; i++)
+          await svc.assertAllowed('course', channel, 'one');
+        jest.advanceTimersByTime(52345);
+        await expect(
+          svc.assertAllowed('course', channel, 'one'),
+        ).rejects.toMatchObject({
+          status: 429,
+          response: { retryAfterMs: 7655 },
+        });
+        if (channel !== 'batch-test')
+          await svc.assertAllowed('course', channel, 'two');
+        jest.advanceTimersByTime(7655);
+        await svc.assertAllowed('course', channel, 'one');
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+  it('V6.2 combines independent channels with user and regeneration caps without charging denials', async () => {
+    const svc = create();
+    for (let i = 0; i < 6; i++)
+      await svc.assertAllowed('a', 'socratic', 'u', true);
+    await expect(
+      svc.assertAllowed('a', 'assessment-tutor', 'u', true),
+    ).rejects.toMatchObject({ response: { scope: 'regenerate' } });
+    for (let i = 0; i < 24; i++) await svc.assertAllowed('a', 'socratic', 'u');
+    await expect(svc.assertAllowed('a', 'socratic', 'u')).rejects.toMatchObject(
+      { response: { scope: 'socratic' } },
+    );
+    for (let i = 0; i < 15; i++) await svc.assertAllowed('a', 'lecture', 'u');
+    for (let i = 0; i < 5; i++)
+      await svc.assertAllowed('a', 'assessment-tutor', 'u');
+    await expect(svc.assertAllowed('b', 'lecture', 'u')).rejects.toMatchObject({
+      response: { scope: 'user' },
+    });
+    await svc.assertAllowed('a', 'lecture', 'other');
+  });
+
   it('第 11 次请求抛 429，不同 courseId 互不影响', async () => {
     const svc = create();
     for (let i = 0; i < 10; i++) {

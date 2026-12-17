@@ -6,6 +6,8 @@ import {
   type KnowledgeRelease,
   type KnowledgeReleaseMeta,
   type KnowledgeReleasePage,
+  type LearnerTutorMatch,
+  type TutorCourseRef,
   type RetrievedChunk,
   type ProfessorQaSearch,
 } from '../../ks/contract/knowledge-client';
@@ -44,6 +46,16 @@ export class HttpKnowledgeClient implements KnowledgeClient {
     return this.request(
       'GET',
       `/courses/by-external/${encodeURIComponent(externalId)}`,
+    );
+  }
+
+  resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch> {
+    const query = ref.knowledgeCourseId
+      ? `?${new URLSearchParams({ knowledgeCourseId: ref.knowledgeCourseId })}`
+      : '';
+    return this.request(
+      'GET',
+      `/courses/learner-tutor/${ref.source}/${encodeURIComponent(ref.key)}${query}`,
     );
   }
 

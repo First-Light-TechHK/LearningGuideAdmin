@@ -44,6 +44,8 @@ test('TextEditor toolbar sticks to the top, labels H1 and Body clearly, and pres
     const pButton = screen.getByTestId('text-editor-p')
     assert.match(h1Button.textContent ?? '', /H1 一级标题/)
     assert.match(pButton.textContent ?? '', /正文/)
+    assert.ok(screen.getByRole('button', { name: '• 列表' }))
+    assert.ok(screen.getByRole('button', { name: '1. 列表' }))
 
     // mousedown on formatting buttons must call preventDefault so the editor keeps focus & selection.
     const mouseDownNotCancelled = fireEvent.mouseDown(h1Button)
@@ -78,4 +80,33 @@ test('TextEditor uses clear English heading labels under en-GB locale', () => {
 
   assert.match(screen.getByTestId('text-editor-h1').textContent ?? '', /H1 Heading/)
   assert.match(screen.getByTestId('text-editor-p').textContent ?? '', /Body/)
+  assert.ok(screen.getByRole('button', { name: '• List' }))
+  assert.ok(screen.getByRole('button', { name: '1. List' }))
+})
+
+test('links and unlinks a selected image without removing the image', () => {
+  const changes: string[] = []
+  render(<TextEditor locale="en-GB" courseId="course" language="en-GB"
+    value={'<p><img src="/api/backoffice/courses/course/media/picture" alt="Picture"></p>'}
+    exhibits={[{id:'exhibit-1',code:'E001',type:'IMAGE',media:null,thumbnail:null,localized:{'en-GB':{title:'Diagram'}}}]}
+    onChange={html => changes.push(html)} onImportDocx={async () => null} onNotice={() => {}} />)
+  const editor = screen.getByTestId('text-editor')
+  fireEvent.click(editor.querySelector('img')!)
+  fireEvent.click(screen.getByRole('button', {name:'Link exhibit'}))
+  fireEvent.click(screen.getByRole('button', {name:/Diagram/}))
+  assert.match(changes.at(-1) ?? '', /data-exhibit-id="exhibit-1"/)
+  fireEvent.click(screen.getByRole('button', {name:'Unlink exhibit'}))
+  assert.doesNotMatch(changes.at(-1) ?? '', /data-exhibit-/)
+  assert.match(changes.at(-1) ?? '', /<img /)
+})
+
+test('shows conversion warnings after loading a Word draft and never claims a clean import', async () => {
+  const notices: string[] = []
+  const { container } = render(<TextEditor locale="zh-CN" value="<p>Original</p>" language="zh-CN" exhibits={[]}
+    onChange={() => {}} onImportDocx={async () => ({ html: '<p>Imported</p>', hasWarnings: true })}
+    onNotice={notice => notices.push(notice)} />)
+  fireEvent.change(container.querySelector('input[accept=".docx"]')!, { target: { files: [new File([], 'input.docx')] } })
+  await screen.findByText('Imported')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0], /图片和排版/)
 })

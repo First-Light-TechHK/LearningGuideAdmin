@@ -7,6 +7,12 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { publishedApplications } from '../commerce-courses/published-applications';
+import { applicationQuestionHash } from '../ks/contract/application-link';
+import {
+  courseInactive,
+  inactiveKnowledgeCourse,
+} from '../prisma/course-access';
 import { FilesService } from '../files/files.service';
 import {
   prepareKnowledgeImage,
@@ -21,6 +27,8 @@ import {
   type TeachingPackageCompiler,
 } from '../ks/contract/teaching-package-compiler';
 import {
+  mapTeachingReferenceLinks,
+  referenceContentIdentity,
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
 } from '../ks/contract/teaching-references';
@@ -31,6 +39,8 @@ import {
 } from './teaching-card-publication';
 import { AI_CONFIG_COPY_FIELDS } from './releases.service';
 import {
+  bindPackageContent,
+  restorePackageBindings,
   canonical,
   contentOf,
   fileSummary,
@@ -52,7 +62,9 @@ import {
 const binding = {
   externalId: true,
   retiredSource: true,
-  commerceCourse: { select: { id: true, code: true, archivedAt: true } },
+  commerceCourse: {
+    select: { id: true, code: true, archivedAt: true, liveVersionId: true },
+  },
 } as const;
 
 function sourceCode(row: {
@@ -68,18 +80,6 @@ function sourceCode(row: {
     typeof retired.code === 'string'
       ? retired.code
       : null)
-  );
-}
-
-function sameReleaseOrigin(
-  row: { externalId: string | null; commerceCourse?: { code: string } | null },
-  courseId: string,
-  origin: Manifest['origin'],
-) {
-  return (
-    row.externalId === origin.externalId &&
-    ((row.commerceCourse?.code ?? null) === origin.commerceCode ||
-      (origin.commerceCode === null && origin.courseId === courseId))
   );
 }
 
@@ -138,6 +138,12 @@ export class ReleasePackagesService {
           }
         : snapshot,
     );
+    // 旧版缺少可恢复的引用对象，仅保留链接文字。
+    if (legacy)
+      for (const page of content.editor.pages)
+        page.contentMd = mapTeachingReferenceLinks(page.contentMd, (link) =>
+          link.slice(link.indexOf('[') + 1, link.indexOf('](refobj:')),
+        );
     content.editor.cards = content.editor.cards.map((card) => ({
       ...card,
       draft: expandReferenceCard(card.draft, card.id),
@@ -158,6 +164,7 @@ export class ReleasePackagesService {
     const mapping = restored
       ? reverseMapping(restored.mapping)
       : makeMapping(content, origin, r.courseId);
+    if (restored) restorePackageBindings(content, restored);
     const assets = new Set<string>();
     const portable = translate(
       content,
@@ -166,8 +173,7 @@ export class ReleasePackagesService {
       mapping,
       assets,
     );
-    if (!legacy)
-      rebuild(portable, origin.courseId, origin.releaseId, this.compile);
+    rebuild(portable, origin.courseId, origin.releaseId, this.compile);
     const images = await this.exportImages(r.courseId, assets, mapping.images);
     const result = await this.packageFile(
       'knowledge-release-v1',
@@ -349,69 +355,18 @@ export class ReleasePackagesService {
     return checked.extension;
   }
 
-  async migrate(
+  private async appendDraft(
     courseId: string,
-    bytes: Buffer,
+    commerceCourseId: string | null,
+    manifest: Manifest,
+    digest: string,
+    mapping: Transfer['mapping'],
+    content: Content,
+    images: Map<string, Buffer>,
+    unlinkedCards: string[],
     apply: boolean,
-    actorEmployeeId: string,
+    actorEmployeeId?: string,
   ) {
-    const { manifest, images } = await unpack(bytes);
-    if (manifest.origin.courseId === courseId)
-      throw new ConflictException({
-        code: 'KNOWLEDGE_MIGRATION_TARGET',
-        message: 'Choose a different target course.',
-      });
-    const [source, target] = await Promise.all([
-      this.db.course.findUnique({
-        where: { id: manifest.origin.courseId },
-        select: binding,
-      }),
-      this.db.course.findUnique({ where: { id: courseId }, select: binding }),
-    ]);
-    if (
-      !source ||
-      (!source.retiredSource && !source.commerceCourse?.archivedAt) ||
-      source.externalId !== manifest.origin.externalId ||
-      (manifest.origin.commerceCode !== null &&
-        sourceCode(source) !== manifest.origin.commerceCode)
-    ) {
-      throw new ConflictException({
-        code: 'KNOWLEDGE_MIGRATION_SOURCE',
-        message:
-          'The archive must match an inactive knowledge course in this environment.',
-      });
-    }
-    if (
-      !target?.commerceCourse ||
-      target.retiredSource ||
-      target.commerceCourse.archivedAt
-    )
-      throw new ConflictException({
-        code: 'KNOWLEDGE_MIGRATION_TARGET',
-        message: 'Choose an active, linked target course.',
-      });
-    const digest = sha256(canonical(manifest));
-    const mapping = makeMapping(
-      manifest.content,
-      manifest.origin,
-      courseId,
-      digest,
-    );
-    for (const [name, image] of images)
-      mapping.images[name] =
-        randomUUID() + '.' + (await this.verifyImage(name, image));
-    const used = new Set<string>();
-    const content = translate(
-      manifest.content,
-      manifest.origin.courseId,
-      courseId,
-      mapping,
-      used,
-    );
-    for (const name of used)
-      if (!images.has(name)) invalid('版本引用的图片缺失：' + name);
-    if (used.size !== images.size) invalid('存在未引用的图片');
-
     const pages = content.editor.pages;
     const cards = content.editor.cards.filter((card) => !card.deletedAt);
     const pageIds = new Set(pages.map((page) => page.id));
@@ -451,39 +406,75 @@ export class ReleasePackagesService {
           for (const id of field)
             if (typeof id === 'string' && !cardIds.has(id)) conflicts.add(id);
     }
-    const codeOf = (value: Prisma.JsonValue | null) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value))
-        return '';
-      const code = draftPayload(value).code;
-      return typeof code === 'string'
-        ? code.trim().normalize('NFKC').toLowerCase()
-        : '';
-    };
-    const incomingCodes = new Set(
-      cards.map((card) => codeOf(card.draft)).filter(Boolean),
+    if (conflicts.size) invalid('草稿引用缺失：' + [...conflicts].join(', '));
+
+    // 草稿追加到现有工作区，需要同时避开已有编号和历史别名。
+    const referencesToAdd = cards.filter(
+      (card) => card.draft.type === 'ref_obj',
     );
-    const conflictingCodes = async (tx: Prisma.TransactionClient) => {
-      if (!incomingCodes.size) return [];
-      const existingCards = await tx.tutorTeachingCard.findMany({
+    const assignCodes = async (tx: Prisma.TransactionClient) => {
+      if (!referencesToAdd.length) return [];
+      const existing = await tx.tutorTeachingCard.findMany({
         where: { courseId, deletedAt: null },
         select: { draft: true, approved: true },
       });
-      return [
-        ...new Set(
-          existingCards.flatMap((card) => [
-            codeOf(card.draft),
-            codeOf(card.approved),
-          ]),
-        ),
-      ].filter((code) => incomingCodes.has(code));
+      const key = (code: string) => code.trim().normalize('NFKC').toLowerCase();
+      const used = new Set<string>();
+      for (const row of existing) {
+        for (const value of [row.draft, row.approved]) {
+          if (!value || typeof value !== 'object' || Array.isArray(value))
+            continue;
+          const payload = draftPayload(value);
+          const aliases = value.referenceAliases ?? payload.aliases;
+          for (const code of [
+            payload.code,
+            ...(Array.isArray(aliases) ? aliases : []),
+          ])
+            if (typeof code === 'string') used.add(key(code));
+        }
+      }
+      const changes: string[] = [];
+      for (const card of referencesToAdd) {
+        const payload = draftPayload(card.draft);
+        if (typeof payload.code !== 'string') continue;
+        const original = payload.code;
+        let code = original;
+        let index = 2;
+        while (used.has(key(code))) {
+          const suffix = '-' + index++;
+          code = original.slice(0, 80 - suffix.length) + suffix;
+        }
+        used.add(key(code));
+        if (Array.isArray(payload.aliases))
+          payload.aliases = payload.aliases.filter((alias) => {
+            if (typeof alias !== 'string' || used.has(key(alias))) return false;
+            used.add(key(alias));
+            return true;
+          });
+        if (code === original) continue;
+        changes.push(original + ' → ' + code);
+        payload.code = code;
+        if (Array.isArray(payload.refObjects))
+          for (const ref of payload.refObjects) {
+            if (!ref || typeof ref !== 'object' || Array.isArray(ref)) continue;
+            ref.code = code;
+            if (
+              typeof ref.label === 'string' &&
+              ref.label.startsWith(original + ' · ')
+            )
+              ref.label = code + ref.label.slice(original.length);
+          }
+      }
+      return changes;
     };
-    for (const code of await conflictingCodes(this.db)) conflicts.add(code);
 
     const action = 'KNOWLEDGE_MIGRATION';
     const recorded = {
-      courseId: target.commerceCourse.id,
       action,
-      detail: { path: ['digest'], equals: digest },
+      AND: [
+        { detail: { path: ['digest'], equals: digest } },
+        { detail: { path: ['targetKnowledgeCourseId'], equals: courseId } },
+      ],
     };
     const duplicate = await this.db.courseAuthoringActivity.findFirst({
       where: recorded,
@@ -491,15 +482,17 @@ export class ReleasePackagesService {
     });
     const summary = {
       versionTag: manifest.versionTag,
+      draft: true,
+      unlinkedCards,
       sourceCourse:
-        sourceCode(source) ??
+        manifest.origin.commerceCode ??
         manifest.origin.externalId ??
         manifest.origin.courseId,
       pages: pages.length,
       cards: cards.length,
       types: [] as { type: string; count: number }[],
       images: images.size,
-      conflicts: [...conflicts],
+      conflicts: apply || duplicate ? [] : await assignCodes(this.db),
     };
     if (duplicate || !apply)
       return {
@@ -507,11 +500,6 @@ export class ReleasePackagesService {
         id: duplicate?.id.toString() ?? null,
         duplicate: Boolean(duplicate),
       };
-    if (conflicts.size)
-      throw new ConflictException({
-        code: 'KNOWLEDGE_MIGRATION_REFERENCES',
-        message: 'Resolve the missing source references before importing.',
-      });
 
     const staged: string[] = [];
     let committed = false;
@@ -529,9 +517,10 @@ export class ReleasePackagesService {
         await lockCourseRow(tx, courseId);
         const current = await tx.course.findUniqueOrThrow({
           where: { id: courseId },
-          select: { commerceCourseId: true },
+          select: { ...binding, commerceCourseId: true },
         });
-        if (current.commerceCourseId !== recorded.courseId)
+        if (courseInactive(current)) throw inactiveKnowledgeCourse();
+        if (current.commerceCourseId !== commerceCourseId)
           throw new ConflictException({
             code: 'KNOWLEDGE_MIGRATION_TARGET',
             message: 'The target course binding changed.',
@@ -541,12 +530,7 @@ export class ReleasePackagesService {
           select: { id: true },
         });
         if (existing) return { id: existing.id.toString(), duplicate: true };
-        if ((await conflictingCodes(tx)).length)
-          throw new ConflictException({
-            code: 'KNOWLEDGE_MIGRATION_CONFLICT',
-            message:
-              'The target teaching entry codes changed. Preview the package again.',
-          });
+        summary.conflicts = await assignCodes(tx);
         const [lastPage, lastCard] = await Promise.all([
           tx.page.aggregate({ where: { courseId }, _max: { sortOrder: true } }),
           tx.tutorTeachingCard.aggregate({
@@ -582,7 +566,7 @@ export class ReleasePackagesService {
           });
         const audit = await tx.courseAuthoringActivity.create({
           data: {
-            courseId: recorded.courseId,
+            courseId: commerceCourseId,
             actorEmployeeId,
             action,
             detail: {
@@ -618,20 +602,27 @@ export class ReleasePackagesService {
     }
   }
 
-  async import(courseId: string, bytes: Buffer, apply: boolean) {
+  async import(
+    courseId: string,
+    bytes: Buffer,
+    apply: boolean,
+    actorEmployeeId?: string,
+  ) {
     const { manifest, images } = await unpack(bytes);
-    if (manifest.format !== 'knowledge-release-v1')
-      invalid('请使用跨课程迁移导入草稿包');
     const course = await this.db.course.findUnique({
       where: { id: courseId },
       select: { ...binding, editingReleaseId: true },
     });
     if (!course) throw new NotFoundException('目标课程不存在');
-    if (course.externalId !== manifest.origin.externalId)
-      throw new ConflictException('目标课程的外部课程标识与源课程不一致');
-    if (!sameReleaseOrigin(course, courseId, manifest.origin))
-      throw new ConflictException('目标课程绑定的商品课程编号与源课程不一致');
-    const mapping = makeMapping(manifest.content, manifest.origin, courseId);
+    if (courseInactive(course)) throw inactiveKnowledgeCourse();
+    const digest = sha256(canonical(manifest));
+    // 同一课程追加草稿也需要新 ID，重复导入由原包摘要识别。
+    const mapping = makeMapping(
+      manifest.content,
+      manifest.origin,
+      courseId,
+      randomUUID(),
+    );
     for (const [name, image] of images) {
       mapping.images[name] =
         randomUUID() + '.' + (await this.verifyImage(name, image));
@@ -647,9 +638,53 @@ export class ReleasePackagesService {
     for (const name of used)
       if (!images.has(name)) invalid('版本引用的图片缺失：' + name);
     if (used.size !== images.size) invalid('存在未引用的图片');
+    const transfer: Transfer = { origin: manifest.origin, mapping };
+    const commerce = course.commerceCourse;
+    const hasLinks = content.editor.cards.some((card) =>
+      [card.draft, card.approved].some(
+        (row) => row && Array.isArray(draftPayload(row).applicationLinks),
+      ),
+    );
+    const version =
+      commerce?.liveVersionId && hasLinks
+        ? await this.db.courseVersion.findFirst({
+            where: { id: commerce.liveVersionId, courseId: commerce.id },
+            select: { snapshotData: true },
+          })
+        : null;
+    const applications =
+      commerce && version
+        ? publishedApplications(version.snapshotData).map(
+            ({ lessonId, language, test }) => ({
+              courseId: commerce.id,
+              lessonId,
+              language,
+              questionHash: applicationQuestionHash(test.scenario),
+            }),
+          )
+        : [];
+    const unlinkedCards = bindPackageContent(
+      content,
+      transfer,
+      applications,
+      manifest.origin.courseId === courseId &&
+        manifest.origin.externalId === course.externalId,
+    );
+    if (manifest.format === 'knowledge-draft-v1')
+      return this.appendDraft(
+        courseId,
+        commerce?.id ?? null,
+        manifest,
+        digest,
+        mapping,
+        content,
+        images,
+        unlinkedCards,
+        apply,
+        actorEmployeeId,
+      );
     const releaseId = randomUUID();
     const snapshot = rebuild(content, courseId, releaseId, this.compile);
-    const digest = sha256(canonical(manifest));
     const where = {
       courseId,
       snapshotData: { path: ['knowledgePackage', 'digest'], equals: digest },
@@ -660,7 +695,12 @@ export class ReleasePackagesService {
     });
     const summary = {
       versionTag: manifest.versionTag,
-      sourceCourse: manifest.origin.externalId ?? manifest.origin.courseId,
+      draft: false,
+      unlinkedCards,
+      sourceCourse:
+        manifest.origin.commerceCode ??
+        manifest.origin.externalId ??
+        manifest.origin.courseId,
       pages: content.editor.pages.length,
       cards: content.editor.cards.length,
       types: [
@@ -704,30 +744,13 @@ export class ReleasePackagesService {
       if (!local) continue;
       const same =
         local.kind === ref.kind &&
-        (local.kind === 'latex'
-          ? local.value === ref.value
+        (local.kind !== 'image'
+          ? referenceContentIdentity(local) === referenceContentIdentity(ref)
           : (await this.files.getImage(courseId, local.value))?.bytes.equals(
               images.get(ref.value) ?? Buffer.alloc(0),
             ));
       if (!same) summary.conflicts.push(ref.code);
     }
-    const checkIds = async (db: Prisma.TransactionClient) => {
-      const pages = await db.page.count({
-        where: {
-          courseId: { not: courseId },
-          id: { in: Object.values(mapping.pages) },
-        },
-      });
-      const cards = await db.tutorTeachingCard.count({
-        where: {
-          courseId: { not: courseId },
-          id: { in: Object.values(mapping.cards) },
-        },
-      });
-      if (pages || cards)
-        throw new ConflictException('版本内容 ID 与其他课程冲突');
-    };
-    await checkIds(this.db);
     if (!apply) return { ...summary, id: null, duplicate: false };
 
     // 每次尝试使用独立的资源名；重复提交或回滚只回收本次暂存的文件。
@@ -751,15 +774,18 @@ export class ReleasePackagesService {
             aiTestReleaseId: true,
           },
         });
-        if (!sameReleaseOrigin(target, courseId, manifest.origin))
+        if (courseInactive(target)) throw inactiveKnowledgeCourse();
+        if (
+          target.commerceCourse?.id !== commerce?.id ||
+          (hasLinks &&
+            target.commerceCourse?.liveVersionId !== commerce?.liveVersionId)
+        )
           throw new ConflictException('目标课程绑定已改变');
         const repeated = await tx.release.findFirst({
           where,
           select: { id: true },
         });
         if (repeated) return repeated.id;
-        await checkIds(tx);
-        const transfer: Transfer = { origin: manifest.origin, mapping };
         await tx.release.create({
           data: {
             id: releaseId,

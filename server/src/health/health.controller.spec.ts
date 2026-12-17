@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { readBuildCommit } from './build-identity';
+import { readBuildIdentity } from './build-identity';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
@@ -28,6 +28,7 @@ describe('HealthController', () => {
       service: 'learning-guide-admin',
       environment: 'DEV',
       buildCommit: null,
+      sourceDigest: null,
     });
   });
 });
@@ -42,11 +43,11 @@ describe('build identity', () => {
     const file = path.join(dir, 'build-info.json');
     try {
       process.env.APP_VERSION = 'b'.repeat(40);
-      expect(readBuildCommit(file)).toBeNull();
-      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'a'.repeat(40) }));
-      expect(readBuildCommit(file)).toBe('a'.repeat(40));
-      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'not-a-sha' }));
-      expect(readBuildCommit(file)).toBeNull();
+      expect(readBuildIdentity(file)).toEqual({ buildCommit: null, sourceDigest: null });
+      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'a'.repeat(40), sourceDigest: 'b'.repeat(64) }));
+      expect(readBuildIdentity(file)).toEqual({ buildCommit: 'a'.repeat(40), sourceDigest: 'b'.repeat(64) });
+      fs.writeFileSync(file, JSON.stringify({ buildCommit: 'not-a-sha', sourceDigest: 'invalid' }));
+      expect(readBuildIdentity(file)).toEqual({ buildCommit: null, sourceDigest: null });
     } finally { delete process.env.APP_VERSION; fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

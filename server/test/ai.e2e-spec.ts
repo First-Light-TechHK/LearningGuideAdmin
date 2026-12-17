@@ -34,6 +34,11 @@ describe('AI API (e2e)', () => {
     name: 'openrouter',
     async *stream(opts: LlmStreamOptions): AsyncGenerator<string> {
       lastOpts = opts;
+      if (opts.messages[0].content.includes('SOCRATIC TURN')) {
+        yield '{"kind":"ask","explanation":"E=mc^2",';
+        yield '"question":"你会先观察哪些物理量？"}';
+        return;
+      }
       yield await Promise.resolve('Hello');
       yield '!';
     },
@@ -178,21 +183,20 @@ describe('AI API (e2e)', () => {
     expect(stored!.apiKey!.split(':')).toHaveLength(3); // iv:tag:cipher
   });
 
-  it('POST /api/ai/chat-stream SSE 流：自定义 Prompt 优先、不再注入固定苏格拉底指令、排除 STALE 内容（§4.4.2）', async () => {
+  it('POST /api/ai/chat-stream SSE 流：保留自定义 Prompt、校验后发出追问、排除 STALE 内容（§4.4.2）', async () => {
     lastOpts = null;
     const res = await api
       .post('/api/ai/chat-stream')
       .send({ courseId, message: '什么是质能方程？', mode: 'SOCRATIC' })
       .expect(200);
     expect(res.headers['content-type']).toContain('text/event-stream');
-    expect(res.text).toContain('data: {"delta":"Hello"}');
-    expect(res.text).toContain('data: {"delta":"!"}');
-    expect(res.text).toContain('data: {"done":true}');
+    expect(res.text).toContain('data: {"delta":"你会先观察哪些物理量？"}');
+    expect(res.text).not.toContain('E=mc^2');
+    expect(res.text).toContain('data: {"done":true,"runtime":');
 
     const system = lastOpts!.messages.find((m) => m.role === 'system')!.content;
     expect(system).toContain('CUSTOM-PROMPT'); // 自定义优先于模板
-    // 2026-10-22：默认模板自带完整教学指令，运行时不再追加固定苏格拉底指令
-    expect(system).not.toContain('苏格拉底式的引导者');
+    expect(system).toContain('SOCRATIC TURN');
     expect(system).toContain('SYNCED-CONTENT');
     expect(system).not.toContain('STALE-CONTENT-SHOULD-BE-EXCLUDED'); // §3.4.3 快照仅含 SYNCED
     expect(lastOpts!.apiKey).toBe('sk-plain-secret'); // 课程级解密值

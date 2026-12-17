@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import type {
   PackageCourse,
   PackageLesson,
@@ -29,10 +30,12 @@ type LessonLocRow = {
   description: string | null;
   video?: { storageKey: string | null; originalName?: string } | null;
   videoDurationSeconds: number | null;
+  videoSegments?: Array<{ id: string; durationSeconds: number | null; asset: { storageKey: string; originalName?: string } }>;
   textHtml: string | null;
   textLearningPoints: unknown;
 };
 type LessonRow = Lesson & {
+  understandingByLanguage?: PackageLesson["understandingByLanguage"];
   localizations: LessonLocRow[];
   exhibits: ExhibitRow[];
   readings: {
@@ -50,8 +53,10 @@ type LessonRow = Lesson & {
     sortOrder: number;
   }[];
   applicationTest: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario: string;
     referenceAnswer: string | null;
+    assessmentCriteria?: string | null;
     enabled: boolean;
   } | null;
   learningPoints: {
@@ -61,12 +66,15 @@ type LessonRow = Lesson & {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     sortOrder: number;
   }[];
   triggers: {
+    endTimeSeconds?: number | null;
     exhibitId: string | null;
     language: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
   }[];
 };
 export type CourseAggregate = CommerceCourse & {
@@ -74,6 +82,7 @@ export type CourseAggregate = CommerceCourse & {
   localizations: {
     language: string;
     title: string;
+    licensor?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;
@@ -103,9 +112,12 @@ export const packageMediaPath = {
   cover: (ext: string) => `media/cover.${ext}`,
   video: (lessonCode: string, lang: string, ext: string) =>
     `media/video/${lessonCode}/${lang}.${ext}`,
-  exhibit: (code: string, ext: string) => `media/exhibits/${code}.${ext}`,
-  exhibitThumb: (code: string, ext: string) =>
-    `media/exhibits/${code}.thumb.${ext}`,
+  segment: (lessonCode: string, lang: string, index: number, ext: string) =>
+    `media/video/${lessonCode}/${lang}/${index + 1}.${ext}`,
+  exhibit: (lessonCode: string, code: string, ext: string) =>
+    `media/exhibits/${lessonCode}/${code}.${ext}`,
+  exhibitThumb: (lessonCode: string, code: string, ext: string) =>
+    `media/exhibits/${lessonCode}/${code}.thumb.${ext}`,
 };
 
 export interface SnapshotMediaRef {
@@ -142,7 +154,8 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         const lps = (lesson.learningPoints ?? [])
           .filter((lp) => lp.language === loc.language)
           .sort((a, b) => a.sortOrder - b.sortOrder);
-        const videoRef = loc.video?.storageKey
+        const firstSegment = loc.videoSegments?.[0];
+        const videoRef = !firstSegment && loc.video?.storageKey
           ? addMedia(
               packageMediaPath.video(
                 lesson.code,
@@ -155,7 +168,26 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         localized[loc.language] = {
           title: loc.title,
           description: loc.description ?? undefined,
-          video: loc.video
+          ...(firstSegment ? {
+            videoSegments: loc.videoSegments!.map(({ id, durationSeconds, asset }, index) => ({
+              id,
+              file: addMedia(packageMediaPath.segment(lesson.code, loc.language, index, extOf(asset.storageKey, asset.originalName)), asset)!,
+              durationSeconds: durationSeconds ?? undefined,
+            })),
+            videoLearningPoints: lps.filter((point) => point.source === 'VIDEO').map((point) => ({
+              code: point.code, title: point.title, timeSeconds: point.timeSeconds ?? 0,
+              segmentId: point.videoSegmentId ?? firstSegment.id,
+            })),
+            videoExhibitTriggers: lesson.triggers.flatMap((trigger) => {
+              if (trigger.language !== loc.language || trigger.timeSeconds === null || !trigger.exhibitId) return [];
+              const exhibitRef = exhibitCodeById(lesson.exhibits, trigger.exhibitId);
+              return exhibitRef ? [{
+                exhibitRef, timeSeconds: trigger.timeSeconds, endTimeSeconds: trigger.endTimeSeconds ?? undefined,
+                segmentId: trigger.videoSegmentId ?? firstSegment.id,
+              }] : [];
+            }),
+          } : {}),
+          video: !firstSegment && loc.video
             ? {
                 file: videoRef as string,
                 durationSeconds: loc.videoDurationSeconds ?? undefined,
@@ -170,12 +202,13 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
                   .filter((t) => t.language === loc.language)
                   .map((t) => ({
                     timeSeconds: t.timeSeconds,
+                    endTimeSeconds: t.endTimeSeconds ?? undefined,
                     exhibitRef: t.exhibitId
                       ? exhibitCodeById(lesson.exhibits, t.exhibitId)
                       : undefined,
                   }))
                   .filter(
-                    (t): t is { timeSeconds: number; exhibitRef: string } =>
+                    (t): t is { timeSeconds: number; endTimeSeconds: number | undefined; exhibitRef: string } =>
                       Boolean(t.exhibitRef) && t.timeSeconds !== null,
                   ),
               }
@@ -196,13 +229,14 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         type: ex.type as PackageExhibit['type'],
         file: ex.media?.storageKey
           ? addMedia(
-              packageMediaPath.exhibit(ex.code, extOf(ex.media.storageKey)),
+              packageMediaPath.exhibit(lesson.code, ex.code, extOf(ex.media.storageKey)),
               { storageKey: ex.media.storageKey },
             )
           : undefined,
         thumbnail: ex.thumbnail?.storageKey
           ? addMedia(
               packageMediaPath.exhibitThumb(
+                lesson.code,
                 ex.code,
                 extOf(ex.thumbnail.storageKey),
               ),
@@ -239,11 +273,14 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         localized,
         exhibits,
         recommendedReading: reading,
+        ...(Object.keys(lesson.understandingByLanguage ?? {}).length ? { understandingByLanguage: lesson.understandingByLanguage } : {}),
         knowledgeTest: { enabled: questions.length > 0, questions },
         applicationTest: lesson.applicationTest
           ? {
+              ...(lesson.applicationTest.questions != null ? { questions: applicationQuestions(lesson.applicationTest) } : {}),
               enabled: lesson.applicationTest.enabled,
               scenario: lesson.applicationTest.scenario,
+              assessmentCriteria: lesson.applicationTest.assessmentCriteria,
               referenceAnswer:
                 lesson.applicationTest.referenceAnswer ?? undefined,
             }
@@ -296,6 +333,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
   for (const loc of agg.localizations) {
     courseLocalized[loc.language] = {
       title: loc.title,
+      licensor: loc.licensor?.trim() || undefined,
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],

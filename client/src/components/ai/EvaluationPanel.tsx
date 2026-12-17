@@ -1,3 +1,5 @@
+import { evaluationModes, evaluationModeLabel, taskStatusLabel } from '../../backoffice/lib/i18n/evaluationText'
+import { t } from '../../backoffice/lib/i18n/messages'
 import './evaluation.css'
 import { TutorComparison } from './TutorComparison'
 import { evaluationText } from './evaluationText'
@@ -22,7 +24,6 @@ const activeTaskStatuses = new Set(['queued', 'running', 'stopping'])
 
 export function EvaluationPanel({ open, close }: { open: boolean; close: () => void }) {
   const locale = useLocale(), en = locale === 'en-GB'
-  const L = (zh: string, english: string) => en ? english : zh
   const { message, modal } = App.useApp()
   const { canEdit } = useWorkspaceAccess()
   const courseId = useAiStore((s) => s.selectedCourseId)
@@ -163,16 +164,16 @@ export function EvaluationPanel({ open, close }: { open: boolean; close: () => v
 
   const startBatch = () => {
     const body = { config, questions, source, submissionKey: submissionKey.current }
-    confirmAction('start', L('开始批量测试？', 'Start batch test?'), async () => {
+    confirmAction('start', t(locale, 'tutorEvaluation.startBatch'), async () => {
       const { data } = await http.post<Task>(`${root}/tasks`, body)
       if (useAiStore.getState().ownerId !== owner || useAiStore.getState().selectedCourseId !== courseId) return
       selectTask(data)
       setTab('tasks')
-    }, `${questions.length * config.modes.length} ${L('份回答将生成。', 'answers will be generated.')}`)
+    }, `${questions.length * config.modes.length} ${t(locale, 'tutorEvaluation.answerCount')}`)
   }
 
   const restartTask = (id: string) => {
-    confirmAction(id, L('从头重新生成全部答案？', 'Regenerate all answers from the beginning?'), async () => {
+    confirmAction(id, t(locale, 'tutorEvaluation.regenerate'), async () => {
       const key = restartKeys.current.get(id) ?? crypto.randomUUID()
       restartKeys.current.set(id, key)
       const { data } = await http.post<Task>(`${root}/tasks/${id}/restart`, { submissionKey: key })
@@ -180,7 +181,7 @@ export function EvaluationPanel({ open, close }: { open: boolean; close: () => v
       if (useAiStore.getState().ownerId !== owner || useAiStore.getState().selectedCourseId !== courseId) return
       if (selectedId.current === id) selectTask(data)
       refreshTaskHistory()
-    }, L('将创建新任务并重新生成答案。', 'A new job will regenerate the answers.'))
+    }, t(locale, 'tutorEvaluation.regenerateHint'))
   }
 
   const renameTask = async () => {
@@ -208,7 +209,7 @@ export function EvaluationPanel({ open, close }: { open: boolean; close: () => v
   const upload = async (file: File) => {
     if (actions.isLocked('start') || actions.isLocked('upload')) return
     submissionKey.current = crypto.randomUUID(); setQuestions([]); setSource(''); setErrors([])
-    if (file.size > 5 * 1024 * 1024) { setErrors([L('文件不能超过5MB', 'Maximum file size is 5 MB')]); return }
+    if (file.size > 5 * 1024 * 1024) { setErrors([t(locale, 'tutorEvaluation.maxSize')]); return }
     const unlock = actions.acquire('upload')
     if (!unlock) return
     const token = ++generation.current
@@ -230,17 +231,17 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
   const estimate = measured.length ? Math.ceil(Math.max(3100, measured.reduce((sum, r) => sum + r.latencyMs, 0) / measured.length) * remaining / 60000) : null
   const locked = busy || actions.pending.has('start')
   const taskPending = selected ? actions.pending.has(selected.id) : false
-  return <Modal open={open} onCancel={close} footer={null} width={1050} style={{ top: '7.5vh', paddingBottom: 0 }} styles={{ content: { maxHeight: '85dvh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }, body: { height: 'min(720px, calc(85dvh - 110px))', minHeight: 0, display: 'flex', overflow: 'hidden' } }} title={L('AI 测试', 'AI Testing')}>
+  return <Modal open={open} onCancel={close} footer={null} width={1050} style={{ top: '7.5vh', paddingBottom: 0 }} styles={{ content: { maxHeight: '85dvh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }, body: { height: 'min(720px, calc(85dvh - 110px))', minHeight: 0, display: 'flex', overflow: 'hidden' } }} title={t(locale, 'tutorEvaluation.heading')}>
     <div className="ai-testing-shell">
-      <Alert type="info" message={L('知识库始终开启。批测全局并发1，最多200份回答，结果保留30天。', 'Knowledge is always enabled. Global batch concurrency: 1. Maximum 200 answers per job. Results retained for 30 days.')} />
+      <Alert type="info" message={t(locale, 'tutorEvaluation.guide')} />
       <Tabs className="ai-testing-tabs" activeKey={tab} onChange={(key) => { if (busy) return; setTab(key) }} items={[
-        { key: 'single', label: L('单题对比', 'Tutor comparison'), children: <TutorComparison key={`${owner}:${courseId}`} initial={{ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: AI_CHAT, modes: ['LECTURE'], kind: 'multi' }} models={models} releases={releases} en={en} /> },
-        { key: 'batch', label: L('Excel 批量测试', 'Excel batch test'), children: <div className="ai-batch-pane">
+        { key: 'single', label: t(locale, 'tutorEvaluation.comparison'), children: <TutorComparison key={`${owner}:${courseId}`} initial={{ courseId: courseId ?? '', releaseId: current?.releaseId ?? '', model: current?.model ?? models[0] ?? '', runningSolution: AI_CHAT, modes: ['LECTURE'], kind: 'multi' }} models={models} releases={releases} en={en} /> },
+        { key: 'batch', label: t(locale, 'tutorEvaluation.batch'), children: <div className="ai-batch-pane">
           <div className="ai-batch-config">
-        <Select title={config.model} aria-label={L('模型', 'Model')} disabled={locked} value={config.model} onChange={(model) => patch({ model })} options={models.map((value) => ({ value, label: value.split('/').at(-1) }))}  />
+        <Select title={config.model} aria-label={t(locale, 'tutorEvaluation.model')} disabled={locked} value={config.model} onChange={(model) => patch({ model })} options={models.map((value) => ({ value, label: value.split('/').at(-1) }))}  />
         <Select
           title={releases.find((r) => r.id === config.releaseId)?.versionTag}
-          aria-label={L('知识库版本', 'Knowledge release')}
+          aria-label={t(locale, 'tutorEvaluation.release')}
           disabled={locked}
           value={config.releaseId}
           onChange={(releaseId) => patch({ releaseId })}
@@ -249,66 +250,66 @@ setQuestions(response.data.questions); setErrors(response.data.errors); setSourc
           popupMatchSelectWidth={280}
           virtual={false}
         />
-        <Select aria-label={L('对话模式', 'Mode')} disabled={locked} value={config.modes[0]} onChange={(mode) => { setConfig((c) => ({ ...c, modes: [mode] })); submissionKey.current = crypto.randomUUID() }} options={[{value:'LECTURE',label:'Lecture'},{value:'SOCRATIC',label:'Socratic'}]} />
+        <Select aria-label={t(locale, 'tutorEvaluation.mode')} disabled={locked} value={config.modes[0]} onChange={(mode) => { setConfig((c) => ({ ...c, modes: [mode] })); submissionKey.current = crypto.randomUUID() }} options={evaluationModes(locale)} />
       </div>
 
-          <Space>{(['LECTURE', 'SOCRATIC'] as const).map((mode) => <a key={mode} href={`/api${root}/template?mode=${mode}`}>{mode === 'LECTURE' ? L('下载讲授示例', 'Download Lecture example') : L('下载苏格拉底示例', 'Download Socratic example')}</a>)}</Space>
-          <input aria-label={L('上传Excel', 'Upload Excel')} type="file" accept=".xlsx" disabled={locked} onChange={(e) => { if (e.target.files?.[0]) void upload(e.target.files[0]); e.target.value = '' }} />
+          <Space>{(['LECTURE', 'SOCRATIC'] as const).map((mode) => <a key={mode} href={`/api${root}/template?mode=${mode}`}>{mode === 'LECTURE' ? t(locale, 'tutorEvaluation.lectureExample') : t(locale, 'tutorEvaluation.socraticExample')}</a>)}</Space>
+          <input aria-label={t(locale, 'tutorEvaluation.upload')} type="file" accept=".xlsx" disabled={locked} onChange={(e) => { if (e.target.files?.[0]) void upload(e.target.files[0]); e.target.value = '' }} />
           {errors.length > 0 && <Alert type="error" message={evaluationText(errors.join('; '),en)} />}
-          <div>{L('有效问题 / 预计回答数：', 'Questions / planned answers: ')}{questions.length} / {questions.length * config.modes.length}</div>
+          <div>{t(locale, 'tutorEvaluation.planned')}{questions.length} / {questions.length * config.modes.length}</div>
           <div className="ai-test-scroll ai-question-preview">{questions.map((q) => <div key={`${q.conversationId}:${q.turn}`}>{q.conversationId} · {q.turn} · {q.question}</div>)}</div>
-          <Button disabled={locked || !questions.length || errors.length > 0 || questions.length * config.modes.length > 200 || !config.releaseId || !config.model} onClick={startBatch}>{L('开始测试', 'Start test')}</Button>
+          <Button disabled={locked || !questions.length || errors.length > 0 || questions.length * config.modes.length > 200 || !config.releaseId || !config.model} onClick={startBatch}>{t(locale, 'tutorEvaluation.start')}</Button>
         </div> },
-        { key: 'tasks', label: L('任务记录', 'Task history'), children: <div className="ai-task-pane">
+        { key: 'tasks', label: t(locale, 'tutorEvaluation.history'), children: <div className="ai-task-pane">
           {taskRefreshFailed && <Alert
             type="warning"
             showIcon
-            message={L('暂时无法刷新任务记录。', 'Task history could not be refreshed.')}
-            action={<Button size="small" onClick={refreshTaskHistory}>{L('重试', 'Retry')}</Button>}
+            message={t(locale, 'tutorEvaluation.refreshFailed')}
+            action={<Button size="small" onClick={refreshTaskHistory}>{t(locale, 'tutorEvaluation.retry')}</Button>}
           />}
-          <div className="ai-task-list ai-test-scroll">{tasks.map((task) => <Button key={task.id} onClick={() => void loadTask(task.id)}>{task.name && <OverflowText className="ai-task-name" tooltipTitle={task.name}>{task.name + ' · '}</OverflowText>}{task.createdAt.slice(0, 19)} · {task.config.model} · {L(({ queued: '排队中', running: '运行中', stopping: '停止中', stopped: '已停止', completed: '已结束' } as Record<string, string>)[task.status] ?? task.status, task.status)}</Button>)}
+          <div className="ai-task-list ai-test-scroll">{tasks.map((task) => <Button key={task.id} onClick={() => void loadTask(task.id)}>{task.name && <OverflowText className="ai-task-name" tooltipTitle={task.name}>{task.name + ' · '}</OverflowText>}{task.createdAt.slice(0, 19)} · {task.config.model} · {taskStatusLabel(locale, task.status)}</Button>)}
           </div>
           {selected && <>
             <Space wrap>
               <span className="ai-task-name">{selected.name || selected.id}</span>
-              <span>{L('成功', 'Success')} {successful}/{selected.results.length} · {L('失败', 'Failed')} {selected.results.filter((r) => r.status === 'failed').length}</span>
-              {canEdit && <Button size="small" disabled={taskPending} onClick={() => setRename({ id: selected.id, name: selected.name ?? '' })}>{L('重命名', 'Rename')}</Button>}
+              <span>{t(locale, 'tutorEvaluation.success')} {successful}/{selected.results.length} · {t(locale, 'tutorEvaluation.failed')} {selected.results.filter((r) => r.status === 'failed').length}</span>
+              {canEdit && <Button size="small" disabled={taskPending} onClick={() => setRename({ id: selected.id, name: selected.name ?? '' })}>{t(locale, 'tutorEvaluation.rename')}</Button>}
             </Space>
-            <div>{selected.config.runningSolution === 'legacy-grounded' ? L('旧版', 'Legacy') : 'AI-Chat'} · {selected.config.modes.join(' / ')} · {L('已提交', 'Submitted')} {Math.max(0, Math.floor((Date.now() - Date.parse(selected.createdAt)) / 60000))} {L('分钟', 'minutes ago')}</div>
+            <div>{selected.config.runningSolution === 'legacy-grounded' ? t(locale, 'tutorEvaluation.legacy') : 'AI-Chat'} · {selected.config.modes.map(mode => evaluationModeLabel(locale, mode)).join(' / ')} · {t(locale, 'tutorEvaluation.submitted')} {Math.max(0, Math.floor((Date.now() - Date.parse(selected.createdAt)) / 60000))} {t(locale, 'tutorEvaluation.minutesAgo')}</div>
             <progress value={selected.status === 'stopped' ? successful : selectedDone} max={selected.results.length} style={{ width: '100%' }} />
-            <div>{selected.status === 'running' ? estimate === null ? L('预计时间：估算中', 'ETA: estimating') : L(`预计剩余约${estimate}分钟（不含排队等待）`, `About ${estimate} minutes remaining (excluding queue delays)`) : ''}</div>
+            <div>{selected.status === 'running' ? estimate === null ? t(locale, 'tutorEvaluation.estimating') : t(locale, 'tutorEvaluation.remaining', { minutes: estimate }) : ''}</div>
             <Space wrap>
               {['queued', 'running'].includes(selected.status) && <Button danger disabled={taskPending}
-                onClick={() => void runTaskAction(selected.id, () => http.post(`${root}/tasks/${selected.id}/stop`))}>{L('停止测试', 'Stop test')}</Button>}
+                onClick={() => void runTaskAction(selected.id, () => http.post(`${root}/tasks/${selected.id}/stop`))}>{t(locale, 'tutorEvaluation.stop')}</Button>}
               {['stopped', 'completed'].includes(selected.status) && <>
-                <Button disabled={taskPending} onClick={() => restartTask(selected.id)}>{L('重新开始', 'Restart')}</Button>
-                <Button danger disabled={taskPending} onClick={() => confirmAction(selected.id, L('删除题目、结果和文件？', 'Delete questions, results and files?'), async () => {
+                <Button disabled={taskPending} onClick={() => restartTask(selected.id)}>{t(locale, 'tutorEvaluation.restart')}</Button>
+                <Button danger disabled={taskPending} onClick={() => confirmAction(selected.id, t(locale, 'tutorEvaluation.confirmDelete'), async () => {
                   await http.delete(`${root}/tasks/${selected.id}`)
                   refreshTaskHistory()
-                })}>{L('删除任务', 'Delete job')}</Button>
+                })}>{t(locale, 'tutorEvaluation.deleteJob')}</Button>
               </>}
               <Button disabled={taskPending}
-                onClick={() => void runTaskAction(selected.id, () => http.delete(`${root}/tasks/${selected.id}/source`))}>{L('删除上传Excel', 'Delete uploaded Excel')}</Button>
-              <Button href={`/api${root}/tasks/${selected.id}/export?locale=${locale}`}>{L('下载结果 Excel', 'Download results Excel')}</Button>
-              <Button href={`/api${root}/tasks/${selected.id}/export?format=json`}>{L('下载数据', 'Download JSON')}</Button>
+                onClick={() => void runTaskAction(selected.id, () => http.delete(`${root}/tasks/${selected.id}/source`))}>{t(locale, 'tutorEvaluation.deleteFile')}</Button>
+              <Button href={`/api${root}/tasks/${selected.id}/export?locale=${locale}`}>{t(locale, 'tutorEvaluation.downloadExcel')}</Button>
+              <Button href={`/api${root}/tasks/${selected.id}/export?format=json`}>{t(locale, 'tutorEvaluation.downloadJson')}</Button>
             </Space>
-            <div className="ai-test-scroll ai-task-results">{selected.results.map((r, i) => <details key={i}><summary>{r.conversationId} · {r.turn} · {r.mode} · {evaluationText(r.status,en)} · {r.question}</summary><div>{evaluationText(r.error ?? '',en)}</div><TutorMarkdown content={r.answer} courseId={selected.config.courseId} sourcesLabel={L('来源', 'Sources')} /></details>)}</div>
+            <div className="ai-test-scroll ai-task-results">{selected.results.map((r, i) => <details key={i}><summary>{r.conversationId} · {r.turn} · {evaluationModeLabel(locale, r.mode)} · {evaluationText(r.status,en)} · {r.question}</summary><div>{evaluationText(r.error ?? '',en)}</div><TutorMarkdown content={r.answer} courseId={selected.config.courseId} sourcesLabel={t(locale, 'tutorEvaluation.sources')} /></details>)}</div>
           </>}
         </div> },
       ]} />
     </div>
     <Modal
       open={open && rename !== null}
-      title={L('重命名任务', 'Rename task')}
-      okText={L('保存', 'Save')}
-      cancelText={L('取消', 'Cancel')}
+      title={t(locale, 'tutorEvaluation.renameTask')}
+      okText={t(locale, 'tutorEvaluation.save')}
+      cancelText={t(locale, 'tutorEvaluation.cancel')}
       confirmLoading={renaming}
       okButtonProps={{ disabled: !rename?.name.trim() }}
       onOk={() => void renameTask()}
       onCancel={() => { if (!rename || !actions.isLocked(rename.id)) setRename(null) }}
     >
       <Input
-        aria-label={L('任务名称', 'Task name')}
+        aria-label={t(locale, 'tutorEvaluation.taskName')}
         value={rename?.name ?? ''}
         maxLength={80}
         disabled={renaming}

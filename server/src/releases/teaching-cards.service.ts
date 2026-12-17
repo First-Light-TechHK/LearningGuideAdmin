@@ -1,3 +1,9 @@
+import { applicationQuestions } from '../commerce-courses/application-questions';
+import { publishedApplications } from '../commerce-courses/published-applications';
+import {
+  applicationLinks,
+  applicationQuestionHash,
+} from '../ks/contract/application-link';
 import {
   BadRequestException,
   ConflictException,
@@ -12,7 +18,10 @@ import type { Prisma } from '@prisma/client';
 import { lockCourseRow } from '../prisma/course-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  bookReferenceLabel,
+  isBookSource,
   readLectureReferences,
+  referenceContentIdentity,
   teachingReferenceCatalogue,
   wikiTeachingReferenceIds,
 } from '../ks/contract/teaching-references';
@@ -27,6 +36,8 @@ import {
   selectedSheetKinds,
   selectedWorkbookKinds,
   isTextSheet,
+  isReferenceSheet,
+  type ReferenceSheetKind,
   workbookRowLimit,
   writeTeachingTransferWorkbook,
   TEACHING_BATCH_LIMIT,
@@ -53,6 +64,7 @@ import {
   cellKey,
   fingerprintReference,
   portableTeachingCells,
+  portableSheetBody,
   prepareSheetRow,
   sheetReferences,
   splitSimilarQuestions,
@@ -66,6 +78,15 @@ import {
 } from './teaching-card-publication';
 import type { LectureReference } from '../ks/contract/teaching-references';
 
+import {
+  exportSelection,
+  linkedWorkbook,
+  misunderstandingValues,
+  planLinkedRows,
+  selectedLinkedRows,
+  type Overrides,
+} from './teaching-misunderstandings';
+
 type TransferPick = {
   kind: WorkbookKind;
   row: number;
@@ -75,7 +96,7 @@ type TransferPick = {
 };
 type ReferenceTransferRow = {
   row: SheetRow;
-  kind: ReferenceKind;
+  kind: ReferenceSheetKind;
   status: 'new' | 'update' | 'same' | 'invalid' | 'duplicate' | 'recreate';
   target?: Awaited<ReturnType<TeachingCardsService['list']>>[number];
   issues: NonNullable<SheetRow['issues']>;
@@ -121,6 +142,16 @@ function optionalText(value: unknown, limit: number) {
   return value.trim();
 }
 
+function bookWorkbookValues(ref: LectureReference): string[] {
+  return [
+    ref.code ?? '',
+    ref.title ?? ref.label,
+    ref.author ?? '',
+    ref.value,
+    ref.sourceUrl ?? '',
+  ];
+}
+
 function strings(value: unknown, max: number, limit = 400) {
   if (!Array.isArray(value) || value.length > max)
     throw new BadRequestException('INVALID_TEACHING_CARD');
@@ -143,19 +174,27 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
   const inputPayload = object(data.approvedPayload);
   if (type === 'misunderstanding') {
     const name = string(inputPayload.misunderstandingName, 200);
-    const description = string(inputPayload.misunderstandingDescription, 4000);
+    const description = optionalText(
+      inputPayload.misunderstandingDescription,
+      4000,
+    );
     const answerMd = string(inputPayload.answerMd, 12000);
-    const definitionIds = strings(inputPayload.definitionIds, 30, 100);
+    const definitionIds = strings(inputPayload.definitionIds ?? [], 30, 100);
     const parentId = optionalText(inputPayload.parentId, 100);
+    const applications = applicationLinks(inputPayload.applicationLinks);
+    if (
+      inputPayload.applicationLinks !== undefined &&
+      (!Array.isArray(inputPayload.applicationLinks) ||
+        applications.length !== inputPayload.applicationLinks.length ||
+        applications.length > 200 ||
+        new Set(applications.map((link) => JSON.stringify(link))).size !==
+          applications.length)
+    )
+      throw new BadRequestException('INVALID_APPLICATION_LINK');
     const sourcePageId = optionalText(inputPayload.sourcePageId, 100);
     const evidence = strings(data.evidence ?? [], 1, 3200);
-    const input = inputPayload.followUps;
-    if (
-      !definitionIds.length ||
-      !Array.isArray(input) ||
-      !input.length ||
-      input.length > 30
-    )
+    const input = inputPayload.followUps ?? [];
+    if (!Array.isArray(input) || input.length > 30)
       throw new BadRequestException('INVALID_TEACHING_CARD');
     const followUps = (input as unknown[]).map((item) => {
       const entry = object(item);
@@ -188,6 +227,7 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
         definitionIds,
         followUps,
         ...(parentId && { parentId }),
+        ...(applications.length && { applicationLinks: applications }),
         ...(sourcePageId && evidence.length && { sourcePageId }),
       },
       evidence,
@@ -218,20 +258,34 @@ function draftOf(value: unknown, id: string): Prisma.InputJsonObject {
     const primarySummary = summary.en || summary.zh;
     if (!primarySummary)
       throw new BadRequestException('REFERENCE_SUMMARY_REQUIRED');
-    const code = string(inputPayload.code, 80).normalize('NFKC');
     const customLabel = optionalText(inputPayload.displayName, 350);
     const source = object(
       Array.isArray(inputPayload.refObjects)
         ? inputPayload.refObjects[0]
         : null,
     );
+    const book = source.kind === 'book';
+    const code = string(
+      book && !inputPayload.code ? 'BK-' + id : inputPayload.code,
+      80,
+    ).normalize('NFKC');
+    const sourceUrl = book ? optionalText(source.sourceUrl, 2048) : '';
     const reference = {
       id,
       kind: source.kind,
       value: source.value,
       requires: [],
       code,
-      label: customLabel || [code, primaryName].join(' · '),
+      label:
+        customLabel ||
+        (book
+          ? bookReferenceLabel(primaryName, code)
+          : [code, primaryName].join(' · ')),
+      ...(book && {
+        title: primaryName,
+        author: string(source.author, 200),
+        ...(sourceUrl && { sourceUrl }),
+      }),
     };
     try {
       readLectureReferences({ refObjects: [reference] });
@@ -517,11 +571,41 @@ export class TeachingCardsService {
     return { filename, buffer };
   }
 
-  async downloadTeachingWorkbook(courseId: string, input: unknown) {
+  async previewDownload(courseId: string, input: unknown) {
+    const { groups, digest } = await this.prepareDownload(
+      courseId,
+      input,
+      true,
+    );
+    return { groups, digest };
+  }
+
+  async downloadTeachingWorkbook(
+    courseId: string,
+    input: unknown,
+    includeRelated = false,
+    expected?: string,
+  ) {
+    const { title, sheets, authored, digest } = await this.prepareDownload(
+      courseId,
+      input,
+      includeRelated,
+    );
+    if (expected !== undefined && digest !== expected)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    return this.exportTeachingWorkbook(courseId, title, sheets, authored);
+  }
+  private async prepareDownload(
+    courseId: string,
+    input: unknown,
+    includeRelated: boolean,
+  ) {
     if (!Array.isArray(input) || !input.length)
       throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
     const groups = (input as unknown[]).map(object);
     const kinds = selectedWorkbookKinds(groups.map(({ kind }) => kind));
+    if (includeRelated && !kinds.includes('misunderstanding'))
+      throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
     const idsByKind = new Map<WorkbookKind, Set<string>>();
     for (const kind of kinds) {
       const { ids } = groups.find((group) => group.kind === kind)!;
@@ -540,37 +624,63 @@ export class TeachingCardsService {
     const ids = [...idsByKind.values()].flatMap((group) => [...group]);
     if (new Set(ids).size !== ids.length || !ids.length)
       throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
-    const { title, sheets, authored } = await this.prisma.$transaction(
+    return this.prisma.$transaction(
       async (tx) => {
         const course = await tx.course.findUniqueOrThrow({
           where: { id: courseId },
           select: { title: true },
         });
-        const entries = await tx.tutorTeachingCard.findMany({
-          where: { courseId, id: { in: ids }, deletedAt: null },
-          orderBy: [
-            { createdAt: { sort: 'desc', nulls: 'last' } },
-            { additionPosition: 'asc' },
-            { id: 'asc' },
-          ],
-        });
-        if (entries.length !== ids.length)
+        const linked = kinds.includes('misunderstanding');
+        const entries = linked
+          ? await this.list(courseId, tx)
+          : await tx.tutorTeachingCard.findMany({
+              where: { courseId, id: { in: ids }, deletedAt: null },
+              orderBy: [
+                { createdAt: { sort: 'desc', nulls: 'last' } },
+                { additionPosition: 'asc' },
+                { id: 'asc' },
+              ],
+            });
+        if (!linked && entries.length !== ids.length)
           throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
-        const sheets = kinds.map((kind) => ({
-          kind,
-          drafts: entries
-            .filter(({ id }) => idsByKind.get(kind)?.has(id))
-            .map(({ draft }) => draft),
-        }));
+        const selection = linked
+          ? exportSelection(courseId, entries, idsByKind, includeRelated)
+          : undefined;
+        const sheets = [...idsByKind].map(([kind, set]) => {
+          const subset = entries.filter((e) => set.has(e.id));
+          return {
+            kind,
+            drafts: subset.map((e) => e.draft),
+            ...(selection &&
+              !isReferenceSheet(kind) && {
+                origins: subset.map(selection.origin),
+              }),
+            ...(kind === 'professor_qa' &&
+              selection && {
+                purposes: subset.map((e) =>
+                  object(object(e.draft).approvedPayload).socraticOnly
+                    ? 'Yes'
+                    : 'No',
+                ),
+              }),
+            ...(kind === 'misunderstanding' &&
+              selection && {
+                values: subset.map((e) =>
+                  misunderstandingValues(e, selection.byId),
+                ),
+              }),
+          };
+        });
         return {
           title: course.title,
           sheets,
+          groups: selection?.groups,
+          digest: selection?.digest,
           authored: await this.referenceContent(courseId, tx),
         };
       },
       { isolationLevel: 'RepeatableRead' },
     );
-    return this.exportTeachingWorkbook(courseId, title, sheets, authored);
   }
 
   private async exportTeachingWorkbook(
@@ -579,6 +689,9 @@ export class TeachingCardsService {
     output: readonly {
       kind: WorkbookKind;
       drafts: readonly Prisma.JsonValue[];
+      origins?: string[];
+      purposes?: string[];
+      values?: string[][];
     }[],
     authored?: Record<string, unknown>,
   ) {
@@ -587,6 +700,14 @@ export class TeachingCardsService {
       TEACHING_WORKBOOK_ROW_LIMIT
     )
       throw new PayloadTooLargeException('TEACHING_TRANSFER_TOO_LARGE');
+    const referenced = new Set<string>();
+    const refs = sheetReferences(authored);
+    for (const item of output)
+      for (const row of item.values ?? []) {
+        row[2] = portableSheetBody(row[2], refs, referenced);
+        if (wikiTeachingReferenceIds(row[2]).length)
+          throw new BadRequestException('TEACHING_TRANSFER_UNPORTABLE');
+      }
     const { sheets, dependencies } = await this.portableWorkbook(
       courseId,
       output.filter(
@@ -596,12 +717,21 @@ export class TeachingCardsService {
           isTextSheet(sheet.kind),
       ),
       authored,
+      referenced,
     );
     const formatted: SheetOutput[] = [];
     let imageBytes = 0;
-    for (const { kind, drafts } of output) {
+    for (const { kind, drafts, origins, purposes, values } of output) {
+      if (kind === 'misunderstanding') {
+        formatted.push({ kind, rows: values!, origins });
+        continue;
+      }
       if (isTextSheet(kind)) {
-        formatted.push(sheets.find((sheet) => sheet.kind === kind)!);
+        formatted.push({
+          ...sheets.find((sheet) => sheet.kind === kind)!,
+          origins,
+          purposes,
+        });
         continue;
       }
       const rows: string[][] = [];
@@ -613,6 +743,10 @@ export class TeachingCardsService {
         const [ref] = readLectureReferences(payload);
         if (card.type !== 'ref_obj' || ref?.kind !== kind)
           throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+        if (kind === 'book') {
+          rows.push(bookWorkbookValues(ref));
+          continue;
+        }
         const bilingual = object(card.bilingual);
         const names = object(bilingual.conceptLabel),
           summaries = object(bilingual.summary);
@@ -666,9 +800,9 @@ export class TeachingCardsService {
     courseId: string,
     output: readonly { kind: SheetKind; drafts: readonly Prisma.JsonValue[] }[],
     authored?: Record<string, unknown>,
+    referenced = new Set<string>(),
   ) {
     const refs = sheetReferences(authored);
-    const referenced = new Set<string>();
     const sheets = output.map(({ kind, drafts }) => {
       if (drafts.length > TEACHING_BATCH_LIMIT)
         throw new PayloadTooLargeException('TEACHING_TRANSFER_TOO_LARGE');
@@ -801,6 +935,36 @@ export class TeachingCardsService {
     return this.referenceFingerprints(courseId, refs, ids);
   }
 
+  async listApplications(courseId: string) {
+    const row = await this.prisma.course.findUniqueOrThrow({
+      where: { id: courseId },
+      select: {
+        commerceCourse: {
+          select: { id: true, liveVersionId: true, archivedAt: true },
+        },
+      },
+    });
+    const course = row.commerceCourse;
+    if (!course) return { source: 'legacy', items: [] };
+    const version =
+      course.liveVersionId && !course.archivedAt
+        ? await this.prisma.courseVersion.findFirst({
+            where: { id: course.liveVersionId, courseId: course.id },
+            select: { snapshotData: true },
+          })
+        : null;
+    return {
+      source: 'commerce',
+      items: publishedApplications(version?.snapshotData).flatMap(
+        ({ lessonId, language, code, test }) => applicationQuestions(test).map(q => ({
+          courseId: course.id, lessonId, language, code,
+          questionHash: applicationQuestionHash(q.question),
+          title: q.question.trim().slice(0, 200),
+        })),
+      ),
+    };
+  }
+
   async listWithStamp(courseId: string) {
     return this.prisma.$transaction(
       async (tx) => {
@@ -911,6 +1075,7 @@ export class TeachingCardsService {
   async previewTeachingWorkbook(
     courseId: string,
     sheets: readonly WorkbookSheet[],
+    overrides: Overrides = {},
   ) {
     return this.prisma.$transaction(
       async (tx) => {
@@ -919,9 +1084,12 @@ export class TeachingCardsService {
           select: { updatedAt: true },
         });
         const transfer = sheets.some(
-          (sheet) => !isTextSheet(sheet.kind) && !sheet.invalid,
+          (sheet) => isReferenceSheet(sheet.kind) && !sheet.invalid,
         )
           ? await this.reviewWorkbookReferences(tx, courseId, sheets)
+          : undefined;
+        const linked = linkedWorkbook(sheets)
+          ? await this.linkedPlan(tx, courseId, sheets, transfer, overrides)
           : undefined;
         return {
           stamp: course.updatedAt.toISOString(),
@@ -933,20 +1101,72 @@ export class TeachingCardsService {
               ...(issues && { issues }),
               ...(invalid
                 ? { rows: [], targets: [] }
-                : isTextSheet(kind)
-                  ? await this.reviewTeachingSheet(
-                      tx,
-                      courseId,
-                      kind,
-                      rows,
-                      transfer,
-                    )
-                  : this.referenceSheetReview(kind, transfer?.rows ?? [])),
+                : linked && !isReferenceSheet(kind)
+                  ? linked.review(kind)
+                  : isTextSheet(kind)
+                    ? await this.reviewTeachingSheet(
+                        tx,
+                        courseId,
+                        kind,
+                        rows,
+                        transfer,
+                      )
+                    : isReferenceSheet(kind)
+                      ? this.referenceSheetReview(kind, transfer?.rows ?? [])
+                      : { rows: [], targets: [] }),
             })),
           ),
         };
       },
       { isolationLevel: 'RepeatableRead', timeout: 30000 },
+    );
+  }
+
+  private async linkedPlan(
+    tx: Prisma.TransactionClient,
+    courseId: string,
+    sheets: readonly WorkbookSheet[],
+    transfer:
+      | Awaited<ReturnType<TeachingCardsService['reviewWorkbookReferences']>>
+      | undefined,
+    overrides: Overrides,
+  ) {
+    const entries = await this.list(courseId, tx);
+    const refs =
+      transfer?.refs ??
+      sheetReferences(await this.referenceContent(courseId, tx));
+    // References already have a plan. Only text rows need stable IDs across re-preview and apply.
+    const prepared = sheets
+      .filter((sheet) => !sheet.invalid && !isReferenceSheet(sheet.kind))
+      .map((sheet) => ({
+        ...sheet,
+        rows: sheet.rows.map((row) => {
+          row.reservedId ??= randomUUID();
+          return transfer ? this.workbookDependencyRow(row, transfer) : row;
+        }),
+      }));
+    const hashes = await this.fingerprintsForRows(
+      courseId,
+      refs,
+      prepared.flatMap((s) => s.rows),
+    );
+    const required = new Map<string, { key: string; code: string }>();
+    if (transfer)
+      for (const [id, change] of transfer.changes) {
+        hashes.set(id, transfer.hashes.get(id)!);
+        required.set(id, {
+          key: change.kind + ':' + change.row.row,
+          code: change.row.values[0],
+        });
+      }
+    return planLinkedRows(
+      courseId,
+      entries,
+      prepared,
+      refs,
+      hashes,
+      required,
+      overrides,
     );
   }
 
@@ -962,24 +1182,32 @@ export class TeachingCardsService {
     ]);
     const refs = sheetReferences(authored);
     const candidates = sheets.flatMap(({ kind, rows, invalid }) =>
-      isTextSheet(kind) || invalid ? [] : rows.map((row) => ({ kind, row })),
+      !isReferenceSheet(kind) || invalid
+        ? []
+        : rows.map((row) => ({ kind, row })),
     );
     const counts = new Map<string, number>();
-    for (const { row } of candidates) {
+    for (const { kind, row } of candidates) {
       const key = cellKey(row.values[0]);
+      if (kind === 'book' && !key) continue;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     const editable = new Map(entries.map((entry) => [entry.id, entry]));
     const retired = new Set(deleted.map(cellKey));
     const result: ReferenceTransferRow[] = [];
     for (const { kind, row } of candidates) {
-      const [number, name, explanation, value] = row.values;
+      const [number, name, description, value, sourceCell = ''] = row.values;
+      const book = kind === 'book';
       const key = cellKey(number);
       const owners = refs.codes.get(key);
       const targetId =
         owners?.size === 1 ? owners.values().next().value : undefined;
       const target = targetId ? editable.get(targetId) : undefined;
       const previous = targetId ? refs.ids.get(targetId) : undefined;
+      const sourceUrl =
+        row.cells?.[4] === null || row.values.length < 5
+          ? (previous?.sourceUrl ?? '')
+          : sourceCell.trim();
       const issues: ReferenceTransferRow['issues'] = [...(row.issues ?? [])];
       const issue = (column: number, code: string) =>
         issues.push({ column, code, cell: row.cells?.[column] ?? undefined });
@@ -992,18 +1220,26 @@ export class TeachingCardsService {
       }
       const fields =
         kind === 'image'
-          ? [number, name, explanation]
-          : [number, name, explanation, value];
+          ? [number, name, description]
+          : [number, name, description, value];
+      const limits = book ? [80, 100, 200, 2000] : [80, 100, 2000, 2000];
       fields.forEach((value, column) => {
         if (issues.some((item) => item.column === column)) return;
-        if (!value.trim()) issue(column, 'required');
-        else if (
-          value.length > [80, 100, 2000, 2000][column] ||
-          /\0/.test(value)
-        )
+        if (!value.trim() && !(book && column === 0)) issue(column, 'required');
+        else if (value.length > limits[column] || /\0/.test(value))
           issue(column, 'length');
       });
-      if (/[[\]\\\r\n]/.test(number + name)) issue(0, 'referenceNumber');
+      if (/[[\]\\\r\n]/.test(number + (book ? '' : name)))
+        issue(0, 'referenceNumber');
+      if (book) {
+        if (/[\r\n]/.test(name.trim())) issue(1, 'singleLine');
+        if (/[\r\n]/.test(description.trim())) issue(2, 'singleLine');
+        if (!issues.some((item) => item.column === 4)) {
+          if (sourceCell.length > 2048) issue(4, 'length');
+          else if (sourceUrl && !isBookSource(sourceUrl))
+            issue(4, 'bookSourceUrl');
+        }
+      }
       if (
         kind === 'latex' &&
         !issues.some((item) => item.column === 3) &&
@@ -1028,7 +1264,9 @@ export class TeachingCardsService {
       }
       row.reservedId ??= randomUUID();
       const id = target?.id ?? row.reservedId;
-      const canonical = previous?.code ?? number.trim().normalize('NFKC');
+      const canonical =
+        previous?.code ??
+        (book && !key ? 'BK-' + id : number.trim().normalize('NFKC'));
       let asset = value;
       if (kind === 'image' && row.image) {
         row.image.asset ??= randomUUID() + '.' + row.image.extension;
@@ -1045,22 +1283,31 @@ export class TeachingCardsService {
         kind,
         value: asset,
         code: canonical,
-        label: [canonical, name.trim()].join(' · '),
+        label: book
+          ? bookReferenceLabel(name.trim(), canonical)
+          : [canonical, name.trim()].join(' · '),
         requires: [],
+        ...(book && {
+          title: name.trim(),
+          author: description.trim(),
+          ...(sourceUrl && { sourceUrl }),
+        }),
       };
       const lookup = target?.draft
         ? object(object(target.draft).bilingual)
         : undefined;
       const nativeFingerprint =
         target && object(target.draft).wordMathFingerprint;
-      const same =
-        previous?.value === ref.value &&
-        (!row.wordMath ||
-          (row.nativeSourceMatches && !nativeFingerprint) ||
-          nativeFingerprint === transferHash(row.wordMath)) &&
-        lookup &&
-        object(lookup.conceptLabel).en === name.trim() &&
-        object(lookup.summary).en === explanation.trim();
+      const same = book
+        ? previous &&
+          referenceContentIdentity(previous) === referenceContentIdentity(ref)
+        : previous?.value === ref.value &&
+          (!row.wordMath ||
+            (row.nativeSourceMatches && !nativeFingerprint) ||
+            nativeFingerprint === transferHash(row.wordMath)) &&
+          lookup &&
+          object(lookup.conceptLabel).en === name.trim() &&
+          object(lookup.summary).en === description.trim();
       result.push({
         row,
         kind,
@@ -1083,37 +1330,47 @@ export class TeachingCardsService {
       if (!ref || status === 'same') continue;
       changes.set(ref.id, entry);
       refs.ids.set(ref.id, ref);
-      refs.codes.set(cellKey(row.values[0]), new Set([ref.id]));
+      if (row.values[0].trim())
+        refs.codes.set(cellKey(row.values[0]), new Set([ref.id]));
       if (ref.code) refs.codes.set(cellKey(ref.code), new Set([ref.id]));
       hashes.set(
         ref.id,
-        kind === 'image' ? row.image!.hash : transferHash(ref.value),
+        kind === 'image'
+          ? row.image!.hash
+          : transferHash(referenceContentIdentity(ref)),
       );
     }
     return { rows: result, refs, changes, hashes };
   }
 
   private referenceSheetReview(
-    kind: ReferenceKind,
+    kind: ReferenceTransferRow['kind'],
     rows: readonly ReferenceTransferRow[],
   ) {
     const candidates = rows.filter((row) => row.kind === kind);
     return {
-      targets: candidates.flatMap(({ target, row }) =>
-        target
-          ? [
-              {
-                id: target.id,
-                revision: target.revision,
-                title: row.values[0],
-                values: row.values,
-              },
-            ]
-          : [],
-      ),
-      rows: candidates.map(({ row, status, target, issues }) => ({
+      targets: candidates.flatMap(({ target, row }) => {
+        if (!target) return [];
+        const values =
+          kind === 'book'
+            ? bookWorkbookValues(
+                readLectureReferences(
+                  object(object(target.draft).approvedPayload),
+                )[0],
+              )
+            : row.values;
+        return [
+          {
+            id: target.id,
+            revision: target.revision,
+            title: values[0],
+            values,
+          },
+        ];
+      }),
+      rows: candidates.map(({ row, status, target, issues, ref }) => ({
         row: row.row,
-        values: row.values,
+        values: kind === 'book' && ref ? bookWorkbookValues(ref) : row.values,
         status,
         issues,
         targetId: target?.id ?? null,
@@ -1243,6 +1500,7 @@ export class TeachingCardsService {
     updatesOnly: boolean,
     employeeId: string,
     stamp: string,
+    overrides: Overrides = {},
   ) {
     if (
       !stamp ||
@@ -1271,12 +1529,21 @@ export class TeachingCardsService {
           )
             throw new BadRequestException('TEACHING_SHEET_INVALID');
         }
-        const transfer = picks.some((pick) => !isTextSheet(pick.kind))
+        const linked = linkedWorkbook(sheets);
+        const transfer = (
+          linked
+            ? sheets.some((s) => isReferenceSheet(s.kind) && !s.invalid)
+            : picks.some((pick) => isReferenceSheet(pick.kind))
+        )
           ? await this.reviewWorkbookReferences(tx, courseId, sheets)
           : undefined;
+        const plan = linked
+          ? await this.linkedPlan(tx, courseId, sheets, transfer, overrides)
+          : undefined;
+        const ordered = plan ? selectedLinkedRows(plan, picked) : [];
         const textItems = new Map<SheetKind, unknown[]>();
         for (const { kind, rows, invalid } of sheets) {
-          if (invalid || !isTextSheet(kind)) continue;
+          if (linked || invalid || !isTextSheet(kind)) continue;
           const items = rows.flatMap((row) => {
             const pick = picked.get(kind + ':' + row.row);
             if (!pick) return [];
@@ -1289,7 +1556,10 @@ export class TeachingCardsService {
           });
           if (items.length) textItems.set(kind, items);
         }
-        if (textItems.has('concept'))
+        if (
+          textItems.has('concept') ||
+          ordered.some((c) => c.kind === 'concept')
+        )
           await tx.$queryRaw`SELECT id FROM "Page" WHERE "courseId" = ${courseId} FOR SHARE`;
         let saved = 0;
         const usedAssets: string[] = [];
@@ -1313,9 +1583,13 @@ export class TeachingCardsService {
               approvedPayload: {
                 code: ref.code,
                 name: row.values[1],
-                explanation: row.values[2],
+                explanation: kind === 'book' ? ref.value : row.values[2],
                 kind,
                 value: ref.value,
+                ...(kind === 'book' && {
+                  author: ref.author,
+                  sourceUrl: ref.sourceUrl,
+                }),
               },
             };
             await this.saveEntry(
@@ -1333,6 +1607,33 @@ export class TeachingCardsService {
             );
             if (kind === 'image' && ref.value === row.image?.asset)
               usedAssets.push(ref.value);
+            saved++;
+          }
+        }
+        if (plan) {
+          const byId = new Map(
+            [...plan.byId].map(([id, entry]) => [id, object(entry.draft)]),
+          );
+          for (const ref of transfer?.rows ?? [])
+            if (ref.ref && picked.has(ref.kind + ':' + ref.row.row))
+              byId.set(ref.ref.id, { type: 'ref_obj' });
+          const now = new Date();
+          for (const c of ordered) {
+            await this.saveEntry(
+              tx,
+              courseId,
+              c.target?.id,
+              c.target?.revision,
+              c.draft,
+              employeeId,
+              saved,
+              now,
+              undefined,
+              undefined,
+              c.id,
+              byId,
+            );
+            byId.set(c.id, object(c.draft));
             saved++;
           }
         }
@@ -1681,7 +1982,8 @@ export class TeachingCardsService {
         )
           throw new BadRequestException('INVALID_TEACHING_CARD');
         const payload = object(entry.approvedPayload);
-        const definitions = strings(payload.definitionIds, 30, 100);
+        const definitions = strings(payload.definitionIds ?? [], 30, 100);
+        payload.followUps ??= [];
         if (!Array.isArray(payload.followUps) || payload.followUps.length > 30)
           throw new BadRequestException('INVALID_TEACHING_CARD');
         const followUps = (payload.followUps as unknown[]).map(object);
@@ -1712,6 +2014,12 @@ export class TeachingCardsService {
             undefined,
             {
               ...draft,
+              ...(Array.isArray(draft.evidence) && {
+                evidence: (draft.evidence as unknown[]).filter(
+                  (excerpt) =>
+                    typeof excerpt !== 'string' || excerpt.trim() !== '',
+                ),
+              }),
               approvedPayload: {
                 ...content,
                 ...(draft.type === 'professor_qa' && { socraticOnly: true }),
@@ -2012,16 +2320,33 @@ export class TeachingCardsService {
     batchReferenceNumbers?: Map<string, string[]>,
     wordMath?: string,
     newId?: string,
+    batchEntries?: Map<string, Record<string, unknown>>,
   ) {
     const stableId = id ?? newId ?? randomUUID();
     const draft = draftOf(value, stableId);
     if (draft.type === 'misunderstanding') {
       const payload = object(draft.approvedPayload);
-      const rows = await tx.tutorTeachingCard.findMany({
-        where: { courseId, deletedAt: null },
-        select: { id: true, draft: true },
-      });
-      const byId = new Map(rows.map((row) => [row.id, object(row.draft)]));
+      const applications = applicationLinks(payload.applicationLinks);
+      if (applications.length) {
+        const scope = await tx.course.findUniqueOrThrow({
+          where: { id: courseId },
+          select: { commerceCourseId: true },
+        });
+        if (
+          applications.some((link) => link.courseId !== scope.commerceCourseId)
+        )
+          throw new BadRequestException('INVALID_APPLICATION_LINK');
+      }
+      const byId =
+        batchEntries ??
+        new Map(
+          (
+            await tx.tutorTeachingCard.findMany({
+              where: { courseId, deletedAt: null },
+              select: { id: true, draft: true },
+            })
+          ).map((row) => [row.id, object(row.draft)]),
+        );
       const definitions = payload.definitionIds as string[];
       const followUps = payload.followUps as { cardId: string }[];
       if (
@@ -2096,8 +2421,13 @@ export class TeachingCardsService {
       Object.assign(payload, { sourcePageId: page.id });
     }
     // New saves satisfy the existing Release contract in the same write.
+    const refObjects = object(draft.approvedPayload).refObjects;
+    const book =
+      draft.type === 'ref_obj' &&
+      Array.isArray(refObjects) &&
+      object(refObjects[0]).kind === 'book';
     const stored =
-      hasReferenceContent(value) || wordMath
+      hasReferenceContent(value) || book || wordMath
         ? storeReferenceContent(draft, wordMath)
         : draft;
     const saved = { draft: stored, approved: stored, reviewerId: employeeId };

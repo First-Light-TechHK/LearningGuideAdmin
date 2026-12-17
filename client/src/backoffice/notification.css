@@ -602,7 +602,6 @@
 .notificationStatusOk { background: #dcfce7; color: #15803d; }
 .notificationStatusDelivered { background: #f1f5f9; color: #475569; }
 .notificationStatusFailed { background: #fee2e2; color: #b91c1c; }
-.notificationStatusSent { background: #e0f2fe; color: #0369a1; }
 .notificationStatusWithdrawn { background: #f1f5f9; color: #475569; }
 .notificationFailure { display: block; margin-top: 3px; font-size: 11px; color: #b91c1c; }
 .notificationLogFooter {

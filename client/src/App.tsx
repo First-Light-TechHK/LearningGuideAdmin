@@ -1,42 +1,43 @@
 import { useWorkspace } from './stores/workspaceSession'
-import { useEffect } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import { App as AntApp, ConfigProvider } from 'antd'
 import enGB from 'antd/locale/en_GB'
 import zhCN from 'antd/locale/zh_CN'
 import { Navigate, Outlet, Route, Routes, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { MainLayout } from './components/layout/MainLayout'
-import { Sidebar } from './components/layout/Sidebar'
 import { KnowledgeTabBar, type KnowledgeTabKey } from './components/knowledge/KnowledgeTabBar'
-import { KnowledgeSystem } from './pages/KnowledgeSystem'
-import { AITutorWorkspace } from './pages/AITutorWorkspace'
 import { tokens } from './theme/tokens'
 import { ShellRoute } from './backoffice/ShellRoute'
 import ActivatePage from './backoffice/pages/ActivatePage'
 import ForgotPasswordPage from './backoffice/pages/ForgotPasswordPage'
 import ResetPasswordPage from './backoffice/pages/ResetPasswordPage'
 import SignInPage from './backoffice/pages/SignInPage'
-import HelpDeskPage from './backoffice/pages/HelpDeskPage'
-import { StudentManagementPage } from './backoffice/pages/StudentManagementPage'
-import { LearningAccessPage } from './backoffice/pages/LearningAccessPage'
 import {
   EmployeeAccountSettingsPage,
   MenuGuard,
-  PlaceholderPage,
   SettingsEntryPage,
   SettingsIndexPage,
 } from './backoffice/pages/ModulePages'
-import { ReportingPage } from './backoffice/pages/reporting/ReportingPage'
-import { CourseManagementPage } from './backoffice/pages/CourseManagementPage'
-import { CourseEditorPage } from './backoffice/pages/CourseEditorPage'
-import { CoursePreviewPage } from './backoffice/pages/CoursePreviewPage'
-import { PortalCoursePreviewPage } from './backoffice/pages/PortalCoursePreviewPage'
-import { OperationsPage } from './backoffice/pages/OperationsPage'
-import { SandboxResetPage } from './backoffice/pages/SandboxResetPage'
 import { DEFAULT_LOCALE, isLocale } from './backoffice/lib/i18n/config'
 import { WorkspaceAccessProvider } from './backoffice/lib/workspaceAccess'
 import { DEFAULT_LANDING_MENU, menuHref } from './backoffice/rbac/permissions'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { SandboxEnvironmentBanner } from './components/SandboxEnvironmentBanner'
+
+const Sidebar = lazy(() => import('./components/layout/Sidebar').then(m => ({ default: m.Sidebar })))
+const KnowledgeSystem = lazy(() => import('./pages/KnowledgeSystem').then(m => ({ default: m.KnowledgeSystem })))
+const AITutorWorkspace = lazy(() => import('./pages/AITutorWorkspace').then(m => ({ default: m.AITutorWorkspace })))
+const StudentManagementPage = lazy(() => import('./backoffice/pages/StudentManagementPage').then(m => ({ default: m.StudentManagementPage })))
+const OrderManagementPage = lazy(() => import('./backoffice/pages/OrderManagementPage').then(m => ({ default: m.OrderManagementPage })))
+const LearningAccessPage = lazy(() => import('./backoffice/pages/LearningAccessPage').then(m => ({ default: m.LearningAccessPage })))
+const ReportingPage = lazy(() => import('./backoffice/pages/reporting/ReportingPage').then(m => ({ default: m.ReportingPage })))
+const CourseManagementPage = lazy(() => import('./backoffice/pages/CourseManagementPage').then(m => ({ default: m.CourseManagementPage })))
+const CourseEditorPage = lazy(() => import('./backoffice/pages/CourseEditorPage').then(m => ({ default: m.CourseEditorPage })))
+const CoursePreviewPage = lazy(() => import('./backoffice/pages/CoursePreviewPage').then(m => ({ default: m.CoursePreviewPage })))
+const PortalCoursePreviewPage = lazy(() => import('./backoffice/pages/PortalCoursePreviewPage').then(m => ({ default: m.PortalCoursePreviewPage })))
+const OperationsPage = lazy(() => import('./backoffice/pages/OperationsPage').then(m => ({ default: m.OperationsPage })))
+const SandboxResetPage = lazy(() => import('./backoffice/pages/SandboxResetPage').then(m => ({ default: m.SandboxResetPage })))
+const HelpDeskPage = lazy(() => import('./backoffice/pages/HelpDeskPage'))
 
 /**
  * 全局主题（对齐 Figma 设计库 2026-10-16；内容面板统一 2026-10-19）：
@@ -71,16 +72,44 @@ const themeConfig = {
   },
 }
 
+function knowledgeCourseParams(params: URLSearchParams) {
+  const course = new URLSearchParams()
+  for (const key of ['courseId', 'catalogueId']) {
+    const value = params.get(key)
+    if (value !== null) course.set(key, value)
+  }
+  return course.size ? course.toString() : undefined
+}
+
 /** Knowledge 工作区：整宽 Tab 栏；课程树仅在 "Knowledge Pages" Tab 显示 */
 function KnowledgeWorkspace() {
   const [params, setParams] = useSearchParams()
   const session = useWorkspace()
   const selected = params.get('tab')
   const knowledgeTab: KnowledgeTabKey = selected === 'publish' || selected === 'teaching' ? selected : 'pages'
+  const sharesCourse = knowledgeTab === 'pages' || knowledgeTab === 'teaching'
+  const course = sharesCourse ? knowledgeCourseParams(params) : undefined
+  const rememberedCourse = session.read<string>('knowledge.course')
+  useEffect(() => {
+    if (course !== undefined) session.write('knowledge.course', course)
+  }, [course, session])
+
+  if (sharesCourse && course === undefined && rememberedCourse !== undefined) {
+    const next = new URLSearchParams(params)
+    for (const [key, value] of new URLSearchParams(rememberedCourse)) next.set(key, value)
+    return <Navigate replace to={{ search: next.toString() }} />
+  }
+
   return (
     <MainLayout
       topBar={<KnowledgeTabBar active={knowledgeTab} onChange={(tab) => setParams(() => {
-        const next = new URLSearchParams(session.read<string>("knowledge.tab." + tab))
+        let next = new URLSearchParams(session.read<string>("knowledge.tab." + tab))
+        if (tab === 'pages' || tab === 'teaching') {
+          const current = course ?? rememberedCourse
+          if (current !== undefined && current !== knowledgeCourseParams(next)) {
+            next = new URLSearchParams(current)
+          }
+        }
         if (tab === 'pages') next.delete('tab')
         else next.set('tab', tab)
         return next
@@ -130,6 +159,7 @@ function App() {
         <SandboxEnvironmentBanner />
         {/* 全局错误边界：捕获渲染异常，避免整个应用白屏 */}
         <ErrorBoundary>
+          <Suspense fallback={<div role="status" aria-busy="true">…</div>}>
           <Routes>
           <Route path="/:locale" element={<LocaleGate />}>
             <Route path="sign-in" element={<SignInPage />} />
@@ -164,7 +194,7 @@ function App() {
                   </MenuGuard>
                 }
               />
-              <Route path="order" element={<PlaceholderPage menu="order" />} />
+              <Route path="order" element={<OrderManagementPage />} />
               <Route path="reporting" element={<MenuGuard menu="reporting"><ReportingPage /></MenuGuard>} />
               <Route path="student" element={<StudentManagementPage />} />
               <Route
@@ -194,6 +224,7 @@ function App() {
           </Route>
           <Route path="*" element={<LocaleFallback />} />
           </Routes>
+          </Suspense>
         </ErrorBoundary>
       </AntApp>
     </ConfigProvider>

@@ -3,6 +3,7 @@ import {
   matchTextPoints,
   parseTextStructure,
   stampLearningPoints,
+  previewTextThroughPoint,
 } from './text-structure';
 
 describe('parseTextStructure', () => {
@@ -264,5 +265,29 @@ describe('matchTextPoints', () => {
         ),
       ),
     ).toEqual([null, 'r1', 'r2']);
+  });
+});
+
+
+describe('previewTextThroughPoint', () => {
+  const opening = '<h1 data-lp="T1">Opening</h1><p>Public body</p><h2>Nested topic</h2><p>More public text</p>';
+  const middle = '<h1 data-lp="T2">Middle</h1><p>Second body</p>';
+  const ending = '<h1 data-lp="T3">Ending</h1><p>Private body</p>';
+
+  it('includes the complete cutoff point without the following heading or body', () => {
+    expect(previewTextThroughPoint(opening + middle + ending, 'T1', [])).toBe(opening);
+    expect(previewTextThroughPoint(opening + middle + ending, 'T2', [])).toBe(opening + middle);
+    expect(previewTextThroughPoint(opening + middle + ending, 'T3', [])).toBe(opening + middle + ending);
+  });
+
+  it('uses a unique historical heading title when its stored stamp is absent', () => {
+    const legacy = '<h1>Opening</h1><p>Old public body</p>';
+    expect(previewTextThroughPoint(legacy + ending, 'T1', [{ code: 'T1', title: 'Opening' }])).toBe(legacy);
+  });
+
+  it('returns no preview when the configured point cannot be located unambiguously', () => {
+    expect(previewTextThroughPoint(opening + ending, 'missing', [])).toBe('');
+    expect(previewTextThroughPoint(opening + opening + ending, 'T1', [])).toBe('');
+    expect(previewTextThroughPoint(opening + ending, null, [])).toBe('');
   });
 });

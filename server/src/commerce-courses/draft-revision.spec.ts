@@ -1,12 +1,11 @@
-import type { CallHandler, ExecutionContext } from '@nestjs/common';
+import type { ExecutionContext } from '@nestjs/common';
+import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { ConflictException } from '@nestjs/common';
 
+import { CommerceCoursesController } from './commerce-courses.controller';
+import { runCourseWrite, type LegacyRevision } from './course-write';
 import type { PrismaService } from '../prisma/prisma.service';
-import {
-  DraftRevisionInterceptor,
-  etagFor,
-  parseIfMatch,
-} from './draft-revision';
+import { draftRevision, etagFor, parseIfMatch } from './draft-revision';
 
 function staleContext(ifMatch: string) {
   const request = {
@@ -24,18 +23,18 @@ function staleContext(ifMatch: string) {
   } as unknown as ExecutionContext;
 }
 
-describe('DraftRevisionInterceptor stale claim', () => {
-  const next = { handle: jest.fn() } as unknown as CallHandler;
+describe('transactional draft revision claims', () => {
+  const write = jest.fn();
 
-  function interceptorWith(current: {
+  function attempt(current: {
     revision: number;
     revisionBy: string | null;
     archivedAt?: Date | null;
   }) {
-    const prisma = {
-      // The conditional UPDATE matched no row: somebody else saved first.
-      $queryRaw: jest.fn().mockResolvedValue([]),
-      commerceCourse: { findUnique: jest.fn().mockResolvedValue(current) },
+    const tx = {
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValue(current.archivedAt ? [] : [current]),
       employee: {
         findMany: jest
           .fn()
@@ -44,7 +43,15 @@ describe('DraftRevisionInterceptor stale claim', () => {
           ]),
       },
     };
-    return new DraftRevisionInterceptor(prisma as unknown as PrismaService);
+    const prisma = {
+      $transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
+    } as unknown as PrismaService;
+    return runCourseWrite(
+      prisma,
+      'course-1',
+      write,
+      draftRevision('editor-2', 3),
+    );
   }
 
   async function stale(current: {
@@ -52,7 +59,7 @@ describe('DraftRevisionInterceptor stale claim', () => {
     revisionBy: string | null;
   }): Promise<ConflictException> {
     try {
-      await interceptorWith(current).intercept(staleContext('"r3"'), next);
+      await attempt(current);
     } catch (error) {
       return error as ConflictException;
     }
@@ -60,15 +67,16 @@ describe('DraftRevisionInterceptor stale claim', () => {
   }
 
   it('returns course not found for a stale editor of an archived course', async () => {
-    const interceptor = interceptorWith({
-      revision: 7,
-      revisionBy: 'editor-1',
-      archivedAt: new Date(),
-    });
-    await expect(interceptor.intercept(staleContext('"r3"'), next)).rejects.toMatchObject({
+    await expect(
+      attempt({
+        revision: 7,
+        revisionBy: 'editor-1',
+        archivedAt: new Date(),
+      }),
+    ).rejects.toMatchObject({
       response: { code: 'COURSE_NOT_FOUND' },
     });
-    expect(next.handle).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('names the other operator in the PRD sentence and gives details', async () => {
@@ -112,4 +120,76 @@ describe('draft revision ETag', () => {
     expect(parseIfMatch('*')).toBeNull();
     expect(parseIfMatch('W/"9c-xTJ3PwqgRCBWIVKoeuJDzzvkMpg"')).toBeNull();
   });
+});
+
+describe('legacy controller plumbing', () => {
+  type Parameter = {
+    index: number;
+    data?: string;
+    factory?: (
+      data: string | undefined,
+      ctx: ExecutionContext,
+    ) => LegacyRevision;
+  };
+  const handlers = [
+    'updateCourse',
+    'updateInformation',
+    'updateLocalization',
+    'createLesson',
+    'createExhibit',
+    'updateExhibit',
+    'updateLesson',
+    'deleteLesson',
+    'reorderLessons',
+    'uploadCover',
+    'deleteCover',
+    'setLessonVideoSegments',
+    'setLessonVideo',
+    'reorderExhibits',
+    'deleteExhibit',
+    'importReadings',
+    'saveKnowledgeTest',
+    'saveApplicationTest',
+    'importUnderstanding',
+    'publish',
+    'deleteDraft',
+    'restore',
+    'saveLearningPoints',
+    'saveTriggers',
+    'saveReadings',
+  ];
+
+  it.each(handlers)(
+    '%s hands its conditional write to the service',
+    (method) => {
+      const parameters = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        CommerceCoursesController,
+        method,
+      ) as Record<string, Parameter>;
+      const decorated = Object.values(parameters).filter((p) => p.factory);
+      expect(decorated).toHaveLength(1);
+      const [param] = decorated;
+      const revision = param.factory!(param.data, staleContext('"r3"'));
+      expect(typeof revision).toBe('function');
+      const args: unknown[] = Array.from({ length: param.index }, () => ({}));
+      args.push(revision);
+      const observed = jest.fn();
+      const service = {
+        [method === 'saveLearningPoints' ? 'saveVideoLearningPoints' : method]:
+          observed,
+      };
+      const handler =
+        CommerceCoursesController.prototype[
+          method as keyof CommerceCoursesController
+        ];
+      Reflect.apply(
+        handler,
+        { courses: service, authoring: service, publishing: service },
+        args,
+      );
+      expect(observed).toHaveBeenCalledTimes(1);
+      expect(observed.mock.calls[0].at(-1)).toBe(revision);
+    },
+  );
 });

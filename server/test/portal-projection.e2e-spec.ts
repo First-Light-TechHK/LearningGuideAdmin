@@ -565,6 +565,26 @@ describe('Portal projection contract (e2e)', () => {
       versionLabel: '1.0',
     });
 
+    const versionToken = encodeURIComponent(versionLink.body.data.token);
+    const versionVideoUrl = `/api/backoffice/courses/${courseId}/portal-preview/media/${videoAssetId}?token=${versionToken}`;
+    const versionVideo = await agent
+      .get(versionVideoUrl)
+      .set('Range', 'bytes=0-3')
+      .expect(206);
+    expect(Buffer.from(versionVideo.body).toString()).toBe('e2e-');
+
+    const draftOnlyId = randomUUID();
+    await createMedia(draftOnlyId, 'VIDEO', 'draft.mp4', 'mp4', Buffer.from('draft-bytes'));
+    try {
+      const draftToken = encodeURIComponent(draftLink.body.data.token);
+      const assetUrl = `/api/backoffice/courses/${courseId}/portal-preview/media/${draftOnlyId}`;
+      await agent.get(`${assetUrl}?token=${draftToken}`).expect(200);
+      await agent.get(`${assetUrl}?token=${versionToken}`).expect(404);
+    } finally {
+      await storage.removeMedia(`course-media/${courseId}/${draftOnlyId}.mp4`);
+      await prisma.courseMediaAsset.delete({ where: { id: draftOnlyId } });
+    }
+
     const token = String(draftLink.body.data.token);
     const tampered = `${token.slice(0, -1)}${token.endsWith('A') ? 'B' : 'A'}`;
     await request(app.getHttpServer())

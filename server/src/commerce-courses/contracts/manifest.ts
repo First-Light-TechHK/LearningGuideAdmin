@@ -23,6 +23,7 @@ export interface PackageTextLearningPoint {
 }
 
 export interface PackageExhibitTrigger {
+  endTimeSeconds?: number | null;
   timeSeconds: number;
   exhibitRef: string;
 }
@@ -39,10 +40,19 @@ export interface PackageText {
   learningPoints: PackageTextLearningPoint[];
 }
 
+export interface PackageVideoSegment {
+  id: string;
+  file: string;
+  durationSeconds?: number;
+}
+
 export interface PackageLessonLocalization {
   title: string;
   description?: string;
   video?: PackageVideo | null;
+  videoSegments?: PackageVideoSegment[];
+  videoLearningPoints?: Array<PackageVideoLearningPoint & { segmentId: string }>;
+  videoExhibitTriggers?: Array<PackageExhibitTrigger & { segmentId: string }>;
   text?: PackageText | null;
 }
 
@@ -74,16 +84,20 @@ export interface PackageLesson {
   localized: Record<string, PackageLessonLocalization>;
   exhibits?: PackageExhibit[];
   recommendedReading?: Record<string, PackageReading[]>;
+  understandingByLanguage?: Record<string, Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>>;
   knowledgeTest?: { enabled: boolean; questions: PackageKnowledgeQuestion[] };
   applicationTest?: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     enabled: boolean;
     scenario: string;
     referenceAnswer?: string;
+    assessmentCriteria?: string | null;
   };
 }
 
 export interface PackageCourseLocalization {
   title: string;
+  licensor?: string;
   shortDescription?: string;
   overview?: string;
   whatYouLearn?: string[];
@@ -138,7 +152,27 @@ export interface PackageManifest {
 }
 
 export const PACKAGE_FORMAT = 'lg-course-package';
-export const PACKAGE_FORMAT_VERSION = 1;
+export const PACKAGE_FORMAT_VERSION = 2;
+
+export function packageFormatVersion(course: PackageCourse): 1 | 2 {
+  return course.lessons.some((lesson) => Object.values(lesson.localized).some((loc) => loc.videoSegments?.length)) ? 2 : 1;
+}
+
+export function packageVideos(localization: PackageLessonLocalization) {
+  return localization.videoSegments ?? (localization.video ? [localization.video] : []);
+}
+
+export function packageVideoLearningPoints(localization: PackageLessonLocalization) {
+  return localization.videoLearningPoints ?? (localization.video?.learningPoints ?? []).map((point) => ({
+    ...point, segmentId: undefined,
+  }));
+}
+
+export function packageVideoTriggers(localization: PackageLessonLocalization) {
+  return localization.videoExhibitTriggers ?? (localization.video?.exhibitTriggers ?? []).map((trigger) => ({
+    ...trigger, segmentId: undefined,
+  }));
+}
 
 export interface PackageValidationIssue {
   level: 'error' | 'warning';
