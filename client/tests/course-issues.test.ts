@@ -11,7 +11,7 @@ import {
   issueText,
 } from '../src/backoffice/lib/courseIssues'
 import type { CourseIssue, Lesson } from '../src/backoffice/contracts/course'
-import { parseTextLearningPoints } from '../src/backoffice/pages/course-editor/CourseContentSection'
+import { parseTextLearningPoints } from '../src/backoffice/pages/course-editor/textLearningPoints'
 import { exactLoc, lessonDraftOf, SHARED_LESSON_DRAFT_KEYS } from '../src/backoffice/pages/course-editor/drafts/lessonDraft'
 import { fmtDuration, localizeMissing } from '../src/backoffice/pages/course-editor/shared-utils'
 

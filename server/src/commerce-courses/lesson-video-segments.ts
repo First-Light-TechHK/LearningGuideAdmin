@@ -1,3 +1,4 @@
+import { exhibitWindowIssues } from './exhibit-windows';
 import { BadRequestException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 
@@ -16,6 +17,7 @@ interface LessonVideoLocalization {
 interface VideoReference {
   segmentId?: string | null;
   timeSeconds: number | null;
+  endTimeSeconds?: number | null;
 }
 
 export function readLessonVideoSegments(
@@ -67,7 +69,9 @@ export function planLessonVideoSegments(
     const unchanged = previous?.assetId === segment.assetId &&
       previous.durationSeconds === segment.durationSeconds;
     if (!unchanged && reference.timeSeconds !== null &&
-      (segment.durationSeconds === null || reference.timeSeconds > segment.durationSeconds)) {
+      (segment.durationSeconds === null || reference.timeSeconds > segment.durationSeconds ||
+        ('endTimeSeconds' in reference && reference.timeSeconds >= segment.durationSeconds) ||
+        (reference.endTimeSeconds != null && reference.endTimeSeconds > segment.durationSeconds))) {
       throw new BadRequestException({
         code: 'VIDEO_SEGMENT_TIME_OUT_OF_RANGE',
         message: 'A learning point or exhibit trigger exceeds the video segment duration.',
@@ -94,6 +98,26 @@ export function parseVideoSegmentRequests(input: unknown): Array<{ id?: string; 
       throw new BadRequestException({ code: 'INVALID_VIDEO_SEGMENTS', message: 'Invalid video segment identity or media asset.' });
     }
     return { assetId: row.assetId, ...(typeof row.id === 'string' ? { id: row.id } : {}) };
+  });
+}
+
+/** Validate newly authored clip-local windows. Legacy windows are interpreted at read time. */
+export function validateTriggerWindows(
+  rows: readonly { unchangedDefault?: boolean; exhibitId: string | null; timeSeconds: number | null; endTimeSeconds?: number | null; videoSegmentId?: string | null }[],
+  segments: readonly LessonVideoSegment[],
+): void {
+  const byId = new Map(segments.map(segment => [segment.id, segment]));
+  const [issue] = exhibitWindowIssues(rows.map(row => {
+    const clip = row.videoSegmentId ? byId.get(row.videoSegmentId) : segments[0];
+    return {
+      segment: clip?.id ?? row.videoSegmentId, duration: clip?.durationSeconds,
+      exhibit: row.exhibitId, start: row.timeSeconds, end: row.endTimeSeconds,
+      legacy: row.unchangedDefault === true,
+      oldEditor: !('endTimeSeconds' in row),
+    };
+  }), true);
+  if (issue) throw new BadRequestException({
+    code: issue.code, message: issue.message, details: { row: issue.index + 1, field: issue.field },
   });
 }
 

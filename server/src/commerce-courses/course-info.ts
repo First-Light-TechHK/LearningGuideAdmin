@@ -118,6 +118,7 @@ export function parseTitles(
 /** 一种语言的课程基本信息：只含这次发来的键。 */
 export interface LocalizationPatch {
   title?: string;
+  licensor?: string | null;
   shortDescription?: string | null;
   overview?: string | null;
   whatYouLearn?: string[] | null;
@@ -138,6 +139,8 @@ export function parseLocalizationPatch(
     }
     patch.title = value.title;
   }
+  const licensor = nullableText(value.licensor, `${field}.licensor`);
+  if (licensor !== undefined) patch.licensor = licensor?.trim() || null;
   const shortDescription = nullableText(
     value.shortDescription,
     `${field}.shortDescription`,
@@ -160,6 +163,7 @@ export function localizationData(patch: LocalizationPatch) {
   const json = (list: string[] | null) =>
     list === null ? Prisma.DbNull : (list as Prisma.InputJsonValue);
   return {
+    ...(patch.licensor !== undefined ? { licensor: patch.licensor } : {}),
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.shortDescription !== undefined
       ? { shortDescription: patch.shortDescription }

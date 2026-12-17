@@ -1,10 +1,11 @@
+import { courseText } from '../../lib/i18n/courseText';
 import { useEffect, useRef, useState } from 'react';
 import { UploadProgress } from '../../components/UploadProgress';
 import { boRequest } from '../../lib/api';
 import { courseErrorText } from '../../lib/courseErrors';
 import { attachLessonVideo, type LessonVideoListState, type LessonVideoSegment } from '../../lib/lessonVideoList';
 import { formatBytes, uploadMediaInChunks } from '../../lib/upload';
-import { L, buttonStyle, dangerBtn, fmtDuration } from './shared-utils';
+import { buttonStyle, dangerBtn, fmtDuration } from './shared-utils';
 
 type Upload = {
   id: string;
@@ -79,7 +80,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
 
   async function persist(segments: Array<{ id?: string; assetId: string }>) {
     const current = list.current;
-    if (!current) throw new Error(L(locale, '视频列表尚未载入。', 'The video list has not loaded.'));
+    if (!current) throw new Error(courseText(locale, 'course.lessonVideo.videoListHasNotLoaded'));
     const result = await boRequest<LessonVideoListState>(endpoint, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
@@ -105,7 +106,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
         if (!row || row.phase !== 'queued') continue;
         try {
           if (maxBytes && row.file.size > maxBytes) {
-            throw new Error(L(locale, `视频超过单文件上限 ${formatBytes(maxBytes)}。`, `Video exceeds the ${formatBytes(maxBytes)} per-file limit.`));
+            throw new Error(courseText(locale, 'course.lessonVideo.videoFileTooLarge', { fileLimit: String(formatBytes(maxBytes)) }));
           }
           let assetId = row.assetId;
           if (!assetId) {
@@ -180,48 +181,50 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
   }
 
   const locked = disabled || working || !state;
+  // Keep visually hidden inputs inside the lesson's scroll panel.
+  const fileLabelStyle = { ...buttonStyle, position: 'relative' as const, opacity: locked ? 0.6 : 1 };
   const segments = state?.segments ?? [];
   return (
-    <section data-testid="lesson-video-list" aria-label={L(locale, '课时视频', 'Lesson videos')}>
+    <section data-testid="lesson-video-list" aria-label={courseText(locale, 'course.lessonVideo.lessonVideos')}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-        <strong>{L(locale, '课时视频', 'Lesson videos')}</strong>
+        <strong>{courseText(locale, 'course.lessonVideo.lessonVideos')}</strong>
         <label data-testid="video-upload-trigger" tabIndex={0} onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             event.currentTarget.querySelector<HTMLInputElement>('input')?.click();
           }
-        }} style={{ ...buttonStyle, opacity: locked ? 0.6 : 1 }}>
-          {L(locale, '添加视频', 'Add videos')}
-          <input data-testid="add-lesson-videos" aria-label={L(locale, '添加视频', 'Add videos')} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} type="file" accept={accept} multiple disabled={locked} onChange={(event) => { add(event.currentTarget.files); event.currentTarget.value = ''; }} />
+        }} style={fileLabelStyle}>
+          {courseText(locale, 'course.lessonVideo.addVideos')}
+          <input data-testid="add-lesson-videos" aria-label={courseText(locale, 'course.lessonVideo.addVideos')} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} type="file" accept={accept} multiple disabled={locked} onChange={(event) => { add(event.currentTarget.files); event.currentTarget.value = ''; }} />
         </label>
       </div>
-      {error && <p role="alert">{error} <button type="button" style={buttonStyle} onClick={() => void load()}>{L(locale, '刷新列表', 'Refresh list')}</button></p>}
-      {state && !segments.length && <p>{L(locale, '尚未上传视频。', 'No videos yet.')}</p>}
+      {error && <p role="alert">{error} <button type="button" style={buttonStyle} onClick={() => void load()}>{courseText(locale, 'course.lessonVideo.refreshList')}</button></p>}
+      {state && !segments.length && <p>{courseText(locale, 'course.lessonVideo.noVideosYet')}</p>}
       <ol style={{ margin: '8px 0', padding: 0, listStyle: 'none' }}>
         {segments.map((segment, index) => <li key={segment.id} data-testid="lesson-video-row" style={{ border: '1px solid #d9e0ea', borderRadius: 8, padding: 10, marginTop: 8 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span><strong>{index + 1}. {segment.originalName ?? L(locale, '视频文件', 'Video file')}</strong> · {fmtDuration(segment.durationSeconds)}</span>
+            <span><strong>{index + 1}. {segment.originalName ?? courseText(locale, 'course.lessonVideo.videoFile')}</strong> · {fmtDuration(segment.durationSeconds)}</span>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button type="button" style={buttonStyle} onClick={() => setPreview((value) => value === segment.id ? null : segment.id)}>{preview === segment.id ? L(locale, '收起预览', 'Hide preview') : L(locale, '预览', 'Preview')}</button>
-              <button type="button" style={buttonStyle} disabled={locked || index === 0} onClick={() => move(index, index - 1)}>{L(locale, '上移', 'Move up')}</button>
-              <button type="button" style={buttonStyle} disabled={locked || index === segments.length - 1} onClick={() => move(index, index + 1)}>{L(locale, '下移', 'Move down')}</button>
-              <label style={{ ...buttonStyle, opacity: locked ? 0.6 : 1 }}>{L(locale, '替换', 'Replace')}<input aria-label={L(locale, '替换视频', 'Replace video')} type="file" accept={accept} disabled={locked} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} onChange={(event) => { add(event.currentTarget.files, segment.id); event.currentTarget.value = ''; }} /></label>
-              <button type="button" style={dangerBtn} disabled={locked} onClick={() => void modify(segments.filter((entry) => entry.id !== segment.id))}>{L(locale, '删除', 'Remove')}</button>
+              <button type="button" style={buttonStyle} onClick={() => setPreview((value) => value === segment.id ? null : segment.id)}>{preview === segment.id ? courseText(locale, 'course.lessonVideo.hidePreview') : courseText(locale, 'course.lessonVideo.preview')}</button>
+              <button type="button" style={buttonStyle} disabled={locked || index === 0} onClick={() => move(index, index - 1)}>{courseText(locale, 'course.lessonVideo.moveUp')}</button>
+              <button type="button" style={buttonStyle} disabled={locked || index === segments.length - 1} onClick={() => move(index, index + 1)}>{courseText(locale, 'course.lessonVideo.moveDown')}</button>
+              <label style={fileLabelStyle}>{courseText(locale, 'course.lessonVideo.replace')}<input aria-label={courseText(locale, 'course.lessonVideo.replaceVideo')} type="file" accept={accept} disabled={locked} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} onChange={(event) => { add(event.currentTarget.files, segment.id); event.currentTarget.value = ''; }} /></label>
+              <button type="button" style={dangerBtn} disabled={locked} onClick={() => void modify(segments.filter((entry) => entry.id !== segment.id))}>{courseText(locale, 'course.lessonVideo.remove')}</button>
             </div>
           </div>
           {preview === segment.id && <video controls preload="metadata" src={`/api/backoffice/courses/${courseId}/media/${segment.assetId}`} style={{ width: '100%', maxHeight: 320, marginTop: 8 }} />}
         </li>)}
       </ol>
       <p style={{ fontSize: 12, color: '#5A6577' }}>
-        {L(locale, 'MP4 / MOV / WebM。', 'MP4 / MOV / WebM.')} {maxBytes ? L(locale, `每个文件最大 ${formatBytes(maxBytes)}。`, `Up to ${formatBytes(maxBytes)} per file.`) : null}
-        {segments.length > 0 && L(locale, `课时时长 ${fmtDuration(segments.some((item) => item.durationSeconds === null) ? null : segments.reduce((sum, item) => sum + (item.durationSeconds ?? 0), 0))}。`, ` Lesson duration ${fmtDuration(segments.some((item) => item.durationSeconds === null) ? null : segments.reduce((sum, item) => sum + (item.durationSeconds ?? 0), 0))}.`)}
+        {courseText(locale, 'course.lessonVideo.mp4MovWebm')} {maxBytes ? courseText(locale, 'course.lessonVideo.videoFileLimit', { fileLimit: String(formatBytes(maxBytes)) }) : null}
+        {segments.length > 0 && courseText(locale, 'course.lessonVideo.lessonDurationDuration', { duration: String(fmtDuration(segments.some((item) => item.durationSeconds === null) ? null : segments.reduce((sum, item) => sum + (item.durationSeconds ?? 0), 0))) })}
       </p>
       {uploads.filter((row) => row.phase !== 'done').map((row) => <div key={row.id} data-testid="lesson-video-upload">
         <UploadProgress tone={row.phase === 'failed' ? 'error' : row.phase === 'cancelled' ? 'muted' : 'active'}
-          title={row.file.name} pct={row.pct} detail={row.error ?? (row.phase === 'saving' ? L(locale, '正在保存到课时…', 'Saving to lesson…') : row.phase === 'cancelled' ? L(locale, '已取消', 'Cancelled') : undefined)}
+          title={row.file.name} pct={row.pct} detail={row.error ?? (row.phase === 'saving' ? courseText(locale, 'course.lessonVideo.savingLesson') : row.phase === 'cancelled' ? courseText(locale, 'course.lessonVideo.cancelled') : undefined)}
           onCancel={row.phase === 'uploading' ? () => active.current?.abort() : row.phase === 'queued' ? () => mark(row.id, { phase: 'cancelled' }) : undefined}
-          cancelLabel={L(locale, '取消上传', 'Cancel upload')} />
-        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined }); void run([row.id]); }}>{L(locale, '重试', 'Retry')}</button>}
+          cancelLabel={courseText(locale, 'course.lessonVideo.cancelUpload')} />
+        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined }); void run([row.id]); }}>{courseText(locale, 'course.lessonVideo.retry')}</button>}
       </div>)}
     </section>
   );

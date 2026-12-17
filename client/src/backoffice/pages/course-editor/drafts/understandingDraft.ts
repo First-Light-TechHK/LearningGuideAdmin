@@ -8,8 +8,10 @@ export type UnderstandingDraft = {
   knowledgeEnabled: boolean;
   questions: UnderstandingQuestionDraft[];
   applicationEnabled: boolean;
+  applicationQuestions?: Array<{ id: string; question: string; referenceAnswer: string }>;
   applicationScenario: string;
   applicationAnswer: string;
+  applicationCriteria: string;
 };
 
 function questionCode(code: string | null | undefined, index: number): string {
@@ -26,19 +28,29 @@ export function understandingDraftOf(lesson: Lesson): UnderstandingDraft {
       question: question.question,
       referenceAnswer: question.referenceAnswer ?? '',
     })),
-    applicationEnabled: Boolean(lesson.applicationTest),
+    applicationEnabled: Boolean(lesson.applicationTest && lesson.applicationTest.enabled !== false),
+    applicationQuestions: lesson.applicationTest?.questions ?? (lesson.applicationTest
+      ? [{ id: 'legacy', question: lesson.applicationTest.scenario, referenceAnswer: lesson.applicationTest.referenceAnswer ?? '' }] : []),
     applicationScenario: lesson.applicationTest?.scenario ?? '',
     applicationAnswer: lesson.applicationTest?.referenceAnswer ?? '',
+    applicationCriteria: lesson.applicationTest?.assessmentCriteria ?? '',
   };
+}
+
+function applicationRows(draft: UnderstandingDraft): NonNullable<UnderstandingDraft['applicationQuestions']> {
+  return draft.applicationQuestions ?? (draft.applicationScenario || draft.applicationAnswer
+    ? [{ id: 'legacy', question: draft.applicationScenario, referenceAnswer: draft.applicationAnswer }] : []);
 }
 
 export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: UnderstandingDraft, server: UnderstandingDraft, onConflict?: () => void): UnderstandingDraft {
   return {
     knowledgeEnabled: keepIfDirty(current.knowledgeEnabled, snapshot.knowledgeEnabled, server.knowledgeEnabled),
     questions: mergeOrderedDraftRows(current.questions, snapshot.questions, server.questions, { legacyKey: row => row.code, fields: ['question', 'referenceAnswer'], onConflict }),
+    applicationQuestions: mergeOrderedDraftRows(applicationRows(current), applicationRows(snapshot), applicationRows(server), { legacyKey: row => row.id, fields: ['question', 'referenceAnswer'], onConflict }),
     applicationEnabled: keepIfDirty(current.applicationEnabled, snapshot.applicationEnabled, server.applicationEnabled),
     applicationScenario: keepIfDirty(current.applicationScenario, snapshot.applicationScenario, server.applicationScenario),
     applicationAnswer: keepIfDirty(current.applicationAnswer, snapshot.applicationAnswer, server.applicationAnswer),
+    applicationCriteria: keepIfDirty(current.applicationCriteria, snapshot.applicationCriteria, server.applicationCriteria),
   };
 }
 
@@ -55,6 +67,7 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
   if (!isRecord(raw)) return null;
   if (typeof raw.knowledgeEnabled !== 'boolean' || typeof raw.applicationEnabled !== 'boolean') return null;
   if (!isString(raw.applicationScenario) || !isString(raw.applicationAnswer)) return null;
+  if (raw.applicationCriteria !== undefined && !isString(raw.applicationCriteria)) return null;
   if (!Array.isArray(raw.questions)) return null;
   const questions: UnderstandingQuestionDraft[] = [];
   for (const row of raw.questions) {
@@ -65,7 +78,11 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
     knowledgeEnabled: raw.knowledgeEnabled,
     questions,
     applicationEnabled: raw.applicationEnabled,
+    applicationQuestions: Array.isArray(raw.applicationQuestions) && raw.applicationQuestions.every(row => isRecord(row) && isString(row.id) && isString(row.question) && isString(row.referenceAnswer))
+      ? raw.applicationQuestions as UnderstandingDraft['applicationQuestions']
+      : raw.applicationScenario || raw.applicationAnswer ? [{ id: 'legacy', question: raw.applicationScenario, referenceAnswer: raw.applicationAnswer }] : [],
     applicationScenario: raw.applicationScenario,
     applicationAnswer: raw.applicationAnswer,
+    applicationCriteria: raw.applicationCriteria ?? '',
   };
 }

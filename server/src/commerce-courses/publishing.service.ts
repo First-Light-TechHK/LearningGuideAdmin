@@ -33,7 +33,8 @@ import { snapshotContentHash, versionContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
 import { checkPublishedIdentity } from './published-title';
-import { lockCourse } from './course-write';
+import { lockCourse, type LegacyRevision } from './course-write';
+import { draftRevision } from './draft-revision';
 
 export interface VersionLabelResult {
   label: string;
@@ -195,6 +196,7 @@ export class PublishingService {
     courseId: string,
     actorEmployeeId: string | null,
     options?: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
+    revision: LegacyRevision = draftRevision(actorEmployeeId, null),
   ) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
@@ -243,7 +245,7 @@ export class PublishingService {
 
     // 锁住课程行后再取上一版本号、拍快照：两人同时点发布时第二个请求等第一个提交，
     // 然后看到草稿已发布返回 NO_DRAFT，不会撞 (courseId, versionNo) 唯一键变成 500。
-    const version = await this.prisma.$transaction(
+    const publication = await this.prisma.$transaction(
       async (tx) => {
         const [locked] = await tx.$queryRaw<
           {
@@ -294,12 +296,15 @@ export class PublishingService {
           .filter((lesson) => lesson.studyComplete)
           .map((lesson) => lesson.lessonId);
         const source = this.resolveSource(locked);
-        const contentHash = await snapshotContentHash(tx, snapshot);
+        const contentHash = await snapshotContentHash(tx, snapshot, courseId);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
         if (
           locked.liveVersionId &&
           (await versionContentHash(tx, locked.liveVersionId)) === contentHash
         ) {
+          // This path only reconciles metadata and returns NO_DRAFT.
+          // Check the condition but never issue or consume a new revision.
+          await revision(tx, courseId, 'check-only');
           await tx.commerceCourse.update({
             where: { id: courseId },
             data: {
@@ -312,6 +317,7 @@ export class PublishingService {
           });
           return null;
         }
+        const onCommit = await revision(tx, courseId);
         if (locked.liveStatus === 'ONLINE' && locked.liveVersionId) {
           await checkPublishedIdentity(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
         }
@@ -371,17 +377,19 @@ export class PublishingService {
             },
           },
         });
-        return created;
+        return { version: created, onCommit };
       },
       { timeout: 30_000 },
     );
-    if (!version) {
+    if (!publication) {
       throw new ConflictException({
         code: 'NO_DRAFT',
         message: 'The draft is the same as the live version.',
       });
     }
 
+    const { version, onCommit } = publication;
+    onCommit();
     return {
       versionId: version.id,
       versionLabel: version.versionLabel,
@@ -455,9 +463,13 @@ export class PublishingService {
   }
 
   /** Delete draft：用线上版本覆盖草稿；从未发布时不可用。 */
-  async deleteDraft(courseId: string, actorEmployeeId: string | null) {
+  async deleteDraft(
+    courseId: string,
+    actorEmployeeId: string | null,
+    revision: LegacyRevision = draftRevision(actorEmployeeId, null),
+  ) {
     // 锁住课程行再判断和覆盖：重复点击或与发布同时发生时按顺序执行，第二次看到没有草稿返回 409。
-    return this.prisma.$transaction(
+    const { result, onCommit } = await this.prisma.$transaction(
       async (tx) => {
         const [course] = await tx.$queryRaw<
           {
@@ -473,6 +485,7 @@ export class PublishingService {
             code: 'COURSE_NOT_FOUND',
             message: 'Course not found',
           });
+        const onCommit = await revision(tx, courseId);
         if (!course.liveVersionId || !course.hasDraft) {
           throw new ConflictException({
             code: 'NO_DRAFT',
@@ -518,10 +531,12 @@ export class PublishingService {
             detail: { keptVersion: live.versionLabel },
           },
         });
-        return { deleted: true, keptVersion: live.versionLabel };
+        return { result: { deleted: true, keptVersion: live.versionLabel }, onCommit };
       },
       { timeout: 60_000 },
     );
+    onCommit();
+    return result;
   }
 
   /** Restore：把版本快照写入草稿，发布后才影响线上。 */
@@ -529,6 +544,7 @@ export class PublishingService {
     courseId: string,
     versionId: string,
     actorEmployeeId: string | null,
+    revision: LegacyRevision = draftRevision(actorEmployeeId, null),
   ) {
     const version = await this.prisma.courseVersion.findUnique({
       where: { id: versionId },
@@ -540,18 +556,9 @@ export class PublishingService {
       });
     }
     // 标记草稿、写快照、记历史在同一事务里：中途失败不会留下"有草稿但内容没恢复"的半成品。
-    await this.prisma.$transaction(
+    const onCommit = await this.prisma.$transaction(
       async (tx) => {
-        const [locked] = await tx.$queryRaw<
-          { id: string; archivedAt: Date | null }[]
-        >`
-          SELECT id, "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE`;
-        if (!locked || locked.archivedAt) {
-          throw new NotFoundException({
-            code: 'COURSE_NOT_FOUND',
-            message: 'Course not found',
-          });
-        }
+        const commit = await revision(tx, courseId);
         await tx.commerceCourse.update({
           where: { id: courseId },
           data: {
@@ -576,9 +583,11 @@ export class PublishingService {
             detail: { restoredFrom: version.versionLabel },
           },
         });
+        return commit;
       },
       { timeout: 60_000 },
     );
+    onCommit();
     return { restoredFrom: version.versionLabel, hasDraft: true };
   }
 

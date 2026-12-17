@@ -5,7 +5,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { NotificationConfigurationPage } from '../src/backoffice/pages/notification/NotificationConfigurationPage'
+import { Link } from 'react-router-dom'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type {
@@ -667,6 +670,45 @@ function json(status: number, body: unknown) {
 
 const okBody = (data: unknown) => json(200, { success: true, data, error: null, message: 'OK' })
 
+test('broadcast fields cap pasted text in both languages before saving', async () => {
+  const requests = recordFetch((request) =>
+    request.method === 'GET' ? okBody({ all: 1, paid: 1 }) : okBody({ ok: true, broadcast: { id: 'b1' } }),
+  )
+  const user = userEvent.setup()
+  render(
+    <MemoryRouter>
+      <BroadcastEditorAsAdmin onBack={() => {}} onSaved={() => {}} />
+    </MemoryRouter>,
+  )
+
+  const title = screen.getByRole<HTMLInputElement>('textbox', { name: /^Title/ })
+  const message = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /^Message/ })
+  for (const [language, titleCharacter, bodyCharacter] of [
+    [/^English/, 'A', 'B'],
+    [/^中文/, '通', '告'],
+  ] as const) {
+    await user.click(screen.getByRole('button', { name: language }))
+    await user.click(title)
+    await user.paste(titleCharacter.repeat(61))
+    await user.click(message)
+    await user.paste(bodyCharacter.repeat(301))
+    assert.equal(title.value, titleCharacter.repeat(60))
+    assert.equal(message.value, bodyCharacter.repeat(300))
+  }
+
+  await user.click(screen.getByRole('button', { name: 'Save draft' }))
+  const request = requests.find(({ method }) => method === 'POST')
+  assert.deepEqual(request?.body, {
+    titleEn: 'A'.repeat(60),
+    bodyEn: 'B'.repeat(300),
+    titleZh: '通'.repeat(60),
+    bodyZh: '告'.repeat(300),
+    buttonText: null,
+    buttonLink: null,
+    audience: 'all',
+  })
+})
+
 async function sendEditedDraft() {
   render(
     <MemoryRouter>
@@ -800,4 +842,40 @@ test('notification email preview localises the footer in the message language', 
   assert.match(view.container.textContent ?? '', /隐私政策/)
   view.rerender(<NotificationPreview copy={{ emailBody: 'English message body' }} channel="email" locale="zh-CN" messageLocale="en-GB" />)
   assert.ok(screen.getByText(/have a Learning Guide subscription/))
+})
+
+test('a delayed template response from the previous locale cannot replace a newer list', async () => {
+  let resolveOld!: (reply: Response) => void
+  const previous = new Promise<Response>(resolve => { resolveOld = resolve })
+  let calls = 0
+  globalThis.fetch = async input => {
+    if (String(input).endsWith('/templates')) {
+      calls++
+      if (calls === 1) return previous
+      return ok({ templates: [template({ name: '新模板' })] })
+    }
+    return ok({ broadcasts: [], total: 0 })
+  }
+  render(
+    <EmployeeContext.Provider value={employee}>
+      <MemoryRouter initialEntries={['/en-GB/settings']}>
+        <Routes>
+          <Route path="/:locale/settings" element={<>
+            <Link to="/zh-CN/settings">Switch language</Link>
+            <NotificationConfigurationPage />
+          </>} />
+        </Routes>
+      </MemoryRouter>
+    </EmployeeContext.Provider>,
+  )
+  await waitFor(() => assert.equal(calls, 1))
+  fireEvent.click(screen.getByText('Switch language'))
+  await screen.findByText('新模板')
+  await act(async () => {
+    resolveOld(await ok({ templates: [template({ name: 'Previous locale' })] }))
+    await previous
+  })
+  assert.equal(calls, 2)
+  assert.ok(screen.getByText('新模板'))
+  assert.equal(screen.queryByText('Previous locale'), null)
 })

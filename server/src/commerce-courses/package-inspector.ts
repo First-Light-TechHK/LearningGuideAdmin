@@ -1,4 +1,6 @@
 import { packageVideos } from './contracts/manifest';
+import { imageSources } from './inline-images';
+import { invalidPackageImage, packageImageDigest } from './package-images';
 import { extname } from 'node:path';
 import { probeVideoDurationSeconds } from './media-duration';
 import { HttpException } from '@nestjs/common';
@@ -154,6 +156,9 @@ export class PackageInspector {
         if (role === 'video' && media.kind !== 'VIDEO') {
           throw new PackageError('PACKAGE_MEDIA_INVALID', 422, `Not a video file: ${ref}`);
         }
+        if (role === 'inline' && CourseStorageService.sha256(bytes) !== packageImageDigest(ref)) {
+          throw new PackageError('PACKAGE_CHECKSUM_MISMATCH', 422, 'Lesson image checksum mismatch.');
+        }
       } catch (error) {
         if (error instanceof MediaValidationError) {
           throw new PackageError(
@@ -228,20 +233,29 @@ function firstError(report: PackageValidationReport): string {
   return report.errors[0]?.message ?? 'Invalid manifest.';
 }
 
-/** 遍历 manifest，收集所有媒体相对路径（cover/video/exhibit/thumbnail）。 */
+/** One list for inspection, import staging and the operator's file count. */
 export function collectMediaRefs(
   course: PackageCourse,
+  options: { reportOnly?: boolean } = {},
 ): Array<[string, string]> {
   const refs: Array<[string, string]> = [];
+  const images = new Set<string>();
   if (course.cover) refs.push(['cover', course.cover]);
   for (const lesson of course.lessons ?? []) {
     for (const [, loc] of Object.entries(lesson.localized ?? {})) {
       for (const video of packageVideos(loc)) if (video.file) refs.push(['video', video.file]);
+      for (const { src } of imageSources(loc.text?.html ?? '')) {
+        if (!options.reportOnly && invalidPackageImage(src)) {
+          throw new PackageError('PACKAGE_MEDIA_INVALID', 422, 'Lesson images must be included in the package.');
+        }
+        if (packageImageDigest(src)) images.add(src);
+      }
     }
     for (const ex of lesson.exhibits ?? []) {
       if (ex.file) refs.push(['exhibit', ex.file]);
       if (ex.thumbnail) refs.push(['thumbnail', ex.thumbnail]);
     }
   }
+  for (const path of images) refs.push(['inline', path]);
   return refs;
 }

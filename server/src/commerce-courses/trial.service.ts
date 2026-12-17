@@ -8,6 +8,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import { lockCourse } from './course-write';
 import { trialCutoffFor } from './trial-cutoffs';
 import { lessonVideoDuration, lessonVideoRevision, readLessonVideoSegments } from './lesson-video-segments';
+import { createHash } from 'node:crypto';
+
+function textBoundaryRevision(points: Array<{ id: string; language: string; code: string }>, language: string, id: string | null) {
+  if (!id) return null;
+  const ordered = points.filter(point => point.language === language);
+  const index = ordered.findIndex(point => point.id === id);
+  if (index < 0) return null;
+  return createHash('sha256').update(JSON.stringify(ordered.slice(0, index + 1).map(point => point.code))).digest('hex');
+}
 
 interface TrialRowInput {
   lessonId: string;
@@ -83,7 +92,23 @@ export class TrialService {
       const rawTextMap = row?.textCutoffByLanguage as Record<string, string | null> | null | undefined;
       const defaultLang = course.defaultContentLanguage;
       const videoCutoffSeconds = trialCutoffFor(rawVideoMap, defaultLang, defaultLang, row?.videoCutoffSeconds);
-      const textCutoffLearningPointId = trialCutoffFor(rawTextMap, defaultLang, defaultLang, row?.textCutoffLearningPointId);
+      const stableCutoffs = row?.cutoffs as Record<string, { textLpCode?: string | null }> | null | undefined;
+      const resolveTextId = (language: string) => {
+        const stable = stableCutoffs?.[language];
+        if (stable && Object.prototype.hasOwnProperty.call(stable, 'textLpCode')) {
+          if (!stable.textLpCode) return null;
+          const matches = lesson.learningPoints.filter(lp => lp.language === language && lp.code === stable.textLpCode);
+          return matches.length === 1 ? matches[0].id : null;
+        }
+        if (rawTextMap && Object.prototype.hasOwnProperty.call(rawTextMap, language) && rawTextMap[language] === null) return null;
+        if (language === defaultLang && row?.confirmedTextCutoffCode) {
+          const matches = lesson.learningPoints.filter(lp => lp.language === language && lp.code === row.confirmedTextCutoffCode);
+          return matches.length === 1 ? matches[0].id : null;
+        }
+        const id = trialCutoffFor(rawTextMap, language, defaultLang, row?.textCutoffLearningPointId);
+        return lesson.learningPoints.some(lp => lp.language === language && lp.id === id) ? id : null;
+      };
+      const textCutoffLearningPointId = resolveTextId(defaultLang);
       const textCutoffPoint = lesson.learningPoints.find(
         (lp) => lp.id === textCutoffLearningPointId && lp.language === defaultLang,
       );
@@ -95,7 +120,9 @@ export class TrialService {
       const status = !row
         ? 'LOCKED'
         : lesson.localizations.some((loc) => {
-            const confirmed = (row.confirmed as Record<string, { videoRevision?: string }> | null)?.[loc.language]?.videoRevision;
+            const confirmation = (row.confirmed as Record<string, { videoRevision?: string; textRevision?: string }> | null)?.[loc.language];
+            const confirmed = confirmation?.videoRevision;
+            if (confirmation?.textRevision && confirmation.textRevision !== textBoundaryRevision(lesson.learningPoints, loc.language, resolveTextId(loc.language))) return true;
             return confirmed
               ? confirmed !== lessonVideoRevision(readLessonVideoSegments(lesson.id, loc.language, loc))
               : Boolean(loc.videoSegments?.length && loc.videoSegments.length > 1);
@@ -121,22 +148,15 @@ export class TrialService {
           }
         : null;
       const textCutoffByLanguage = row
-        ? {
-            ...(rawTextMap ?? {}),
-            ...(rawTextMap &&
-            Object.prototype.hasOwnProperty.call(
-              rawTextMap,
-              course.defaultContentLanguage,
-            )
-              ? {}
-              : row.textCutoffLearningPointId !== null
-                ? {
-                    [course.defaultContentLanguage]:
-                      row.textCutoffLearningPointId,
-                  }
-                : {}),
-          }
+        ? Object.fromEntries([...new Set([
+            ...Object.keys(rawTextMap ?? {}), ...Object.keys(stableCutoffs ?? {}), defaultLang,
+          ])].map(language => [language, resolveTextId(language)]))
         : null;
+      const unresolvedText = row && (Object.entries(stableCutoffs ?? {}).some(([language, cutoff]) =>
+        Boolean(cutoff?.textLpCode) && !resolveTextId(language)) ||
+        Boolean(row.confirmedTextCutoffCode &&
+          !(rawTextMap && Object.prototype.hasOwnProperty.call(rawTextMap, defaultLang) && rawTextMap[defaultLang] === null) &&
+          !resolveTextId(defaultLang)));
       return {
         lessonId: lesson.id,
         code: lesson.code,
@@ -155,7 +175,7 @@ export class TrialService {
           textCutoffByLanguage && Object.keys(textCutoffByLanguage).length > 0
             ? textCutoffByLanguage
             : (rawTextMap ?? null),
-        status,
+        status: unresolvedText ? 'RE_CONFIRM' : status,
         learningPoints: lesson.learningPoints,
         localizations: lesson.localizations.map((loc) => ({
           ...loc,
@@ -205,6 +225,7 @@ export class TrialService {
               },
               learningPoints: {
                 where: { source: 'TEXT' },
+                orderBy: { sortOrder: 'asc' },
                 select: { id: true, language: true, code: true },
               },
             },
@@ -323,9 +344,18 @@ export class TrialService {
               Object.keys(videoCutoffs).length > 0 ? videoCutoffs : undefined,
             textCutoffByLanguage:
               Object.keys(textCutoffs).length > 0 ? textCutoffs : undefined,
+            cutoffs: Object.fromEntries(
+              [...new Set([...Object.keys(videoCutoffs), ...Object.keys(textCutoffs)])].map(language => [
+                language, {
+                  videoSeconds: videoCutoffs[language] ?? null,
+                  textLpCode: lesson.learningPoints.find(lp => lp.language === language && lp.id === textCutoffs[language])?.code ?? null,
+                },
+              ]),
+            ),
             confirmedVideoAssetId: defaultLoc?.videoAssetId ?? null,
             confirmed: Object.fromEntries(lesson.localizations.map((loc) => [loc.language, {
               videoRevision: lessonVideoRevision(readLessonVideoSegments(lesson.id, loc.language, loc)),
+              textRevision: textBoundaryRevision(lesson.learningPoints, loc.language, textCutoffs[loc.language] ?? null),
             }])),
             confirmedTextCutoffCode: textCutoffLp?.code ?? null,
             status: 'READY',

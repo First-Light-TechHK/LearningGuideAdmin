@@ -7,9 +7,10 @@ import {
   Query,
 } from '@nestjs/common';
 import {
-  createPortalStudentsClient,
-  StudentsError,
-} from '../modules/students/portalStudentsClient';
+  readPortalReport,
+  ReportError,
+  type Report,
+} from '../modules/reporting/portalReports';
 
 export function reportingPeriod(raw: unknown): string {
   if (raw === undefined) return '7';
@@ -20,7 +21,7 @@ export function reportingPeriod(raw: unknown): string {
 @Controller('reporting')
 export class BackofficeReportingController {
   private async read(
-    report: 'students' | 'course-views' | 'orders',
+    report: Report,
     raw: unknown,
     options: { currency?: unknown; coverage?: unknown },
   ) {
@@ -34,11 +35,9 @@ export class BackofficeReportingController {
       params.set('currency', currency.toUpperCase());
     }
     try {
-      return await createPortalStudentsClient().get(
-        `/reporting/${report}?${params.toString()}`,
-      );
+      return await readPortalReport(report, params);
     } catch (error) {
-      if (error instanceof StudentsError)
+      if (error instanceof ReportError)
         throw new HttpException(
           { code: error.code, message: error.message },
           error.status,

@@ -1138,11 +1138,35 @@ model CourseLocalization {
   overview         String?        @db.Text
   whatYouLearn     Json?
   provides         Json?
+  licensor         String?        @db.Text
 
   @@unique([courseId, language])
 }
 
+model LessonStudyReceipt {
+  lessonId    String
+  lesson      Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  actorId     String   @db.Uuid
+  requestId   String   @db.Uuid
+  fingerprint String   @db.Char(64)
+  revision    Int
+  generated   Json
+  createdAt   DateTime @default(now())
+
+  @@id([lessonId, actorId, requestId])
+}
+
+model LessonLegacyWrite {
+  lessonId String   @id
+  lesson   Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  revision Int
+  language String
+  fields   String[]
+}
+
 model Lesson {
+  legacyWrite        LessonLegacyWrite?
+  studyReceipts      LessonStudyReceipt[]
   id                 String         @id @default(uuid())
   courseId           String
   course             CommerceCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
@@ -1256,6 +1280,7 @@ model ExhibitTrigger {
   language    String
   /// null = 还没填时间点
   timeSeconds Int?
+  endTimeSeconds Int?
   videoSegmentId String?
   sortOrder   Int      @default(0)
 
@@ -1306,6 +1331,9 @@ model ApplicationTest {
   code            String
   scenario        String         @db.Text
   referenceAnswer String?        @db.Text
+  assessmentCriteria String?     @db.Text
+  /// Ordered question list. Null denotes a legacy single-question assessment.
+  questions       Json?
   enabled         Boolean        @default(true)
 
   @@unique([lessonId, language])

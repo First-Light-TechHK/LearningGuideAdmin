@@ -1,5 +1,6 @@
 import { PortalProjectionService } from './portal-projection.service';
-import type { VersionSnapshot } from './version-snapshot';
+import { computeCompleteness } from './completeness';
+import { snapshotToCompletenessInput, type VersionSnapshot } from './version-snapshot';
 
 function buildSnapshot(
   overrides?: Partial<VersionSnapshot['course']>,
@@ -129,6 +130,10 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       },
     };
     snapshot.course.localizations.push({ language: 'zh-CN', title: '职场沟通', shortDescription: '提升结构化沟通能力。', overview: '中文课程介绍', whatYouLearn: [], provides: [] });
+    snapshot.course.lessons[0].learningPoints.push(
+      { language: 'en-GB', code: 'T1', title: 'First', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 0 },
+      { language: 'zh-CN', code: 'T2-ZH', title: '第二节', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 1 },
+    );
     snapshot.course.lessons[0].localizations.push({
       language: 'zh-CN',
       title: '第 1 课',
@@ -160,7 +165,12 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       'en-GB': { knowledge: [{ id: 'K-0101', prompt: 'What is a model?', referenceAnswer: 'A representation.' }], application: null },
       'zh-CN': {
         knowledge: [{ id: 'K-0102', prompt: '什么是模型？', referenceAnswer: '简化表示。' }],
-        application: { id: 'L001', paragraphs: ['比较降雨模型。'], reference: ['说明你的选择。'] },
+        application: {
+          id: 'L001',
+          revision: expect.stringMatching(/^[a-f0-9]{64}$/) as string,
+          paragraphs: ['比较降雨模型。'],
+          reference: ['说明你的选择。'],
+        },
       },
     });
     const lesson = detail!.sections[0].lessons[0] as any;
@@ -189,12 +199,15 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
 
   it('projects localized course information only from the published version, including custom item removals', async () => {
     const first = buildSnapshot();
+    first.course.localizations[0].licensor = 'School A';
     first.course.localizations[0].provides = ['Dual mode', 'Custom credit'];
     first.course.localizations.push({
       language: 'zh-CN', title: '中文课程', shortDescription: '中文简介',
       overview: '中文完整概览', whatYouLearn: ['目标'], provides: [{ text: '双模式' }, { title: '自定义署名' }],
     });
     const next = structuredClone(first);
+    next.course.localizations[0].licensor = null;
+    next.course.localizations[1].licensor = '学院乙';
     next.course.localizations[0].provides = ['Dual mode'];
     next.course.localizations[1].provides = [{ text: '双模式' }];
     const row = { id: 'course', slug: 'course', code: 'C014', liveStatus: 'ONLINE', liveVersionId: 'first',
@@ -210,12 +223,16 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     expect(await service.getCourseById(row.id)).toMatchObject({
       provides: [{ title: 'Dual mode' }, { title: 'Custom credit' }],
       detailByLanguage: {
+        'en-GB': { licensor: 'School A' },
         'zh-CN': { shortDescription: '中文简介', overview: '中文完整概览', whatYouLearn: ['目标'],
           provides: [{ title: '双模式' }, { title: '自定义署名' }] },
       },
     });
     row.liveVersionId = 'next';
-    expect(await service.getCourseById(row.id)).toMatchObject({
+    const updated = await service.getCourseById(row.id);
+    expect(updated?.detailByLanguage['en-GB']).not.toHaveProperty('licensor');
+    expect(updated?.detailByLanguage['zh-CN'].licensor).toBe('学院乙');
+    expect(updated).toMatchObject({
       provides: [{ title: 'Dual mode' }],
       detailByLanguage: { 'en-GB': { provides: [{ title: 'Dual mode' }] }, 'zh-CN': { provides: [{ title: '双模式' }] } },
     });
@@ -435,7 +452,7 @@ describe('course preview policy in the live projection', () => {
 });
 
 describe('published Study & Exploration visibility', () => {
-  it('excludes an incomplete bilingual lesson and its media from an otherwise publishable legacy snapshot', async () => {
+  function legacyProjectionFixture() {
     const snapshot = buildSnapshot({ learningMode: 'VIDEO_ONLY' });
     snapshot.course.localizations = ['en-GB', 'zh-CN'].map((language) => ({
       language,
@@ -489,13 +506,18 @@ describe('published Study & Exploration visibility', () => {
         findUnique: async () => version,
         findFirst: async () => version,
       },
-      courseCatalogueEntry: { findMany: async () => [], findUnique: async () => null },
+      courseCatalogueEntry: { findMany: async () => [{ id: 'cat-1', name: 'Category', localized: {} }], findUnique: async () => null },
       courseMediaAsset: {
         findMany: async () => [],
         findFirst: async () => ({ storageKey: 'file.mp4', extension: 'mp4', size: 42 }),
       },
     } as never);
 
+    return { service, row, snapshot, version, complete, incomplete };
+  }
+
+  it('excludes an incomplete bilingual lesson and its media from an otherwise publishable legacy snapshot', async () => {
+    const { service, row, version, complete, incomplete } = legacyProjectionFixture();
     expect(await service.listCourses()).toMatchObject([{ lessonCount: 1, totalDurationSeconds: 120 }]);
     const detail = await service.getCourseById(row.id);
     expect(detail?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([complete.id]);
@@ -503,5 +525,79 @@ describe('published Study & Exploration visibility', () => {
     expect(await service.getMediaBytes(row.id, 'complete-en-GB')).not.toBeNull();
     const preview = await service.getPreviewCourse(row.id, version.id);
     expect(preview?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([incomplete.id, complete.id]);
+  });
+
+  it.each([
+    'long lesson title',
+    'long exhibit source',
+    'invalid copy in the incomplete lesson',
+    'too many learning points',
+  ])('keeps legacy Study visibility despite a new publish blocker for %s', async (problem) => {
+    const { service, row, snapshot, complete, incomplete } = legacyProjectionFixture();
+    if (problem === 'long lesson title') {
+      complete.localizations[0].title = 'a'.repeat(256);
+    } else if (problem === 'long exhibit source') {
+      const exhibit = buildSnapshot().course.lessons[0].exhibits[0];
+      complete.exhibits.push({ ...exhibit, sourceText: 's'.repeat(2001) });
+    } else if (problem === 'invalid copy in the incomplete lesson') {
+      incomplete.learningPoints[0].title = 'Unfinished\u0007';
+    } else {
+      for (let i = 1; i <= 100; i++) {
+        complete.learningPoints.push({
+          ...complete.learningPoints[0], code: 'V' + (i + 1), timeSeconds: i, sortOrder: i,
+        });
+      }
+    }
+    const publish = computeCompleteness(snapshotToCompletenessInput(snapshot, {
+      trialEnabled: false, trialRows: [],
+    }));
+    expect(publish.canPublish).toBe(false);
+    expect(publish.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
+
+    const detail = await service.getCourseById(row.id);
+    expect(detail?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([complete.id]);
+    expect(await service.listCourses()).toMatchObject([{ lessonCount: 1, totalDurationSeconds: 120 }]);
+    expect(await service.getMediaBytes(row.id, 'incomplete-zh')).toBeNull();
+    expect(await service.getMediaBytes(row.id, 'complete-en-GB')).not.toBeNull();
+  });
+
+  it('honours an explicit empty visibility list even when legacy inference would include a lesson', async () => {
+    const { service, row, snapshot, complete } = legacyProjectionFixture();
+    complete.localizations[0].title = 'a'.repeat(256);
+    snapshot.visibleStudyLessonIds = [];
+    expect((await service.getCourseById(row.id))?.sections[0].lessons).toEqual([]);
+    expect(await service.getMediaBytes(row.id, 'complete-en-GB')).toBeNull();
+  });
+
+  it('keeps old exhibit controls out of learner video, text and resources without changing the source or allowing republication', async () => {
+    const { service, row, snapshot, complete } = legacyProjectionFixture();
+    snapshot.visibleStudyLessonIds = [complete.id];
+    snapshot.course.learningMode = 'VIDEO_AND_TEXT';
+    for (const loc of complete.localizations) {
+      loc.textHtml = '<h1 data-lp="T1">Read</h1><p>Intro</p><figure data-exhibit-code="E001">Map</figure>';
+    }
+    complete.exhibits.push({
+      ...buildSnapshot().course.lessons[0].exhibits[0],
+      sourceText: 'Museum\u000bArchive',
+      localized: {
+        'en-GB': { title: 'City\u000cMap', description: 'Shanghai\u0007city\n1890\tmap' },
+        'zh-CN': { title: '地图', description: '上海' },
+      },
+    });
+    complete.triggers.push({ exhibitCode: 'E001', language: 'en-GB', timeSeconds: 0 });
+    const original = structuredClone(snapshot);
+    const detail = await service.getCourseById(row.id);
+    const lesson = detail?.sections[0].lessons[0];
+    const node = { title: 'City Map', description: 'Shanghai city\n1890\tmap', source: 'Museum Archive' };
+    const contents = [{ type: 'video', nodes: [node] }, { type: 'text', nodes: [node] }];
+    expect(lesson?.contents).toMatchObject(contents);
+    expect(lesson?.mediaByLanguage['en-GB']).toMatchObject({ contents, resources: { exhibits: [node] } });
+    expect(lesson?.mediaByLanguage['zh-CN'].resources.exhibits[0]).toMatchObject({
+      title: '地图', description: '上海', source: 'Museum Archive',
+    });
+    expect(snapshot).toEqual(original);
+    const publish = computeCompleteness(snapshotToCompletenessInput(snapshot, { trialEnabled: false, trialRows: [] }));
+    expect(publish.canPublish).toBe(false);
+    expect(publish.issues.filter(issue => issue.code === 'DELIVERY_TEXT_INVALID')).toHaveLength(3);
   });
 });

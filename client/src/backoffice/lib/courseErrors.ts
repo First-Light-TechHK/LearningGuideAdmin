@@ -95,6 +95,11 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
     }
     case 'VALIDATION_ERROR':
       return t(l, key, { field: typeof details.field === 'string' ? details.field : '' });
+    case 'INVALID_TRIGGER_WINDOW':
+    case 'TRIGGER_END_REQUIRED':
+    case 'TRIGGER_END_WITHOUT_START':
+    case 'OVERLAPPING_TRIGGER_WINDOWS':
+      return t(l, key);
     case 'INVALID_TIME':
     case 'DUPLICATE_TRIGGER':
     case 'EXHIBIT_NOT_IN_LESSON':

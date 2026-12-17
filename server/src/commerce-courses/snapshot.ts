@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import type {
   PackageCourse,
   PackageLesson,
@@ -52,8 +53,10 @@ type LessonRow = Lesson & {
     sortOrder: number;
   }[];
   applicationTest: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario: string;
     referenceAnswer: string | null;
+    assessmentCriteria?: string | null;
     enabled: boolean;
   } | null;
   learningPoints: {
@@ -67,6 +70,7 @@ type LessonRow = Lesson & {
     sortOrder: number;
   }[];
   triggers: {
+    endTimeSeconds?: number | null;
     exhibitId: string | null;
     language: string;
     timeSeconds: number | null;
@@ -78,6 +82,7 @@ export type CourseAggregate = CommerceCourse & {
   localizations: {
     language: string;
     title: string;
+    licensor?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;
@@ -177,7 +182,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
               if (trigger.language !== loc.language || trigger.timeSeconds === null || !trigger.exhibitId) return [];
               const exhibitRef = exhibitCodeById(lesson.exhibits, trigger.exhibitId);
               return exhibitRef ? [{
-                exhibitRef, timeSeconds: trigger.timeSeconds,
+                exhibitRef, timeSeconds: trigger.timeSeconds, endTimeSeconds: trigger.endTimeSeconds ?? undefined,
                 segmentId: trigger.videoSegmentId ?? firstSegment.id,
               }] : [];
             }),
@@ -197,12 +202,13 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
                   .filter((t) => t.language === loc.language)
                   .map((t) => ({
                     timeSeconds: t.timeSeconds,
+                    endTimeSeconds: t.endTimeSeconds ?? undefined,
                     exhibitRef: t.exhibitId
                       ? exhibitCodeById(lesson.exhibits, t.exhibitId)
                       : undefined,
                   }))
                   .filter(
-                    (t): t is { timeSeconds: number; exhibitRef: string } =>
+                    (t): t is { timeSeconds: number; endTimeSeconds: number | undefined; exhibitRef: string } =>
                       Boolean(t.exhibitRef) && t.timeSeconds !== null,
                   ),
               }
@@ -271,8 +277,10 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         knowledgeTest: { enabled: questions.length > 0, questions },
         applicationTest: lesson.applicationTest
           ? {
+              ...(lesson.applicationTest.questions != null ? { questions: applicationQuestions(lesson.applicationTest) } : {}),
               enabled: lesson.applicationTest.enabled,
               scenario: lesson.applicationTest.scenario,
+              assessmentCriteria: lesson.applicationTest.assessmentCriteria,
               referenceAnswer:
                 lesson.applicationTest.referenceAnswer ?? undefined,
             }
@@ -325,6 +333,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
   for (const loc of agg.localizations) {
     courseLocalized[loc.language] = {
       title: loc.title,
+      licensor: loc.licensor?.trim() || undefined,
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],

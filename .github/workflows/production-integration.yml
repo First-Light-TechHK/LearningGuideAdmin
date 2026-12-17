@@ -1,0 +1,74 @@
+name: Production integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      portal_sha:
+        description: Reviewed full commit SHA from LearningGuidePortal
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Paired production regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: admin
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Fetch the pinned public Portal commit anonymously
+        id: portal
+        env:
+          TRUSTED_REF: refs/heads/${{ github.event.repository.default_branch }}
+          REQUESTED_SHA: ${{ inputs.portal_sha }}
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          sha=$(cat admin/scripts/production-integration/portal.sha)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != "$TRUSTED_REF" ]]; then
+              echo '::error::Manual paired verification must use the Admin default branch.'
+              exit 1
+            fi
+            sha="$REQUESTED_SHA"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Expected a full lowercase Portal commit SHA.'
+            exit 1
+          fi
+          git init --quiet portal
+          git -C portal -c credential.helper= fetch --no-tags --depth=1 \
+            https://github.com/First-Light-TechHK/LearningGuidePortal.git "$sha"
+          test "$(git -C portal rev-parse 'FETCH_HEAD^{commit}')" = "$sha"
+          git -C portal checkout --quiet --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            admin/client/package-lock.json
+            admin/server/package-lock.json
+      - name: Install PostgreSQL 16 and checksum-pinned pgvector
+        run: bash admin/scripts/production-integration/install-pgvector-ci.sh
+      - name: Check runner isolation and test accounting
+        run: python3 -B admin/scripts/production-integration/test_runner.py
+      - name: Build and run migrations, transaction tests and real browser assertions
+        env:
+          PORTAL_SHA: ${{ steps.portal.outputs.sha }}
+        run: |
+          python3 -B admin/scripts/production-integration/run.py \
+            --admin admin --admin-sha "$GITHUB_SHA" --pg-bin /usr/lib/postgresql/16/bin \
+            --install-browser-deps --portal portal --portal-sha "$PORTAL_SHA"

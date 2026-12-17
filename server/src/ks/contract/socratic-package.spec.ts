@@ -32,6 +32,23 @@ const misunderstanding = (parentId?: string) =>
     parentId,
   });
 
+it('carries only the course, lesson, language and question hash into an approved release', () => {
+  const link = {
+    courseId: 'c',
+    lessonId: 'l',
+    language: 'en-GB',
+    questionHash: 'a'.repeat(64),
+  };
+  const linked = entry('card', 'misunderstanding', {
+    misunderstandingName: 'Test',
+    answerMd: 'Correction',
+    applicationLinks: [{ ...link, answer: 'private' }, {}],
+  });
+  expect(
+    compileSocraticPackage([linked])?.misunderstandings[0].applicationLinks,
+  ).toEqual([link]);
+});
+
 it('compiles approved exact text and accepts incomplete depth coverage', () => {
   expect(
     compileSocraticPackage([definition, question, misunderstanding()]),
@@ -54,6 +71,20 @@ it('compiles approved exact text and accepts incomplete depth coverage', () => {
     ],
   });
   expect(compileSocraticPackage([definition, question])).toBeUndefined();
+});
+
+it('publishes a correction without examples, definitions or questions', () => {
+  const pack = compileSocraticPackage([
+    entry('minimum', 'misunderstanding', {
+      misunderstandingName: 'Sign',
+      answerMd: 'Loss has a negative sign.',
+    }),
+  ]);
+  expect(pack?.misunderstandings[0]).toMatchObject({
+    description: '',
+    definitions: [],
+    questions: [],
+  });
 });
 
 it('rejects missing published targets and parent cycles', () => {

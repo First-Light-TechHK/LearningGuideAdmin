@@ -1,16 +1,17 @@
+import { courseText, courseUiLocale } from '../../lib/i18n/courseText';
 import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
-import { boRequest, type ApiFailure } from '../../lib/api';
+import { boRequest } from '../../lib/api';
 import { courseErrorText, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
-import { exhibitOrderBody, lessonCreateBody, lessonInfoBody, lessonOrderBody, lessonTextBody, movedIds, readingsBody, timeToSend, triggersBody, understandingImportForm, videoPointsBody, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
+import { exhibitOrderBody, lessonCreateBody, lessonOrderBody, movedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
 import { useReportFailure } from './feedback';
-import { formatBytes, uploadFileWithProgress } from '../../lib/upload';
+import { formatBytes } from '../../lib/upload';
 import { useMediaLimits } from '../../lib/mediaLimits';
 import { UploadProgress } from '../../components/UploadProgress';
 import { UnderstandingPanel } from './UnderstandingPanel';
@@ -19,22 +20,23 @@ import { LessonVideoList } from './LessonVideoList';
 import type { LessonVideoSegment } from '../../lib/lessonVideoList';
 import { TextEditor } from './TextEditor';
 import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
-import { L, buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
+import { buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { serverText } from '../../lib/i18n/serverText';
-import { exactLoc, lessonDraftOf, mergeLessonDraft, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
+import { exactLoc, newLessonDraftRowId, parseLessonDraft, SHARED_LESSON_DRAFT_KEYS, type LessonDraft } from './drafts/lessonDraft';
+import { acceptedDraft, acknowledgeStudy, refreshStudy, resolveStudy, startStudySave, type StudySave, type StudyField, type StudyResult } from './drafts/studySave';
+import { mayAdvanceStudy, needsRowIds, readStudy, type RevisionRecheck, type StudyHead } from './drafts/studyReadback';
+import { submitStudy, syncStudyDrafts, syncSharedChoice } from './studyRequest';
 import { isDirty, sameValue } from './drafts/merge';
-import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
-import { getDraftStoreVersion, readDraft, removeDraft, subscribeDraftStore, writeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
+import { useDraftAutosave } from './useDraftPersistence';
+import { readDraft, removeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
-type UploadResult = { id: string; kind?: string; originalName?: string };
-
-type ExhibitUploadState = {
-  index: number;
-  total: number;
-  fileName: string;
-  pct: number;
-} | null;
+import { isStudyPartIssue, isVideoStudyIssue, isTextStudyIssue, useContentIssueFocus } from './useContentIssueFocus';
+import { parseTextLearningPoints } from './textLearningPoints';
+import { useOtherDirtyLanguages } from './useOtherDirtyLanguages';
+import { nextStudyCommand, studyOutcome } from './drafts/studyOutcome';
+import { savedStudyText } from './studyFeedback';
+import { uploadExhibits, type ExhibitUploadState } from './exhibitBatch';
 
 function displayLessonTitle(lesson: Lesson | undefined, language: string): string {
   if (!lesson) return '';
@@ -42,37 +44,6 @@ function displayLessonTitle(lesson: Lesson | undefined, language: string): strin
   if (exact) return exact;
   const fallback = lesson.localizations?.find((item) => item.title?.trim())?.title?.trim();
   return fallback || lesson.code;
-}
-
-function isVideoStudyIssue(issue: CourseIssue): boolean {
-  return (
-    issue.field === 'video' ||
-    issue.field === 'video.duration' ||
-    issue.field === 'videoLearningPoints' ||
-    issue.field.startsWith('videoLearningPoints[') ||
-    issue.field.startsWith('triggers[')
-  );
-}
-
-function isTextStudyIssue(issue: CourseIssue): boolean {
-  return (
-    issue.field === 'text' ||
-    issue.field === 'textLearningPoints' ||
-    issue.field.startsWith('textLearningPoints[')
-  );
-}
-
-function isStudyPartIssue(issue: CourseIssue): boolean {
-  return (
-    issue.part === 'STUDY' ||
-    (!issue.part &&
-      issue.field !== 'title' &&
-      issue.field !== 'description' &&
-      issue.field !== 'knowledge' &&
-      issue.field !== 'application' &&
-      !issue.field.startsWith('knowledge[') &&
-      !issue.field.startsWith('application.'))
-  );
 }
 
 function overlaySharedFields(
@@ -89,43 +60,27 @@ function overlaySharedFields(
   return next;
 }
 
-function hasLanguageSpecificDirty(draft: LessonDraft, server: LessonDraft): boolean {
-  return (
-    !sameValue(draft.videoLps, server.videoLps) ||
-    !sameValue(draft.triggerRows, server.triggerRows) ||
-    !sameValue(draft.textHtml, server.textHtml)
-  );
-}
-
 function beyondVideoLengthHint(locale: string, timeText: string, duration: number | null | undefined): { text: string; neutral: boolean } {
   if (!duration || duration <= 0) return {
-    text: L(locale, '视频时长不可用，暂时无法确认允许范围；请重新加载课程详情核对。', 'Video duration is unavailable, so the allowed range cannot be confirmed. Reload the course details to verify it.'),
+    text: courseText(locale, 'course.content.videoDurationUnavailableSoAllowed'),
     neutral: false,
   };
   const parsed = timeToSend(timeText);
   const enteredSeconds = typeof parsed === 'number' ? parsed : null;
   const maxLabel = fmtTimeInput(duration);
   if (enteredSeconds !== null && enteredSeconds > duration) return {
-    text: L(locale, `填写了 ${fmtTimeInput(enteredSeconds)}，超出视频时长 ${maxLabel}。`, `Entered ${fmtTimeInput(enteredSeconds)} exceeds the video length of ${maxLabel}.`),
+    text: courseText(locale, 'course.content.enteredTimeExceedsVideo', { enteredTime: String(fmtTimeInput(enteredSeconds)), videoDuration: String(maxLabel) }),
     neutral: false,
   };
   if (enteredSeconds !== null) return {
-    text: L(locale, `已保存的值超出视频时长 ${maxLabel}；当前已改为 ${fmtTimeInput(enteredSeconds)}，请点击保存重新校验。`, `Saved value exceeds the video length of ${maxLabel}; changed locally to ${fmtTimeInput(enteredSeconds)}, click Save to re-validate.`),
+    text: courseText(locale, 'course.content.savedTimeAdjusted', { videoDuration: String(maxLabel), enteredTime: String(fmtTimeInput(enteredSeconds)) }),
     neutral: true,
   };
   if (!timeText.trim()) return {
-    text: L(locale, `已保存的值超出视频时长 ${maxLabel}；请填写 0:00–${maxLabel} 之间的时间并点击保存。`, `Saved value exceeds the video length of ${maxLabel}; enter a time between 0:00 and ${maxLabel} and click Save.`),
+    text: courseText(locale, 'course.content.savedTimeOutOfRange', { videoDuration: String(maxLabel) }),
     neutral: true,
   };
-  return { text: L(locale, '时间请按 mm:ss 填写，例如 3:15。', 'Enter the time as mm:ss, for example 3:15.'), neutral: false };
-}
-
-/**
- * 推荐阅读只有一份列表。服务器保存时把没出现在请求里的行都删掉（别的语言的旧行本应并入这一份），
- * 所以这里要列出全部行，保存时才不会把其他语言的行误删。
- */
-export function readingsOf(lesson: Lesson) {
-  return lesson.readings;
+  return { text: courseText(locale, 'course.content.enterTimeAsMmSs'), neutral: false };
 }
 
 function lessonVideoDuration(localization: ReturnType<typeof exactLoc>): number | null {
@@ -134,27 +89,18 @@ function lessonVideoDuration(localization: ReturnType<typeof exactLoc>): number 
   return localization.videoSegments.reduce((sum, segment) => sum + (segment.durationSeconds ?? 0), 0);
 }
 
-/**
- * 正文里的一级标题（H1）和服务器盖在它身上的学习点编号（data-lp）。
- * 只用来在编辑器旁边列出标题；标题下有没有正文、标题是不是空的，由服务器的 completeness.issues 判断。
- */
-export function parseTextLearningPoints(html: string): Array<{ heading: string; code: string | null }> {
-  return [...html.matchAll(/<h1\b([^>]*)>([\s\S]*?)<\/h1>/gi)].map((match) => ({
-    heading: match[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim(),
-    code: match[1].match(/\bdata-lp\s*=\s*"([^"]*)"/i)?.[1] ?? null,
-  }));
-}
-
 export function CourseContentSection({
   locale,
   course,
   activeLessonId,
   setActiveLessonId,
   contentLanguage,
-  onContentLanguageChange,
   issueFocus,
   onIssueFocused,
-  busy,
+  studyHead,
+  beginStudySave,
+  onStudySaved,
+  busy: pageBusy,
   setBusy,
   onReload,
   onNotice,
@@ -165,12 +111,14 @@ export function CourseContentSection({
   activeLessonId: string;
   setActiveLessonId: (value: string) => void;
   contentLanguage: string;
-  onContentLanguageChange?: (language: string) => void;
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
+  studyHead: StudyHead | null;
+  beginStudySave: (requestId: string) => () => boolean;
+  onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
-  onReload: () => Promise<CourseDetail | null | void>;
+  onReload: (recheck?: RevisionRecheck) => Promise<CourseDetail | null | void>;
   onNotice: (message: string) => void;
   canEdit: boolean;
 }) {
@@ -188,7 +136,7 @@ export function CourseContentSection({
   // 服务器退回的行级错误（details.row 从 1 起），挂在对应的那一行上。
   const [rowErrors, setRowErrors] = useState<{
     points: Record<number, string>;
-    triggers: Record<number, { text: string; field?: 'exhibitId' | 'timeSeconds' }>;
+    triggers: Record<number, { text: string; field?: 'exhibitId' | 'timeSeconds' | 'endTimeSeconds' }>;
     readings: Record<number, string>;
   }>({ points: {}, triggers: {}, readings: {} });
   const [rowErrorIdentity, setRowErrorIdentity] = useState('');
@@ -214,11 +162,8 @@ export function CourseContentSection({
   const [exhibitUpload, setExhibitUpload] = useState<ExhibitUploadState>(null);
   const [videoList, setVideoList] = useState<{ key: string; segments: LessonVideoSegment[] } | null>(null);
   const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState<{ lessonId: string; course: CourseDetail; text: string } | null>(null);
-  const [preserveRowErrorsOnReload, setPreserveRowErrorsOnReload] = useState(false);
 
-  useEffect(() => {
-    setExhibitRefreshNotice(null);
-  }, [course]);
+  if (exhibitRefreshNotice && exhibitRefreshNotice.course !== course) setExhibitRefreshNotice(null);
 
   const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
   const activeLesson = sortedLessons.find((lesson) => lesson.id === activeLessonId) ?? sortedLessons[0];
@@ -230,149 +175,6 @@ export function CourseContentSection({
   const hasText = course.learningMode !== 'VIDEO_ONLY';
   const lessonCompleteness = (course.completeness.steps.content.lessons ?? []).find((item) => item.lessonId === activeLesson?.id);
 
-  const focusIssue = issueFocus?.step === 'COURSE_CONTENT' ? issueFocus : null;
-  const focusIsLessons = focusIssue?.field === 'lessons';
-  const focusIsInfo = Boolean(
-    focusIssue &&
-      !focusIsLessons &&
-      (focusIssue.part === 'LESSON_INFO' || focusIssue.field === 'title' || focusIssue.field === 'description'),
-  );
-  const focusIsUnderstanding = Boolean(
-    focusIssue &&
-      !focusIsLessons &&
-      !focusIsInfo &&
-      (focusIssue.part === 'UNDERSTANDING' || /^(knowledge|application)(\[|\.|$)/.test(focusIssue.field)),
-  );
-  const focusTargetPart: 'study' | 'understanding' | null =
-    !focusIssue || focusIsLessons || focusIsInfo
-      ? null
-      : focusIsUnderstanding
-        ? 'understanding'
-        : 'study';
-  const focusWantsText = Boolean(
-    focusIssue &&
-      (focusIssue.field === 'text' ||
-        focusIssue.field === 'textLearningPoints' ||
-        focusIssue.field.startsWith('textLearningPoints[')),
-  );
-  const focusWantsVideo = Boolean(
-    focusIssue &&
-      (focusIssue.field === 'video' ||
-        focusIssue.field === 'video.duration' ||
-        focusIssue.field === 'videoLearningPoints' ||
-        focusIssue.field.startsWith('videoLearningPoints[') ||
-        focusIssue.field.startsWith('triggers[')),
-  );
-  const focusTargetStudyTab: 'video' | 'text' | null =
-    focusTargetPart === 'study'
-      ? focusWantsText && hasText
-        ? 'text'
-        : focusWantsVideo && hasVideo
-          ? 'video'
-          : null
-      : null;
-  const focusReady = Boolean(
-    focusIssue &&
-      (focusIsLessons ||
-        ((!focusIssue.lessonId || activeLesson?.id === focusIssue.lessonId) &&
-          (!focusIssue.language ||
-            !course.learningLanguages.includes(focusIssue.language) ||
-            contentLanguage === focusIssue.language))),
-  );
-
-  const [alignedFocusIssue, setAlignedFocusIssue] = useState<CourseIssue | null>(null);
-
-  // Phase 2: once part, studyTab, lessonId, and contentLanguage have settled, focus the DOM target.
-  useEffect(() => {
-    if (!focusIssue || !focusReady || alignedFocusIssue !== focusIssue) return;
-    if (focusTargetPart && part !== focusTargetPart) return;
-    if (focusTargetStudyTab && studyTab !== focusTargetStudyTab) return;
-    if (focusTargetPart === 'understanding') return;
-
-    const frame = window.requestAnimationFrame(() => {
-      let target: HTMLElement | null = null;
-      let textPointTarget: HTMLElement | null = null;
-      let textEditorTarget: HTMLElement | null = null;
-      if (focusIsLessons) {
-        target = document.querySelector<HTMLElement>('[data-testid="add-lesson"]');
-      } else {
-        const root = document.querySelector<HTMLElement>('[data-testid="content-detail"]');
-        if (root) {
-          if (focusIsInfo) {
-            const isZh = focusIssue.language === 'zh-CN';
-            if (focusIssue.field === 'title') {
-              target = root.querySelector<HTMLElement>(isZh ? '[data-testid="lesson-title-zh"]' : '[data-testid="lesson-title-en"]');
-            } else if (focusIssue.field === 'description') {
-              target = root.querySelector<HTMLElement>(isZh ? '[data-testid="lesson-desc-zh"]' : '[data-testid="lesson-desc-en"]');
-            }
-          } else if (focusIssue.field === 'video' || focusIssue.field === 'video.duration') {
-            target =
-              root.querySelector<HTMLElement>('[data-testid="video-upload-trigger"]') ??
-              root.querySelector<HTMLElement>('[data-testid="video-study-panel"]');
-          } else if (focusIssue.field === 'videoLearningPoints') {
-            target = root.querySelector<HTMLElement>('[data-testid="add-point"]');
-          } else if (focusIssue.field === 'readings') {
-            target = root.querySelector<HTMLElement>('[data-testid="add-reading"]');
-          } else if (focusIssue.field.startsWith('exhibits[')) {
-            const code = focusIssue.rowKey ?? focusIssue.field.match(/^exhibits\[([^\]]+)\]/)?.[1];
-            if (code) {
-              const row = Array.from(root.querySelectorAll<HTMLElement>('[data-exhibit-code]')).find(
-                (element) => element.dataset.exhibitCode === code,
-              );
-              target = row?.querySelector<HTMLElement>('[data-testid="exhibit-action"]') ?? row ?? null;
-            }
-          } else if (focusWantsText) {
-            const textEditor = root.querySelector<HTMLElement>('[data-testid="text-editor"]');
-            const pointCode = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
-            if (textEditor && pointCode) {
-              textPointTarget = Array.from(textEditor.querySelectorAll<HTMLElement>('[data-lp]')).find(
-                (heading) => heading.dataset.lp === pointCode,
-              ) ?? null;
-              textEditorTarget = textEditor;
-            }
-            target ??=
-              textEditor ??
-              root.querySelector<HTMLElement>('[data-testid="text-study-panel"]');
-          } else {
-            const rowKey = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
-            const specificField = focusIssue.field.match(/\.([^.]+)$/)?.[1];
-            if (rowKey !== undefined) {
-              const rowSelector = focusIssue.field.startsWith('videoLearningPoints[')
-                ? '[data-testid="point-row"][data-issue-row]'
-                : focusIssue.field.startsWith('triggers[')
-                  ? '[data-testid="trigger-row"][data-issue-row]'
-                  : focusIssue.field.startsWith('readings[')
-                    ? '[data-testid="reading-row"][data-issue-row]'
-                    : '[data-issue-row]';
-              const row = Array.from(root.querySelectorAll<HTMLElement>(rowSelector)).find(
-                (element) => element.dataset.issueRow === rowKey,
-              );
-              if (row && specificField) {
-                target = row.querySelector<HTMLElement>(`[data-issue-field="${specificField}"]`);
-              }
-              target ??= row ?? null;
-            }
-          }
-          target ??= root;
-        }
-      }
-      if (textPointTarget && textEditorTarget) {
-        textPointTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        textEditorTarget.focus({ preventScroll: true });
-        const range = document.createRange();
-        range.selectNodeContents(textPointTarget);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      } else {
-        target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        target?.focus({ preventScroll: true });
-      }
-      onIssueFocused?.();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [focusIssue, focusReady, alignedFocusIssue, focusIsLessons, focusIsInfo, focusWantsText, focusTargetPart, focusTargetStudyTab, part, studyTab, onIssueFocused]);
-
   const [draftSource, setDraftSource] = useState<{
     courseId: string;
     lessonId: string | undefined;
@@ -380,6 +182,8 @@ export function CourseContentSection({
     course: CourseDetail;
     lesson: Lesson | undefined;
     snapshot: LessonDraft;
+    revision: number;
+    readingVersion?: string;
   } | null>(null);
   const applyDraft = (draft: LessonDraft, options?: { clearRowErrors?: boolean }) => {
     setLessonTitleEn(draft.titleEn);
@@ -394,15 +198,6 @@ export function CourseContentSection({
       setRowErrors({ points: {}, triggers: {}, readings: {} });
     }
   };
-  const serverDraft = lessonDraftOf(activeLesson, contentLanguage);
-  // 草稿身份与 6a833b2 一致：课程 + 课时 + 内容语言；只读账号不读不写不提示。
-  const draftIdentity: DraftIdentity | null = activeLesson
-    ? { courseId: course.id, step: 'study', lessonId: activeLesson.id, language: contentLanguage }
-    : null;
-  const draftStorageIdentity = canEdit ? draftIdentity : null;
-  const [draftRestored, setDraftRestored] = useState(false);
-  const [readingConflict, setReadingConflict] = useState(false);
-  const [draftServerChanged, setDraftServerChanged] = useState(false);
   const outgoingDraft: LessonDraft = {
     titleEn: lessonTitleEn,
     titleZh: lessonTitleZh,
@@ -413,11 +208,44 @@ export function CourseContentSection({
     readingRows,
     textHtml,
   };
-  const liveDraftRef = useRef<{ identity: string; draft: LessonDraft } | null>(null);
-  liveDraftRef.current = {
-    identity: `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`,
-    draft: outgoingDraft,
-  };
+  // A readback identifies neither generated row IDs nor edits made since
+  // submission. In those cases merge it after applying the receipt first.
+  const [awaitingReceipt, setAwaitingReceipt] = useState<{
+    course: CourseDetail;
+    identity: string;
+    command: StudySave;
+  } | null>(null);
+  const pending = awaitingReceipt?.course.id === course.id ? awaitingReceipt : null;
+  const pendingRows = pending && needsRowIds(pending.command) ? pending : null;
+  const deferRead = pending && (draftSource?.revision ?? 0) <= pending.command.revision &&
+    !mayAdvanceStudy(pending.command, outgoingDraft, course, activeLesson, contentLanguage);
+  const studyCourse = deferRead && pending ? pending.course : course;
+  const retryRows = pendingRows?.identity === currentDraftIdentity ? pendingRows.command : null;
+  const studyLesson = studyCourse.lessons.find(lesson => lesson.id === activeLesson?.id);
+  const { draft: serverDraft, revision, readingVersion } = readStudy(studyCourse, studyLesson, contentLanguage, studyHead);
+  // 草稿身份与 6a833b2 一致：课程 + 课时 + 内容语言；只读账号不读不写不提示。
+  const draftIdentity: DraftIdentity | null = activeLesson
+    ? { courseId: course.id, step: 'study', lessonId: activeLesson.id, language: contentLanguage }
+    : null;
+  const draftStorageIdentity = canEdit ? draftIdentity : null;
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [conflicts, setConflicts] = useState<StudyField[]>([]);
+  const [refreshRequired, setRefreshRequired] = useState<number | null>(null);
+  const retry = useRef(new Map<string, StudySave>());
+  const [savingRevision, setSavingRevision] = useState<number | null>(null);
+  // A readback may confirm r8 while its response is still travelling.
+  // Keep the same base single-flight, but allow a new edit based on r8.
+  const busy = pageBusy || savingRevision === revision || Boolean(pendingRows && !retryRows);
+  if (refreshRequired !== null && revision >= refreshRequired) setRefreshRequired(null);
+  const [draftServerChanged, setDraftServerChanged] = useState(false);
+  const liveDraftRef = useRef({ identity: currentDraftIdentity, draft: outgoingDraft, base: serverDraft, revision });
+
+  // Only a committed render can advance the draft a late save will acknowledge.
+  useLayoutEffect(() => {
+    liveDraftRef.current = {
+      identity: currentDraftIdentity, draft: outgoingDraft, base: draftSource?.snapshot ?? serverDraft, revision,
+    };
+  });
   if (
     !draftSource ||
     draftSource.courseId !== course.id ||
@@ -432,41 +260,35 @@ export function CourseContentSection({
         draftSource.lessonId === activeLesson?.id &&
         draftSource.language !== contentLanguage,
     );
-    let conflict = false;
-    const restored = restoreDraft(draftStorageIdentity, serverDraft, {
-      parse: parseLessonDraft,
-      merge: (current, base, fresh) => mergeLessonDraft(current, base, fresh, () => { conflict = true; }),
-      dirty: isDirty,
-    });
+    const stored = draftStorageIdentity ? readDraft(draftStorageIdentity, parseLessonDraft) : null;
+    const restored = stored ? refreshStudy(stored, serverDraft) : { draft: serverDraft, conflicts: [] };
     const nextValue = sameLessonLanguageSwitch && draftSource
-      ? overlaySharedFields(restored.value, outgoingDraft, draftSource.snapshot)
-      : restored.value;
-    setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course, lesson: activeLesson, snapshot: serverDraft });
+      ? overlaySharedFields(restored.draft, outgoingDraft, draftSource.snapshot)
+      : restored.draft;
+    const nextConflicts = new Set(restored.conflicts);
+    if (sameLessonLanguageSwitch) {
+      for (const field of SHARED_LESSON_DRAFT_KEYS) {
+        if (conflicts.includes(field)) nextConflicts.add(field);
+        else if (sameValue(nextValue[field],serverDraft[field])) nextConflicts.delete(field);
+      }
+    }
+    setDraftSource({ courseId: course.id, lessonId: activeLesson?.id, language: contentLanguage, course: studyCourse, lesson: studyLesson,
+      snapshot: serverDraft, revision, readingVersion });
     applyDraft(nextValue);
-    setReadingConflict(conflict);
-    setDraftRestored(restored.restored);
-    setDraftServerChanged(restored.restored && restored.serverChanged);
-    if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
-  } else if (draftSource.course !== course || draftSource.lesson !== activeLesson) {
-    // 同一课时被重新载入（保存成功、上传展品、部分保存失败后重载等）：保留用户改过但还没保存的字段，其余跟随服务器。
-    const clearRowErrors = !preserveRowErrorsOnReload;
-    if (preserveRowErrorsOnReload) setPreserveRowErrorsOnReload(false);
-    setDraftSource({ ...draftSource, course, lesson: activeLesson, snapshot: serverDraft });
-    applyDraft(mergeLessonDraft(outgoingDraft, draftSource.snapshot, serverDraft, () => setReadingConflict(true)), { clearRowErrors });
+    setConflicts([...nextConflicts]);
+    setDraftRestored(Boolean(stored && isDirty(nextValue, serverDraft)));
+    setDraftServerChanged(Boolean(stored && !sameValue(stored.base, serverDraft)));
+  } else if (draftSource.course !== studyCourse || draftSource.lesson !== studyLesson || revision > draftSource.revision) {
+    // The page admits a lower revision only after a matching 412 and fresh GET.
+    const refreshed = refreshStudy({draft:outgoingDraft,base:draftSource.snapshot,conflicts},serverDraft);
+    setDraftSource({ ...draftSource, course: studyCourse, lesson: studyLesson, snapshot: serverDraft, revision, readingVersion });
+    applyDraft(refreshed.draft);
+    setConflicts(refreshed.conflicts);
   }
 
-  const currentDraft: LessonDraft = {
-    titleEn: lessonTitleEn,
-    titleZh: lessonTitleZh,
-    descEn: lessonDescEn,
-    descZh: lessonDescZh,
-    videoLps,
-    triggerRows,
-    readingRows,
-    textHtml,
-  };
+  const currentDraft = outgoingDraft;
   const draftBase = draftSource?.snapshot ?? serverDraft;
-  useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty);
+  useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty, 500, conflicts);
   // 草稿回到与服务器一致（保存后重载合并 / 用户改回原值）时视为无草稿，恢复提示随之消失。
   const draftDirty = isDirty(currentDraft, draftBase);
   if (draftRestored && !draftDirty) {
@@ -474,26 +296,9 @@ export function CourseContentSection({
     setDraftServerChanged(false);
   }
 
-  const draftStoreVersion = useSyncExternalStore(subscribeDraftStore, getDraftStoreVersion, getDraftStoreVersion);
-  const otherDirtyLanguages = useMemo(() => {
-    if (draftStoreVersion < 0 || !canEdit || !activeLesson) return [];
-    const next: string[] = [];
-    for (const language of course.learningLanguages) {
-      if (language === contentLanguage) continue;
-      const identity: DraftIdentity = {
-        courseId: course.id,
-        step: 'study',
-        lessonId: activeLesson.id,
-        language,
-      };
-      const stored = readDraft(identity, parseLessonDraft);
-      if (!stored) continue;
-      const otherServer = lessonDraftOf(activeLesson, language);
-      const merged = mergeLessonDraft(stored.draft, stored.base, otherServer);
-      if (hasLanguageSpecificDirty(merged, otherServer)) next.push(language);
-    }
-    return next;
-  }, [course, activeLesson, contentLanguage, canEdit, draftStoreVersion]);
+  const otherDirtyLanguages = useOtherDirtyLanguages(
+    course, canEdit ? activeLesson?.id : undefined, contentLanguage, studyCourse, studyLesson, studyHead,
+  );
 
   const [studyMode, setStudyMode] = useState<boolean | null>(null);
   if (studyMode !== hasVideo) {
@@ -501,14 +306,10 @@ export function CourseContentSection({
     setStudyTab(hasVideo ? 'video' : 'text');
   }
 
-  // Phase 1: align part & studyTab with target focusIssue before Phase 2 runs in useEffect.
-  if (!focusIssue && alignedFocusIssue !== null) {
-    setAlignedFocusIssue(null);
-  } else if (focusIssue && focusReady && alignedFocusIssue !== focusIssue) {
-    setAlignedFocusIssue(focusIssue);
-    if (focusTargetPart && part !== focusTargetPart) setPart(focusTargetPart);
-    if (focusTargetStudyTab && studyTab !== focusTargetStudyTab) setStudyTab(focusTargetStudyTab);
-  }
+  const focusReady = useContentIssueFocus({
+    issueFocus, activeLessonId: activeLesson?.id, languages: course.learningLanguages,
+    contentLanguage, hasVideo, hasText, part, setPart, studyTab, setStudyTab, onIssueFocused,
+  });
 
   const [importLanguage, setImportLanguage] = useState(contentLanguage);
   if (importLanguage !== contentLanguage) {
@@ -544,17 +345,22 @@ export function CourseContentSection({
     await onReload();
   };
 
-  async function importDocx(file: File): Promise<string | null> {
+  async function importDocx(file: File) {
     setBusy(true);
-    const form = new FormData();
-    form.append('file', file);
-    const result = await boRequest<{ html: string }>(`/api/backoffice/courses/${course.id}/docx`, { method: 'POST', body: form });
-    setBusy(false);
-    if (!result.success) {
-      reportFailure(L(locale, '导入 Word 失败', 'Word import failed'), result);
-      return null;
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const result = await boRequest<{ html: string; messages?: { type: string }[] }>(
+        `/api/backoffice/courses/${course.id}/docx`, { method: 'POST', body: form },
+      );
+      if (!result.success) {
+        reportFailure(courseText(locale, 'course.content.wordImportFailed'), result);
+        return null;
+      }
+      return { html: result.data.html, hasWarnings: Boolean(result.data.messages?.length) };
+    } finally {
+      setBusy(false);
     }
-    return result.data.html;
   }
 
   /** 保存时服务器退回的行错误（details.row 从 1 起）挂到对应的那一行。 */
@@ -562,302 +368,111 @@ export function CourseContentSection({
     const found = rowFailure(locale, failure);
     if (!found) return;
     if (kind === 'triggers') {
-      const field = found.code === 'EXHIBIT_NOT_IN_LESSON' ? 'exhibitId' : 'timeSeconds';
+      const field = found.code === 'EXHIBIT_NOT_IN_LESSON' ? 'exhibitId' : String(failure.details?.field ?? '').endsWith('endTimeSeconds') ? 'endTimeSeconds' : 'timeSeconds';
       setRowErrors((current) => ({ ...current, triggers: { ...current.triggers, [found.row - 1]: { text: found.text, field } } }));
       return;
     }
     setRowErrors((current) => ({ ...current, [kind]: { ...current[kind], [found.row - 1]: found.text } }));
   }
 
-  /**
-   * 保存"学习与探索"：按顺序一项一项存（同一语言的课时信息与正文不能并发写，会互相覆盖），
-   * 全部成功后才重新载入一次。中途失败：停下，已输入的行全部保留，错误放在对应的行上，页面顶部写明哪一步失败。
-   * 保存后行的 id / 编号（学习点、阅读）记在行上，再次保存时行的身份不变；正文换成服务器盖过章（data-lp）的那份。
-   */
+  function chooseValue(field: StudyField, choice: 'local' | 'remote', expected: number) {
+    const next = resolveStudy({draft:currentDraft,base:draftBase,conflicts},liveDraftRef.current.revision,expected,field,choice);
+    if (!next || refreshRequired !== null) return;
+    if (draftStorageIdentity && SHARED_LESSON_DRAFT_KEYS.some(key => key === field)) {
+      syncSharedChoice(draftStorageIdentity, course.learningLanguages, field, next.draft, draftBase);
+    }
+    applyDraft(next.draft);
+    setConflicts(next.conflicts);
+    setSaveStatus(null);
+  }
+
   async function saveStudy() {
-    if (!activeLesson) return;
+    if (busy || !activeLesson || !canEdit || (!draftDirty && !retryRows) || conflicts.length || refreshRequired !== null) return;
     const lessonId = activeLesson.id;
     const targetLanguage = contentLanguage;
-    const targetIdentity = `${course.id}:${lessonId}:${targetLanguage}`;
-    const base = `/api/backoffice/courses/${course.id}/lessons/${lessonId}`;
-    const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    const sentTitleEn = lessonTitleEn;
-    const sentTitleZh = lessonTitleZh;
-    const sentDescEn = lessonDescEn;
-    const sentDescZh = lessonDescZh;
-    const sentTextHtml = textHtml;
-    const sentVideoLps = videoLps.map((row) => visibleSegments.length > 1 && !row.videoSegmentId ? { ...row, videoSegmentId: visibleSegments[0].id } : row);
-    const sentTriggerRows = triggerRows.map((row) => visibleSegments.length > 1 && !row.videoSegmentId ? { ...row, videoSegmentId: visibleSegments[0].id } : row);
-    const sentReadingRows = readingRows;
-    const sentDraft: LessonDraft = {
-      titleEn: sentTitleEn,
-      titleZh: sentTitleZh,
-      descEn: sentDescEn,
-      descZh: sentDescZh,
-      videoLps: sentVideoLps,
-      triggerRows: sentTriggerRows,
-      readingRows: sentReadingRows,
-      textHtml: sentTextHtml,
-    };
-
-    setBusy(true);
+    const targetIdentity = currentDraftIdentity;
+    const candidate = startStudySave({
+      courseId: course.id, lessonId, language: targetLanguage, revision,
+      readingVersion: draftSource?.readingVersion, hasText, hasVideo,
+      defaultSegment: visibleSegments.length > 1 ? visibleSegments[0].id : undefined,
+    }, {draft:currentDraft,base:draftBase}, crypto.randomUUID());
+    const command = nextStudyCommand(candidate, retry.current.get(targetIdentity), retryRows);
+    if (!command) return;
+    const requestId = command.body.requestId;
+    const isCurrent = beginStudySave(requestId);
+    retry.current.set(targetIdentity,command);
+    setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
+    setSavingRevision(revision);
     setRowErrorIdentity(targetIdentity);
-    setSaveStatus({ kind: 'saving', text: L(locale, '保存中…', 'Saving…'), identity: targetIdentity });
+    setSaveStatus({ kind: 'saving', text: courseText(locale, 'course.content.saving'), identity: targetIdentity });
     setRowErrors({ points: {}, triggers: {}, readings: {} });
-
-    const savedLabels: string[] = [];
-    const savedSnapshotPatch: Partial<LessonDraft> = {};
-    const savedSharedPatch: Partial<LessonDraft> = {};
-    const targetDraftIdentity: DraftIdentity = { courseId: course.id, step: 'study', lessonId, language: targetLanguage };
-
-    const acknowledgeStoredDraft = (patch: Partial<LessonDraft>) => {
-      const stored = readDraft(targetDraftIdentity, parseLessonDraft);
-      if (!stored) return;
-      let acknowledgedBase = stored.base;
-      let acknowledgedDraft = stored.draft;
-      const liveTargetDraft = liveDraftRef.current?.identity === targetIdentity ? liveDraftRef.current.draft : null;
-      for (const key of Object.keys(patch) as Array<keyof LessonDraft>) {
-        const savedValue = patch[key];
-        if (savedValue === undefined) continue;
-        acknowledgedBase = { ...acknowledgedBase, [key]: savedValue };
-        const currentValue = liveTargetDraft?.[key] ?? stored.draft[key];
-        acknowledgedDraft = {
-          ...acknowledgedDraft,
-          [key]: sameValue(currentValue, sentDraft[key]) ? savedValue : currentValue,
-        };
-      }
-      if (!isDirty(acknowledgedDraft, acknowledgedBase)) removeDraft(targetDraftIdentity);
-      else writeDraft(targetDraftIdentity, { base: acknowledgedBase, draft: acknowledgedDraft });
-    };
-
-    const syncOtherDrafts = (patch: Partial<LessonDraft>) => {
-      if (!canEdit || Object.keys(patch).length === 0) return;
-      for (const language of course.learningLanguages) {
-        if (language === targetLanguage) continue;
-        const identity: DraftIdentity = { courseId: course.id, step: 'study', lessonId, language };
-        const stored = readDraft(identity, parseLessonDraft);
-        if (!stored) continue;
-        let nextBase = stored.base;
-        let nextDraft = stored.draft;
-        for (const key of SHARED_LESSON_DRAFT_KEYS) {
-          const nextValue = patch[key];
-          if (nextValue === undefined) continue;
-          if (key === 'readingRows') {
-            const savedRows = nextValue as ReadingDraft[];
-            const clean = (row: ReadingDraft): ReadingDraft => {
-              const { clientId: _clientId, ...saved } = row;
-              return saved;
-            };
-            const sameContent = (left: ReadingDraft, right: ReadingDraft) =>
-              left.type === right.type && left.title === right.title && left.author === right.author && left.whyRecommended === right.whyRecommended;
-            const matches = (left: ReadingDraft, right: ReadingDraft) =>
-              Boolean((left.id && right.id === left.id) || (left.clientId && right.clientId === left.clientId));
-            const priorRows = stored.draft.readingRows;
-            const baseRows = stored.base.readingRows;
-            const rowsChangedLocally = JSON.stringify(priorRows.map((row) => ({ type: row.type, title: row.title, author: row.author, whyRecommended: row.whyRecommended }))) !==
-              JSON.stringify(baseRows.map((row) => ({ type: row.type, title: row.title, author: row.author, whyRecommended: row.whyRecommended })));
-            const cleanSavedRows = savedRows.map(clean);
-            nextBase = { ...nextBase, readingRows: cleanSavedRows };
-            if (!rowsChangedLocally) {
-              nextDraft = { ...nextDraft, readingRows: cleanSavedRows };
-            } else {
-              const rebasedRows = priorRows.flatMap((local) => {
-                const saved = savedRows.find((row) => matches(local, row));
-                if (!saved) {
-                  const base = baseRows.find((row) => matches(local, row));
-                  return base && sameContent(local, base) ? [] : [local];
-                }
-                const base = baseRows.find((row) => matches(local, row));
-                const changedLocally = base ? !sameContent(local, base) : !sameContent(local, saved);
-                return [changedLocally ? { ...local, id: saved.id, clientId: undefined } : clean(saved)];
-              });
-              for (const saved of savedRows) {
-                if (priorRows.some((local) => matches(local, saved))) continue;
-                if (baseRows.some((row) => matches(row, saved))) continue;
-                rebasedRows.push(clean(saved));
-              }
-              nextDraft = { ...nextDraft, readingRows: rebasedRows };
-            }
-            continue;
-          }
-          const changedLocally = JSON.stringify(stored.draft[key]) !== JSON.stringify(stored.base[key]);
-          nextBase = { ...nextBase, [key]: nextValue };
-          if (!changedLocally) nextDraft = { ...nextDraft, [key]: nextValue };
+    const result = await submitStudy(command);
+    const live = liveDraftRef.current;
+    const active = live.identity === targetIdentity;
+    const local = asLocale(locale);
+    if (!isCurrent()) {
+      if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
+      return;
+    }
+    const outcome = studyOutcome(command, live.revision, result);
+    if (outcome.kind !== 'unconfirmed' || !outcome.awaitRows) setAwaitingReceipt(null);
+    if (outcome.kind !== 'unconfirmed') retry.current.delete(targetIdentity);
+    try {
+      switch (outcome.kind) {
+        case 'ignore':
+          setSaveStatus(null);
+          return;
+        case 'unconfirmed':
+          setSaveStatus({ kind: 'error', text: t(local, 'course.ui.studyUnconfirmed'), identity: targetIdentity });
+          return;
+        case 'refresh':
+        case 'recheck': {
+          const { latest } = outcome;
+          if (outcome.kind === 'refresh') setRefreshRequired(previous => Math.max(previous ?? 0, latest));
+          setSaveStatus({ kind: 'error', text: t(local, 'course.ui.studyStale', { revision: latest }), identity: targetIdentity });
+          await onReload(outcome.kind === 'recheck'
+            ? { requestId, courseId: command.courseId, attempted: command.revision, reported: latest }
+            : undefined);
+          return;
         }
-        if (!isDirty(nextDraft, nextBase)) removeDraft(identity);
-        else writeDraft(identity, { base: nextBase, draft: nextDraft });
+        case 'rejected': {
+          const { failure } = outcome;
+          const field = failure.details?.studyField;
+          if (active && (field === 'points' || field === 'triggers' || field === 'readings')) placeRowError(field, failure);
+          const action = t(local, 'course.ui.studyFailed');
+          const text = failure.code === 'REQUEST_ID_REUSED' ? t(local, 'course.ui.studyReused')
+            : `${action}: ${courseErrorText(locale, failure)}`;
+          setSaveStatus({ kind: 'error', text, identity: targetIdentity });
+          if (active) reportFailure(action, failure);
+          return;
+        }
+        case 'confirm':
+          onStudySaved(command, outcome.receipt);
+          setSaveStatus(null);
+          return;
       }
-    };
-
-    const fail = async (action: string, failure: Parameters<typeof reportFailure>[1]) => {
-      const reason = courseErrorText(locale, failure);
-      const message = savedLabels.length > 0
-        ? L(
-            locale,
-            `部分已保存（已保存：${savedLabels.join('、')}）；${action}：${reason}`,
-            `Partially saved (${savedLabels.join(', ')}); ${action}: ${reason}`,
-          )
-        : `${action}: ${reason}`;
-      setSaveStatus({ kind: 'error', text: message, identity: targetIdentity });
-      if (Object.keys(savedSnapshotPatch).length > 0) {
-        acknowledgeStoredDraft(savedSnapshotPatch);
-        setDraftSource((current) =>
-          current && current.lessonId === lessonId && current.language === targetLanguage
-            ? { ...current, snapshot: { ...current.snapshot, ...savedSnapshotPatch } }
-            : current,
-        );
-        syncOtherDrafts(savedSharedPatch);
-        setPreserveRowErrorsOnReload(true);
-        await onReload();
+      const { receipt } = outcome;
+      onStudySaved(command, receipt);
+      const accepted = acceptedDraft(receipt);
+      syncStudyDrafts(command, course.learningLanguages, accepted);
+      const sameLesson = live.identity.startsWith(`${course.id}:${lessonId}:`);
+      if (sameLesson) {
+        const next = acknowledgeStudy(live,command.sent,accepted,!active);
+        applyDraft(next.draft);
+        setDraftSource(current => current && current.courseId === course.id && current.lessonId === lessonId
+          ? {...current,snapshot:next.base,revision:receipt.revision,readingVersion:receipt.readingVersion ?? current.readingVersion}
+          : current);
       }
-      if (liveDraftRef.current?.identity === targetIdentity) reportFailure(action, failure);
-      setBusy(false);
-    };
-
-    const infoAction = L(locale, '课时信息保存失败', 'Lesson info could not be saved');
-    const enInfo = await boRequest<CourseDetail>(base, json('PUT', lessonInfoBody('en-GB', sentTitleEn, sentDescEn)));
-    if (!enInfo.success) return fail(infoAction, enInfo);
-    savedSnapshotPatch.titleEn = sentTitleEn;
-    savedSnapshotPatch.descEn = sentDescEn;
-    savedSharedPatch.titleEn = sentTitleEn;
-    savedSharedPatch.descEn = sentDescEn;
-
-    const zhInfo = await boRequest<CourseDetail>(base, json('PUT', lessonInfoBody('zh-CN', sentTitleZh, sentDescZh)));
-    if (!zhInfo.success) {
-      savedLabels.push(L(locale, '英文课时信息', 'English lesson info'));
-      return fail(infoAction, zhInfo);
-    }
-    savedSnapshotPatch.titleZh = sentTitleZh;
-    savedSnapshotPatch.descZh = sentDescZh;
-    savedSharedPatch.titleZh = sentTitleZh;
-    savedSharedPatch.descZh = sentDescZh;
-    savedLabels.push(L(locale, '课时信息', 'Lesson info'));
-    syncOtherDrafts(savedSharedPatch);
-
-    if (hasText) {
-      const result = await boRequest<CourseDetail>(base, json('PUT', lessonTextBody(targetLanguage, sentTextHtml)));
-      if (!result.success) return fail(L(locale, '正文保存失败', 'Text could not be saved'), result);
-      // 服务器给每个 H1 盖了学习点编号；编辑器此后持有的是这份（再保存时标题改了名字、挪了位置，编号也跟着走）。
-      const stamped = exactLoc(result.data.lessons.find((lesson) => lesson.id === lessonId), targetLanguage)?.textHtml;
-      if (
-        typeof stamped === 'string' &&
-        liveDraftRef.current?.identity === targetIdentity &&
-        liveDraftRef.current.draft.textHtml === sentTextHtml
-      ) setTextHtml(stamped);
-      savedSnapshotPatch.textHtml = typeof stamped === 'string' ? stamped : sentTextHtml;
-      savedLabels.push(L(locale, '正文', 'Text'));
-    }
-    if (hasVideo) {
-      const points = await boRequest<{ points: Array<{ id: string; code: string }> }>(`${base}/learning-points`, json('PUT', videoPointsBody(targetLanguage, sentVideoLps)));
-      if (!points.success) {
-        placeRowError('points', points);
-        return fail(L(locale, '学习点保存失败', 'Learning points could not be saved'), points);
-      }
-      // 返回的行与发出的行一一对应：记下 id 和编号。
-      const savedPointsWithClientId = sentVideoLps.map((row, index) => ({
-        ...row,
-        id: points.data.points[index]?.id ?? row.id,
-        code: points.data.points[index]?.code ?? row.code,
-      }));
-      const savedPoints = savedPointsWithClientId.map((row) => {
-        const { clientId: _clientId, ...saved } = row;
-        return saved;
-      });
-      if (liveDraftRef.current?.identity === targetIdentity) {
-        const currentRows = liveDraftRef.current.draft.videoLps;
-        setVideoLps(currentRows.map((row, index) => {
-          const sentIndex = row.id
-            ? sentVideoLps.findIndex((sent) => sent.id === row.id)
-            : row.clientId
-              ? sentVideoLps.findIndex((sent) => sent.clientId === row.clientId)
-              : currentRows.length === sentVideoLps.length ? index : -1;
-          const saved = sentIndex >= 0 ? savedPointsWithClientId[sentIndex] : undefined;
-          if (!saved) return row;
-          const { clientId: _clientId, ...cleanRow } = row;
-          return { ...cleanRow, id: row.id ?? saved.id, code: row.code ?? saved.code };
-        }));
-      }
-      savedSnapshotPatch.videoLps = savedPoints;
-      savedLabels.push(L(locale, '视频学习点', 'Video learning points'));
-
-      const triggers = await boRequest(`${base}/triggers`, json('PUT', triggersBody(targetLanguage, sentTriggerRows)));
-      if (!triggers.success) {
-        placeRowError('triggers', triggers);
-        return fail(L(locale, '触发点保存失败', 'Triggers could not be saved'), triggers);
-      }
-      savedSnapshotPatch.triggerRows = sentTriggerRows;
-      savedLabels.push(L(locale, '展品触发点', 'Exhibit triggers'));
-    }
-    const readings = await boRequest<{ readings: Array<{ id: string }> }>(`${base}/readings`, json('PUT', { ...readingsBody(sentReadingRows), expectedVersion: activeLesson.readingListVersion }));
-    if (!readings.success) {
-      placeRowError('readings', readings);
-      return fail(L(locale, '阅读保存失败', 'Readings could not be saved'), readings);
-    }
-    // 返回的行与发出的行一一对应：记下 id，再次保存时行身份不变（重载不再整份覆盖草稿后靠这里保持）。
-    const savedReadingRowsWithClientId = sentReadingRows.map((row, index) => ({ ...row, id: readings.data.readings[index]?.id ?? row.id }));
-    const savedReadingRows = savedReadingRowsWithClientId.map((row) => {
-      const { clientId: _clientId, ...saved } = row;
-      return saved;
-    });
-    if (liveDraftRef.current?.identity === targetIdentity) {
-      const currentRows = liveDraftRef.current.draft.readingRows;
-      setReadingRows(currentRows.map((row, index) => {
-        const sentIndex = row.id
-          ? sentReadingRows.findIndex((sent) => sent.id === row.id)
-          : row.clientId
-            ? sentReadingRows.findIndex((sent) => sent.clientId === row.clientId)
-            : currentRows.length === sentReadingRows.length ? index : -1;
-        const saved = sentIndex >= 0 ? savedReadingRowsWithClientId[sentIndex] : undefined;
-        if (!saved) return row;
-        const { clientId: _clientId, ...cleanRow } = row;
-        return { ...cleanRow, id: row.id ?? saved.id };
-      }));
-    }
-    savedSnapshotPatch.readingRows = savedReadingRows;
-    savedSharedPatch.readingRows = savedReadingRowsWithClientId;
-    syncOtherDrafts(savedSharedPatch);
-    acknowledgeStoredDraft(savedSnapshotPatch);
-    setDraftSource((current) =>
-      current && current.lessonId === lessonId && current.language === targetLanguage
-        ? { ...current, snapshot: { ...current.snapshot, ...savedSnapshotPatch } }
-        : current,
-    );
-
-    const reloaded = await onReload();
-    setBusy(false);
-    const time = new Date().toLocaleTimeString(locale.startsWith('zh') ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
-    const langName = languageLabel(locale, targetLanguage);
-    const reloadedIssues = reloaded
-      ? (reloaded.completeness.issues ?? []).filter((issue) => issue.step === 'COURSE_CONTENT' && issue.lessonId === lessonId)
-      : [];
-    if (!reloaded) {
+      const reloaded = await onReload();
+      if (!isCurrent()) return;
       setSaveStatus({
-        kind: 'saved',
-        text: L(locale, `已保存 ${time}（${langName}）；无法刷新完整性状态`, `Saved ${time} (${langName}); completeness could not be refreshed`),
-        identity: targetIdentity,
+        kind: 'saved', identity: targetIdentity,
+        text: savedStudyText(locale, targetLanguage, lessonId, reloaded, new Date()),
       });
-    } else if (reloadedIssues.length === 0) {
-      setSaveStatus({ kind: 'saved', text: L(locale, `已保存 ${time}（${langName}）`, `Saved ${time} (${langName})`), identity: targetIdentity });
-    } else {
-      const whereParts: string[] = [];
-      if (reloadedIssues.some((issue) => issue.language === targetLanguage)) whereParts.push(langName);
-      for (const other of reloadedIssues.map((issue) => issue.language).filter((language): language is string => Boolean(language && language !== targetLanguage))) {
-        const label = languageLabel(locale, other);
-        if (!whereParts.includes(label)) whereParts.push(label);
-      }
-      if (reloadedIssues.some((issue) => !issue.language)) whereParts.push(L(locale, '通用项', 'shared'));
-      const whereText = whereParts.join(locale.startsWith('zh') ? '、' : ', ');
-      setSaveStatus({
-        kind: 'saved',
-        identity: targetIdentity,
-        text: L(
-          locale,
-          `已保存 ${time}（${langName}）· 仍有 ${reloadedIssues.length} 项待处理（${whereText}）`,
-          `Saved ${time} (${langName}) · ${reloadedIssues.length} item(s) still need attention (${whereText})`,
-        ),
-      });
+      if (reloaded !== null) onNotice(courseText(locale, 'course.content.studyExplorationSaved'));
+    } finally {
+      if (isCurrent()) setSavingRevision(null);
     }
-    if (reloaded) onNotice(L(locale, '学习与探索已保存。', 'Study & Exploration saved.'));
   }
 
   async function batchUploadExhibits(files: FileList | File[] | null) {
@@ -865,46 +480,15 @@ export function CourseContentSection({
     const list = Array.from(files);
     if (list.length === 0) return;
     setBusy(true);
-    const failures: string[] = [];
-    let lastApiFailure: ApiFailure | null = null;
-    let uploadedCount = 0;
-    let refreshFailed = false;
+    let summary: Awaited<ReturnType<typeof uploadExhibits>>;
     try {
-      for (let index = 0; index < list.length; index++) {
-        const file = list[index];
-        setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct: 0 });
-        const uploaded = await uploadFileWithProgress<UploadResult>(
-          `/api/backoffice/courses/${course.id}/media`,
-          file,
-          (pct) => setExhibitUpload({ index: index + 1, total: list.length, fileName: file.name, pct }),
-        );
-        if (!uploaded.success) {
-          failures.push(`${file.name}（${uploaded.errorMessage ?? uploaded.error}）`);
-          continue;
-        }
-        const type =
-          uploaded.data.kind === 'VIDEO' ? 'VIDEO' : uploaded.data.kind === 'MODEL3D' ? 'MODEL3D' : 'IMAGE';
-        const created = await boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            type,
-            mediaAssetId: uploaded.data.id,
-            ...(type === 'IMAGE' ? { thumbnailAssetId: uploaded.data.id } : {}),
-            localized: {},
-          }),
-        });
-        if (!created.success) {
-          lastApiFailure = created;
-          failures.push(`${file.name}（${courseErrorText(locale, created)}）`);
-          continue;
-        }
-        uploadedCount += 1;
-      }
+      summary = await uploadExhibits(course.id, activeLesson.id, list, locale, setExhibitUpload);
     } finally {
       setExhibitUpload(null);
       setBusy(false);
     }
+    const { failures, lastApiFailure, uploadedCount } = summary;
+    let refreshFailed = false;
     if (uploadedCount > 0) {
       const refreshedCourse = await onReload();
       if (refreshedCourse) {
@@ -914,25 +498,17 @@ export function CourseContentSection({
         setExhibitRefreshNotice({
           lessonId: activeLesson.id,
           course,
-          text: L(
-            locale,
-            `展品已写入（${uploadedCount} 个）。列表尚未刷新；请点击页面上的“重新加载”，不要重复上传。`,
-            `${uploadedCount} exhibit${uploadedCount === 1 ? '' : 's'} saved. The list did not refresh; use Reload before making changes. Do not upload these files again.`,
-          ),
+          text: courseText(locale, 'course.content.exhibitsSavedListStale', { count: String(uploadedCount), plural: courseUiLocale(locale) === 'zh-CN' || uploadedCount === 1 ? '' : 's' }),
         });
       }
     }
     if (failures.length > 0) {
       const failureSummary =
         uploadedCount > 0
-          ? L(
-              locale,
-              `已上传 ${uploadedCount}/${list.length} 个展品，失败：${failures.join('；')}`,
-              `Uploaded ${uploadedCount}/${list.length} exhibits. Failed: ${failures.join('; ')}`,
-            )
+          ? courseText(locale, 'course.content.exhibitsPartiallyUploaded', { count: String(uploadedCount), total: String(list.length), failures: failures.join(courseUiLocale(locale) === 'zh-CN' ? '；' : '; ') })
           : failures.join(locale.startsWith('zh') ? '；' : '; ');
       reportFailure(
-        L(locale, '上传展品失败', 'Exhibit upload failed'),
+        courseText(locale, 'course.content.exhibitUploadFailed'),
         lastApiFailure && uploadedCount === 0 && list.length === 1
           ? lastApiFailure
           : {
@@ -943,12 +519,12 @@ export function CourseContentSection({
             },
       );
     } else if (uploadedCount > 0 && !refreshFailed) {
-      onNotice(L(locale, '展品已上传，点击「补全」填写信息。', 'Exhibits uploaded; click Complete to finish details.'));
+      onNotice(courseText(locale, 'course.content.exhibitsUploadedClickCompleteFinish'));
     }
   }
 
   async function addLesson() {
-    const title = window.prompt(L(locale, '课时标题', 'Lesson title'))?.trim();
+    const title = window.prompt(courseText(locale, 'course.content.lessonTitle'))?.trim();
     if (!title) return;
     setBusy(true);
     // Lesson ID 由服务器分配，这里只发课时名。
@@ -963,13 +539,13 @@ export function CourseContentSection({
       if (newest) setActiveLessonId(newest.id);
       await onReload();
     } else {
-      reportFailure(L(locale, '添加课时失败', 'Could not add lesson'), result);
+      reportFailure(courseText(locale, 'course.content.couldNotAddLesson'), result);
     }
   }
 
   async function deleteLesson() {
     if (!activeLesson) return;
-    if (!window.confirm(L(locale, '确认移除该课时？下次发布后才会从网站消失。', 'Remove this lesson? It disappears from the website after the next Publish.'))) return;
+    if (!window.confirm(courseText(locale, 'course.content.removeLessonDisappearsFromWebsite'))) return;
     setBusy(true);
     const result = await boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}`, { method: 'DELETE' });
     setBusy(false);
@@ -977,7 +553,7 @@ export function CourseContentSection({
       setActiveLessonId(result.data.lessons[0]?.id ?? '');
       await onReload();
     } else {
-      reportFailure(L(locale, '删除失败', 'Delete failed'), result);
+      reportFailure(courseText(locale, 'course.content.deleteFailed'), result);
     }
   }
 
@@ -994,7 +570,7 @@ export function CourseContentSection({
     });
     setBusy(false);
     if (result.success) await onReload();
-    else reportFailure(L(locale, '排序失败', 'Reorder failed'), result);
+    else reportFailure(courseText(locale, 'course.content.reorderFailed'), result);
   }
 
   /** 展品排序：把这个展品和相邻的换位置，发本课时全部展品的新顺序。 */
@@ -1010,7 +586,7 @@ export function CourseContentSection({
     });
     setBusy(false);
     if (result.success) await onReload();
-    else reportFailure(L(locale, '展品排序失败', 'Exhibit reorder failed'), result);
+    else reportFailure(courseText(locale, 'course.content.exhibitReorderFailed'), result);
   }
 
   async function runAllUnderstandingImport() {
@@ -1077,11 +653,10 @@ export function CourseContentSection({
   /** 丢弃本地草稿：删掉存储记录，把当前 section 重置到最新服务器快照（不发任何服务器请求）。 */
   function discardDraft() {
     if (draftIdentity) removeDraft(draftIdentity);
-    applyDraft(serverDraft);
-    setDraftSource((current) => (current ? { ...current, snapshot: serverDraft } : current));
+    applyDraft(draftBase);
     setDraftRestored(false);
     setDraftServerChanged(false);
-    setReadingConflict(false);
+    setConflicts([]);
     setSaveStatus(null);
   }
 
@@ -1100,14 +675,15 @@ export function CourseContentSection({
   const videoHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isVideoStudyIssue(issue));
   const textHasIssue = lessonIssues.some((issue) => issue.language === contentLanguage && isTextStudyIssue(issue));
   const langLabel = languageLabel(locale, contentLanguage);
-  const currentSaveStatus = saveStatus?.identity === currentDraftIdentity ? saveStatus : null;
+  const currentSaveStatus = saveStatus?.identity === currentDraftIdentity &&
+    (saveStatus.kind !== 'saving' || savingRevision === revision) ? saveStatus : null;
   const shownSaveStatus =
     currentSaveStatus?.kind === 'saving' || currentSaveStatus?.kind === 'error'
       ? currentSaveStatus
       : draftDirty
         ? {
             kind: 'dirty' as const,
-            text: L(locale, `当前语言（${langLabel}）有未保存修改`, `Unsaved changes (${langLabel})`),
+            text: courseText(locale, 'course.content.unsavedChangesLanguage', { language: String(langLabel) }),
           }
         : currentSaveStatus;
 
@@ -1126,16 +702,16 @@ export function CourseContentSection({
     >
       <aside data-testid="content-lessons" data-panel="content-lessons" style={{ ...card, marginTop: 0, padding: 14, overflow: 'auto', minWidth: 0, minHeight: 0 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8 }}>
-          <h3 className="course-ui-blockTitle">{L(locale, '课时', 'Lessons')}</h3>
+          <h3 className="course-ui-blockTitle">{courseText(locale, 'course.content.lessons')}</h3>
           <div style={{ display: 'flex', gap: 6 }}>
-            <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} aria-haspopup="menu" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((value) => !value)}>{L(locale, '导入', 'Import')} ▾</button>
-            <button type="button" data-testid="add-lesson" style={{ ...buttonStyle, padding: '4px 8px' }} onClick={() => void addLesson()}>+ {L(locale, '添加', 'Add')}</button>
+            <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} aria-haspopup="menu" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((value) => !value)}>{courseText(locale, 'course.content.import')} ▾</button>
+            <button type="button" data-testid="add-lesson" style={{ ...buttonStyle, padding: '4px 8px' }} onClick={() => void addLesson()}>+ {courseText(locale, 'course.content.add')}</button>
           </div>
         </div>
         {importMenuOpen && (
           <div style={{ marginBottom: 10, border: '1px solid #E8EDF5', borderRadius: 8, overflow: 'hidden' }}>
-            <button type="button" style={{ width: '100%', border: 0, background: '#fff', padding: '8px 10px', textAlign: 'left', cursor: 'pointer' }} onClick={() => { setAllUnderstandingOpen(true); setImportMenuOpen(false); }}>{L(locale, '理解测试（全部课时）', 'Understanding (all lessons)')}</button>
-            <button type="button" style={{ width: '100%', border: 0, borderTop: '1px solid #EEF1F6', background: '#fff', padding: '8px 10px', textAlign: 'left', cursor: 'pointer' }} onClick={() => { setAllReadingsOpen(true); setImportMenuOpen(false); }}>{L(locale, '推荐阅读（全部课时）', 'Recommended reading (all lessons)')}</button>
+            <button type="button" style={{ width: '100%', border: 0, background: '#fff', padding: '8px 10px', textAlign: 'left', cursor: 'pointer' }} onClick={() => { setAllUnderstandingOpen(true); setImportMenuOpen(false); }}>{courseText(locale, 'course.content.understandingAllLessons')}</button>
+            <button type="button" style={{ width: '100%', border: 0, borderTop: '1px solid #EEF1F6', background: '#fff', padding: '8px 10px', textAlign: 'left', cursor: 'pointer' }} onClick={() => { setAllReadingsOpen(true); setImportMenuOpen(false); }}>{courseText(locale, 'course.content.recommendedReadingAllLessons')}</button>
           </div>
         )}
         {sortedLessons.map((lesson) => {
@@ -1148,11 +724,11 @@ export function CourseContentSection({
             ? courseCount(locale, 'textPoints', textCount)
             : course.learningMode === 'VIDEO_ONLY'
               ? courseCount(locale, 'videoPoints', videoCount)
-              : `${L(locale, '视频点', 'Video LPs')} ${videoCount} · ${L(locale, '文字点', 'Text LPs')} ${textCount}`;
+              : `${courseText(locale, 'course.content.videoLPs')} ${videoCount} · ${courseText(locale, 'course.content.textLPs')} ${textCount}`;
           const durationMeta = hasVideo ? fmtDuration(lessonVideoDuration(lessonLoc)) : null;
           const meta = part === 'study'
             ? [durationMeta, lpMeta, courseCount(locale, 'exhibits', lesson.exhibits.length)].filter(Boolean).join(' · ')
-            : `${courseCount(locale, 'questions', lesson.questions.length)} · ${lesson.applicationTest ? L(locale, '有应用测试', 'App test') : L(locale, '无应用测试', 'no App test')}`;
+            : `${courseCount(locale, 'questions', lesson.questions.length)} · ${lesson.applicationTest ? courseText(locale, 'course.content.appTest') : courseText(locale, 'course.content.noAppTest')}`;
           return (
             <button key={lesson.id} type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', width: '100%', textAlign: 'left', marginBottom: 6, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
               <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
@@ -1163,18 +739,27 @@ export function CourseContentSection({
             </button>
           );
         })}
-        {sortedLessons.length === 0 && <p style={{ opacity: 0.7, fontSize: 13 }}>{L(locale, '暂无课时。', 'No lessons yet.')}</p>}
+        {sortedLessons.length === 0 && <p style={{ opacity: 0.7, fontSize: 13 }}>{courseText(locale, 'course.content.noLessonsYet')}</p>}
       </aside>
 
       {activeLesson ? (
         <div data-testid="content-detail" data-panel="content-detail" tabIndex={-1} style={{ overflow: 'auto', minWidth: 0, minHeight: 0 }}>
-          {readingConflict && (
-            <div role="alert" style={{ ...card, padding: 10 }}>
-              {L(locale, '同一条阅读在别处也有修改或删除。请核对列表后再保存。', 'A reading was also edited or deleted elsewhere. Review the list before saving.')}
-              <button type="button" style={buttonStyle} onClick={() => setReadingConflict(false)}>{L(locale, '使用当前列表', 'Use current list')}</button>
-              <button type="button" style={buttonStyle} onClick={() => { setReadingRows(serverDraft.readingRows); setReadingConflict(false); }}>{L(locale, '采用服务器阅读列表', 'Use server readings')}</button>
-            </div>
+          {refreshRequired !== null && (
+            <button type="button" style={buttonStyle} disabled={busy} onClick={() => void onReload()}>
+              {t(asLocale(locale),'course.ui.studyReload')}
+            </button>
           )}
+          {conflicts.map(field => (
+            <div key={field} role="alert" data-testid={`study-conflict-${field}`} style={{ ...card, padding: 12, overflowWrap: 'anywhere' }}>
+              <strong>{t(asLocale(locale),'course.ui.studyConflict',{revision})} · {t(asLocale(locale),`course.ui.studyField${field[0].toUpperCase()}${field.slice(1)}`)}</strong>
+              <div style={{maxHeight:120,overflow:'auto'}}>{t(asLocale(locale),'course.ui.studyLocal')} · {typeof currentDraft[field] === 'string' ? String(currentDraft[field]) : JSON.stringify(currentDraft[field])}</div>
+              <div style={{maxHeight:120,overflow:'auto'}}>{t(asLocale(locale),'course.ui.studyRemote')} · {typeof draftBase[field] === 'string' ? String(draftBase[field]) : JSON.stringify(draftBase[field])}</div>
+              <button type="button" data-testid={`keep-local-${field}`} style={buttonStyle} onClick={() => chooseValue(field,'local',revision)}>{t(asLocale(locale),'course.ui.keepStudyLocal')}</button>
+              <button type="button" data-testid={`use-remote-${field}`} style={buttonStyle} onClick={() => chooseValue(field,'remote',revision)}>{field === 'readingRows'
+                ? t(asLocale(locale),'course.ui.useServerReadingList')
+                : t(asLocale(locale),'course.ui.useStudyRemote')}</button>
+            </div>
+          ))}
           {draftRestored && (
             <div
               data-testid="draft-restored"
@@ -1192,47 +777,47 @@ export function CourseContentSection({
           <div style={{ ...card, marginTop: 0, padding: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
               <div>
-                <h2 className="course-ui-blockTitle">{L(locale, '课时', 'Lesson')} {activeLesson.sortOrder} · {displayLessonTitle(activeLesson, contentLanguage)}</h2>
+                <h2 className="course-ui-blockTitle">{courseText(locale, 'course.content.lesson')} {activeLesson.sortOrder} · {displayLessonTitle(activeLesson, contentLanguage)}</h2>
                 <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{activeLesson.code} · {activeLesson.id}</div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button type="button" title={lessonTooltip(lessonCompleteness, (issue) => issue.part !== 'UNDERSTANDING')} style={{ ...buttonStyle, borderColor: part === 'study' ? '#2B58C8' : '#d9e0ea', color: part === 'study' ? '#2B58C8' : '#25314C', fontWeight: 600 }} onClick={() => setPart('study')}>{L(locale, '学习与探索', 'Study & Exploration')} {lessonCompleteness?.studyComplete ? '✓' : '!'}</button>
-                <button type="button" title={lessonTooltip(lessonCompleteness, (issue) => issue.part === 'UNDERSTANDING')} style={{ ...buttonStyle, borderColor: part === 'understanding' ? '#2B58C8' : '#d9e0ea', color: part === 'understanding' ? '#2B58C8' : '#25314C', fontWeight: 600 }} onClick={() => setPart('understanding')}>{L(locale, '理解', 'Understanding')} {lessonCompleteness?.understandingComplete ? '✓' : '!'}</button>
+                <button type="button" title={lessonTooltip(lessonCompleteness, (issue) => issue.part !== 'UNDERSTANDING')} style={{ ...buttonStyle, borderColor: part === 'study' ? '#2B58C8' : '#d9e0ea', color: part === 'study' ? '#2B58C8' : '#25314C', fontWeight: 600 }} onClick={() => setPart('study')}>{courseText(locale, 'course.content.studyExploration')} {lessonCompleteness?.studyComplete ? '✓' : '!'}</button>
+                <button type="button" title={lessonTooltip(lessonCompleteness, (issue) => issue.part === 'UNDERSTANDING')} style={{ ...buttonStyle, borderColor: part === 'understanding' ? '#2B58C8' : '#d9e0ea', color: part === 'understanding' ? '#2B58C8' : '#25314C', fontWeight: 600 }} onClick={() => setPart('understanding')}>{courseText(locale, 'course.content.understanding')} {lessonCompleteness?.understandingComplete ? '✓' : '!'}</button>
               </div>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {hasVideo && <Chip tone={currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? 'green' : 'grey'}>{L(locale, '视频', 'Video')} {currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? '✓' : '—'}</Chip>}
+                {hasVideo && <Chip tone={currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? 'green' : 'grey'}>{courseText(locale, 'course.content.video')} {currentVideoLoc?.video || currentVideoLoc?.videoSegments?.length ? '✓' : '—'}</Chip>}
                 {hasVideo && <Chip>{fmtDuration(currentVideoDuration)}</Chip>}
-                {hasVideo && <Chip>{L(locale, '视频学习点', 'Video LPs')} {activeVideoLpCount}</Chip>}
-                {hasText && <Chip>{L(locale, '文字学习点', 'Text LPs')} {activeTextLpCount}</Chip>}
-                <Chip>{L(locale, '展品', 'Exhibits')} {activeLesson.exhibits.length}</Chip>
-                <Chip>{L(locale, '知识测试', 'Knowledge')} {activeLesson.questions.length}</Chip>
-                <Chip>{L(locale, '阅读', 'Reading')} {activeLesson.readings.length}</Chip>
-                <Chip tone={activeLesson.applicationTest ? 'green' : 'grey'}>{L(locale, '应用测试', 'Application')} {activeLesson.applicationTest ? '✓' : '—'}</Chip>
+                {hasVideo && <Chip>{courseText(locale, 'course.content.videoPointsTab')} {activeVideoLpCount}</Chip>}
+                {hasText && <Chip>{courseText(locale, 'course.content.textPointsTab')} {activeTextLpCount}</Chip>}
+                <Chip>{courseText(locale, 'course.content.exhibits')} {activeLesson.exhibits.length}</Chip>
+                <Chip>{courseText(locale, 'course.content.knowledge')} {activeLesson.questions.length}</Chip>
+                <Chip>{courseText(locale, 'course.content.reading')} {activeLesson.readings.length}</Chip>
+                <Chip tone={activeLesson.applicationTest ? 'green' : 'grey'}>{courseText(locale, 'course.content.application')} {activeLesson.applicationTest ? '✓' : '—'}</Chip>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(-1)}>↑</button>
                 <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(1)}>↓</button>
-                <button type="button" style={{ ...dangerBtn, padding: '4px 8px' }} disabled={busy} onClick={() => void deleteLesson()}>{L(locale, '移除', 'Remove')}</button>
+                <button type="button" style={{ ...dangerBtn, padding: '4px 8px' }} disabled={busy} onClick={() => void deleteLesson()}>{courseText(locale, 'course.content.remove')}</button>
               </div>
             </div>
           </div>
 
           <div style={{ ...card, marginTop: 14, padding: 16 }}>
-            <h3 style={{ margin: 0, fontSize: 16 }}>{L(locale, '课时信息', 'Lesson info')}</h3>
+            <h3 style={{ margin: 0, fontSize: 16 }}>{courseText(locale, 'course.content.lessonInfo')}</h3>
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16, marginTop: 10 }}>
               <div>
-                <label style={labelStyle}>{L(locale, '英文', 'English')}</label>
-                <Field label={L(locale, '课时 ID', 'Lesson ID')} hint={t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
-                <Field label={L(locale, '课时标题 *', 'Lesson title *')}><input data-testid="lesson-title-en" value={lessonTitleEn} onChange={(event) => setLessonTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleEnIssue}</IssueText></Field>
-                <Field label={L(locale, '课时简介 *', 'Lesson description *')}><textarea data-testid="lesson-desc-en" rows={2} value={lessonDescEn} onChange={(event) => setLessonDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descEnIssue}</IssueText></Field>
+                <label style={labelStyle}>{courseText(locale, 'course.content.english')}</label>
+                <Field label={courseText(locale, 'course.content.lessonId')} hint={t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
+                <Field label={courseText(locale, 'course.content.lessonTitleRequired')}><input data-testid="lesson-title-en" value={lessonTitleEn} onChange={(event) => setLessonTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleEnIssue}</IssueText></Field>
+                <Field label={courseText(locale, 'course.content.lessonDescription')}><textarea data-testid="lesson-desc-en" rows={2} value={lessonDescEn} onChange={(event) => setLessonDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descEnIssue}</IssueText></Field>
               </div>
               <div>
-                <label style={labelStyle}>{L(locale, '中文', 'Chinese')}</label>
-                <Field label={L(locale, '课时标题 *', 'Lesson title *')}><input data-testid="lesson-title-zh" value={lessonTitleZh} onChange={(event) => setLessonTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleZhIssue}</IssueText></Field>
-                <Field label={L(locale, '课时简介 *', 'Lesson description *')}><textarea data-testid="lesson-desc-zh" rows={2} value={lessonDescZh} onChange={(event) => setLessonDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descZhIssue}</IssueText></Field>
+                <label style={labelStyle}>{courseText(locale, 'course.content.chinese')}</label>
+                <Field label={courseText(locale, 'course.content.lessonTitleRequired')}><input data-testid="lesson-title-zh" value={lessonTitleZh} onChange={(event) => setLessonTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleZhIssue}</IssueText></Field>
+                <Field label={courseText(locale, 'course.content.lessonDescription')}><textarea data-testid="lesson-desc-zh" rows={2} value={lessonDescZh} onChange={(event) => setLessonDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descZhIssue}</IssueText></Field>
               </div>
             </div>
           </div>
@@ -1242,22 +827,18 @@ export function CourseContentSection({
               <div style={{ ...card, marginTop: 14, padding: 16 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 16 }}>{L(locale, '展品', 'Exhibits')}</h3>
-                    <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '列表顺序就是学生端探索页中该课时的展品顺序。', "The list order is the exhibit order in the learner's Exploration.")}</p>
+                    <h3 style={{ margin: 0, fontSize: 16 }}>{courseText(locale, 'course.content.exhibits')}</h3>
+                    <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.content.listOrderExhibitOrderIn')}</p>
                     {mediaLimits && (
                       <p style={{ margin: '2px 0 0', fontSize: 12, opacity: 0.65 }}>
-                        {L(
-                          locale,
-                          `单文件上限：图片 ${formatBytes(mediaLimits.imageBytes)} · 视频 ${formatBytes(mediaLimits.videoBytes)} · 3D ${formatBytes(mediaLimits.modelBytes)}`,
-                          `Per-file limits: image ${formatBytes(mediaLimits.imageBytes)} · video ${formatBytes(mediaLimits.videoBytes)} · 3D ${formatBytes(mediaLimits.modelBytes)}`,
-                        )}
+                        {courseText(locale, 'course.content.exhibitFileLimits', { imageLimit: String(formatBytes(mediaLimits.imageBytes)), videoLimit: String(formatBytes(mediaLimits.videoBytes)), modelLimit: String(formatBytes(mediaLimits.modelBytes)) })}
                       </p>
                     )}
                   </div>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <span style={{ fontSize: 12, color: '#5A6577' }}>{exhibits.length} {L(locale, '个展品', 'in Exploration')}</span>
+                    <span style={{ fontSize: 12, color: '#5A6577' }}>{exhibits.length} {courseText(locale, 'course.content.inExploration')}</span>
                     <label style={{ ...buttonStyle, cursor: busy ? 'not-allowed' : 'pointer' }}>
-                      + {L(locale, '批量上传', 'Upload exhibits')}
+                      + {courseText(locale, 'course.content.uploadExhibits')}
                       <input
                         type="file"
                         multiple
@@ -1275,11 +856,7 @@ export function CourseContentSection({
                 {exhibitUpload && (
                   <UploadProgress
                     tone="active"
-                    title={L(
-                      locale,
-                      `正在上传展品 ${exhibitUpload.index}/${exhibitUpload.total}：${exhibitUpload.fileName}`,
-                      `Uploading exhibit ${exhibitUpload.index}/${exhibitUpload.total}: ${exhibitUpload.fileName}`,
-                    )}
+                    title={courseText(locale, 'course.content.exhibitUploadProgress', { index: String(exhibitUpload.index), total: String(exhibitUpload.total), fileName: String(exhibitUpload.fileName) })}
                     pct={exhibitUpload.pct}
                   />
                 )}
@@ -1311,12 +888,12 @@ export function CourseContentSection({
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                           <button type="button" data-testid="exhibit-up" aria-label={t(locale as Locale, 'course.ui.moveUp')} title={t(locale as Locale, 'course.ui.moveUp')} style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy || exhibitIndex === 0} onClick={() => void moveExhibit(exhibit.id, -1)}>↑</button>
                           <button type="button" data-testid="exhibit-down" aria-label={t(locale as Locale, 'course.ui.moveDown')} title={t(locale as Locale, 'course.ui.moveDown')} style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy || exhibitIndex === exhibits.length - 1} onClick={() => void moveExhibit(exhibit.id, 1)}>↓</button>
-                          <button type="button" data-testid="exhibit-action" style={buttonStyle} onClick={() => setExhibitDrawer(exhibit.id)}>{complete ? L(locale, '编辑', 'Edit') : L(locale, '补全', 'Complete')}</button>
+                          <button type="button" data-testid="exhibit-action" style={buttonStyle} onClick={() => setExhibitDrawer(exhibit.id)}>{complete ? courseText(locale, 'course.content.edit') : courseText(locale, 'course.content.complete')}</button>
                         </div>
                       </div>
                     );
                   })}
-                  {exhibits.length === 0 && <p style={{ opacity: 0.7, fontSize: 13, marginTop: 10 }}>{L(locale, '暂无展品。', 'No exhibits yet.')}</p>}
+                  {exhibits.length === 0 && <p style={{ opacity: 0.7, fontSize: 13, marginTop: 10 }}>{courseText(locale, 'course.content.noExhibitsYet')}</p>}
                 </div>
               </div>
 
@@ -1328,11 +905,11 @@ export function CourseContentSection({
                         type="button"
                         data-testid="study-tab-video"
                         aria-pressed={studyTab === 'video'}
-                        title={videoHasIssue ? L(locale, '有未完成项', 'Needs attention') : L(locale, '已完成', 'Complete')}
+                        title={videoHasIssue ? courseText(locale, 'course.content.completed') : courseText(locale, 'course.content.completed2')}
                         style={{ ...buttonStyle, borderColor: studyTab === 'video' ? '#2B58C8' : '#d9e0ea', color: studyTab === 'video' ? '#2B58C8' : '#25314C', fontWeight: 600 }}
                         onClick={() => setStudyTab('video')}
                       >
-                        {L(locale, '视频', 'Video')}{' '}
+                        {courseText(locale, 'course.content.video')}{' '}
                         <span aria-hidden="true" style={{ color: videoHasIssue ? '#b42318' : '#1E7A3C' }}>
                           {videoHasIssue ? '!' : '✓'}
                         </span>
@@ -1343,11 +920,11 @@ export function CourseContentSection({
                         type="button"
                         data-testid="study-tab-text"
                         aria-pressed={studyTab === 'text'}
-                        title={textHasIssue ? L(locale, '有未完成项', 'Needs attention') : L(locale, '已完成', 'Complete')}
+                        title={textHasIssue ? courseText(locale, 'course.content.completed') : courseText(locale, 'course.content.completed2')}
                         style={{ ...buttonStyle, borderColor: studyTab === 'text' ? '#2B58C8' : '#d9e0ea', color: studyTab === 'text' ? '#2B58C8' : '#25314C', fontWeight: 600 }}
                         onClick={() => setStudyTab('text')}
                       >
-                        {L(locale, '文字', 'Text')}{' '}
+                        {courseText(locale, 'course.content.text')}{' '}
                         <span aria-hidden="true" style={{ color: textHasIssue ? '#b42318' : '#1E7A3C' }}>
                           {textHasIssue ? '!' : '✓'}
                         </span>
@@ -1356,21 +933,19 @@ export function CourseContentSection({
                   </div>
                   {course.learningLanguages.length > 1 ? (
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 12, color: '#5A6577' }}>{L(locale, '内容语言', 'Content language')}</span>
+                      <span style={{ fontSize: 12, color: '#5A6577' }}>{courseText(locale, 'course.content.contentLanguage')}</span>
                       {course.learningLanguages.map((lang) => {
                         const active = lang === contentLanguage;
                         const langHasIssue = lessonIssues.some((issue) => issue.language === lang && isStudyPartIssue(issue));
                         const otherDirty = !active && otherDirtyLanguages.includes(lang);
                         return (
-                          <button
+                          <span
                             key={lang}
-                            type="button"
                             data-testid={`study-lang-${lang}`}
-                            aria-pressed={active}
+                            aria-current={active ? 'true' : undefined}
                             data-dirty={otherDirty ? 'true' : undefined}
-                            onClick={() => onContentLanguageChange?.(lang)}
                             style={{
-                              ...buttonStyle,
+                              border: '1px solid',
                               padding: '4px 10px',
                               fontSize: 12,
                               borderRadius: 999,
@@ -1381,25 +956,25 @@ export function CourseContentSection({
                             }}
                           >
                             {languageLabel(locale, lang)}{' '}
-                            <span style={{ color: langHasIssue ? '#b42318' : '#1E7A3C' }}>
+                            <span role="img" aria-label={langHasIssue ? courseText(locale, 'course.content.completed') : courseText(locale, 'course.content.completed2')} style={{ color: langHasIssue ? '#b42318' : '#1E7A3C' }}>
                               {langHasIssue ? '!' : '✓'}
                             </span>
                             {otherDirty && (
                               <span
                                 data-testid={`study-lang-dirty-${lang}`}
-                                title={L(locale, '有未保存草稿', 'Unsaved draft')}
-                                aria-label={L(locale, '有未保存草稿', 'Unsaved draft')}
+                                title={courseText(locale, 'course.content.unsavedDraft')}
+                                aria-label={courseText(locale, 'course.content.unsavedDraft')}
                                 style={{ marginLeft: 4, color: '#9A6B00' }}
                               >
                                 •
                               </span>
                             )}
-                          </button>
+                          </span>
                         );
                       })}
                     </div>
                   ) : (
-                    <div style={{ fontSize: 12, color: '#5A6577' }}>{L(locale, '内容语言', 'Content language')} {languageLabel(locale, contentLanguage)}</div>
+                    <div style={{ fontSize: 12, color: '#5A6577' }}>{courseText(locale, 'course.content.contentLanguage')} {languageLabel(locale, contentLanguage)}</div>
                   )}
                 </div>
 
@@ -1411,13 +986,13 @@ export function CourseContentSection({
                       maxBytes={mediaLimits?.videoBytes} onReload={async () => { await onReload(); }}
                       onChange={(segments) => setVideoList({ key: videoListKey, segments })} />
                     {currentVideoLoc?.video && visibleSegments.length === 0 && <p data-testid="video-legacy-fallback" style={{ fontSize: 12, color: '#5A6577' }}>{currentVideoLoc.video.originalName ?? currentVideoLoc.video.id}</p>}
-                    {!currentVideoLoc?.video && !currentVideoLoc?.videoSegments?.length && visibleSegments.length === 0 && <p>{L(locale, '尚未上传视频。', 'No video yet.')}</p>}
+                    {!currentVideoLoc?.video && !currentVideoLoc?.videoSegments?.length && visibleSegments.length === 0 && <p>{courseText(locale, 'course.content.noVideoYet')}</p>}
                     <div style={{ marginTop: 14 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong data-testid="video-learning-points-title" style={{ fontSize: 14 }}>{L(locale, '视频学习点', 'Video learning points')} · {languageLabel(locale, contentLanguage)}</strong>
-                        <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { clientId: newLessonDraftRowId(), title: '', timeText: '' }])}>+ {L(locale, '添加学习点', 'Add learning point')}</button>
+                        <strong data-testid="video-learning-points-title" style={{ fontSize: 14 }}>{courseText(locale, 'course.content.videoLearningPoints')} · {languageLabel(locale, contentLanguage)}</strong>
+                        <button type="button" data-testid="add-point" style={buttonStyle} onClick={() => setVideoLps((rows) => [...rows, { clientId: newLessonDraftRowId(), title: '', timeText: '' }])}>+ {courseText(locale, 'course.content.addLearningPoint')}</button>
                       </div>
-                      <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, `时间格式 mm:ss；范围 0:00–${currentVideoDuration ? fmtTimeInput(currentVideoDuration) : '时长不可用'}`, `Time format mm:ss; allowed range 0:00–${currentVideoDuration ? fmtTimeInput(currentVideoDuration) : 'video duration unavailable'}`)}</div>
+                      <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{courseText(locale, 'course.content.allowedVideoTime', { videoDuration: currentVideoDuration ? fmtTimeInput(currentVideoDuration) : courseText(locale, 'course.content.videoDurationUnavailable') })}</div>
                       <IssueText>{lessonLine('videoLearningPoints', contentLanguage)}</IssueText>
                       {videoLps.map((point, index) => {
                         const rowKey = point.code || `#${index + 1}`;
@@ -1434,10 +1009,10 @@ export function CourseContentSection({
                         return (
                           <div key={point.id ?? point.clientId ?? `new-${index}`} data-testid="point-row" data-issue-row={rowKey} style={{ display: 'grid', gridTemplateColumns: '70px minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
                             <span style={{ fontSize: 12, color: '#5A6577' }}>{point.code ?? `${activeLesson.sortOrder}.${index + 1}`}</span>
-                            {visibleSegments.length > 1 && <select aria-label={L(locale, '学习点所属视频', 'Learning point video')} value={point.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
-                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? L(locale, '视频', 'Video')}</option>)}
+                            {visibleSegments.length > 1 && <select aria-label={courseText(locale, 'course.content.learningPointVideo')} value={point.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
+                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? courseText(locale, 'course.content.video')}</option>)}
                             </select>}
-                            <input data-testid="point-title" data-issue-field="title" value={point.title} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, title: event.target.value } : item))} placeholder={L(locale, '学习点标题', 'Learning point title')} aria-invalid={titleIssue ? true : undefined} aria-describedby={titleIssue ? `${pointIssueBase}-title-error` : undefined} style={{ ...inputStyle, ...(titleIssue ? { border: '1px solid #b42318' } : {}) }} />
+                            <input data-testid="point-title" data-issue-field="title" value={point.title} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, title: event.target.value } : item))} placeholder={courseText(locale, 'course.content.learningPointTitle')} aria-invalid={titleIssue ? true : undefined} aria-describedby={titleIssue ? `${pointIssueBase}-title-error` : undefined} style={{ ...inputStyle, ...(titleIssue ? { border: '1px solid #b42318' } : {}) }} />
                             <TypedTimeInput testId="point-time" issueField="timeSeconds" text={point.timeText} onText={(text) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${pointIssueBase}-time-error` : undefined} style={inputStyle} />
                             <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setVideoLps((rows) => rows.filter((_, i) => i !== index))}>×</button>
                             <div style={{ gridColumn: '1 / -1' }}>
@@ -1451,8 +1026,8 @@ export function CourseContentSection({
 
                     <div style={{ marginTop: 16 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong style={{ fontSize: 14 }}>{L(locale, '展品触发点', 'Exhibit triggers')}</strong>
-                        <button type="button" style={buttonStyle} onClick={() => setTriggerRows((rows) => [...rows, { exhibitId: '', timeText: '' }])}>+ {L(locale, '添加触发点', 'Add trigger')}</button>
+                        <strong style={{ fontSize: 14 }}>{courseText(locale, 'course.content.exhibitTriggers')}</strong>
+                        <button type="button" style={buttonStyle} onClick={() => setTriggerRows((rows) => [...rows, { exhibitId: '', timeText: '', endTimeText: '' }])}>+ {courseText(locale, 'course.content.addTrigger')}</button>
                       </div>
                       {triggerRows.map((trigger, index) => {
                         const triggerRowErr = visibleRowErrors.triggers[index] ?? null;
@@ -1461,23 +1036,26 @@ export function CourseContentSection({
                         const timeIssueRecord = lessonIssues.find((item) => item.field === `triggers[${index}].timeSeconds` && item.language === contentLanguage);
                         const beyondHint = timeIssueRecord?.code === 'BEYOND_VIDEO_LENGTH' ? beyondVideoLengthHint(locale, trigger.timeText, currentVideoDuration) : null;
                         const exhibitErrorText = triggerRowErr?.field === 'exhibitId' ? triggerRowErr.text : exhibitIssue;
-                        const timeRowErr = triggerRowErr && triggerRowErr.field !== 'exhibitId' ? triggerRowErr.text : null;
+                        const timeRowErr = triggerRowErr?.field === 'timeSeconds' ? triggerRowErr.text : null;
+                        const endIssue = lessonLine(`triggers[${index}].endTimeSeconds`, contentLanguage);
+                        const endErrorText = triggerRowErr?.field === 'endTimeSeconds' ? triggerRowErr.text : endIssue;
                         const timeErrorText = timeRowErr ?? beyondHint?.text ?? timeIssue;
                         const timeTone = !timeRowErr && beyondHint?.neutral ? 'neutral' : 'error';
                         const timeInvalid = Boolean(timeRowErr || (timeIssue && !beyondHint?.neutral));
                         const triggerIssueBase = `video-trigger-${index}-${contentLanguage}`.replace(/[^a-zA-Z0-9_-]/g, '-');
                         return (
-                        <div key={index} data-testid="trigger-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
-                          {visibleSegments.length > 1 && <select aria-label={L(locale, '触发点所属视频', 'Trigger video')} value={trigger.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
-                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? L(locale, '视频', 'Video')}</option>)}
+                        <div key={index} data-testid="trigger-row" data-issue-row={String(index)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
+                          {visibleSegments.length > 1 && <select aria-label={courseText(locale, 'course.content.triggerVideo')} value={trigger.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
+                              {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? courseText(locale, 'course.content.video')}</option>)}
                             </select>}
                             <select data-issue-field="exhibitId" aria-invalid={exhibitErrorText ? true : undefined} aria-describedby={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined} value={trigger.exhibitId} onChange={(event) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, exhibitId: event.target.value } : item))} style={{ ...inputStyle, ...(exhibitErrorText ? { border: '1px solid #b42318' } : {}) }}>
-                            <option value="">{L(locale, '选择展品', 'Choose an exhibit')}</option>
+                            <option value="">{courseText(locale, 'course.content.chooseExhibit')}</option>
                             {exhibits.map((exhibit) => <option key={exhibit.id} value={exhibit.id}>{exhibit.localized?.[contentLanguage]?.title ?? exhibit.code}</option>)}
                           </select>
-                          <TypedTimeInput testId="trigger-time" issueField="timeSeconds" text={trigger.timeText} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} style={inputStyle} />
+                          <div style={{ minWidth: 0 }}><small>{courseText(locale, 'course.content.triggerStartTime')}</small><TypedTimeInput testId="trigger-time" ariaLabel={courseText(locale, 'course.content.triggerStartTime')} issueField="timeSeconds" text={trigger.timeText} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, timeText: text } : item))} invalid={timeInvalid} describedBy={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} style={inputStyle} /></div>
+                          <div style={{ minWidth: 0 }}><small>{courseText(locale, 'course.content.triggerEndTime')}</small><TypedTimeInput testId="trigger-end-time" ariaLabel={courseText(locale, 'course.content.triggerEndTime')} issueField="endTimeSeconds" text={trigger.endTimeText ?? ''} invalid={Boolean(endErrorText)} describedBy={endErrorText ? `${triggerIssueBase}-end-error` : undefined} onText={(text) => setTriggerRows((rows) => rows.map((item, i) => i === index ? { ...item, endTimeText: text } : item))} style={inputStyle} /></div>
                           <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setTriggerRows((rows) => rows.filter((_, i) => i !== index))}>×</button>
-                          <div style={{ gridColumn: '1 / -1' }}><IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText><IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText></div>
+                          <div style={{ gridColumn: '1 / -1' }}><IssueText id={exhibitErrorText ? `${triggerIssueBase}-exhibit-error` : undefined}>{exhibitErrorText}</IssueText><IssueText id={timeErrorText ? `${triggerIssueBase}-time-error` : undefined} tone={timeTone}>{timeErrorText}</IssueText><IssueText id={endErrorText ? `${triggerIssueBase}-end-error` : undefined}>{endErrorText}</IssueText></div>
                         </div>
                         );
                       })}
@@ -1488,9 +1066,11 @@ export function CourseContentSection({
                 {studyTab === 'text' && hasText && (
                   <div data-testid="text-study-panel" data-issue-focus="text" tabIndex={-1} style={{ marginTop: 14 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
-                      <strong data-testid="text-learning-points-title">{L(locale, '文字学习点', 'Text learning points')} · {languageLabel(locale, contentLanguage)}</strong>
+                      <strong data-testid="text-learning-points-title">{courseText(locale, 'course.content.textLearningPoints')} · {languageLabel(locale, contentLanguage)}</strong>
                     </div>
                     <TextEditor
+                      courseId={course.id}
+                      key={currentDraftIdentity}
                       locale={locale}
                       value={textHtml}
                       onChange={setTextHtml}
@@ -1500,8 +1080,8 @@ export function CourseContentSection({
                       onNotice={onNotice}
                     />
                     <div style={{ marginTop: 12, fontSize: 13 }}>
-                      <strong>{L(locale, '学习点识别区', 'Learning points')}</strong>
-                      <p style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{L(locale, '仅一级标题识别为学习点；一级标题文本即学习点标题。', 'Only Heading 1 becomes a learning point; its text is the title.')}</p>
+                      <strong>{courseText(locale, 'course.content.learningPoints')}</strong>
+                      <p style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{courseText(locale, 'course.content.onlyHeading1BecomesLearning')}</p>
                       <IssueText>{lessonLine('text', contentLanguage) ?? lessonLine('textLearningPoints', contentLanguage)}</IssueText>
                       {textLps.map((point, index) => {
                         // 服务器按编号（已保存的）或"#第几个标题"（还没盖章的）报问题。
@@ -1510,9 +1090,9 @@ export function CourseContentSection({
                         return (
                           <div key={index} data-testid="text-point" style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '6px 8px', border: `1px solid ${issue ? '#F5C7A8' : '#E8EDF5'}`, borderRadius: 6, marginTop: 6 }}>
                             <span style={{ fontSize: 12 }}>
-                              <span data-testid="text-point-code">{point.code ?? t(asLocale(locale), 'course.ui.textPointNewShort')}</span> {point.heading || L(locale, '标题文本', 'Heading text')}
+                              <span data-testid="text-point-code">{point.code ?? t(asLocale(locale), 'course.ui.textPointNewShort')}</span> {point.heading || courseText(locale, 'course.content.headingText')}
                             </span>
-                            <span style={{ fontSize: 11, color: issue ? '#b42318' : '#1E7A3C' }}>{issue ?? L(locale, '正常', 'OK')}</span>
+                            <span style={{ fontSize: 11, color: issue ? '#b42318' : '#1E7A3C' }}>{issue ?? courseText(locale, 'course.content.ok')}</span>
                           </div>
                         );
                       })}
@@ -1524,14 +1104,14 @@ export function CourseContentSection({
               <div style={{ ...card, marginTop: 14, padding: 16 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 16 }}>{L(locale, '推荐阅读', 'Recommended reading')}</h3>
-                    <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '只有英文一份列表；所有学员看到同一份。', 'One English list only; all learners see the same list.')}</p>
+                    <h3 style={{ margin: 0, fontSize: 16 }}>{courseText(locale, 'course.content.recommendedReading')}</h3>
+                    <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.content.oneEnglishListOnlyAll')}</p>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <a data-testid="readings-template" href={`/api/backoffice/courses/${course.id}/readings/template`} style={{ ...buttonStyle, textDecoration: 'none', display: 'inline-block' }}>{t(asLocale(locale), 'course.ui.readingsTemplate')}</a>
                     <ImportTemplateHelp locale={locale} kind="readings" />
-                    <button type="button" data-testid="readings-import-open" style={buttonStyle} onClick={() => setAllReadingsOpen(true)}>{L(locale, '导入', 'Import')}</button>
-                    <button type="button" data-testid="add-reading" style={buttonStyle} onClick={() => setReadingRows((rows) => [...rows, { clientId: newLessonDraftRowId(), type: 'BOOK', title: '', author: '', whyRecommended: '' }])}>+ {L(locale, '添加阅读', 'Add reading')}</button>
+                    <button type="button" data-testid="readings-import-open" style={buttonStyle} onClick={() => setAllReadingsOpen(true)}>{courseText(locale, 'course.content.import')}</button>
+                    <button type="button" data-testid="add-reading" style={buttonStyle} onClick={() => setReadingRows((rows) => [...rows, { clientId: newLessonDraftRowId(), type: 'BOOK', title: '', author: '', whyRecommended: '' }])}>+ {courseText(locale, 'course.content.addReading')}</button>
                   </div>
                 </div>
                 <IssueText>{lessonLine('readings')}</IssueText>
@@ -1548,9 +1128,9 @@ export function CourseContentSection({
                       <option value="PAPER">{readingTypeLabel(locale, 'PAPER')}</option>
                       <option value="OTHER">{readingTypeLabel(locale, 'OTHER')}</option>
                     </select>
-                    <input data-testid="reading-title" data-issue-field="title" aria-invalid={invalidField('title') || undefined} value={reading.title} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, title: event.target.value } : item))} placeholder={L(locale, '标题', 'Title')} style={{ ...inputStyle, ...red('title') }} />
-                    <input data-issue-field="author" aria-invalid={invalidField('author') || undefined} value={reading.author} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, author: event.target.value } : item))} placeholder={L(locale, '作者', 'Author')} style={{ ...inputStyle, ...red('author') }} />
-                    <input data-issue-field="whyRecommended" aria-invalid={invalidField('whyRecommended') || undefined} value={reading.whyRecommended} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, whyRecommended: event.target.value } : item))} placeholder={L(locale, '推荐理由', 'Why we recommend it')} style={{ ...inputStyle, ...red('whyRecommended') }} />
+                    <input data-testid="reading-title" data-issue-field="title" aria-invalid={invalidField('title') || undefined} value={reading.title} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, title: event.target.value } : item))} placeholder={courseText(locale, 'course.content.title')} style={{ ...inputStyle, ...red('title') }} />
+                    <input data-issue-field="author" aria-invalid={invalidField('author') || undefined} value={reading.author} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, author: event.target.value } : item))} placeholder={courseText(locale, 'course.content.author')} style={{ ...inputStyle, ...red('author') }} />
+                    <input data-issue-field="whyRecommended" aria-invalid={invalidField('whyRecommended') || undefined} value={reading.whyRecommended} onChange={(event) => setReadingRows((rows) => rows.map((item, i) => i === index ? { ...item, whyRecommended: event.target.value } : item))} placeholder={courseText(locale, 'course.content.whyWeRecommend')} style={{ ...inputStyle, ...red('whyRecommended') }} />
                     <button type="button" style={{ ...dangerBtn, padding: '6px 8px' }} onClick={() => setReadingRows((rows) => rows.filter((_, i) => i !== index))}>×</button>
                     <div style={{ gridColumn: '1 / -1' }}><IssueText>{rowIssue}</IssueText></div>
                   </div>
@@ -1559,7 +1139,9 @@ export function CourseContentSection({
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button type="button" style={primaryBtn} disabled={busy || readingConflict} onClick={() => void saveStudy()}>{L(locale, '保存', 'Save')}</button>
+                <button type="button" style={primaryBtn} data-testid="save-study" disabled={busy || (!draftDirty && !retryRows) || conflicts.length > 0 || refreshRequired !== null} onClick={() => void saveStudy()}>
+                  {retryRows && !busy ? t(locale as Locale, 'common.retry') : courseText(locale, 'course.content.save')}
+                </button>
                 {shownSaveStatus && (
                   <span
                     role={shownSaveStatus.kind === 'error' ? 'alert' : 'status'}
@@ -1581,11 +1163,7 @@ export function CourseContentSection({
                 )}
                 {otherDirtyLanguages.length > 0 && (
                   <span data-testid="content-other-draft-note" style={{ fontSize: 12, color: '#9A6B00' }}>
-                    {L(
-                      locale,
-                      `另：${otherDirtyLanguages.map((language) => languageLabel(locale, language)).join('、')}有未保存草稿，切换后点击保存才会写入服务器`,
-                      `Also: ${otherDirtyLanguages.map((language) => languageLabel(locale, language)).join(', ')} has an unsaved draft — switch to it and click Save to persist.`,
-                    )}
+                    {courseText(locale, 'course.content.otherUnsavedLanguages', { languages: otherDirtyLanguages.map((language) => languageLabel(locale, language)).join(courseUiLocale(locale) === 'zh-CN' ? '、' : ', ') })}
                   </span>
                 )}
               </div>
@@ -1611,7 +1189,7 @@ export function CourseContentSection({
           )}
         </div>
       ) : (
-        <div style={{ ...card, marginTop: 0, overflow: 'auto', minWidth: 0, minHeight: 0 }}><p style={{ margin: 0, opacity: 0.7 }}>{L(locale, '添加一个课时开始编辑。', 'Add a lesson to start editing.')}</p></div>
+        <div style={{ ...card, marginTop: 0, overflow: 'auto', minWidth: 0, minHeight: 0 }}><p style={{ margin: 0, opacity: 0.7 }}>{courseText(locale, 'course.content.addLessonStartEditing')}</p></div>
       )}
     </div>
 
@@ -1631,32 +1209,32 @@ export function CourseContentSection({
       )}
 
       {allUnderstandingOpen && (
-        <Modal title={L(locale, '导入理解题', 'Import Understanding')} onClose={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
-          <p style={{ fontSize: 13, color: '#5A6577' }}>{L(locale, '全部课时 ·', 'All lessons ·')} {languageLabel(locale, allImportLanguage)}</p>
-          <Field label={L(locale, '语言', 'Language')}>
+        <Modal title={courseText(locale, 'course.content.importUnderstanding')} onClose={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
+          <p style={{ fontSize: 13, color: '#5A6577' }}>{courseText(locale, 'course.content.allLessons')} {languageLabel(locale, allImportLanguage)}</p>
+          <Field label={courseText(locale, 'course.content.language')}>
             <select value={allImportLanguage} onChange={(event) => setAllImportLanguage(event.target.value)} style={inputStyle}>
               {course.learningLanguages.map((language) => <option key={language} value={language}>{languageLabel(locale, language)}</option>)}
             </select>
           </Field>
-          <Field label={L(locale, '上传 .xlsx 或 .csv', 'Upload .xlsx or .csv')}>
+          <Field label={courseText(locale, 'course.content.uploadXlsxCsv')}>
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setAllImportFile(event.target.files?.[0] ?? null); setAllImportResult(null); }} />
           </Field>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <button type="button" style={primaryBtn} disabled={!allImportFile || importBusy} onClick={() => void runAllUnderstandingImport()}>{importBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
-            <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${course.id}/understanding/template`, '_blank')}>{L(locale, '下载模板', 'Download template')}</button>
+            <button type="button" style={primaryBtn} disabled={!allImportFile || importBusy} onClick={() => void runAllUnderstandingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
+            <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${course.id}/understanding/template`, '_blank')}>{courseText(locale, 'course.content.downloadTemplate')}</button>
             <ImportTemplateHelp locale={locale} kind="questions" />
           </div>
           {allImportResult && (
             <div style={{ marginTop: 12, fontSize: 13 }}>
               <p style={{ fontWeight: 600 }}>{courseCount(locale, 'importedQuestions', allImportResult.added)}</p>
               {allImportResult.byLesson && Object.entries(allImportResult.byLesson).map(([lessonCode, count]) => (
-                <p key={lessonCode}>{lessonCode} · {L(locale, '知识测试', 'Knowledge Test')} +{count}</p>
+                <p key={lessonCode}>{lessonCode} · {courseText(locale, 'course.content.knowledgeTest')} +{count}</p>
               ))}
               {allImportResult.errors.map((error, index) => (
                 <p key={index} style={{ color: '#b42318' }}>{questionImportError(asLocale(locale), error)}</p>
               ))}
               <button type="button" style={primaryBtn} onClick={() => { setAllUnderstandingOpen(false); setAllImportFile(null); setAllImportResult(null); }}>
-                {L(locale, '完成', 'Done')}
+                {courseText(locale, 'course.content.done')}
               </button>
             </div>
           )}
@@ -1664,15 +1242,15 @@ export function CourseContentSection({
       )}
 
       {allReadingsOpen && (
-        <Modal title={L(locale, '导入推荐阅读', 'Import recommended reading')} onClose={() => { setAllReadingsOpen(false); setReadingImportFile(null); setReadingImportResult(null); }}>
+        <Modal title={courseText(locale, 'course.content.importRecommendedReading')} onClose={() => { setAllReadingsOpen(false); setReadingImportFile(null); setReadingImportResult(null); }}>
           <p style={{ fontSize: 13, color: '#5A6577', marginTop: 0 }}>
-            {L(locale, '全部课时 · 按表格中的课时 ID 列自动匹配对应课时。', 'All lessons · rows are matched to lessons by the Lesson ID column.')}
+            {courseText(locale, 'course.content.allLessonsRowsMatchedLessons')}
           </p>
-          <Field label={L(locale, '上传 .xlsx 或 .csv', 'Upload .xlsx or .csv')}>
+          <Field label={courseText(locale, 'course.content.uploadXlsxCsv')}>
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setReadingImportFile(event.target.files?.[0] ?? null); setReadingImportResult(null); }} />
           </Field>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <button type="button" style={primaryBtn} disabled={!readingImportFile || importBusy} onClick={() => void runReadingImport()}>{importBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
+            <button type="button" style={primaryBtn} disabled={!readingImportFile || importBusy} onClick={() => void runReadingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
             <a data-testid="readings-modal-template" href={`/api/backoffice/courses/${course.id}/readings/template`} style={{ ...buttonStyle, textDecoration: 'none', display: 'inline-block' }}>{t(asLocale(locale), 'course.ui.readingsTemplate')}</a>
             <ImportTemplateHelp locale={locale} kind="readings" />
           </div>

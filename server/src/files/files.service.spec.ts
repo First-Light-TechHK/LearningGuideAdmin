@@ -749,26 +749,24 @@ ODE & Ordinary differential equation
     ).resolves.toMatchObject({ title: 'ok' });
   });
 
-  // .doc 转换需要真实二进制样例；样例缺失（如无 test_files 的环境）时自动跳过
-  const legacyDocPath = path.resolve(
-    __dirname,
-    '..',
-    '..',
-    '..',
-    'test_files',
-    'upload',
-    'sample_doc_legacy.doc',
-  );
-  const legacyDocIt = fs.existsSync(legacyDocPath) ? it : it.skip;
-  legacyDocIt(
-    '旧版 .doc 真实样例应提取纯文本（word-extractor，2026-10-19 扩充）',
-    async () => {
-      const buffer = fs.readFileSync(legacyDocPath);
-      const result = await service.convertFile(
-        mkFile('sample_doc_legacy.doc', buffer),
-      );
-      expect(result.title).toBe('sample_doc_legacy');
-      expect(result.markdown).toContain('Population growth');
-    },
-  );
+  it('旧版 .doc 真实样例应提取纯文本（word-extractor，2026-10-19 扩充）', async () => {
+    const buffer = fs.readFileSync(
+      path.join(
+        __dirname,
+        '../../test/fixtures/legacy-doc/sample_doc_legacy.doc',
+      ),
+    );
+    expect(buffer.subarray(0, 8).toString('hex')).toBe('d0cf11e0a1b11ae1');
+    const result = await service.convertFile(
+      mkFile('sample_doc_legacy.doc', buffer),
+    );
+    expect(result.title).toBe('sample_doc_legacy');
+    expect(result.markdown).toContain('Population growth');
+    expect(result.markdown).toContain(
+      '10,000 residents in 2010 and 11,500 in 2020',
+    );
+    expect(result.markdown).toContain(
+      '学习任务：比较两次城镇人口普查数据，保留原始单位。',
+    );
+  });
 });

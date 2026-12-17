@@ -1,4 +1,6 @@
 import { snapshotAssetIds } from './content-hash';
+import { courseImage, imageSources, mapImageSources } from './inline-images';
+import { invalidPackageImage, packageImageDigest } from './package-images';
 import JSZip from 'jszip';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
@@ -25,10 +27,16 @@ type AggregateLesson = CourseAggregate['lessons'][number];
 function packageUnderstanding(understanding: SnapshotUnderstanding): Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'> {
   const questions = understanding.questions.filter(question => question.enabled)
     .map(({ code, question, referenceAnswer }) => ({ code, question, referenceAnswer: referenceAnswer ?? undefined }));
-  const applicationTest = understanding.applicationTest;
+  const applicationTest = understanding.applicationTest
+    ? {
+        ...understanding.applicationTest,
+        referenceAnswer:
+          understanding.applicationTest.referenceAnswer ?? undefined,
+      }
+    : undefined;
   return {
     knowledgeTest: { enabled: questions.length > 0, questions },
-    applicationTest: applicationTest ? { ...applicationTest, referenceAnswer: applicationTest.referenceAnswer ?? undefined } : undefined,
+    applicationTest,
   };
 }
 
@@ -53,6 +61,60 @@ export async function readExportMedia(
     throw new Error(
       'Export failed: media storage unavailable. Check the Sandbox storage configuration and retry.',
     );
+  }
+}
+
+/** Package-local URLs must survive a new course UUID and a different media store. */
+async function packTextImages(
+  prisma: PrismaService,
+  storage: CourseStorageService,
+  courseId: string,
+  course: PackageCourse,
+  zip: JSZip,
+  checksums: string[],
+) {
+  const texts = course.lessons.flatMap(lesson =>
+    Object.values(lesson.localized).flatMap(loc => loc.text ? [loc.text] : []),
+  );
+  const ids = new Set<string>();
+  for (const text of texts) {
+    for (const { src } of imageSources(text.html)) {
+      const image = courseImage(src);
+      if (image?.owner === courseId) ids.add(image.id);
+      else if (invalidPackageImage(src) || packageImageDigest(src)) {
+        throw new Error('Export failed: invalid course image reference.');
+      }
+    }
+  }
+  if (!ids.size) return;
+
+  const assets = await prisma.courseMediaAsset.findMany({
+    where: { courseId, id: { in: [...ids] }, kind: 'IMAGE', brokenAt: null },
+    select: { id: true, extension: true, storageKey: true, checksum: true },
+  });
+  const byId = new Map(assets.map(asset => [asset.id, asset]));
+  const paths = new Map<string, string>();
+  for (const id of ids) {
+    const asset = byId.get(id);
+    if (!asset) throw new Error('Export failed: lesson image is missing.');
+    const bytes = await readExportMedia(storage, asset.storageKey, 'lesson image');
+    const digest = CourseStorageService.sha256(bytes);
+    const extension = asset.extension.toLowerCase().replace(/^jpeg$/, 'jpg');
+    const path = 'media/inline/' + digest + '.' + extension;
+    if (!bytes.length || !packageImageDigest(path) || (asset.checksum && asset.checksum !== digest)) {
+      throw new Error('Export failed: lesson image is invalid.');
+    }
+    if (!zip.file(path)) {
+      zip.file(path, bytes);
+      checksums.push(digest + '  ' + path);
+    }
+    paths.set(id, path);
+  }
+  for (const text of texts) {
+    text.html = mapImageSources(text.html, src => {
+      const image = courseImage(src);
+      return image ? paths.get(image.id)! : src;
+    });
   }
 }
 
@@ -149,6 +211,7 @@ export async function buildCoursePackage(
     }
   }
 
+  await packTextImages(prisma, storage, courseId, course, zip, checksums);
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
     formatVersion: packageFormatVersion(course),
@@ -190,7 +253,7 @@ export async function buildCoursePackageFromSnapshot(
     throw new Error('Live version not found');
 
   const snapshot = version.snapshotData as unknown as VersionSnapshot;
-  const assetIds = snapshotAssetIds(snapshot);
+  const assetIds = snapshotAssetIds(snapshot, courseId);
   const assets = assetIds.length
     ? await prisma.courseMediaAsset.findMany({ where: { id: { in: assetIds }, courseId } })
     : [];
@@ -257,6 +320,7 @@ export async function buildCoursePackageFromSnapshot(
                   )
                   .map((trigger) => ({
                     timeSeconds: trigger.timeSeconds as number,
+                    endTimeSeconds: trigger.endTimeSeconds ?? undefined,
                     exhibitRef: trigger.exhibitCode as string,
                   })),
               }
@@ -280,7 +344,7 @@ export async function buildCoursePackageFromSnapshot(
               })),
               videoExhibitTriggers: lesson.triggers.flatMap((trigger) =>
                 trigger.language === loc.language && trigger.timeSeconds !== null && trigger.exhibitCode ? [{
-                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds,
+                  exhibitRef: trigger.exhibitCode, timeSeconds: trigger.timeSeconds, endTimeSeconds: trigger.endTimeSeconds ?? undefined,
                   segmentId: trigger.videoSegmentId ?? firstSegment.id,
                 }] : [],
               ),
@@ -327,8 +391,10 @@ export async function buildCoursePackageFromSnapshot(
           },
           applicationTest: lesson.applicationTest
             ? {
+                ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
                 enabled: lesson.applicationTest.enabled,
                 scenario: lesson.applicationTest.scenario,
+                assessmentCriteria: lesson.applicationTest.assessmentCriteria,
                 referenceAnswer:
                   lesson.applicationTest.referenceAnswer ?? undefined,
               }
@@ -432,6 +498,7 @@ export async function buildCoursePackageFromSnapshot(
   for (const loc of snapshot.course.localizations) {
     courseLocalized[loc.language] = {
       title: loc.title,
+      licensor: loc.licensor?.trim() || undefined,
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],
@@ -460,6 +527,7 @@ export async function buildCoursePackageFromSnapshot(
     })),
   };
 
+  await packTextImages(prisma, storage, courseId, pkgCourse, zip, checksums);
   const manifest: PackageManifest = {
     format: PACKAGE_FORMAT,
     formatVersion: packageFormatVersion(pkgCourse),

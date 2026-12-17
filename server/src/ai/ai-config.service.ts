@@ -74,7 +74,7 @@ export interface AiConfigView {
   lecture: AiModeView;
   /** Socratic 模式的 System Prompt */
   socratic: AiModeView;
-  /** Assessment 模式的 System Prompt（2026-10-27 新增；仅配置，不参与学员端对话） */
+  /** Application Test 原始作答的测评指导，独立于后续辅导。 */
   assessment: AiModeView;
 }
 
@@ -607,12 +607,14 @@ export class AiConfigService implements OnModuleInit {
   /** 同一轮使用同一份配置，避免并发 Save 混合模型与 Prompt。 */
   async resolveTutorRun(
     courseId: string,
-    releaseId: string,
-    mode: 'LECTURE' | 'SOCRATIC',
+    releaseId: string | null,
+    mode: PromptMode,
   ) {
-    const cfg = await this.prisma.courseAiConfig.findUnique({
-      where: { courseId_releaseId: { courseId, releaseId } },
-    });
+    const cfg = releaseId
+      ? await this.prisma.courseAiConfig.findUnique({
+          where: { courseId_releaseId: { courseId, releaseId } },
+        })
+      : null;
     const { systemPrompt, welcomeMsg, basePrompt, modePrompt } =
       await this.promptsFromConfig(cfg, mode);
     return {

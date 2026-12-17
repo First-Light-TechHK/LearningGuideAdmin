@@ -52,7 +52,12 @@ test('英文语言包没有中文（语言切换标签和中英文对照编辑�
 
 test('中文语言包没有未翻译的英文词', () => {
   const allowedKeys = new Set(['shell.switchLanguage', 'helpDesk.trace.fields.traceId'])
-  const bad = zh.filter(([key, value]) => !allowedKeys.has(key) && latinWords(value).some((word) => !ZH_ALLOWED_TERMS.has(word)))
+  const formatNames = new Map([
+    ['course.exhibit.glbFileLimit', 'GLB'],
+    ['course.exhibit.imageFileGuidance', 'WebP'],
+  ])
+  const bad = zh.filter(([key, value]) => !allowedKeys.has(key)
+    && latinWords(value).some((word) => !ZH_ALLOWED_TERMS.has(word) && word !== formatNames.get(key)))
   assert.deepEqual(bad, [])
 })
 
@@ -73,6 +78,7 @@ test('L(zh, en) 两边语言不串：中文一侧是中文、没有未翻译的�
     const file = parse(path)
     walk(file, (node) => {
       if (!ts.isCallExpression(node) || node.expression.getText() !== 'L') return
+      bad.push(`${path.slice(src.length + 1)}: inline bilingual calls must use the locale catalogue`)
       const args = node.arguments
       const offset = args.length === 3 ? 1 : 0
       const [zhArg, enArg] = [args[offset], args[offset + 1]]
@@ -167,6 +173,7 @@ test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('课程不存在', 'en-GB'), 'The course does not exist.')
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
   assert.equal(serverText('AI 服务暂时不可用，请稍后重试', 'en-GB'), 'The AI service is temporarily unavailable. Try again shortly.')
+  assert.equal(serverText('请求过于频繁，请稍后再试', 'en-GB'), 'Too many requests. Please try again later.')
   assert.equal(serverText('AI 导师课程标识无效', 'en-GB'), 'The AI Tutor course identifier is invalid.')
   assert.equal(serverText('旧知识库课程映射不唯一', 'en-GB'), 'More than one knowledge course matches this legacy course reference.')
   assert.equal(serverText('不支持的 LLM 模型：gpt-x', 'en-GB'), 'Unsupported LLM model: gpt-x')

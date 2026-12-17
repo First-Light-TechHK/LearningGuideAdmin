@@ -49,6 +49,13 @@ describe('informationBody', () => {
     }
   })
 
+  test('sends licenses independently without replacing provided items', () => {
+    const { localizations } = informationBody({ ...draft, licensorEn: ' Lab / R&D ', licensorZh: ' ' })
+    assert.equal(localizations['en-GB'].licensor, 'Lab / R&D')
+    assert.equal(localizations['zh-CN'].licensor, null)
+    assert.deepEqual(localizations['en-GB'].provides, ['Provide A', 'Provide B'])
+  })
+
   test('keeps an empty half at its position so the two lists stay aligned', () => {
     const body = informationBody(draft)
     assert.deepEqual(body.localizations['en-GB'].whatYouLearn, ['Learn A', '', 'Learn C'])
@@ -151,6 +158,19 @@ describe('request bodies', () => {
       triggers: [{ exhibitId: null, timeSeconds: null }, { exhibitId: 'e1', timeSeconds: 60 }],
     })
   })
+
+  test('sends explicit video exhibit ends while leaving legacy ends absent', () => {
+    assert.deepEqual(triggersBody('en-GB', [
+      { exhibitId: 'e1', timeText: '0:10', endTimeText: '0:20', videoSegmentId: 'clip' },
+      { exhibitId: 'e1', timeText: '0:40', endTimeText: '' },
+    ]), {
+      language: 'en-GB',
+      triggers: [
+        { exhibitId: 'e1', timeSeconds: 10, endTimeSeconds: 20, videoSegmentId: 'clip' },
+        { exhibitId: 'e1', timeSeconds: 40, endTimeSeconds: null },
+      ],
+    });
+  });
 
   test('readings are one list with no language, ids only on existing rows, blank rows kept', () => {
     const body = readingsBody([

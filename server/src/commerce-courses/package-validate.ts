@@ -1,3 +1,5 @@
+import { exhibitWindowIssues } from './exhibit-windows';
+import { validApplicationQuestionId } from './application-questions';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import type {
@@ -30,6 +32,11 @@ export function validateCourseContent(
   const languages = course.learningLanguages ?? [];
   const structureErrors: PackageValidationIssue[] = [];
 
+  for (const [language, copy] of Object.entries(course.localized ?? {})) {
+    if (copy?.licensor != null && typeof copy.licensor !== 'string') {
+      err('COURSE_LICENSOR_INVALID', 'Licensor must be text.', `course.localized.${language}.licensor`);
+    }
+  }
   // 课程级
   if (!course.cover)
     warn('COURSE_COVER_MISSING', 'course has no cover', 'course.cover');
@@ -131,6 +138,7 @@ const IMPORT_BLOCKING_CODES = new Set(['LEARNING_POINT_TIME_BEYOND_VIDEO']);
 
 function isStructural(code: string): boolean {
   return (
+    code === 'UNDERSTANDING_INVALID' ||
     code === 'VIDEO_SEGMENT_NOT_IN_LESSON' ||
     code.includes('UNKNOWN') ||
     code.includes('DUPLICATE') ||
@@ -245,7 +253,16 @@ function validateLesson(
             `lessons.${lesson.code}.localized.${lang}.video`,
           );
         }
-        for (const trg of packageVideoTriggers(loc)) {
+        const triggers = packageVideoTriggers(loc);
+        const windows = triggers.map(trg => ({
+          segment: trg.segmentId, duration: durationFor(trg.segmentId),
+          exhibit: trg.exhibitRef, start: trg.timeSeconds ?? NaN, end: trg.endTimeSeconds,
+          legacy: trg.endTimeSeconds === undefined,
+        }));
+        for (const issue of exhibitWindowIssues(windows)) {
+          out.err(issue.code, issue.message, `lessons.${lesson.code}.localized.${lang}.videoExhibitTriggers[${issue.index}]`);
+        }
+        for (const trg of triggers) {
           validateSegment(trg.segmentId);
           const duration = durationFor(trg.segmentId);
           if (loc.videoSegments && (trg.timeSeconds < 0 || (duration !== undefined && trg.timeSeconds > duration))) {
@@ -285,13 +302,48 @@ function validateLesson(
     seenLp.set(lang, new Set());
   }
 
-  for (const [language, variant] of Object.entries(lesson.understandingByLanguage ?? {})) {
+  if (
+    lesson.applicationTest?.assessmentCriteria != null &&
+    typeof lesson.applicationTest.assessmentCriteria !== 'string'
+  ) {
+    out.err(
+      'UNDERSTANDING_INVALID',
+      'Invalid assessment criteria.',
+      'lessons.' + lesson.code + '.applicationTest',
+    );
+  }
+  for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
+    if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
+      test.questions.some(q => !q || !validApplicationQuestionId(q.id) || typeof q.question !== 'string' || typeof q.referenceAnswer !== 'string') ||
+      new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
+      out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
+    }
+  }
+  for (const [language, variant] of Object.entries(
+    lesson.understandingByLanguage ?? {},
+  )) {
     const path = `lessons.${lesson.code}.understandingByLanguage.${language}`;
-    if (!languages.includes(language) || !variant || typeof variant !== 'object' ||
-      (variant.knowledgeTest !== undefined && (!Array.isArray(variant.knowledgeTest?.questions) ||
-        variant.knowledgeTest.questions.some(question => typeof question?.question !== 'string' || !question.question.trim()))) ||
-      (variant.applicationTest !== undefined && typeof variant.applicationTest?.scenario !== 'string')) {
-      out.err('UNDERSTANDING_INVALID', 'Invalid localized test or learning language.', path);
+    if (
+      !languages.includes(language) ||
+      !variant ||
+      typeof variant !== 'object' ||
+      (variant.knowledgeTest !== undefined &&
+        (!Array.isArray(variant.knowledgeTest?.questions) ||
+          variant.knowledgeTest.questions.some(
+            (question) =>
+              typeof question?.question !== 'string' ||
+              !question.question.trim(),
+          ))) ||
+      (variant.applicationTest !== undefined &&
+        (typeof variant.applicationTest?.scenario !== 'string' ||
+          (variant.applicationTest.assessmentCriteria != null &&
+            typeof variant.applicationTest.assessmentCriteria !== 'string')))
+    ) {
+      out.err(
+        'UNDERSTANDING_INVALID',
+        'Invalid localized test or learning language.',
+        path,
+      );
     }
   }
 

@@ -35,6 +35,15 @@ for (const locale of ['zh-CN', 'en-GB']) {
     assert.equal((screen.getByRole('button', { name: locale === 'zh-CN' ? '开始测试' : 'Start test' }) as HTMLButtonElement).disabled, true)
     assert.equal(useAiStore.getState().messages, messages)
     assert.equal(screen.queryByText(locale === 'zh-CN' ? '使用知识库' : 'Use knowledge'), null)
+    await clickTab(locale === 'zh-CN' ? '单题对比' : 'Tutor comparison')
+    const title = locale === 'zh-CN' ? '导师 1' : 'Tutor 1'
+    const panel = within(screen.getByRole('region', { name: title }))
+    assert.ok(panel.getByText(title))
+    for (const suffix of locale === 'zh-CN' ? ['模型', '知识库版本', '对话模式'] : ['model', 'release', 'mode']) {
+      assert.ok(panel.getByRole('combobox', { name: `${title} ${suffix}` }))
+    }
+    assert.ok(panel.getByRole('log', { name: locale === 'zh-CN' ? '导师 1 回答' : 'Tutor 1 answers' }))
+    assert.ok(panel.getByText(locale === 'zh-CN' ? '讲授' : 'Lecture'))
   })
 }
 

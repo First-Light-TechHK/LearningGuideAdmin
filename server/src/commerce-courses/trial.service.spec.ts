@@ -49,6 +49,15 @@ function makeCourse() {
 }
 
 describe('TrialService bilingual cut-offs (BUG-0402)', () => {
+  it('resolves stable codes to current IDs and requires reconfirmation for ambiguous codes', async () => {
+    const course = makeCourse();
+    Object.assign(course.trialRows[0], { cutoffs: { 'en-GB': { textLpCode: 'T1' }, 'zh-CN': { textLpCode: 'T1' } },
+      textCutoffByLanguage: { 'en-GB': 'old-en', 'zh-CN': 'old-zh' } });
+    const service = new TrialService({ commerceCourse: { findUnique: jest.fn().mockResolvedValue(course) } } as never);
+    expect((await service.get(course.id)).rows[0].textCutoffByLanguage).toEqual({ 'en-GB': 'tp-en-1', 'zh-CN': 'tp-zh-1' });
+    course.lessons[0].learningPoints.push({ id: 'duplicate', language: 'en-GB', code: 'T1', title: 'Duplicate' });
+    expect((await service.get(course.id)).rows[0].status).toBe('RE_CONFIRM');
+  });
   it('returns defaultContentLanguage and hydrates default language entries in by-language maps', async () => {
     const course = makeCourse();
     const prisma = {

@@ -1,3 +1,4 @@
+import { compileApplicationPlans } from '../ks/contract/application-plan';
 import {
   BadRequestException,
   ConflictException,
@@ -276,6 +277,7 @@ export class ReleasesService {
       const id = authored ? randomUUID() : undefined;
       let snapshotData: Prisma.InputJsonObject = {
         ...snapshot,
+        ...compileApplicationPlans(courseId, snapshot.pages, socraticPackage),
         editor,
         ...(socraticPackage
           ? {

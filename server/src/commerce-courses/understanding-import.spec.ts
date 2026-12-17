@@ -30,6 +30,7 @@ function makeTxMock(options?: {
       language: string;
       code: string;
       enabled: boolean;
+      questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     }>;
   }>;
 }) {
@@ -45,8 +46,14 @@ function makeTxMock(options?: {
       if (sql.includes('CourseCodeCounter')) {
         return Promise.resolve([{ n: exhibitSeq++ }]);
       }
-      return Promise.resolve([{ id: 'course-1' }]);
+      return Promise.resolve([{
+        id: 'course-1',
+        revision: 1,
+        revisionBy: null,
+        defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
+      }]);
     }),
+    $executeRaw: jest.fn().mockResolvedValue(1),
     commerceCourse: {
       findUniqueOrThrow: jest.fn().mockResolvedValue({
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
@@ -100,6 +107,7 @@ function makeTxMock(options?: {
       }),
     },
     applicationTest: {
+      findUnique: jest.fn().mockResolvedValue(null),
       findMany: jest.fn(() =>
         Promise.resolve(createdApps.map((row) => ({ code: row.code }))),
       ),
@@ -150,6 +158,94 @@ function makeTxMock(options?: {
   };
 }
 
+describe('CourseAuthoringService.saveApplicationTest', () => {
+  const body = {
+    enabled: true,
+    language: 'zh-CN',
+    scenario: 'Question',
+    referenceAnswer: 'Answer',
+  };
+
+  it('preserves multiline criteria and distinguishes clearing from an omitted field', async () => {
+    const { prisma, tx, createdApps, updatedApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const save = (assessmentCriteria?: string | null) =>
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        assessmentCriteria,
+      });
+    const text = '说明变量\n\n  接受 $x^2$ 的等价表达';
+    await save(text);
+    expect(createdApps[0]).toMatchObject({
+      ...body,
+      assessmentCriteria: text,
+    });
+    tx.applicationTest.findUnique.mockResolvedValue({ id: 'a1' });
+    await save('Updated');
+    expect(updatedApps[0]).toMatchObject({
+      where: { id: 'a1' },
+      data: { assessmentCriteria: 'Updated' },
+    });
+    await save();
+    expect(updatedApps[1].data).not.toHaveProperty('assessmentCriteria');
+    for (const blank of ['', '  \n', null]) {
+      await save(blank);
+      expect(updatedApps.at(-1)?.data).toMatchObject({
+        assessmentCriteria: null,
+      });
+    }
+  });
+
+  it('rejects a legacy single-question update of a multi-question test', async () => {
+    const { prisma, tx, updatedApps } = makeTxMock();
+    tx.applicationTest.findUnique.mockResolvedValue({ id: 'a1', questions: [
+      { id: 'one', question: 'Same', referenceAnswer: 'First' },
+      { id: 'two', question: 'Same', referenceAnswer: 'Second' },
+    ] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    await expect(service.saveApplicationTest('course-1', 'l1', body)).rejects.toMatchObject({ status: 409 });
+    expect(updatedApps).toHaveLength(0);
+    await service.saveApplicationTest('course-1', 'l1', { ...body, questions: [
+      { id: 'one', question: 'Same', referenceAnswer: 'First' },
+      { id: 'two', question: 'Same', referenceAnswer: 'Second' },
+    ] });
+    expect(updatedApps[0].data).toMatchObject({ questions: [
+      { id: 'one', referenceAnswer: 'First' }, { id: 'two', referenceAnswer: 'Second' },
+    ] });
+  });
+
+  it('rejects invalid question IDs even when disabling the test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    for (const id of ['', ' padded', 'padded ', 'x'.repeat(101)]) {
+      await expect(service.saveApplicationTest('course-1', 'l1', {
+        enabled: false, language: 'en-GB', questions: [{ id, question: 'Q', referenceAnswer: 'A' }],
+      })).rejects.toMatchObject({ status: 400 });
+    }
+    expect(createdApps).toHaveLength(0);
+  });
+
+  it('rejects non-text criteria before writing the test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        assessmentCriteria: [] as never,
+      }),
+    ).rejects.toMatchObject({ response: { code: 'VALIDATION_ERROR' } });
+    expect(createdApps).toHaveLength(0);
+  });
+});
+
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
   it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
@@ -162,9 +258,11 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     const csv = await service.downloadUnderstandingTemplate('course-1');
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
-    expect(lines[0]).toBe('Course ID,Lesson ID,Type,Question,Reference answer');
-    expect(lines[1]).toBe('C001,L001,,,');
-    expect(lines[2]).toBe('C001,L002,,,');
+    expect(lines[0]).toBe(
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
+    );
+    expect(lines[1]).toBe('C001,L001,,,,');
+    expect(lines[2]).toBe('C001,L002,,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
@@ -173,6 +271,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       'Type',
       'Question',
       'Reference answer',
+      'Assessment criteria',
     ]);
     expect(table.rows).toHaveLength(2);
   });
@@ -186,7 +285,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     );
     const template = await service.downloadUnderstandingTemplate('course-1');
     const [header, row, untouched] = template.trimEnd().split('\r\n');
-    const ids = row.replace(/,,,$/, '');
+    const ids = row.replace(/,,,,$/, '');
     const questions = Array.from(
       { length: 15 },
       (_, i) =>
@@ -196,7 +295,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       [
         header,
         ...questions,
-        `${ids},Application,Scenario,Model answer`,
+        `${ids},Application,Scenario,Model answer,"Model\nCheck"`,
         untouched,
       ].join('\r\n'),
     );
@@ -219,6 +318,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       lessonId: 'l1',
       scenario: 'Scenario',
       referenceAnswer: 'Model answer',
+      assessmentCriteria: 'Model\nCheck',
     });
   });
 
@@ -306,11 +406,46 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         where: { id: 'app-1' },
         data: {
           scenario: 'New scenario',
+          assessmentCriteria: null,
           referenceAnswer: 'New answer',
           enabled: true,
         },
       },
     ]);
+  });
+
+  it('rejects a legacy import over a disabled multi-question test', async () => {
+    const { prisma, updatedApps, createdApps } = makeTxMock({ lessons: [{
+      id: 'l1', code: 'L001', sortOrder: 1,
+      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
+        questions: [{ id: 'one', question: 'One', referenceAnswer: 'A' }, { id: 'two', question: 'Two', referenceAnswer: 'B' }] }],
+    }] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+    });
+    expect(result.added).toBe(0);
+    expect(result.errors).toEqual([{ row: 2, message: 'L001 already has an Application Test' }]);
+    expect(updatedApps).toHaveLength(0);
+    expect(createdApps).toHaveLength(0);
+  });
+
+  it('replaces the stored question when a legacy import re-enables a single JSON question', async () => {
+    const { prisma, updatedApps } = makeTxMock({ lessons: [{
+      id: 'l1', code: 'L001', sortOrder: 1,
+      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
+        questions: [{ id: 'old', question: 'Old', referenceAnswer: 'Old answer' }] }],
+    }] });
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'legacy.csv',
+      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+    });
+    expect(result.errors).toEqual([]);
+    expect(updatedApps[0].data).toMatchObject({ enabled: true, questions: [
+      { id: 'legacy', question: 'Replacement', referenceAnswer: 'Answer' },
+    ] });
   });
 
   it('imports explicit Chinese Knowledge and Application rows without modifying the English application', async () => {

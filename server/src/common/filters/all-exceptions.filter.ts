@@ -122,6 +122,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
       data: null,
       error: details ? { code, message, details } : { code, message },
     };
+    if (status === 429 && typeof details?.retryAfterMs === 'number') {
+      response.setHeader(
+        'Retry-After',
+        String(Math.ceil(details.retryAfterMs / 1000)),
+      );
+    }
     response.status(status).json(body);
   }
 

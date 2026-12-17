@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 // X（用户现场，SIT）：课程包导入后手动补内容时，任何一次课程重载（上传展品、保存/删除展品……
 // 都会走 onReload）都会把 CourseContentSection 里未保存的草稿重置成服务器快照。
 // 用户步骤：Course Content → 输入学习文本 / 课时标题简介（不点底部 Save）→「+ Upload exhibits」
@@ -13,7 +14,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 
 import type { CourseDetail, CourseIssue } from '../src/backoffice/contracts/course'
@@ -114,15 +115,9 @@ function installEditorServer(initial: CourseDetail): EditorServer {
     return { data: {} }
   })
   fake.on('PUT', new RegExp(`^/api/backoffice/courses/${id}/lessons/${lessonId}/exhibits/`), { data: {} })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}`, (call) => {
-    const body = call.body as { language: string; title?: string; description?: string; textHtml?: string }
-    const localization = current.lessons[0].localizations.find((item) => item.language === body.language)
-    if (localization) {
-      if (body.title !== undefined) localization.title = body.title
-      if (body.description !== undefined) localization.description = body.description
-      if (body.textHtml !== undefined) localization.textHtml = body.textHtml
-    }
-    if (body.description !== undefined && body.description.trim()) {
+  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/study`, (call) => {
+    const reply = acceptStudy(current, call)
+    if (reply.data.accepted.descEn?.trim()) {
       // 服务器重算完整性：补上简介后，这条 REQUIRED 消失。
       current.completeness.issues = (current.completeness.issues ?? []).filter(
         (issue) => !(issue.step === 'COURSE_CONTENT' && issue.lessonId === lessonId && issue.field === 'description'),
@@ -134,31 +129,8 @@ function installEditorServer(initial: CourseDetail): EditorServer {
         step.infoComplete = true
       }
     }
-    return { data: structuredClone(current) }
+    return reply
   })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/readings`, (call) => {
-    const body = call.body as { readings: Array<{ id?: string; type: string; title: string; author: string; whyRecommended: string }> }
-    const saved = body.readings.map((row, index) => ({
-      id: row.id ?? `reading-${index + 1}`,
-      lessonId,
-      language: 'en-GB',
-      type: row.type,
-      title: row.title,
-      author: row.author,
-      whyRecommended: row.whyRecommended,
-      sortOrder: index,
-    }))
-    current.lessons[0].readings = saved
-    return { data: { readings: saved.map(({ id }) => ({ id })) } }
-  })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/learning-points`, (call) => {
-    const body = call.body as { language: string; points: Array<{ id?: string; code?: string; title: string; timeSeconds: number | null }> }
-    current.lessons[0].learningPoints = current.lessons[0].learningPoints.filter((point) => point.source !== 'VIDEO' || point.language !== body.language)
-    const points = body.points.map((point, index) => ({ ...point, id: point.id ?? `saved-${body.language}-${index}`, lessonId, language: body.language, source: 'VIDEO', code: point.code ?? `V${index + 1}`, sortOrder: index }))
-    current.lessons[0].learningPoints.push(...points)
-    return { data: { points: points.map(({ id, code }) => ({ id, code })) } }
-  })
-  fake.on('PUT', `/api/backoffice/courses/${id}/lessons/${lessonId}/triggers`, { data: {} })
 
   return {
     fake,
@@ -295,9 +267,9 @@ test('切换内容语言仍是身份变化：草稿从服务器整份重新取�
   const marker = 'PROBE-TEXT-EN-ONLY-20261123'
   typeStudyText(marker)
 
-  const zhPill = screen.getByTestId('study-lang-zh-CN')
-  assert.ok(zhPill, 'content language pill should be rendered for a bilingual course')
-  fireEvent.click(zhPill)
+  const language = screen.getByRole('combobox', { name: 'Content language' })
+  assert.ok(language, 'top content language selector should be rendered for a bilingual course')
+  fireEvent.change(language, { target: { value: 'zh-CN' } })
 
   await waitFor(() => {
     assert.match(textEditor().innerHTML, /贝塔标题/, 'Chinese draft should come from the server snapshot')
@@ -325,7 +297,7 @@ test('保存中文学习与探索后保留尚未保存的英文正文草稿', as
   typeStudyText(englishMarker)
   await new Promise((resolve) => setTimeout(resolve, 600))
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   const chineseMarker = 'SAVED-CHINESE-BODY-20261201'
   typeStudyText(chineseMarker)
@@ -334,10 +306,11 @@ test('保存中文学习与探索后保留尚未保存的英文正文草稿', as
 
   assert.match(server!.current().lessons[0].localizations.find((row) => row.language === 'zh-CN')?.textHtml ?? '', new RegExp(chineseMarker))
   assert.doesNotMatch(server!.current().lessons[0].localizations.find((row) => row.language === 'en-GB')?.textHtml ?? '', new RegExp(englishMarker))
-  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
-  assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { textHtml?: string }).textHtml?.includes(chineseMarker)))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}/study`)
+  assert.equal(lessonPuts.length, 1)
+  assert.ok(lessonPuts.some((call) => (call.body as { language?: string; textHtml?: string }).language === 'zh-CN' && (call.body as { patch: {textHtml?: string} }).patch.textHtml?.includes(chineseMarker)))
 
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, new RegExp(englishMarker)))
   assert.doesNotMatch(textEditor().innerHTML, new RegExp(chineseMarker))
   fireEvent.click(screen.getByRole('button', { name: 'Video' }))
@@ -377,8 +350,9 @@ test('Y 的良性路径：lesson info 填好并保存后，服务器重算的必
   await waitForReloadToApply()
 
   // 保存序列确实把双语课时信息发给了服务器。
-  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}`)
-  assert.ok(lessonPuts.some((call) => (call.body as { description?: string }).description === 'PROBE-DESC-SAVED-20261123'))
+  const lessonPuts = server!.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/lessons/${lessonId}/study`)
+  assert.equal(lessonPuts.length, 1)
+  assert.ok(lessonPuts.some((call) => (call.body as {patch: { descEn?: string }}).patch.descEn === 'PROBE-DESC-SAVED-20261123'))
   // 保存后按服务器新快照刷新：必填提示消失，输入值保留。
   await waitFor(() => {
     assert.equal(screen.queryAllByTestId('field-issue').length, 0, 'Required should clear after save + reload')
@@ -395,7 +369,7 @@ test('Bug 6: 切换语言保留未保存的共享字段（标题/简介/阅读�
   fireEvent.change(screen.getByTestId('lesson-desc-zh'), { target: { value: 'SHARED-DESC-ZH' } })
   fireEvent.change(screen.getByTestId('reading-title'), { target: { value: 'SHARED-BOOK-TITLE' } })
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
 
   await waitFor(() => {
     assert.match(textEditor().innerHTML, /贝塔标题/)
@@ -414,7 +388,7 @@ test('Bug 6: 在 zh-CN 保存后同步共享字段到 en-GB 草稿；若 en-GB �
 
   // Scenario A: only shared field edited in en-GB, then switched to zh-CN and saved -> en-GB draft removed
   fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-ONLY-TITLE' } })
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.ok(window.sessionStorage.getItem(enKey)))
 
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -422,12 +396,12 @@ test('Bug 6: 在 zh-CN 保存后同步共享字段到 en-GB 草稿；若 en-GB �
   await waitFor(() => assert.equal(window.sessionStorage.getItem(enKey), null, 'clean other-language draft should be removed after shared save'))
 
   // Scenario B: shared + language-specific edited in en-GB, switched to zh-CN and saved -> en-GB keeps textHtml and syncs shared base/draft
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
   typeStudyText('UNSAVED-EN-ONLY')
   fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'SHARED-AND-LOCAL-TITLE' } })
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => assert.ok(server!.detailGets() >= 3))
@@ -444,7 +418,7 @@ test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保�
   await openContentTab()
 
   fireEvent.change(screen.getByTestId('lesson-title-zh'), { target: { value: 'SHARED-ONLY-TITLE-ZH' } })
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   assert.equal((screen.getByTestId('lesson-title-zh') as HTMLInputElement).value, 'SHARED-ONLY-TITLE-ZH')
 
@@ -453,11 +427,11 @@ test('Bug 6: 仅修改共享字段切换语言时不误报其他语言有未保�
   assert.equal(Boolean(screen.queryByTestId('study-lang-dirty-en-GB')), false)
   assert.equal(Boolean(screen.queryByTestId('content-other-draft-note')), false)
 
-  fireEvent.click(screen.getByTestId('study-lang-en-GB'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /Alpha heading/))
   typeStudyText('EN-SPECIFIC-BODY')
 
-  fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
   await waitFor(() => assert.match(textEditor().innerHTML, /贝塔标题/))
   await screen.findByTestId('study-lang-dirty-en-GB')
   await screen.findByTestId('content-other-draft-note')
@@ -515,3 +489,35 @@ test('the sign-in header switches locale without adding URL parameters or writin
     fake.restore()
   }
 })
+
+for (const action of ['lesson', 'language', 'edit', 'unchanged'] as const) {
+  test(`Word conversion only applies to its original unchanged draft after ${action}`, async () => {
+    const detail = fixture()
+    const second = structuredClone(detail.lessons[0])
+    second.id = 'second'
+    second.code = 'L002'
+    second.sortOrder = 2
+    for (const loc of second.localizations) {
+      loc.lessonId = second.id
+      loc.title = 'Second lesson'
+      loc.textHtml = '<p>Other draft</p>'
+    }
+    detail.lessons.push(second)
+    const editor = renderEditor(detail)
+    const upload = Promise.withResolvers<{ data: { html: string } }>()
+    const path = `/api/backoffice/courses/${detail.id}/docx`
+    editor.fake.on('POST', path, () => upload.promise)
+    await openContentTab()
+    const input = document.querySelector<HTMLInputElement>('input[accept=".docx"]')!
+    fireEvent.change(input, { target: { files: [new File(['word'], 'sample.docx')] } })
+    await waitFor(() => assert.ok(input.disabled))
+    if (action === 'lesson') fireEvent.click(screen.getByRole('button', { name: /Second lesson/ }))
+    if (action === 'language') fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+    if (action === 'edit') typeStudyText('Newer changes')
+    const expected = { lesson: 'Other draft', language: '贝塔标题', edit: 'Newer changes', unchanged: 'Converted Word' }[action]
+    if (action !== 'unchanged') await waitFor(() => assert.ok(textEditor().textContent?.includes(expected)))
+    await act(async () => { upload.resolve({ data: { html: '<p>Converted Word</p>' } }) })
+    await waitFor(() => assert.equal(document.querySelector<HTMLInputElement>('input[accept=".docx"]')?.disabled, false))
+    assert.ok(textEditor().textContent?.includes(expected), textEditor().innerHTML)
+  })
+}

@@ -1,3 +1,5 @@
+import { withSocraticOpening } from './tutor/socratic-opening';
+import { assertedMistake } from './tutor/student-response.fixture';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
 import type { TutorRunMetadata } from './tutor/lecture-turn-source';
 import { lectureQuestionLookup } from './tutor/lecture-question-reference';
@@ -206,6 +208,260 @@ it('answers reading requests from the selected release without involving the mod
   expect(response).not.toHaveBeenCalled();
 });
 
+it('L07 L10 L19 translates the ordinary Socratic question and reads only its signed original', async () => {
+  const q = 'Which direction does the balance move?';
+  const claim = '减少一定会让余额变大。';
+  const { service, knowledge } = setup(async function* (opts) {
+    if (opts.messages[0].content.includes('You classify a Socratic')) {
+      yield JSON.stringify({
+        kind: 'match',
+        cardId: 'loss',
+        depth: 'low',
+        evidence: claim,
+        ...assertedMistake(claim),
+      });
+      return;
+    }
+    yield await Promise.resolve('余额会朝哪个方向变化？');
+  });
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    pages: [],
+    socraticPackage: {
+      version: 1,
+      references: [],
+      misunderstandings: [
+        {
+          id: 'loss',
+          name: 'Sign',
+          description: claim,
+          answerMd: 'A decrease lowers the balance.',
+          definitions: [],
+          questions: [
+            { id: 'q', depth: 'low', question: q, answerMd: 'It falls.' },
+          ],
+        },
+      ],
+    },
+  }));
+  const send = socraticChat(service, 'portal');
+  expect((await send(claim)).text).toMatch(
+    /^我们先[^？]+\n\n余额会朝哪个方向变化？$/u,
+  );
+  expect((await send('查看原文')).text).toBe(q);
+  expect((await send('查看答案原文')).text).not.toContain('It falls.');
+});
+
+function socraticChat(service: AiChatService, channel: string) {
+  const history: NonNullable<ChatStreamDto['history']> = [];
+  return async function send(message: string) {
+    const dto = {
+      message,
+      mode: 'SOCRATIC' as const,
+      conversationId: 'ordinary',
+      locale: 'en-GB' as const,
+      history,
+    };
+    let trace: string | undefined;
+    const done = (runtime: TutorRunMetadata) => {
+      trace = runtime.socraticTrace;
+    };
+    const chunks: string[] = [];
+    for await (const part of channel === 'portal'
+      ? service.streamLearnerChat(
+          { ...dto, externalCourseId: 'modeling-life', userId: 'student' },
+          undefined,
+          done,
+        )
+      : service.streamChat(
+          { ...dto, courseId: COURSE_ID },
+          undefined,
+          done,
+          'teacher',
+        ))
+      chunks.push(part);
+    expect(chunks).toHaveLength(1);
+    history.push(
+      { role: 'user', content: message },
+      { role: 'assistant', content: chunks[0], socraticTrace: trace },
+    );
+    return { text: chunks[0], trace };
+  };
+}
+
+it.each(['portal', 'backoffice'])(
+  'guides a definition without cards and explains only the second miss on %s',
+  async (channel) => {
+    const definition = 'A state space is the set of possible states.';
+    const prompt =
+      'How could you describe together every reading a thermometer could have?';
+    const hint = 'Which other reading could you record?';
+    const replies = [
+      { kind: 'ask', question: prompt, explanation: definition },
+      { kind: 'hint', question: hint, explanation: definition },
+      { kind: 'summary' },
+      { kind: 'unavailable' },
+      {
+        kind: 'direct',
+        explanation: definition,
+        resolved: true,
+        source: definition,
+      },
+    ];
+    const { service, knowledge } = setup(async function* (opts) {
+      expect(opts.messages[0].content).toContain('SOCRATIC TURN');
+      if (replies.length === 1)
+        expect(opts.messages[0].content).toContain('"firstAttempt":"Hint"');
+      const json = JSON.stringify(replies.shift());
+      yield json.slice(0, 15);
+      yield json.slice(15);
+    });
+    jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+      id,
+      courseId: COURSE_ID,
+      versionTag: 'v1',
+      pages: [{ title: 'State space', contentMd: definition }],
+      teachingPackage: bookPackage,
+      ...(channel === 'backoffice'
+        ? {
+            socraticPackage: {
+              version: 1 as const,
+              misunderstandings: [],
+              references: [],
+            },
+          }
+        : {}),
+    }));
+    const send = socraticChat(service, channel);
+    const first = await send('What is a state space?');
+    expect(first.text).toBe(
+      withSocraticOpening(prompt, false, {
+        start: 'task',
+        route: ['task', 'reasoning'],
+      }),
+    );
+    expect(first.trace).toBeTruthy();
+    expect((await send('Hint')).text).toBe(
+      'Let’s break this into a smaller step.\n\n' + hint,
+    );
+    expect((await send('What books do you recommend?')).text).not.toContain(
+      bookReason,
+    );
+    expect((await send('Summarize our progress')).text).toContain(prompt);
+    expect((await send('Tell me')).text).toContain('could not verify');
+    expect(await send('Tell me')).toEqual({
+      text: definition,
+      trace: undefined,
+    });
+  },
+);
+
+it.each(['portal', 'backoffice'])(
+  'closes the ordinary question before a confirmed correction and never reopens it on %s',
+  async (channel) => {
+    const goal = 'How can we compare the speed of two runners?';
+    const original =
+      'What would you measure when the two runners follow the same route?';
+    const mistake = 'The shape of the route tells me the speed.';
+    const correction = 'The **shape** of the route does not determine speed.';
+    const question =
+      'On the same route, how would a shorter finishing time affect average speed?';
+    const source =
+      'For the same distance, a shorter finishing time means a higher average speed.';
+    const prompts: string[] = [];
+    const { service, knowledge } = setup(async function* (opts) {
+      const prompt = opts.messages[0].content;
+      const data = opts.messages[1].content;
+      if (prompt.includes('You classify a Socratic')) {
+        const { message, pending } = JSON.parse(data) as {
+          message: string;
+          pending?: unknown;
+        };
+        yield JSON.stringify(
+          pending
+            ? { kind: 'correct', evidence: message }
+            : message === mistake
+              ? {
+                  kind: 'match',
+                  ...assertedMistake(message),
+                  cardId: 'speed',
+                  depth: 'low',
+                  evidence: message,
+                }
+              : { kind: 'none' },
+        );
+      } else if (prompt.startsWith('Write one open follow-up')) {
+        yield JSON.stringify({ question, source: 1, evidence: source });
+      } else if (prompt.startsWith('Verify a corrective')) {
+        yield JSON.stringify({
+          supported: true,
+          answer: 'Average speed increases.',
+          evidence: source,
+        });
+      } else {
+        prompts.push(prompt);
+        yield JSON.stringify(
+          prompts.length === 1
+            ? { kind: 'ask', question: original }
+            : {
+                kind: 'insufficient',
+                resolved: true,
+                explanation: 'For the same distance, measure the time taken.',
+                source,
+              },
+        );
+      }
+    });
+    jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+      id,
+      courseId: COURSE_ID,
+      versionTag: 'v1',
+      pages: [{ title: 'Speed', contentMd: source }],
+      socraticPackage: {
+        version: 1,
+        references: [],
+        misunderstandings: [
+          {
+            id: 'speed',
+            name: 'Speed from shape',
+            description: mistake,
+            answerMd: correction,
+            definitions: [],
+            questions: [],
+          },
+        ],
+      },
+    }));
+    const send = socraticChat(service, channel);
+    expect((await send(goal)).text).toBe(
+      withSocraticOpening(original, false, {
+        start: 'task',
+        route: ['task', 'reasoning'],
+      }),
+    );
+    const firstMiss = await send(mistake);
+    expect(firstMiss.text).toMatch(/\?$/u);
+    expect(firstMiss.text).not.toContain(correction);
+    const opened = await send('I still don’t know how to do this.');
+    expect(opened.text).toBe(
+      [
+        'For the same distance, measure the time taken.',
+        correction,
+        question,
+      ].join('\n\n'),
+    );
+    expect(opened.trace).toBeTruthy();
+    const verified = await send('The average speed is higher.');
+    expect(verified.text).toBe('Correct.\n\n' + source);
+    expect(verified.trace).toBeUndefined();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain(original);
+    expect(prompts[1]).toContain(goal);
+  },
+);
+
 it('continues an approved Socratic exercise on Portal and Backoffice using completed turn metadata', async () => {
   const statement = 'The curve alone tells me the speed.';
   const correction = 'The shape **alone** does not tell us the speed.';
@@ -217,8 +473,11 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
   const practiceAnswer = 'It specifies the starting state.';
   const testReply = 'Time taken.';
   const { service, knowledge, write } = setup(async function* (opts) {
-    if (!opts.messages[0].content.startsWith('You classify a Socratic')) {
-      yield 'Default Socratic reply.';
+    if (!opts.messages[0].content.includes('You classify a Socratic')) {
+      yield JSON.stringify({
+        kind: 'ask',
+        question: 'What observation could you use?',
+      });
       return;
     }
     const { message, pending } = JSON.parse(opts.messages[1].content) as {
@@ -229,18 +488,29 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
       expect(pending.professorAnswer).toBe(
         message === testReply
           ? lowAnswer
-          : message === 'Distance per time.'
+          : message === 'Distance per time. Please give me more practice.'
             ? mediumAnswer
             : practiceAnswer,
       );
       if (message === 'The starting state.')
         expect(pending.independentPractice).toBe(true);
-      yield JSON.stringify({ kind: 'correct', evidence: message });
+      yield JSON.stringify({
+        kind: 'correct',
+        evidence: message,
+        practice:
+          message === 'Distance per time. Please give me more practice.',
+      });
       return;
     }
     yield JSON.stringify(
       message === statement
-        ? { kind: 'match', cardId: 'speed', depth: 'low', evidence: statement }
+        ? {
+            kind: 'match',
+            cardId: 'speed',
+            depth: 'low',
+            evidence: statement,
+            ...assertedMistake(statement),
+          }
         : { kind: 'none' },
     );
   });
@@ -338,7 +608,10 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
         trace = runtime.socraticTrace;
       }),
     );
-    expect(first).toBe(`${correction}\n\n${lowQuestion}`);
+    expect(first).toBe(
+      withSocraticOpening(lowQuestion, false, { start: 'card' }),
+    );
+    expect(first).not.toContain(correction);
     expect(trace).toBeTruthy();
     const history = [
       { role: 'user' as const, content: statement },
@@ -351,7 +624,8 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
         readingTrace = runtime.socraticTrace;
       }),
     );
-    expect(readingAnswer).toContain(bookReason.split('\n\n')[1]);
+    expect(readingAnswer).toContain('Modeling for Beginners');
+    expect(readingAnswer).not.toContain(bookReason.split('\n\n')[1]);
     expect(readingTrace).toBeTruthy();
     history.push(
       { role: 'user' as const, content: readingQuestion },
@@ -383,22 +657,28 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
     });
     let practiceTrace: string | undefined;
     const third = await collect(
-      send('Distance per time.', gradedHistory, (runtime) => {
-        practiceTrace = runtime.socraticTrace;
-      }),
+      send(
+        'Distance per time. Please give me more practice.',
+        gradedHistory,
+        (runtime) => {
+          practiceTrace = runtime.socraticTrace;
+        },
+      ),
     );
     expect(third).toBe(`Correct.\n\n${mediumAnswer}\n\n${practiceQuestion}`);
     expect(practiceTrace).toBeTruthy();
     const gradedPractice = await collect(
       send('The starting state.', [
         ...gradedHistory,
-        { role: 'user', content: 'Distance per time.' },
+        {
+          role: 'user',
+          content: 'Distance per time. Please give me more practice.',
+        },
         { role: 'assistant', content: third, socraticTrace: practiceTrace },
       ]),
     );
-    expect(gradedPractice.startsWith(`Correct.\n\n${practiceAnswer}`)).toBe(
-      true,
-    );
+    expect(gradedPractice.startsWith('Correct.')).toBe(true);
+    expect(gradedPractice).toContain(practiceAnswer);
     expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
       decision: 'correct',
       action: 'practice_answer',
@@ -412,7 +692,9 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
           { role: 'assistant', content: 'Lecture answer' },
         ]),
       ),
-    ).toBe('Default Socratic reply.');
+    ).toBe(
+      'Let’s identify the key conditions, then work through the reasoning.\n\nWhat observation could you use?',
+    );
     const onAbort = jest.fn();
     const interrupted = send(statement, [], onAbort);
     await interrupted.next();
@@ -2775,13 +3057,18 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     expect(decisions).toBe(6);
   });
 
-  it('registers the active chat service directly for chat and evaluation', () => {
+  it('registers AI testing and learner assessment without an admin assessment preview', () => {
     const registration = AiModule.register({
       adminApi: true,
       learnerApi: true,
+      evaluationDb: { provide: 'EVALUATION_DB', useValue: {} },
       knowledge: { provide: 'test-knowledge', useValue: {} },
     });
     expect(registration.providers).toContain(AiChatService);
+    const controllers = registration.controllers?.map((item) => item.name);
+    expect(controllers).toContain('EvaluationController');
+    expect(controllers).toContain('ApplicationAssessmentController');
+    expect(controllers).not.toContain('AssessmentPreviewController');
   });
 
   it('on Portal, grounds the exact question in professor QA and uses D7 evidence for the nearby question', async () => {
@@ -2924,7 +3211,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       let options: LlmStreamOptions | undefined;
       const { service, configs } = setup(async function* (received) {
         options = received;
-        yield '测试答复';
+        yield JSON.stringify({ kind: 'ask', question: '你会先检查哪个条件？' });
       });
       await expect(
         collect(
@@ -2939,7 +3226,9 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
             history: [],
           }),
         ),
-      ).resolves.toBe('测试答复');
+      ).resolves.toBe(
+        '我们先理清问题的关键条件，再梳理推理过程。\n\n你会先检查哪个条件？',
+      );
       expect(configs.resolveTutorRun).toHaveBeenCalledWith(
         COURSE_ID,
         LIVE_RELEASE,
@@ -3583,14 +3872,30 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
       COURSE_ID,
       'portal',
       undefined,
+      undefined,
     );
 
     await collect(
-      service.streamLearnerChat(learnerDto({ channel: 'study-group' })),
+      service.streamLearnerChat(
+        learnerDto({ userId: 'student', regenerate: true }),
+      ),
+    );
+    expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
+      COURSE_ID,
+      'lecture',
+      'student',
+      true,
+    );
+
+    await collect(
+      service.streamLearnerChat(
+        learnerDto({ channel: 'study-group', groupSessionId: 'room-a' }),
+      ),
     );
     expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
       COURSE_ID,
       'study-group',
+      'room-a',
       undefined,
     );
   });
@@ -3623,7 +3928,9 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     const { service, knowledge } = setup(async function* (opts) {
       providerCalls += 1;
       requests.push(opts);
-      yield 'course answer';
+      yield opts.messages[0].content.includes('SOCRATIC TURN')
+        ? JSON.stringify({ kind: 'ask', question: 'Which quantity changes?' })
+        : 'course answer';
     });
     (knowledge.retrieveChunks as jest.Mock)
       .mockResolvedValueOnce([])
@@ -3653,7 +3960,9 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
         message: 'Is (3,7) a location in the ocean?',
       }),
     );
-    expect(answer).toBe('course answer');
+    expect(answer).toBe(
+      'Let’s identify the key conditions, then work through the reasoning.\n\nWhich quantity changes?',
+    );
     expect(knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
     expect(knowledge.retrieveChunks).toHaveBeenCalledWith(
       TEST_RELEASE,
@@ -3817,7 +4126,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     expect(prompts.at(-1)).not.toContain('Chapter 1 - Newton cooling');
   });
 
-  it('两种模式均不修改模型输出中的 Sources', async () => {
+  it('Lecture 保留 Sources，Socratic 不透传未经校验的原文与引文', async () => {
     const orphan = '哪个变量更合适？\n\nSources\n[1] Chapter 1 — State space';
     const { service } = setup(async function* () {
       yield orphan;
@@ -3825,7 +4134,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     const socratic = await collect(
       service.streamChat({ ...dto(), mode: 'SOCRATIC' }),
     );
-    expect(socratic).toBe(orphan);
+    expect(socratic).not.toContain('Sources');
     expect(await collect(service.streamChat(dto()))).toBe(orphan);
 
     const cited =
@@ -3835,7 +4144,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     });
     expect(
       await collect(citedService.streamChat({ ...dto(), mode: 'SOCRATIC' })),
-    ).toBe(cited);
+    ).not.toContain('一维');
   });
 
   it('英文会话总结只用当轮问题检索，历史单独传给模型', async () => {
@@ -3900,7 +4209,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
         message: 'What about that other thing?',
       }),
     );
-    expect(answer).toBe('unexpected');
+    expect(answer).toContain('could not verify');
     expect(knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
     expect(providerCalls).toBe(1);
   });
@@ -4364,7 +4673,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
         message: "What's tomorrow's weather in London?",
       }),
     );
-    expect(socratic).toBe('unexpected');
+    expect(socratic).not.toBe('unexpected');
 
     const lecture = await collect(
       service.streamChat({
@@ -4649,6 +4958,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
       expect.any(String),
       'admin-test',
+      undefined,
       undefined,
     );
   });

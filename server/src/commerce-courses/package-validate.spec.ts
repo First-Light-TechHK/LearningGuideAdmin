@@ -102,3 +102,26 @@ describe('v2 multi-video package content', () => {
     expect(codes).not.toContain('LESSON_VIDEO_MISSING');
   });
 });
+
+it('accepts overlapping legacy points while rejecting explicitly authored overlapping windows', () => {
+  const payload = course(100, 1);
+  const lesson = payload.lessons[0];
+  lesson.exhibits = ['E01', 'E02'].map(code => ({ code, type: 'IMAGE', localized: { 'en-GB': { title: code } } }));
+  const video = lesson.localized['en-GB'].video!;
+  video.exhibitTriggers = [{ exhibitRef: 'E01', timeSeconds: 10 }, { exhibitRef: 'E02', timeSeconds: 20 }];
+  expect(validateCourseContent(payload).errors.map(e => e.code)).not.toContain('OVERLAPPING_TRIGGER_WINDOWS');
+  video.exhibitTriggers[0].endTimeSeconds = 25;
+  expect(validateCourseContent(payload).errors.map(e => e.code)).toContain('OVERLAPPING_TRIGGER_WINDOWS');
+});
+
+it('reports malformed localized variants and invalid application question IDs', () => {
+  const payload = course(100, 30);
+  payload.lessons[0].understandingByLanguage = { 'zh-CN': null } as never;
+  expect(validateCourseContent(payload).errors.map(issue => issue.code)).toContain('UNDERSTANDING_INVALID');
+  for (const id of ['', ' padded', 'padded ', 'x'.repeat(101)]) {
+    payload.lessons[0].understandingByLanguage = undefined;
+    payload.lessons[0].applicationTest = { enabled: true, scenario: 'Q', referenceAnswer: 'A',
+      questions: [{ id, question: 'Q', referenceAnswer: 'A' }] };
+    expect(validateCourseContent(payload).errors.map(issue => issue.code)).toContain('UNDERSTANDING_INVALID');
+  }
+});

@@ -1,3 +1,5 @@
+import { deliveryIssue, LESSON_CONTENT_LIMITS } from './lesson-delivery';
+import { lessonProjection } from './lesson-projection';
 import { computeCompleteness } from './completeness';
 import {
   snapshotToCompletenessInput,
@@ -300,4 +302,199 @@ describe('published multilingual trial windows', () => {
       }
     }
   });
+});
+
+it('rejects an unreadable text variant at the same check used under the publication lock', () => {
+  const draft = snapshot(course => {
+    course.learningMode = 'VIDEO_AND_TEXT';
+    course.lessons[0].localizations[0].textHtml = '<h1>Reading</h1><p>' + 'x'.repeat(5 * 1024 * 1024 + 1) + '</p>';
+  });
+  const result = computeCompleteness(snapshotToCompletenessInput(draft, noTrial));
+  expect(result.issues.map(issue => issue.code)).toContain('LESSON_DELIVERY_LIMIT');
+  expect(result.canPublish).toBe(false);
+  expect(result.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
+});
+
+describe('student handoff', () => {
+  const exhibit = () => ({
+    code: 'E001',
+    type: 'IMAGE',
+    mediaAssetId: 'picture',
+    thumbnailAssetId: 'thumb',
+    sourceText: 'Museum Archive',
+    localized: {
+      'en-GB': { title: 'Compass', description: 'A compass' },
+      'zh-CN': { title: '指南针', description: '古代指南针' },
+    },
+  });
+
+  it.each(['en-GB', 'zh-CN'] as const)(
+    'checks published exhibit text by field and language (%s)',
+    (language) => {
+      const draft = snapshot((course) => {
+        course.learningLanguages = ['en-GB', 'zh-CN'];
+        course.learningMode = 'TEXT_ONLY';
+        for (const loc of course.lessons[0].localizations) {
+          loc.textHtml =
+            '<h1>Topic</h1><p>Body</p><figure data-exhibit-code="E001">Map</figure>';
+        }
+      });
+      const item = exhibit();
+      draft.course.lessons[0].exhibits = [item];
+      const check = () =>
+        computeCompleteness(snapshotToCompletenessInput(draft, noTrial));
+      for (const [field, maximum] of [
+        ['title', 255],
+        ['description', 5000],
+        ['sourceText', 2000],
+      ] as const) {
+        const set = (value: string) => {
+          if (field === 'sourceText') item.sourceText = value;
+          else item.localized[language][field] = value;
+        };
+        const valid = '文'.repeat(maximum - 2) + '🌱';
+        set(valid);
+        expect(check().canPublish).toBe(true);
+        for (const bad of [valid + 'x', 'ab\u0001c']) {
+          set(bad);
+          const result = check();
+          expect(result.canPublish).toBe(false);
+          expect(result.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
+          const problems = result.issues.filter(
+            (issue) => issue.field === 'exhibits[E001].' + field,
+          );
+          expect(problems).toHaveLength(1);
+          expect(problems[0].rowKey).toBe('E001');
+          expect(problems[0].language).toBe(
+            field === 'sourceText' ? undefined : language,
+          );
+          expect(problems[0].code).toBe(
+            bad.length > maximum
+              ? 'DELIVERY_TEXT_TOO_LONG'
+              : 'DELIVERY_TEXT_INVALID',
+          );
+          expect(
+            result.issues.filter((issue) => issue.field === 'text'),
+          ).toEqual([]);
+        }
+        set(valid);
+      }
+    },
+  );
+
+  it('reports the actual lesson and point titles that exceed learner limits', () => {
+    const draft = snapshot((course) => {
+      const lesson = course.lessons[0];
+      lesson.localizations[0].title = 'T'.repeat(256);
+      lesson.learningPoints[0].title = 'V'.repeat(256);
+    });
+    const result = computeCompleteness(
+      snapshotToCompletenessInput(draft, noTrial),
+    );
+    expect(result.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
+    expect(result.issues.map((issue) => issue.field)).toEqual([
+      'title',
+      'videoLearningPoints[V1].title',
+    ]);
+  });
+
+  it.each([true, false])(
+    'keeps source, localized description and thumbnail for video and reading (segmented %s)',
+    (segmented) => {
+      const draft = snapshot();
+      const lesson = draft.course.lessons[0];
+      const loc = lesson.localizations[1];
+      loc.videoAssetId = 'video';
+      if (segmented)
+        loc.videoSegments = [
+          { id: 's1', assetId: 'video', durationSeconds: 30 },
+        ];
+      loc.textHtml = '<p>Body</p><figure data-exhibit-code="E001">Map</figure>';
+      lesson.exhibits = [exhibit()];
+      lesson.triggers = [
+        { language: 'zh-CN', timeSeconds: 3, exhibitCode: 'E001' },
+      ];
+      const contents = lessonProjection.rebuildContents(
+        lesson,
+        draft,
+        'course',
+        'zh-CN',
+      ) as { nodes: unknown[] }[];
+      expect(contents).toHaveLength(2);
+      const resources = lessonProjection.resources(lesson, 'zh-CN', 'course');
+      for (const node of [
+        resources.exhibits[0],
+        ...contents.map((row) => row.nodes[0]),
+      ]) {
+        expect(node).toMatchObject({
+          title: '指南针',
+          description: '古代指南针',
+          source: 'Museum Archive',
+          thumbnail: '/api/portal/v1/media/course/assets/thumb',
+        });
+      }
+    },
+  );
+
+  it('keeps an independent valid lesson from hiding an oversized publication', () => {
+    const draft = snapshot(course => {
+      const bad = structuredClone(course.lessons[0]);
+      bad.id = 'l2';
+      bad.code = 'L002';
+      bad.sortOrder = 1;
+      bad.localizations[0].textHtml = 'x'.repeat(LESSON_CONTENT_LIMITS.htmlCharacters + 1);
+      course.lessons.push(bad);
+    });
+    const result = computeCompleteness(snapshotToCompletenessInput(draft, noTrial));
+    expect(result.steps.content.lessons[0].studyComplete).toBe(true);
+    expect(result.canPublish).toBe(false);
+    expect(result.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
+  });
+
+  it('counts the UTF-8 bytes of the entire delivery including the trial and nodes', () => {
+    const html = '字'.repeat(3_000_000);
+    expect(deliveryIssue([{html}])).toBeUndefined();
+    expect(deliveryIssue([{html, previewHtml:html}])).toBe('bytes');
+    expect(deliveryIssue([{html:'x'.repeat(LESSON_CONTENT_LIMITS.htmlCharacters)}])).toBeUndefined();
+    expect(deliveryIssue([{html:'<img src="data:image/png;base64,YQ==">'}])).toBe('inline');
+  });
+
+  it('uses the lesson scope to resolve E001, Word pictures and the single shared reading list', () => {
+    const draft = snapshot(course => {
+      const lesson = course.lessons[0];
+      lesson.exhibits.push({code:'E001', type:'IMAGE', mediaAssetId:'diagram',
+        thumbnailAssetId:null,sourceText:null,localized:{'zh-CN':{title:'运动图'}}});
+      lesson.localizations[1].textHtml = '<figure data-exhibit-code="E001">E001</figure>' +
+        '<img src="/api/backoffice/courses/owner/media/picture">' +
+        '<img src="/api/backoffice/courses/foreign/media/other">';
+    });
+    const lesson = draft.course.lessons[0];
+    const resources = lessonProjection.resources(lesson,'zh-CN','owner');
+    expect(resources.readings.map(item => item.title)).toEqual(['A book']);
+    expect(resources.exhibits.map(item => item.title)).toEqual(['运动图']);
+    const [text] = lessonProjection.rebuildContents(lesson,draft,'owner','zh-CN') as {html:string;nodes:{url:string}[]}[];
+    expect(text.html).toContain('data-exhibit-card="' + resources.exhibits[0].id + '"');
+    expect(text.nodes.map(n => n.url)).toEqual(['/api/portal/v1/media/owner/assets/diagram','/api/portal/v1/media/owner/assets/picture']);
+    const other = {...lesson, id:'different'};
+    expect(lessonProjection.resources(other,'zh-CN','owner').exhibits[0].id).not.toBe(resources.exhibits[0].id);
+  });
+  it('projects repeated text and image links without adding standalone cards', () => {
+    const draft = snapshot(course => {
+      const lesson = course.lessons[0];
+      lesson.exhibits.push({code:'E001', type:'IMAGE', mediaAssetId:'diagram',
+        thumbnailAssetId:null,sourceText:null,localized:{'en-GB':{title:'Diagram'}}});
+      lesson.localizations[0].textHtml = '<p><span data-exhibit-id="admin-id" data-exhibit-code="E001">Read</span>' +
+        '<img src="/api/backoffice/courses/owner/media/picture" data-exhibit-id="admin-id" data-exhibit-code="E001">' +
+        '<span data-exhibit-code="missing">Missing</span></p>';
+    });
+    const lesson = draft.course.lessons[0];
+    const text = (lessonProjection.rebuildContents(lesson,draft,'owner','en-GB') as {type:string;html:string;nodes:{id:string}[]}[]).find(item => item.type === 'text')!;
+    const id = lessonProjection.resources(lesson,'en-GB','owner').exhibits[0].id;
+    expect(text.html.match(new RegExp('data-exhibit-card="' + id + '"', 'g'))).toHaveLength(2);
+    expect(text.html).not.toContain('data-exhibit-id');
+    expect(text.html).not.toContain('data-exhibit-code');
+    expect(text.html).toContain('>Missing</span>');
+    expect(text.nodes.filter(node => node.id === id)).toHaveLength(1);
+  });
+
 });

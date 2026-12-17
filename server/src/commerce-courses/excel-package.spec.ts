@@ -1,3 +1,4 @@
+import { validateCourseContent } from './package-validate';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import JSZip from 'jszip';
@@ -133,6 +134,7 @@ function timedWorkbook(
   starts: unknown[],
   trigger: unknown,
   readingType: string,
+  secondTrigger?: string,
 ): Buffer {
   const wb = XLSX.utils.book_new();
   const sheet = (rows: unknown[][], name: string) =>
@@ -186,6 +188,7 @@ function timedWorkbook(
         '',
         trigger,
       ],
+      ...(secondTrigger ? [['L001', 'Lesson 1', 'E02', 'Image', 'Tea', '', 'd', '', '-', '', secondTrigger]] : []),
     ],
     'Exhibits',
   );
@@ -316,14 +319,16 @@ describe('buildPackageFromRawZip video times (Modeling life)', () => {
     starts: unknown[],
     trigger: unknown,
     readingType = 'Other',
+    secondTrigger?: string,
   ) {
     const zip = new JSZip();
     zip.file(
       'Course_Content_Template_modeling_life.xlsx',
-      timedWorkbook(starts, trigger, readingType),
+      timedWorkbook(starts, trigger, readingType, secondTrigger),
     );
     zip.file('Lesson 1视频课件.mp4', fakeMp4(1469));
     zip.file('lesson1-exhibit-1.png', Buffer.from('png'));
+    if (secondTrigger) zip.file('lesson1-exhibit-2.png', Buffer.from('png-2'));
     const built = await buildPackageFromRawZip(
       await zip.generateAsync({ type: 'nodebuffer' }),
     );
@@ -344,9 +349,36 @@ describe('buildPackageFromRawZip video times (Modeling life)', () => {
       19 * 60 + 35,
     ]);
     expect(video?.exhibitTriggers).toEqual([
-      { timeSeconds: 160, exhibitRef: 'E01' },
+      { timeSeconds: 160, endTimeSeconds: null, exhibitRef: 'E01' },
     ]);
     expect(built.warnings.join('\n')).not.toContain('超出视频时长');
+  });
+
+  it('preserves explicit exhibit windows and legacy point times in the video template', async () => {
+    const { manifest } = await build(['00:10'], '02:40–03:05, 05:00');
+    expect(manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers).toEqual([
+      { timeSeconds: 160, endTimeSeconds: 185, exhibitRef: 'E01' },
+      { timeSeconds: 300, endTimeSeconds: null, exhibitRef: 'E01' },
+    ]);
+  });
+
+  it('reports the exact cell of a malformed range and accepts a legacy dash', async () => {
+    await expect(build(['00:01'], '00:03, 00:10–bad')).rejects.toThrow(/Exhibits K2/);
+    await expect(build(['00:01'], '00:10–00:12–00:15')).rejects.toThrow(/Exhibits K2/);
+    const { manifest } = await build(['00:01'], '-');
+    expect(manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers ?? []).toEqual([]);
+  });
+
+  it('rejects two overlapping new default windows created by an Excel import', async () => {
+    const { manifest } = await build(['00:01'], '00:10', 'Other', '00:20');
+    const triggers = manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers;
+    expect(triggers).toEqual([
+      { timeSeconds: 10, endTimeSeconds: null, exhibitRef: 'E01' },
+      { timeSeconds: 20, endTimeSeconds: null, exhibitRef: 'E02' },
+    ]);
+    expect(validateCourseContent(manifest.course).errors).toContainEqual(
+      expect.objectContaining({ code: 'OVERLAPPING_TRIGGER_WINDOWS' }),
+    );
   });
 
   it('flags learning points and triggers beyond the video length', async () => {

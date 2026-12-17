@@ -31,10 +31,19 @@ describe('Portal course pagination', () => {
     controller.list();
     expect(projection.listCourses).toHaveBeenLastCalledWith(undefined);
   });
+
+  it('rejects invalid snapshot limits before accessing the database', () => {
+    const projection = { listCourseSnapshot: jest.fn() };
+    const controller = new PortalCoursesController(projection as never, {} as never, {} as never);
+    for (const limit of ['0', '-1', '201', '1.5', 'NaN', '']) {
+      expect(() => controller.list(limit, '1', undefined, undefined, '1')).toThrow();
+    }
+    expect(projection.listCourseSnapshot).not.toHaveBeenCalled();
+  });
 });
 
 describe('invalid live versions and pagination', () => {
-  it('skips invalid or foreign versions without truncating a page', async () => {
+  it('fails the legacy list when a live version is unavailable', async () => {
     const rows = [
       { id: 'a', liveVersionId: 'missing' },
       { id: 'b', liveVersionId: 'foreign' },
@@ -44,8 +53,8 @@ describe('invalid live versions and pagination', () => {
     const versions = jest.fn().mockResolvedValueOnce([{ id: 'foreign', courseId: 'elsewhere', snapshotData: {} }]).mockResolvedValueOnce([{ id: 'good', courseId: 'c', snapshotData: { course: { localizations: [], lessons: [] } } }]);
     const service = new PortalProjectionService({ commerceCourse: { findMany }, courseVersion: { findMany: versions } } as never);
     jest.spyOn(service as never, 'toSummary' as never).mockImplementation(((row: { id: string }) => ({ id: row.id })) as never);
-    expect(await service.listCourses(2, {})).toEqual([{ id: 'c' }]);
-    expect(findMany).toHaveBeenCalledTimes(2);
+    await expect(service.listCourses(2, {})).rejects.toThrow('Course snapshot unavailable');
+    expect(findMany).toHaveBeenCalledTimes(1);
   });
 });
 

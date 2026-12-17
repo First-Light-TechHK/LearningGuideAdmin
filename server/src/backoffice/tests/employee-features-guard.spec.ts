@@ -224,12 +224,12 @@ describe('BackofficeAccessGuard: account feature grants', () => {
       });
     await request(server()).get('/api/orders').expect(401);
     await request(server())
-      .get('/api/orders?search=order&status=paid')
+      .get('/api/orders?search=order&status=paid&dateBasis=attempt')
       .set('Cookie', as('COURSE_CREATOR'))
       .expect(200);
     const [listUrl, listInit] = portalFetch.mock.calls.at(-1)!;
     expect(listUrl).toBe(
-      'http://portal.example.test/api/integration/orders?search=order&status=paid',
+      'http://portal.example.test/api/integration/orders?search=order&status=paid&dateBasis=attempt',
     );
     expect(listInit?.method).toBe('GET');
     expect(new Headers(listInit?.headers).get('authorization')).toBe(

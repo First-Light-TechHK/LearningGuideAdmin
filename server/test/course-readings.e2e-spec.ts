@@ -406,7 +406,7 @@ describe('Recommended reading (e2e)', () => {
         .post(`/api/backoffice/courses/${made.id}/readings/import`)
         .attach('file', template.body as Buffer, 'readings-template.xlsx')
         .expect(201)
-        .expect(({ body }: { body: SuccessResponse<ImportResult> }) => {
+        .expect(({ body }: SuccessResponse<ImportResult>) => {
           expect(body.data).toEqual({ rowsRead: 0, added: 0, errors: [], byLesson: [] });
         });
       expect(await stored(lessons[0].id)).toHaveLength(0);

@@ -1,6 +1,7 @@
 import {
   planLessonVideoSegments,
   readLessonVideoSegments,
+  validateTriggerWindows,
   type LessonVideoSegment,
 } from './lesson-video-segments';
 
@@ -39,10 +40,39 @@ describe('lesson video segment contract', () => {
     expect(() => planLessonVideoSegments(legacy, [{ ...legacy[0], assetId: 'replacement' }], [point])).toThrow(/duration/i);
   });
 
+  it('protects explicit exhibit ends when replacing a referenced clip', () => {
+    expect(() => planLessonVideoSegments([second], [{ ...second, durationSeconds: 12 }], [
+      { segmentId: second.id, timeSeconds: 5, endTimeSeconds: 15 },
+    ])).toThrow(/duration/i);
+  });
+
   it('rejects duplicates and references that do not belong to the lesson language', () => {
     expect(() => planLessonVideoSegments([first], [first, first], [])).toThrow(/duplicate/i);
     expect(() => planLessonVideoSegments([first], [first, second], [
       { segmentId: 'foreign', timeSeconds: 0 },
     ])).toThrow(/belong/i);
+  });
+});
+
+describe('exhibit trigger windows', () => {
+  const segments = [
+    { id: 'one', assetId: 'a', durationSeconds: 30 },
+    { id: 'two', assetId: 'b', durationSeconds: 10 },
+  ];
+  const row = (exhibitId: string, timeSeconds: number, endTimeSeconds?: number, videoSegmentId = 'one') =>
+    ({ exhibitId, timeSeconds, endTimeSeconds, videoSegmentId });
+  it('accepts adjacent windows, repeated exhibits, and separate clips', () => {
+    expect(() => validateTriggerWindows([
+      row('a', 0, 5), row('b', 5, 10), row('a', 10, 15), row('c', 0, 10, 'two'),
+    ], segments)).not.toThrow();
+  });
+  it('clamps the default to the clip and allows overlapping instances of the same exhibit', () => {
+    expect(() => validateTriggerWindows([row('a', 25), row('a', 27, 30)], segments)).not.toThrow();
+  });
+  it('rejects invalid ends, starts at the end, and overlapping different exhibits', () => {
+    for (const rows of [
+      [row('a', 5, 5)], [row('a', 5, 31)], [row('a', 30)],
+      [row('a', 5), row('b', 19, 25)],
+    ]) expect(() => validateTriggerWindows(rows, segments)).toThrow();
   });
 });

@@ -162,29 +162,10 @@ export class ReleasesController {
     res.type('application/zip').send(buffer);
   }
 
-  @Post('courses/:id/knowledge-migration/:action')
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: PACKAGE_BYTES + 1, files: 1 },
-    }),
-  )
-  async migrateKnowledge(
-    @Param('id') id: string,
-    @Param('action') action: string,
-    @Req() request: TeachingCardRequest,
-    @UploadedFile() file?: Express.Multer.File,
-  ) {
-    if (!file || !['preview', 'apply'].includes(action))
-      throw new BadRequestException('请选择知识版本 ZIP');
-    return this.packages.migrate(
-      id,
-      file.buffer,
-      action === 'apply',
-      employeeId(request),
-    );
-  }
-
-  @Post('courses/:id/release-package/:action')
+  @Post([
+    'courses/:id/release-package/:action',
+    'courses/:id/knowledge-migration/:action',
+  ])
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: PACKAGE_BYTES + 1, files: 1 },
@@ -193,11 +174,17 @@ export class ReleasesController {
   async importPackage(
     @Param('id') id: string,
     @Param('action') action: string,
+    @Req() request: TeachingCardRequest,
     @UploadedFile() file?: Express.Multer.File,
   ) {
     if (!file || !['preview', 'apply'].includes(action))
       throw new BadRequestException('请选择知识版本 ZIP');
-    return this.packages.import(id, file.buffer, action === 'apply');
+    return this.packages.import(
+      id,
+      file.buffer,
+      action === 'apply',
+      request.employee?.employeeId,
+    );
   }
 
   @Get('courses/:id/teaching-cards')
@@ -208,6 +195,11 @@ export class ReleasesController {
     const { stamp, entries } = await this.teachingCards.listWithStamp(id);
     res.setHeader('X-Workspace-Stamp', stamp);
     return entries;
+  }
+
+  @Get('courses/:id/teaching-cards/applications')
+  listApplications(@Param('id') id: string) {
+    return this.teachingCards.listApplications(id);
   }
 
   @Get('courses/:id/teaching-cards/import/deleted-codes')
@@ -256,10 +248,25 @@ export class ReleasesController {
     @Body('ids') ids: unknown,
     @Body('sheets') sheets: unknown,
     @Res() response: Response,
+    @Body('includeRelated') includeRelated?: boolean,
+    @Body('previewOnly') previewOnly?: boolean,
+    @Body('digest') digest?: string,
   ) {
     if (kind === 'workbook') {
+      if (previewOnly === true) {
+        const result = await this.teachingCards.previewDownload(id, sheets);
+        response.json({ success: true, data: result });
+        return;
+      }
+      if (includeRelated === true && typeof digest !== 'string')
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
       const { filename, buffer } =
-        await this.teachingCards.downloadTeachingWorkbook(id, sheets);
+        await this.teachingCards.downloadTeachingWorkbook(
+          id,
+          sheets,
+          includeRelated === true,
+          digest,
+        );
       sendTeachingFile(response, filename, buffer);
       return;
     }
@@ -358,6 +365,16 @@ export class ReleasesController {
     @Req() request: TeachingCardRequest,
   ) {
     return this.transfers().cancel(id, employeeId(request), token);
+  }
+
+  @Patch('courses/:id/teaching-cards/transfer/:token/review')
+  reviewWorkbook(
+    @Param('id') id: string,
+    @Param('token') token: string,
+    @Req() request: TeachingCardRequest,
+    @Body('targets') targets: unknown,
+  ) {
+    return this.transfers().review(id, employeeId(request), token, targets);
   }
 
   @Post('courses/:id/teaching-cards/transfer/:token/apply')

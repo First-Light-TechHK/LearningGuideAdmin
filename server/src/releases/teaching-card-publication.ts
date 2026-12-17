@@ -81,7 +81,14 @@ export function mergeApprovedCards(
         label,
         aliases: current?.aliases ?? { en: [], zh: [] },
       });
-    cards.push({ ...approved, cardId: entry.id, reviewerId: entry.reviewerId });
+    const card: Prisma.JsonObject = {
+      ...approved,
+      cardId: entry.id,
+      reviewerId: entry.reviewerId,
+    };
+    // Word 公式指纹仅用于编辑端比对，不属于发布卡片。
+    if (card.type === 'ref_obj') delete card.wordMathFingerprint;
+    cards.push(card);
   }
   if (
     !cards.length &&

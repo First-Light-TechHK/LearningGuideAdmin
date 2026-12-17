@@ -124,7 +124,7 @@ describe('Commerce course workflow (e2e)', () => {
         arrived += 1;
         if (arrived === 2) release();
         await bothArrived;
-        return { canPublish: true, publishBlockers: [] } as never;
+        return { canPublish: true, publishBlockers: [], steps: { content: { lessons: [] } } } as never;
       });
     try {
       const both = await Promise.all([
@@ -134,8 +134,8 @@ describe('Commerce course workflow (e2e)', () => {
       expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
       const conflict: ErrorResponse = both.find((r) => r.status === 409)!;
       // Concurrent requests may both read the same revision (second gets NO_DRAFT after
-      // the first commits) or the second DraftRevision claim may advance it first
-      // (the stale preflight gets COURSE_CHANGED). Both paths must still create one version.
+      // the first commits) or fail the locked revision check if a write intervenes.
+      // Both paths must still create one version.
       expect(['NO_DRAFT', 'COURSE_CHANGED']).toContain(conflict.body.error.code);
       expect(
         await prisma.courseVersion.count({ where: { courseId: id } }),
@@ -187,7 +187,7 @@ describe('Commerce course workflow (e2e)', () => {
     const publishing = app.get(PublishingService);
     const spy = jest
       .spyOn(publishing, 'completenessForDraft')
-      .mockResolvedValue({ canPublish: true, publishBlockers: [] } as never);
+      .mockResolvedValue({ canPublish: true, publishBlockers: [], steps: { content: { lessons: [] } } } as never);
     try {
       await agent
         .post(`/api/backoffice/courses/${id}/publish`)
@@ -257,7 +257,7 @@ describe('Commerce course workflow (e2e)', () => {
     const publishing = app.get(PublishingService);
     const spy = jest
       .spyOn(publishing, 'completenessForDraft')
-      .mockResolvedValue({ canPublish: true, publishBlockers: [] } as never);
+      .mockResolvedValue({ canPublish: true, publishBlockers: [], steps: { content: { lessons: [] } } } as never);
     // Notification P0: the first publish leaves the course OFFLINE and must not announce it.
     const savedEnv = {
       base: process.env.PORTAL_NOTIFICATIONS_BASE_URL,

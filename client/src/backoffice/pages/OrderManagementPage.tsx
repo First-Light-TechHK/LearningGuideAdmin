@@ -14,7 +14,7 @@ import { actionAllowedAtLevel } from '../rbac/permissions'
 import { MenuGuard } from './ModulePages'
 import '../orders.css'
 
-const EMPTY_FILTERS = { search: '', status: '', product: '', from: '', to: '' }
+const EMPTY_FILTERS = { search: '', status: '', product: '', from: '', to: '', dateBasis: 'paid' }
 const EVERYTHING_FILTER = 'scope:everything'
 const columns = ['id', 'student', 'product', 'paymentDate', 'amount', 'paymentStatus', 'validPeriod', 'actions']
 const missing = '—'
@@ -32,6 +32,10 @@ function orderCategory(locale: ReturnType<typeof useLocale>, order: OrderRow) {
 
 function formatDate(locale: string, value: string | null) {
   return value ? new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value)) : missing
+}
+
+function formatAttemptTime(locale: string, value: string | null | undefined) {
+  return value ? new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }).format(new Date(value)) : missing
 }
 
 function displayPeriod(locale: string, order: OrderRow) {
@@ -76,6 +80,8 @@ function OrderList() {
   const current = loaded?.key === key ? loaded.result : undefined
   const data = current?.data
   const categories = loaded?.result.data?.categories
+  const byAttempt = filters.dateBasis === 'attempt'
+  const dateLabel = t(locale, byAttempt ? 'orders.paymentAttemptAt' : 'orders.dateRange')
 
   useEffect(() => {
     const controller = new AbortController()
@@ -97,16 +103,17 @@ function OrderList() {
 
   function applyDates(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const values = new FormData(event.currentTarget)
+    const values = new window.FormData(event.currentTarget)
     const from = String(values.get('from') || '')
     const to = String(values.get('to') || '')
+    const dateBasis = values.get('dateBasis') === 'attempt' ? 'attempt' : 'paid'
     if (from && to && from > to) {
       setInvalidRange(true)
       return
     }
     setInvalidRange(false)
     if (dateFilter.current) dateFilter.current.open = false
-    update({ from, to })
+    update({ from, to, dateBasis })
   }
 
   function closeDetail() {
@@ -142,8 +149,14 @@ function OrderList() {
           )}
         </select>
         <details ref={dateFilter} className="orderDateFilter">
-          <summary>{filters.from || filters.to ? `${filters.from || missing} – ${filters.to || missing}` : t(locale, 'orders.dateRange')}</summary>
-          <form key={`${filters.from}:${filters.to}`} onSubmit={applyDates} onChange={() => setInvalidRange(false)}>
+          <summary>{filters.from || filters.to ? `${dateLabel} ${filters.from || missing} – ${filters.to || missing}` : dateLabel}</summary>
+          <form key={`${filters.dateBasis}:${filters.from}:${filters.to}`} onSubmit={applyDates} onChange={() => setInvalidRange(false)}>
+            <label>{t(locale, 'orders.dateBasis')}
+              <select name="dateBasis" defaultValue={filters.dateBasis}>
+                <option value="paid">{t(locale, 'orders.paymentDate')}</option>
+                <option value="attempt">{t(locale, 'orders.paymentAttemptAt')}</option>
+              </select>
+            </label>
             <label>{t(locale, 'orders.from')}<input type="date" name="from" defaultValue={filters.from} /></label>
             <label>{t(locale, 'orders.to')}<input type="date" name="to" defaultValue={filters.to} /></label>
             {invalidRange && <p role="alert">{t(locale, 'orders.invalidRange')}</p>}
@@ -161,13 +174,13 @@ function OrderList() {
       </p>}
       <div className="tableWrap orderTable" aria-busy={!current}>
         <table className="table" aria-label={t(locale, 'orders.title')}>
-          <thead><tr>{columns.map(column => <th key={column} scope="col">{t(locale, `orders.${column}`)}</th>)}</tr></thead>
+          <thead><tr>{columns.map(column => <th key={column} scope="col">{t(locale, `orders.${column === 'paymentDate' && byAttempt ? 'paymentAttemptAt' : column}`)}</th>)}</tr></thead>
           <tbody>
             {data?.items.map(order => (
               <tr key={order.id}>
                 <td title={order.id}>{order.id}</td><td title={order.studentEmail || undefined}>{order.studentEmail || missing}</td>
                 <td>{orderCategory(locale, order)}{' '}<small>Learning Guide</small></td>
-                <td>{formatDate(locale, order.paymentDate)}</td><td>{amount(locale, order)}</td>
+                <td>{byAttempt ? formatAttemptTime(locale, order.paymentAttemptAt) : formatDate(locale, order.paymentDate)}</td><td>{amount(locale, order)}</td>
                 <td>{statusBadge(locale, order.status)}</td><td>{displayPeriod(locale, order)}</td>
                 <td><button type="button" className="button orderView" aria-label={t(locale, 'orders.viewNamed', { id: order.id })} onClick={event => {
                   opener.current = event.currentTarget
@@ -262,6 +275,8 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
   }
 
   const order = detail?.data
+  const attempt = order?.paymentAttempt
+  const unpaid = order?.status === 'processing' || order?.status === 'failed'
   const identity: [string, string][] = order ? [
     [t(locale, 'orders.id'), order.id],
     [t(locale, 'orders.student'), order.studentEmail || missing],
@@ -283,10 +298,16 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
         </> : order && <>
           {confirmed && <p className="orderSuccess" role="status">{t(locale, 'orders.confirmed')}</p>}
           <section><h3>{t(locale, 'orders.summary')}</h3>
-            <Details fields={[...identity, [t(locale, 'orders.paymentDate'), formatDate(locale, order.paymentDate)], [t(locale, 'orders.amount'), amount(locale, order)], [t(locale, 'orders.validPeriod'), displayPeriod(locale, order)]]} />
+            <Details fields={[...identity, [t(locale, 'orders.paymentDate'), formatDate(locale, order.paymentDate)], [t(locale, unpaid ? 'orders.amountDue' : 'orders.amount'), amount(locale, order)], [t(locale, 'orders.validPeriod'), displayPeriod(locale, order)]]} />
           </section>
           <section><h3>{t(locale, 'orders.paymentInformation')}</h3>
             <Details fields={[[t(locale, 'orders.invoiceId'), order.stripeInvoiceId || missing], [t(locale, 'orders.paymentIntentId'), order.stripePaymentIntentId || missing]]} />
+            {attempt && <Details fields={[
+              [t(locale, 'orders.paymentAttemptAt'), formatAttemptTime(locale, order.paymentAttemptAt)],
+              ...(attempt.processingStage ? [[t(locale, 'orders.processingStage'), t(locale, `orders.processingStages.${attempt.processingStage}`)] as [string, string]] : []),
+              ...(attempt.reason ? [[t(locale, 'orders.failureReason'), t(locale, `orders.failureReasons.${attempt.reason}`)] as [string, string]] : []),
+              ...(order.status === 'failed' && attempt.canRetry !== null ? [[t(locale, 'orders.retryCheckout'), t(locale, attempt.canRetry ? 'orders.retryAvailable' : 'orders.retryUnavailable')] as [string, string]] : []),
+            ]} />}
             {order.receiptAvailable && <a href={ordersApi.receipt(id)} target="_blank" rel="noopener noreferrer">{t(locale, 'orders.viewReceipt')}</a>}
           </section>
         </>}

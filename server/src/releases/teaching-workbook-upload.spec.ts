@@ -273,7 +273,7 @@ it('keeps legacy formulas importable and exports piecewise functions as native e
   expect(old.sheets[0].rows.every((row) => !row.wordMath)).toBe(true);
 });
 
-it('previews a mixed workbook, requires the referenced row, and saves in one transaction without resending bytes', async () => {
+function workbookFixture(onCreate?: (kind: string) => void) {
   const stored = new Map<string, Buffer>();
   const assets = new Map<string, Buffer>();
   const storage = {
@@ -337,8 +337,27 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
                       ({ id }) => !where.id || where.id.in.includes(id),
                     ),
             ),
-          create: ({ data: entry }: { data: Card }) =>
-            Promise.resolve(data.push({ ...entry, revision: 1 })),
+          create: ({ data: entry }: { data: Card }) => {
+            onCreate?.(entry.draft.type);
+            return Promise.resolve(data.push({ ...entry, revision: 1 }));
+          },
+          findFirst: ({ where }: { where: { id: string } }) =>
+            Promise.resolve(data.find((item) => item.id === where.id)),
+          update: ({
+            where,
+            data: patch,
+          }: {
+            where: { id: string };
+            data: Partial<Card>;
+          }) => {
+            const index = data.findIndex((item) => item.id === where.id);
+            data[index] = {
+              ...data[index],
+              ...patch,
+              revision: data[index].revision! + 1,
+            };
+            return Promise.resolve(data[index]);
+          },
         },
       };
       const result = await work(tx);
@@ -351,6 +370,228 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     files,
   );
   const uploads = new TeachingWorkbookUploadService(storage, files, cards);
+  return { cards, uploads, committed, stored, assets };
+}
+
+it('rechecks session targets, rolls back the last row and can retry a linked workbook', async () => {
+  let fail = true;
+  const { cards, uploads, committed, stored } = workbookFixture((kind) => {
+    if (fail && kind === 'misunderstanding')
+      throw new Error('last write failed');
+  });
+  try {
+    const bytes = await writeTeachingTransferWorkbook([
+      {
+        kind: 'misunderstanding',
+        rows: [
+          [
+            'One token',
+            '',
+            'See {{ref:F1}}',
+            '',
+            'What is a token?',
+            '',
+            '',
+            '',
+          ],
+        ],
+      },
+      {
+        kind: 'professor_qa',
+        rows: [['What is a token?', '', 'One unit']],
+        purposes: ['Yes'],
+      },
+      { kind: 'latex', rows: [['F1', 'One', 'A small example', 'x=1']] },
+    ]);
+    const { id } = uploads.start(
+      'course',
+      'author',
+      'linked.xlsx',
+      bytes.length,
+      ['misunderstanding', 'professor_qa', 'latex'],
+    );
+    await uploads.append('course', 'author', id, 0, bytes);
+    uploads.finish('course', 'author', id);
+    for (
+      let i = 0;
+      i < 60 && uploads.status('course', 'author', id).state === 'reading';
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    await expect(uploads.review('course', 'other', id, {})).rejects.toThrow();
+    const review = await uploads.review('course', 'author', id, {});
+    const picks = review.sheets.flatMap((sheet) =>
+      sheet.rows.map((row) => ({
+        kind: sheet.kind,
+        row: row.row,
+        ...('binding' in row && { binding: row.binding }),
+      })),
+    );
+    expect(picks).toHaveLength(3);
+    await expect(
+      uploads.apply(
+        'course',
+        'author',
+        id,
+        picks.filter((p) => p.kind !== 'latex'),
+        false,
+      ),
+    ).rejects.toMatchObject({
+      issues: [{ code: 'workbookReferenceSelection' }],
+    });
+    await expect(
+      uploads.apply('course', 'author', id, picks, false),
+    ).rejects.toMatchObject({ issues: [{ code: 'workbookSaveFailed' }] });
+    expect(committed).toHaveLength(0);
+    fail = false;
+    await expect(
+      uploads.apply('course', 'author', id, picks, false),
+    ).resolves.toEqual({ saved: 3 });
+    await expect(
+      uploads.apply('course', 'author', id, picks, false),
+    ).resolves.toEqual({ saved: 3 });
+    expect(committed).toHaveLength(3);
+    const [formula, question, issue] = committed;
+    expect(issue.draft.approvedPayload.answerMd).toContain(
+      'refobj:' + formula.id,
+    );
+    expect(question.draft.approvedPayload).toMatchObject({
+      socraticOnly: true,
+    });
+    const groups = [{ kind: 'misunderstanding', ids: [issue.id] }];
+    const plan = await cards.previewDownload('course', groups);
+    const downloaded = await cards.downloadTeachingWorkbook(
+      'course',
+      groups,
+      true,
+      plan.digest,
+    );
+    const { sheets } = await readTeachingWorkbookSheets(downloaded.buffer);
+    expect(
+      sheets.find((s) => s.kind === 'misunderstanding')!.rows[0].values[2],
+    ).toContain('{{ref:F1}}');
+    expect(
+      sheets.find((s) => s.kind === 'professor_qa')!.rows[0].socraticOnly,
+    ).toBe(true);
+    expect(stored.size).toBe(0);
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
+it('saves both forward links and round-trips a reviewed misunderstanding workbook', async () => {
+  const { cards, uploads, committed } = workbookFixture();
+  try {
+    const sample = await teachingWorkbookExample([
+      'misunderstanding',
+      'concept',
+      'professor_qa',
+    ]);
+    const { sheets } = await readTeachingWorkbookSheets(sample);
+    const linkedReview = await cards.previewTeachingWorkbook('course', sheets);
+    const issue = linkedReview.sheets.find(
+      (sheet) => sheet.kind === 'misunderstanding',
+    )!.rows[0];
+    expect(issue).toMatchObject({
+      status: 'new',
+      requires: [
+        { key: 'concept:2', code: 'State' },
+        { key: 'professor_qa:2', code: 'How can a state be described?' },
+      ],
+    });
+    const batch = linkedReview.sheets.flatMap((sheet) =>
+      sheet.rows.map((r) => ({
+        kind: sheet.kind,
+        row: r.row,
+        binding: 'binding' in r ? r.binding : undefined,
+      })),
+    );
+    await cards.applyTransferWorkbook(
+      'course',
+      sheets,
+      batch,
+      false,
+      'author',
+      linkedReview.stamp,
+    );
+    expect(committed).toHaveLength(3);
+    const savedIssue = committed.find(
+      (c) => c.draft.type === 'misunderstanding',
+    )!;
+    expect(savedIssue.approved).toMatchObject({
+      approvedPayload: {
+        definitionIds: [committed.find((c) => c.draft.type === 'concept')!.id],
+        followUps: [
+          {
+            cardId: committed.find((c) => c.draft.type === 'professor_qa')!.id,
+            depth: 'low',
+          },
+        ],
+      },
+    });
+    const groups = [{ kind: 'misunderstanding', ids: [savedIssue.id] }];
+    const { digest } = await cards.previewDownload('course', groups);
+    const full = await cards.downloadTeachingWorkbook(
+      'course',
+      groups,
+      true,
+      digest,
+    );
+    const restored = await readTeachingWorkbookSheets(full.buffer);
+    const roundTrip = await cards.previewTeachingWorkbook(
+      'course',
+      restored.sheets,
+    );
+    expect(roundTrip.sheets.map((s) => s.rows[0].status)).toEqual([
+      'same',
+      'same',
+      'same',
+    ]);
+    const renamed = restored.sheets.find((s) => s.kind === 'misunderstanding')!;
+    renamed.rows[0].values[0] = 'Renamed state';
+    const changed = await cards.previewTeachingWorkbook(
+      'course',
+      restored.sheets,
+    );
+    expect(
+      changed.sheets.find((s) => s.kind === 'misunderstanding')?.rows[0],
+    ).toMatchObject({
+      status: 'update',
+      targetId: savedIssue.id,
+    });
+    const update = changed.sheets.find((s) => s.kind === 'misunderstanding')!
+      .rows[0];
+    await cards.applyTransferWorkbook(
+      'course',
+      restored.sheets,
+      [
+        {
+          kind: 'misunderstanding',
+          row: update.row,
+          id: savedIssue.id,
+          revision: 1,
+          binding: 'binding' in update ? update.binding : undefined,
+        },
+      ],
+      true,
+      'author',
+      changed.stamp,
+    );
+    expect(committed.find((c) => c.id === savedIssue.id)).toMatchObject({
+      revision: 2,
+      draft: { approvedPayload: { misunderstandingName: 'Renamed state' } },
+    });
+    expect(committed).toHaveLength(3);
+    await expect(
+      cards.downloadTeachingWorkbook('course', groups, true, digest),
+    ).rejects.toThrow('TEACHING_SHEET_CHANGED');
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
+it('previews a mixed workbook, requires the referenced row, and saves in one transaction without resending bytes', async () => {
+  const { cards, uploads, committed, stored, assets } = workbookFixture();
   try {
     const bytes = await teachingWorkbookExample([
       'professor_qa',

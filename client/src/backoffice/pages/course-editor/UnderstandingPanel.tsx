@@ -1,3 +1,4 @@
+import { courseText } from '../../lib/i18n/courseText';
 import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useEffect, useRef, useState } from 'react';
@@ -9,7 +10,7 @@ import { issueLine } from '../../lib/courseIssues';
 import { understandingImportForm } from '../../lib/courseRequests';
 import { useReportFailure } from './feedback';
 import { Field, IssueText, Modal } from './shared';
-import { L, buttonStyle, card, inputStyle, languageLabel, primaryBtn } from './shared-utils';
+import { buttonStyle, card, inputStyle, languageLabel, primaryBtn } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
 import { t } from '../../lib/i18n/messages';
 import { questionImportError } from '../../lib/courseImportFeedback';
@@ -50,8 +51,10 @@ export function UnderstandingPanel({
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(true);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [applicationEnabled, setApplicationEnabled] = useState(Boolean(lesson.applicationTest));
+  const [applicationQuestions, setApplicationQuestions] = useState<NonNullable<UnderstandingDraft['applicationQuestions']>>([]);
   const [applicationScenario, setApplicationScenario] = useState(lesson.applicationTest?.scenario ?? '');
   const [applicationAnswer, setApplicationAnswer] = useState(lesson.applicationTest?.referenceAnswer ?? '');
+  const [applicationCriteria, setApplicationCriteria] = useState(lesson.applicationTest?.assessmentCriteria ?? '');
   const [singleImportOpen, setSingleImportOpen] = useState(false);
   const [singleFile, setSingleFile] = useState<File | null>(null);
   const [singleResult, setSingleResult] = useState<{ added: number; errors: Array<{ row: number; message: string }> } | null>(null);
@@ -117,11 +120,14 @@ export function UnderstandingPanel({
     setKnowledgeEnabled(draft.knowledgeEnabled);
     setQuestions(draft.questions);
     setApplicationEnabled(draft.applicationEnabled);
+    setApplicationQuestions(draft.applicationQuestions ?? []);
     setApplicationScenario(draft.applicationScenario);
     setApplicationAnswer(draft.applicationAnswer);
+    setApplicationCriteria(draft.applicationCriteria);
   };
 
   const serverDraft = understandingDraftOf(lesson);
+  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationQuestions, applicationScenario, applicationAnswer, applicationCriteria };
   // 身份与 Study 一致：课程 + 课时 + 内容语言。
   const draftIdentity: DraftIdentity = { courseId, step: 'understanding', lessonId: lesson.id, language };
   const draftStorageIdentity = canEdit ? draftIdentity : null;
@@ -141,12 +147,10 @@ export function UnderstandingPanel({
     setDraftServerChanged(restored.restored && restored.serverChanged);
   } else if (draftSource.lesson !== lesson) {
     // 同身份重载（保存、导入等）：用户改过的字段保留，没改过的跟随服务器（P96）。
-    const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer };
     setDraftSource({ ...draftSource, lesson, snapshot: serverDraft });
     applyDraft(mergeUnderstandingDraft(currentDraft, draftSource.snapshot, serverDraft));
   }
 
-  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationScenario, applicationAnswer };
   const draftBase = draftSource?.snapshot ?? serverDraft;
   useDraftAutosave(draftStorageIdentity, currentDraft, draftBase, isDirty);
   // 草稿回到与服务器一致（保存后重载合并 / 用户改回原值）时视为无草稿，恢复提示随之消失。
@@ -176,33 +180,35 @@ export function UnderstandingPanel({
     if (result.success) {
       // 服务器已接受知识测试：更新基线，这部分变 clean（应用测试的脏字段仍保留）。
       setDraftSource((current) => (current ? { ...current, snapshot: { ...current.snapshot, knowledgeEnabled: sentEnabled, questions: sentQuestions } } : current));
-      onNotice(L(locale, '知识测试已保存。', 'Knowledge Test saved.'));
+      onNotice(courseText(locale, 'course.assessment.knowledgeSaved'));
       await onSaved();
     } else {
-      reportFailure(L(locale, '保存失败', 'Save failed'), result);
+      reportFailure(courseText(locale, 'course.assessment.saveFailed'), result);
     }
   }
 
   async function saveApplication() {
     const sentEnabled = applicationEnabled;
-    const sentScenario = applicationScenario;
-    const sentAnswer = applicationAnswer;
+    const sentQuestions = applicationQuestions;
+    const sentScenario = sentQuestions[0]?.question ?? '';
+    const sentAnswer = sentQuestions[0]?.referenceAnswer ?? '';
+    const sentCriteria = applicationCriteria;
     setBusy(true);
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer }),
+      body: JSON.stringify({ language, enabled: sentEnabled, ...(sentQuestions.length === 1 && sentQuestions[0].id === 'legacy' && lesson.applicationTest?.questions == null ? {} : { questions: sentQuestions }), scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria }),
     });
     setBusy(false);
     if (result.success) {
       // 服务器已接受应用测试：更新基线，这部分变 clean（知识测试的脏字段仍保留）。
       setDraftSource((current) =>
-        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationScenario: sentScenario, applicationAnswer: sentAnswer } } : current,
+        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationQuestions: sentQuestions, applicationScenario: sentScenario, applicationAnswer: sentAnswer, applicationCriteria: sentCriteria } } : current,
       );
-      onNotice(L(locale, '应用测试已保存。', 'Application Test saved.'));
+      onNotice(courseText(locale, 'course.assessment.applicationSaved'));
       await onSaved();
     } else {
-      reportFailure(L(locale, '保存失败', 'Save failed'), result);
+      reportFailure(courseText(locale, 'course.assessment.saveFailed'), result);
     }
   }
 
@@ -258,6 +264,7 @@ export function UnderstandingPanel({
   const applicationIssue = line('application');
   const applicationScenarioIssue = line('application.scenario');
   const applicationAnswerIssue = line('application.referenceAnswer');
+  const criteriaLabel = courseText(locale, 'course.assessment.criteria');
   const lessonTitle =
     lesson.localizations.find((item) => item.language === language)?.title?.trim() ||
     lesson.localizations.find((item) => item.title?.trim())?.title ||
@@ -282,20 +289,20 @@ export function UnderstandingPanel({
       <div style={card}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '知识测试', 'Knowledge Test')}</h2>
-            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{L(locale, '按添加顺序排列；新题加在末尾；不支持调整顺序。', 'Questions stay in add order; new questions go to the end; order cannot be changed.')}</p>
+            <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'course.assessment.knowledge')}</h2>
+            <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.assessment.orderHint')}</p>
           </div>
           <label style={{ fontSize: 14 }}>
-            <input type="checkbox" data-testid="knowledge-enabled" checked={knowledgeEnabled} onChange={(event) => setKnowledgeEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
+            <input type="checkbox" data-testid="knowledge-enabled" checked={knowledgeEnabled} onChange={(event) => setKnowledgeEnabled(event.target.checked)} /> {courseText(locale, 'course.assessment.enabled')}
           </label>
         </div>
 
         {knowledgeEnabled && (
           <>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
-              <button type="button" data-testid="add-question" style={primaryBtn} onClick={addQuestion}>+ {L(locale, '添加题目', 'Add question')}</button>
-              <button type="button" style={buttonStyle} onClick={() => setSingleImportOpen(true)}>{L(locale, '从表格导入', 'Import from sheet')}</button>
-              <button type="button" style={buttonStyle} onClick={downloadTemplate}>{L(locale, '下载模板', 'Download template')}</button>
+              <button type="button" data-testid="add-question" style={primaryBtn} onClick={addQuestion}>+ {courseText(locale, 'course.assessment.add')}</button>
+              <button type="button" style={buttonStyle} onClick={() => setSingleImportOpen(true)}>{courseText(locale, 'course.assessment.importSheet')}</button>
+              <button type="button" style={buttonStyle} onClick={downloadTemplate}>{courseText(locale, 'course.assessment.template')}</button>
               <ImportTemplateHelp locale={locale} kind="questions" />
             </div>
             {serverDraft.questions.length > questions.length && (
@@ -325,10 +332,10 @@ export function UnderstandingPanel({
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
                     <span style={{ fontSize: 12, color: '#5A6577', fontWeight: 600 }}>Q{index + 1} · {question.code}</span>
                     <button type="button" style={{ ...buttonStyle, padding: '4px 8px', color: '#b42318' }} onClick={() => setQuestions((current) => current.filter((_, i) => i !== index))}>
-                      {L(locale, '删除', 'Delete question')}
+                      {courseText(locale, 'course.assessment.remove')}
                     </button>
                   </div>
-                  <Field label={L(locale, '题目 *', 'Question *')} hint={`${question.question.length} / 200`}>
+                  <Field label={courseText(locale, 'course.assessment.question')} hint={`${question.question.length} / 200`}>
                     <input
                       data-new-question={index === questions.length - 1 ? 'true' : 'false'}
                       data-issue-field="question"
@@ -339,7 +346,7 @@ export function UnderstandingPanel({
                     />
                     <IssueText>{questionIssue}</IssueText>
                   </Field>
-                  <Field label={L(locale, '参考答案 *', 'Reference answer *')} hint={`${question.referenceAnswer.length} / 600`}>
+                  <Field label={courseText(locale, 'course.assessment.reference')} hint={`${question.referenceAnswer.length} / 600`}>
                     <textarea
                       rows={4}
                       data-issue-field="referenceAnswer"
@@ -353,61 +360,67 @@ export function UnderstandingPanel({
                 </div>
                 );
               })}
-              {questions.length === 0 && <p style={{ opacity: 0.7, marginTop: 10 }}>{L(locale, '暂无题目。', 'No questions yet.')}</p>}
+              {questions.length === 0 && <p style={{ opacity: 0.7, marginTop: 10 }}>{courseText(locale, 'course.assessment.empty')}</p>}
             </div>
-            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveKnowledge()}>{L(locale, '保存知识测试', 'Save Knowledge Test')}</button>
+            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveKnowledge()}>{courseText(locale, 'course.assessment.saveKnowledge')}</button>
           </>
         )}
       </div>
 
       <div style={card}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: 18 }}>{L(locale, '应用测试', 'Application Test')}</h2>
+          <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'course.assessment.application')}</h2>
           <label style={{ fontSize: 14 }}>
-            <input type="checkbox" data-testid="application-enabled" checked={applicationEnabled} onChange={(event) => setApplicationEnabled(event.target.checked)} /> {L(locale, '启用', 'Enabled')}
+            <input type="checkbox" data-testid="application-enabled" checked={applicationEnabled} onChange={(event) => setApplicationEnabled(event.target.checked)} /> {courseText(locale, 'course.assessment.enabled')}
           </label>
         </div>
         <IssueText>{applicationIssue}</IssueText>
         {applicationEnabled && (
           <>
-            <Field label={L(locale, '题目 *', 'Question *')}>
+            {applicationQuestions.map((row, index) => (
+              <div key={row.id} style={{ ...card, marginTop: 10 }}>
+                <Field label={`${courseText(locale, 'course.assessment.question')} ${index + 1}`}>
+                  <textarea rows={4} data-testid="application-scenario" data-issue-field="scenario" aria-invalid={Boolean(applicationScenarioIssue && !row.question.trim())} value={row.question} style={{ ...inputStyle, ...(!row.question.trim() && applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
+                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, question: event.target.value } : q))}/>
+                  {!row.question.trim() && <IssueText>{applicationScenarioIssue}</IssueText>}
+                </Field>
+                <Field label={courseText(locale, 'course.assessment.reference')}>
+                  <textarea rows={4} data-testid="application-answer" data-issue-field="referenceAnswer" aria-invalid={Boolean(applicationAnswerIssue && !row.referenceAnswer.trim())} value={row.referenceAnswer} style={{ ...inputStyle, ...(!row.referenceAnswer.trim() && applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
+                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, referenceAnswer: event.target.value } : q))}/>
+                  {!row.referenceAnswer.trim() && <IssueText>{applicationAnswerIssue}</IssueText>}
+                </Field>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" style={buttonStyle} disabled={index === 0} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })}>{t(locale as Locale, 'course.ui.moveUp')}</button>
+                  <button type="button" style={buttonStyle} disabled={index === applicationQuestions.length - 1} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; return next; })}>{t(locale as Locale, 'course.ui.moveDown')}</button>
+                  <button type="button" style={buttonStyle} onClick={() => setApplicationQuestions(current => current.filter(q => q.id !== row.id))}>{courseText(locale, 'course.assessment.remove')}</button>
+                </div>
+              </div>
+            ))}
+            <button type="button" style={primaryBtn} onClick={() => setApplicationQuestions(current => [...current, { id: crypto.randomUUID(), question: '', referenceAnswer: '' }])}>+ {courseText(locale, 'course.assessment.add')}</button>
+            <Field label={criteriaLabel} hint={courseText(locale, 'course.assessment.criteriaHint')}>
               <textarea
-                rows={7}
-                data-testid="application-scenario"
-                data-issue-field="scenario"
-                aria-invalid={applicationScenarioIssue ? true : undefined}
-                value={applicationScenario}
-                onChange={(event) => setApplicationScenario(event.target.value)}
-                style={{ ...inputStyle, ...(applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
+                rows={5}
+                data-testid="application-criteria"
+                aria-label={criteriaLabel}
+                value={applicationCriteria}
+                onChange={(event) => setApplicationCriteria(event.target.value)}
+                style={inputStyle}
               />
-              <IssueText>{applicationScenarioIssue}</IssueText>
             </Field>
-            <Field label={L(locale, '参考答案 *', 'Reference answer *')} hint={L(locale, '学员提交且 AI 评估完成后展示给学员。', 'Shown to learners after AI review.')}>
-              <textarea
-                rows={7}
-                data-testid="application-answer"
-                data-issue-field="referenceAnswer"
-                aria-invalid={applicationAnswerIssue ? true : undefined}
-                value={applicationAnswer}
-                onChange={(event) => setApplicationAnswer(event.target.value)}
-                style={{ ...inputStyle, ...(applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
-              />
-              <IssueText>{applicationAnswerIssue}</IssueText>
-            </Field>
-            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{L(locale, '保存应用测试', 'Save Application Test')}</button>
           </>
         )}
+            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{courseText(locale, 'course.assessment.saveApplication')}</button>
       </div>
 
       {singleImportOpen && (
-        <Modal title={L(locale, '导入题目', 'Import questions')} onClose={() => { setSingleImportOpen(false); setSingleFile(null); setSingleResult(null); }}>
-          <p style={{ fontSize: 13, color: '#5A6577' }}>{L(locale, '课时', 'Lesson')} {lesson.sortOrder} · {lessonTitle} · {languageLabel(locale, language)}</p>
-          <Field label={L(locale, '上传 .xlsx 或 .csv', 'Upload .xlsx or .csv')}>
+        <Modal title={courseText(locale, 'course.assessment.importQuestions')} onClose={() => { setSingleImportOpen(false); setSingleFile(null); setSingleResult(null); }}>
+          <p style={{ fontSize: 13, color: '#5A6577' }}>{courseText(locale, 'course.assessment.lesson')} {lesson.sortOrder} · {lessonTitle} · {languageLabel(locale, language)}</p>
+          <Field label={courseText(locale, 'course.assessment.upload')}>
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setSingleFile(event.target.files?.[0] ?? null); setSingleResult(null); }} />
           </Field>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <button type="button" style={primaryBtn} disabled={!singleFile || singleBusy} onClick={() => void runSingleImport()}>{singleBusy ? L(locale, '导入中…', 'Importing…') : L(locale, '导入', 'Import')}</button>
-            <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template`, '_blank')}>{L(locale, '下载模板', 'Download template')}</button>
+            <button type="button" style={primaryBtn} disabled={!singleFile || singleBusy} onClick={() => void runSingleImport()}>{singleBusy ? courseText(locale, 'course.assessment.importing') : courseText(locale, 'course.assessment.import')}</button>
+            <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template`, '_blank')}>{courseText(locale, 'course.assessment.template')}</button>
             <ImportTemplateHelp locale={locale} kind="questions" />
           </div>
           {singleResult && (

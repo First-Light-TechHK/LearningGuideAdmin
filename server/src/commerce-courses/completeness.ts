@@ -1,3 +1,4 @@
+import { exhibitWindowIssues } from './exhibit-windows';
 /**
  * 课程完成度（PRD §10 / §15 / §20）。
  *
@@ -13,6 +14,11 @@
 import { lessonVideoDuration, readLessonVideoSegments, type LessonVideoSegment } from './lesson-video-segments';
 import { parseTextStructure, stripHtml } from './text-structure';
 import { trialCutoffFor } from './trial-cutoffs';
+import {
+  LESSON_COPY_LIMITS,
+  lessonCopyIssue,
+  type LessonCopyField,
+} from './lesson-delivery';
 
 export interface ContentLessonLocalization {
   language: string;
@@ -23,6 +29,7 @@ export interface ContentLessonLocalization {
   videoDurationSeconds?: number | null;
   videoSegments?: LessonVideoSegment[];
   textHtml?: string | null;
+  deliveryProblem?: string;
 }
 
 export interface ContentLearningPoint {
@@ -36,6 +43,7 @@ export interface ContentLearningPoint {
 
 /** 展品触发点：展品和时间点都可以还没填。 */
 export interface ContentTrigger {
+  endTimeSeconds?: number | null;
   language: string;
   exhibitCode?: string | null;
   timeSeconds?: number | null;
@@ -48,6 +56,7 @@ export interface ContentExhibit {
   type?: string | null;
   mediaAssetId?: string | null;
   thumbnailAssetId?: string | null;
+  sourceText?: string | null;
   localized?: unknown;
 }
 
@@ -82,6 +91,7 @@ export interface ContentLesson {
     referenceAnswer?: string | null;
   }>;
   applicationTest?: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario?: string | null;
     referenceAnswer?: string | null;
     enabled?: boolean;
@@ -160,7 +170,7 @@ export interface StepCompleteness {
   missing: string[];
 }
 
-export type PublishBlockerCode = 'COURSE_INFORMATION' | 'LESSON_STUDY';
+export type PublishBlockerCode = 'COURSE_INFORMATION' | 'LESSON_STUDY' | 'LESSON_DELIVERY_LIMIT';
 
 /** Publish 弹窗里"哪些课时还有空"的一行：用课时编号和位置，不带数据库 ID。 */
 export interface IncompleteLesson {
@@ -232,7 +242,8 @@ function localizedText(
   if (!localized || typeof localized !== 'object') return '';
   const entry = (localized as Record<string, unknown>)[language];
   if (!entry || typeof entry !== 'object') return '';
-  return text((entry as Record<string, unknown>)[field]);
+  const value = (entry as Record<string, unknown>)[field];
+  return typeof value === 'string' ? value : '';
 }
 
 /** 600 → "10:00"（分钟不设上限）。 */
@@ -346,6 +357,25 @@ function lessonIssues(
       ...extra,
     });
 
+  const checkCopy = (
+    field: LessonCopyField,
+    value: unknown,
+    path: string,
+    extra: { language?: string; rowKey?: string },
+  ) => {
+    const code = lessonCopyIssue(field, value);
+    if (!code) return;
+    add(
+      path === 'title' ? 'LESSON_INFO' : 'STUDY',
+      code,
+      path,
+      code === 'DELIVERY_TEXT_TOO_LONG'
+        ? `Shorten this field to the character limit (${LESSON_COPY_LIMITS[field]})`
+        : 'Remove unsupported control characters.',
+      extra,
+    );
+  };
+
   // Lesson info：标题、描述，中英文并列
   for (const language of BILINGUAL_LANGUAGES) {
     const loc = lesson.localizations.find((row) => row.language === language);
@@ -361,6 +391,18 @@ function lessonIssues(
   for (const language of input.learningLanguages) {
     const found = lesson.localizations.find((row) => row.language === language);
     const loc: ContentLessonLocalization = found ?? { language };
+    checkCopy('title', loc.title, 'title', { language });
+    const videoPoints = points.filter(
+      (lp) => lp.language === language && lp.source === 'VIDEO',
+    );
+    // A snapshot may retain video points when a course switches mode.
+    for (const [index, lp] of videoPoints.entries()) {
+      const rowKey = lp.code || `#${index + 1}`;
+      checkCopy('title', lp.title, `videoLearningPoints[${rowKey}].title`, {
+        language,
+        rowKey,
+      });
+    }
 
     if (MODE_HAS_VIDEO(input.learningMode)) {
       const segments = readLessonVideoSegments(lesson.id, language, {
@@ -404,9 +446,6 @@ function lessonIssues(
         }
       };
 
-      const videoPoints = points.filter(
-        (lp) => lp.language === language && lp.source === 'VIDEO',
-      );
       if (videoPoints.length === 0) {
         add(
           'STUDY',
@@ -430,6 +469,21 @@ function lessonIssues(
       const languageTriggers = triggers.filter(
         (trigger) => trigger.language === language,
       );
+      const windows = languageTriggers.map(trigger => {
+        const clip = trigger.videoSegmentId ? byId.get(trigger.videoSegmentId) : segments[0];
+        return {
+          segment: clip?.id ?? trigger.videoSegmentId, duration: clip?.durationSeconds,
+          exhibit: trigger.exhibitCode, start: trigger.timeSeconds, end: trigger.endTimeSeconds,
+          legacy: trigger.endTimeSeconds == null,
+        };
+      });
+      for (const issue of exhibitWindowIssues(windows)) {
+        const { start, duration } = windows[issue.index];
+        // timeIssue below already gives the precise duration for out-of-range points.
+        if (issue.field === 'timeSeconds' && duration && start != null && start > duration) continue;
+        add('STUDY', issue.code, `triggers[${issue.index}].${issue.field}`, issue.message,
+          { language, rowKey: String(issue.index) });
+      }
       for (const [index, trigger] of languageTriggers.entries()) {
         const base = `triggers[${index}]`;
         if (!trigger.exhibitCode)
@@ -444,6 +498,15 @@ function lessonIssues(
       }
     }
 
+    if (loc.deliveryProblem && loc.deliveryProblem !== 'metadata') {
+      add(
+        'STUDY',
+        'LESSON_DELIVERY_LIMIT',
+        'text',
+        'Lesson exceeds the learner delivery limits. Upload images as assets and shorten the text.',
+        { language },
+      );
+    }
     if (MODE_HAS_TEXT(input.learningMode)) {
       const html = loc.textHtml ?? '';
       const headings = parseTextStructure(html);
@@ -482,6 +545,9 @@ function lessonIssues(
   for (const exhibit of lesson.exhibits ?? []) {
     const key = exhibit.code;
     const base = `exhibits[${key}]`;
+    checkCopy('source', exhibit.sourceText, `${base}.sourceText`, {
+      rowKey: key,
+    });
     if (!text(exhibit.type))
       add('STUDY', 'REQUIRED', `${base}.type`, REQUIRED, { rowKey: key });
     for (const [field, assetId] of [
@@ -498,7 +564,9 @@ function lessonIssues(
     }
     for (const language of input.learningLanguages) {
       for (const field of ['title', 'description'] as const) {
-        if (!localizedText(exhibit.localized, language, field))
+        const value = localizedText(exhibit.localized, language, field);
+        checkCopy(field, value, `${base}.${field}`, { language, rowKey: key });
+        if (!value.trim())
           add('STUDY', 'REQUIRED', `${base}.${field}`, REQUIRED, {
             language,
             rowKey: key,
@@ -562,15 +630,12 @@ function lessonIssues(
       lesson.applicationEnabled === true ||
       application.enabled !== false
     ) {
-      if (!text(application.scenario))
-        add('UNDERSTANDING', 'REQUIRED', 'application.scenario', REQUIRED);
-      if (!text(application.referenceAnswer))
-        add(
-          'UNDERSTANDING',
-          'REFERENCE_ANSWER_MISSING',
-          'application.referenceAnswer',
-          'Reference answer missing',
-        );
+      const rows = application.questions ?? [{ id: 'legacy', question: application.scenario, referenceAnswer: application.referenceAnswer }];
+      if (!rows.length) add('UNDERSTANDING', 'APPLICATION_MISSING', 'application', REQUIRED);
+      for (const row of rows) {
+        if (!text(row.question)) add('UNDERSTANDING', 'REQUIRED', 'application.scenario', REQUIRED);
+        if (!text(row.referenceAnswer)) add('UNDERSTANDING', 'REFERENCE_ANSWER_MISSING', 'application.referenceAnswer', 'Reference answer missing');
+      }
     }
   }
   return issues;
@@ -757,6 +822,19 @@ export function computeCompleteness(
   if (!lessonResults.some((result) => result.studyComplete)) {
     publishBlockers.push('Complete at least 1 lesson first.');
     publishBlockerCodes.push('LESSON_STUDY');
+  }
+
+  // Drafts may be incomplete. A published variant must always fit the reader.
+  if (
+    contentIssues.some(
+      (issue) =>
+        issue.code === 'LESSON_DELIVERY_LIMIT' ||
+        issue.code === 'DELIVERY_TEXT_TOO_LONG' ||
+        issue.code === 'DELIVERY_TEXT_INVALID',
+    )
+  ) {
+    publishBlockers.push('Resolve lesson delivery issues before publishing.');
+    publishBlockerCodes.push('LESSON_DELIVERY_LIMIT');
   }
 
   const incompleteLessons: IncompleteLesson[] = lessonResults

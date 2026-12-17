@@ -359,10 +359,31 @@ describe('publication serialization against course writes (e2e)', () => {
     }
   });
 
+  it('rejects a publication when the cover service commits a newer revision after preflight', async () => {
+    const course = await completeCourse('cover-service', false);
+    const publishing = app.get(PublishingService);
+    const gate = holdFirstCompletenessCheck(publishing);
+    const pending = publishing.publish(course.id, null);
+    try {
+      await gate.ready;
+      await app.get(CourseAuthoringService).deleteCover(course.id);
+      const changed = await prisma.commerceCourse.findUniqueOrThrow({
+        where: { id: course.id },
+        select: { revision: true, coverAssetId: true },
+      });
+      expect(changed).toEqual({ revision: course.revision + 1, coverAssetId: null });
+      gate.release();
+      await expect(pending).rejects.toMatchObject({ response: { code: 'COURSE_CHANGED' } });
+      expect(await prisma.courseVersion.count({ where: { courseId: course.id } })).toBe(0);
+    } finally {
+      gate.release();
+      gate.spy.mockRestore();
+    }
+  });
+
   it('rechecks completeness under the publish lock before committing the snapshot', async () => {
     const course = await completeCourse('cover', false);
     const publishing = app.get(PublishingService);
-    const authoring = app.get(CourseAuthoringService);
     const gate = holdFirstCompletenessCheck(publishing);
     const pending = publishing.publish(course.id, null).then(
       () => ({ ok: true as const }),
@@ -372,7 +393,12 @@ describe('publication serialization against course writes (e2e)', () => {
       }),
     );
     await gate.ready;
-    await authoring.deleteCover(course.id);
+    // Simulate an older writer that did not advance revision. The second
+    // completeness check still protects the snapshot independently of CAS.
+    await prisma.commerceCourse.update({
+      where: { id: course.id },
+      data: { coverAssetId: null },
+    });
     const changed = await prisma.commerceCourse.findUniqueOrThrow({
       where: { id: course.id },
       select: { revision: true, coverAssetId: true },

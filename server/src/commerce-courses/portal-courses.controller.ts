@@ -1,5 +1,6 @@
 import {
   Controller,
+  BadRequestException,
   Get,
   NotFoundException,
   Param,
@@ -31,8 +32,15 @@ export class PortalCoursesController {
     @Query('paged') paged?: string,
     @Query('afterId') afterId?: string,
     @Query('audience') audience?: string,
+    @Query('snapshot') snapshot?: string,
   ) {
-    const parsedLimit = limit ? Number(limit) : undefined;
+    const parsedLimit = limit === undefined ? undefined : Number(limit);
+    if (snapshot === '1' && parsedLimit !== undefined &&
+      (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200))
+      throw new BadRequestException('limit must be an integer from 1 to 200');
+    if (snapshot === '1') return this.projection.listCourseSnapshot(parsedLimit, {
+      afterId, ...(audience === 'enrolled' ? { includeHidden: true } : {}),
+    });
     return paged === '1'
       ? this.projection.listCourses(parsedLimit, { afterId, ...(audience === 'enrolled' ? { includeHidden: true } : {}) })
       : this.projection.listCourses(parsedLimit);

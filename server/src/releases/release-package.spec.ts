@@ -7,6 +7,7 @@ import { qaParts } from '../knowledge/professor-qa-parts';
 import { KsInternalController } from '../ks/ks-internal.controller';
 import type { PrismaKnowledgeClient } from '../ks/prisma-knowledge.client';
 import type { Prisma } from '@prisma/client';
+import { expandReferenceCard } from './reference-card-content';
 import { mergeApprovedCards } from './teaching-card-publication';
 import {
   contentOf,
@@ -41,6 +42,65 @@ function content(markdown: string) {
     },
   });
 }
+
+it('keeps Word math metadata in the editor only when publishing and rebuilding a release', () => {
+  const formula = {
+    type: 'ref_obj',
+    approvedPayload: {
+      kind: 'latex',
+      code: 'L1-F01',
+      name: 'Square',
+      explanation: 'Square of x.',
+      value: 'x^2',
+    },
+    referenceWordMath: { value: 'x^2', xml: '<m:oMath>...</m:oMath>' },
+  };
+  const row = {
+    id: 'formula-1',
+    draft: formula,
+    approved: formula,
+    revision: 1,
+    approvedRevision: 1,
+    reviewerId: 'editor',
+    deletedAt: null,
+    createdAt: null,
+    additionPosition: 0,
+  };
+  const authored = mergeApprovedCards(undefined, [row]) as Prisma.JsonObject;
+  const base = content('[Square](refobj:formula-1)');
+  const input = { ...origin, snapshot: { pages: base.editor.pages }, authored };
+  expect(compileTeachingPackage(input).cards[0].approvedPayload).toMatchObject({
+    refObjects: [{ kind: 'latex', value: 'x^2' }],
+  });
+  expect(row.approved.referenceWordMath.xml).toContain('<m:oMath>');
+
+  const expanded = expandReferenceCard(formula, row.id);
+  const cards = [{ ...row, draft: expanded, approved: expanded }];
+  const restored = rebuild(
+    {
+      ...base,
+      editor: { ...base.editor, cards },
+      teachingPackageInput: authored,
+    },
+    origin.courseId,
+    origin.releaseId,
+    compileTeachingPublication,
+  );
+  expect(restored.editor.cards[0].approved).toHaveProperty(
+    'wordMathFingerprint',
+  );
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [{ cardId: row.id }],
+  });
+
+  const approved = { ...expanded, unexpected: true };
+  expect(() =>
+    compileTeachingPackage({
+      ...input,
+      authored: mergeApprovedCards(undefined, [{ ...row, approved }])!,
+    }),
+  ).toThrow('INVALID_CARD');
+});
 
 it('remaps linked books on restore while preserving the recommendation and URL', () => {
   const reason =

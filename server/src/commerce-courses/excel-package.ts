@@ -105,7 +105,7 @@ function warnTimesBeyondVideo(
   video: {
     durationSeconds?: number;
     learningPoints: { timeSeconds: number; title: string }[];
-    exhibitTriggers?: { timeSeconds: number; exhibitRef: string }[];
+    exhibitTriggers?: { timeSeconds: number; endTimeSeconds?: number | null; exhibitRef: string }[];
   } | null,
   warnings: string[],
 ): void {
@@ -117,7 +117,7 @@ function warnTimesBeyondVideo(
         `Lesson ${lessonNo} 视频学习点「${lp.title}」时间 ${formatClock(lp.timeSeconds)} 超出视频时长 ${formatClock(duration)}（${language}）`,
       );
   for (const trigger of video.exhibitTriggers ?? [])
-    if (trigger.timeSeconds > duration)
+    if (trigger.timeSeconds > duration || (trigger.endTimeSeconds != null && trigger.endTimeSeconds > duration))
       warnings.push(
         `Lesson ${lessonNo} 展品 ${trigger.exhibitRef} 触发时间 ${formatClock(trigger.timeSeconds)} 超出视频时长 ${formatClock(duration)}（${language}）`,
       );
@@ -254,17 +254,17 @@ function parseKnowledge(
   return map;
 }
 
-function parseApplications(
-  rows: unknown[][],
-): Map<number, { scenario: string; referenceAnswer?: string }> {
-  const map = new Map<number, { scenario: string; referenceAnswer?: string }>();
+function parseApplications(rows: unknown[][]) {
+  const map = new Map<number, { scenario: string; referenceAnswer?: string; assessmentCriteria?: string; questions: Array<{ id: string; question: string; referenceAnswer: string }> }>();
   for (const row of rows.slice(1)) {
     const m = /Lesson\s+(\d+)/i.exec(cell(row?.[0]));
-    if (m)
-      map.set(Number(m[1]), {
-        scenario: cell(row[1]),
-        referenceAnswer: cell(row[2]) || undefined,
-      });
+    const question = cell(row[1]);
+    if (!m || !question) continue;
+    const lesson = Number(m[1]), existing = map.get(lesson);
+    const answer = cell(row[2]);
+    const questions = [...(existing?.questions ?? []), { id: `A-${lesson}-${(existing?.questions.length ?? 0) + 1}`, question, referenceAnswer: answer }];
+    map.set(lesson, { scenario: questions[0].question, referenceAnswer: questions[0].referenceAnswer || undefined,
+      assessmentCriteria: existing?.assessmentCriteria ?? (cell(row[3]) || undefined), questions });
   }
   return map;
 }
@@ -499,16 +499,23 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
   return out.filter((l) => l.titleEn || l.titleZh || l.points.length > 0);
 }
 
-function parseTriggerTimes(value: unknown): number[] {
+function parseTriggerTimes(value: unknown, address: string): Array<{ timeSeconds: number; endTimeSeconds: number | null }> {
   if (value === null || value === undefined || value === '') return [];
-  if (typeof value === 'number') {
-    const s = templateSeconds(value);
-    return s === null ? [] : [s];
-  }
-  return cell(value)
-    .split(/[,，]/)
-    .map((part) => templateSeconds(part.trim()))
-    .filter((n): n is number => n !== null && Number.isFinite(n));
+  const parts = typeof value === 'number' ? [value] : cell(value).split(/[,，]/);
+  return parts.flatMap((part) => {
+    const range = typeof part === 'string' ? part.trim().split(/\s*[-–—]\s*/) : [part];
+    // A dash is a common placeholder in old templates. A nonempty range,
+    // however, must never silently disappear when either endpoint is malformed.
+    if (typeof part === 'string' && /^(?:[-–—]|n\/a)?$/i.test(part.trim())) return [];
+    const start = templateSeconds(range[0]);
+    const end = range.length === 2 ? templateSeconds(range[1]) : null;
+    if (range.length > 2 || start === null || (range.length === 2 && end === null)) {
+      throw new Error(`Exhibits ${address} 展品触发时间无效，请填写 mm:ss 或 mm:ss–mm:ss`);
+    }
+    // This is a new authoring operation, even when the default duration
+    // is selected. Only a historical package can omit the field entirely.
+    return [{ timeSeconds: start, endTimeSeconds: end }];
+  });
 }
 
 function mapExhibitType(value: string, fileName?: string): ExhibitType {
@@ -543,8 +550,8 @@ interface ExhibitRow {
   descEn: string;
   descZh: string;
   sourceEn: string;
-  triggersEn: number[];
-  triggersZh: number[];
+  triggersEn: Array<{ timeSeconds: number; endTimeSeconds: number | null }>;
+  triggersZh: Array<{ timeSeconds: number; endTimeSeconds: number | null }>;
 }
 
 function parseExhibitRows(rows: unknown[][]): ExhibitRow[] {
@@ -576,8 +583,8 @@ function parseExhibitRows(rows: unknown[][]): ExhibitRow[] {
       descEn: cell(row[6]),
       descZh: cell(row[7]),
       sourceEn: cell(row[8]),
-      triggersEn: parseTriggerTimes(row[10]),
-      triggersZh: parseTriggerTimes(row[11]),
+      triggersEn: parseTriggerTimes(row[10], `K${index + 1}`),
+      triggersZh: parseTriggerTimes(row[11], `L${index + 1}`),
     });
   }
   return out;
@@ -907,7 +914,7 @@ async function buildNewTemplatePackage(
           loc.video.exhibitTriggers = loc.video.exhibitTriggers ?? [];
           for (const t of times)
             loc.video.exhibitTriggers.push({
-              timeSeconds: t,
+              ...t,
               exhibitRef: code,
             });
         }
@@ -950,16 +957,25 @@ async function buildNewTemplatePackage(
         referenceAnswer: cell(row[4]) || cell(row[6]) || undefined,
       });
     }
-    const appRow = applicationRows.find(
-      (row) => row && cell(row[0]).toUpperCase() === lessonId,
+    const appRows = applicationRows.filter(row => row && cell(row[0]).toUpperCase() === lessonId);
+    const applicationFor = (language: string) => {
+      const zh = language === 'zh-CN';
+      const rows = appRows.flatMap((row, index) => {
+        const question = cell(row[zh ? 4 : 2]);
+        return question ? [{ id: `A-${def.no}-${index + 1}`, question, referenceAnswer: cell(row[zh ? 5 : 3]) }] : [];
+      });
+      if (!rows.length) return;
+      return { enabled: true, scenario: rows[0].question, referenceAnswer: rows[0].referenceAnswer,
+        assessmentCriteria: cell(appRows[0][zh ? 7 : 6]) || undefined, questions: rows };
+    };
+    const otherApplications = Object.fromEntries(
+      languages.flatMap((language) => {
+        const applicationTest = applicationFor(language);
+        return language !== defaultContentLanguage && applicationTest
+          ? [[language, { applicationTest }]]
+          : [];
+      }),
     );
-    const appTest = appRow
-      ? {
-          enabled: true,
-          scenario: cell(appRow[2]) || cell(appRow[4]),
-          referenceAnswer: cell(appRow[3]) || cell(appRow[5]) || undefined,
-        }
-      : undefined;
 
     pkgLessons.push({
       code: lessonId,
@@ -968,7 +984,10 @@ async function buildNewTemplatePackage(
       exhibits,
       recommendedReading: readings.length ? { 'en-GB': readings } : {},
       knowledgeTest: { enabled: questions.length > 0, questions },
-      applicationTest: appTest && appTest.scenario ? appTest : undefined,
+      applicationTest: applicationFor(defaultContentLanguage),
+      ...(Object.keys(otherApplications).length
+        ? { understandingByLanguage: otherApplications }
+        : {}),
     });
   }
 
@@ -1251,8 +1270,10 @@ async function buildLegacyPackage(
       applicationTest: appTest
         ? {
             enabled: true,
+            questions: appTest.questions,
             scenario: appTest.scenario,
             referenceAnswer: appTest.referenceAnswer,
+            assessmentCriteria: appTest.assessmentCriteria,
           }
         : undefined,
     });

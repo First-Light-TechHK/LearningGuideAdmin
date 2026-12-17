@@ -4,10 +4,203 @@ import type { FilesService } from '../files/files.service';
 import type { IndexingService } from '../knowledge/indexing.service';
 import type { TeachingPackageCompiler } from '../ks/contract/teaching-package-compiler';
 import type { PrismaService } from '../prisma/prisma.service';
-import { contentOf, fileSummary, pack } from './release-package';
+import { applicationQuestionHash } from '../ks/contract/application-link';
+import { contentOf, fileSummary, pack, unpack } from './release-package';
 import { ReleasePackagesService } from './release-packages.service';
 
 describe('cross-course knowledge migration', () => {
+  it.each(['target', 'source'])(
+    'adds a version in %s without querying its source and re-exports the original bindings',
+    async (courseId) => {
+      const link = {
+        courseId: 'old',
+        lessonId: 'old-lesson',
+        language: 'en-GB',
+        questionHash: applicationQuestionHash('Why?'),
+      };
+      const content = contentOf({
+        editor: {
+          version: 1,
+          pages: [
+            {
+              id: 'page',
+              title: 'Page',
+              contentMd: 'Body',
+              externalId: 'old-lesson',
+              sortOrder: 0,
+              syncState: 'SYNCED',
+            },
+          ],
+          cards: [
+            {
+              id: 'card',
+              revision: 1,
+              createdAt: null,
+              deletedAt: null,
+              additionPosition: 0,
+              draft: {
+                type: 'misunderstanding',
+                approvedPayload: {
+                  misunderstandingName: 'Velocity',
+                  sourcePageId: 'page',
+                  applicationLinks: [link, { ...link, language: 'zh-CN' }],
+                },
+              },
+            },
+          ],
+        },
+      });
+      const data = await pack(
+        {
+          format: 'knowledge-release-v1',
+          origin: {
+            courseId: 'source',
+            releaseId: 'old-version',
+            externalId: 'old',
+            commerceCode: 'OLD',
+          },
+          versionTag: 'V1',
+          revisionNotes: '',
+          images: {},
+          content,
+        },
+        new Map(),
+      );
+      const course = {
+        externalId: 'new',
+        commerceCourse: { id: 'new', code: 'NEW', liveVersionId: 'published' },
+      };
+      const findCourse = jest.fn().mockResolvedValue(course);
+      const create = jest.fn().mockResolvedValue({});
+      const release = {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findUnique: jest.fn(),
+        create,
+      };
+      const db = {
+        course: { findUnique: findCourse, findUniqueOrThrow: findCourse },
+        courseVersion: {
+          findFirst: jest.fn().mockResolvedValue({
+            snapshotData: {
+              visibleStudyLessonIds: ['lesson'],
+              course: {
+                localizations: [],
+                defaultContentLanguage: 'en-GB',
+                learningLanguages: ['en-GB'],
+                lessons: [
+                  {
+                    id: 'lesson',
+                    code: 'L1',
+                    applicationTest: {
+                      enabled: true,
+                      scenario: 'Why?',
+                      referenceAnswer: 'Because',
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        },
+        release,
+        tutorTeachingCard: { findMany: jest.fn().mockResolvedValue([]) },
+        $executeRaw: jest.fn().mockResolvedValue(0),
+        $transaction: jest.fn(),
+      };
+      db.$transaction.mockImplementation(
+        (callback: (tx: typeof db) => unknown) => callback(db),
+      );
+      const indexRelease = jest.fn().mockResolvedValue(undefined);
+      const service = new ReleasePackagesService(
+        db as never,
+        {} as FilesService,
+        { indexRelease } as never,
+        jest.fn(),
+      );
+      const preview = await service.import(courseId, data, false);
+      expect(preview).toMatchObject({
+        draft: false,
+        sourceCourse: 'OLD',
+        unlinkedCards: ['Velocity'],
+      });
+      expect(create).not.toHaveBeenCalled();
+      const result = await service.import(courseId, data, true);
+      expect(indexRelease).toHaveBeenCalledWith(result.id);
+      const [{ data: saved }] = create.mock.calls[0] as [
+        {
+          data: {
+            id: string;
+            courseId: string;
+            snapshotData: ReturnType<typeof contentOf>;
+          };
+        },
+      ];
+      expect(saved.courseId).toBe(courseId);
+      const { pages, cards } = saved.snapshotData.editor;
+      expect(pages[0].id).not.toBe('page');
+      expect(pages[0].externalId).toBeNull();
+      expect(cards[0].id).not.toBe('card');
+      expect(cards[0].draft.approvedPayload).toEqual({
+        misunderstandingName: 'Velocity',
+        sourcePageId: pages[0].id,
+        applicationLinks: [{ ...link, courseId: 'new', lessonId: 'lesson' }],
+      });
+      for (const [query] of findCourse.mock.calls)
+        expect(query).toMatchObject({ where: { id: courseId } });
+      release.findUnique.mockResolvedValue({ ...saved, course });
+      const exported = await service.download(saved.id);
+      expect((await unpack(exported.buffer)).manifest).toEqual(
+        (await unpack(data)).manifest,
+      );
+      release.findFirst.mockResolvedValue({ id: saved.id });
+      await expect(
+        service.import(courseId, exported.buffer, true),
+      ).resolves.toMatchObject({ duplicate: true, id: saved.id });
+      expect(create).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('exports a legacy release as recoverable pages and accepts it in an unlinked course', async () => {
+    const db = {
+      course: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ commerceCourse: null, externalId: null }),
+      },
+      release: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'legacy',
+          courseId: 'gone',
+          versionTag: 'Old',
+          revisionNotes: '',
+          course: { externalId: 'archived', retiredSource: { code: 'OLD' } },
+          snapshotData: {
+            pages: [{ title: 'Chapter', contentMd: 'See [Notes](refobj:old)' }],
+          },
+        }),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      tutorTeachingCard: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const service = new ReleasePackagesService(
+      db as never,
+      {} as FilesService,
+      {} as IndexingService,
+      jest.fn(),
+    );
+    const exported = await service.download('legacy');
+    const { manifest } = await unpack(exported.buffer);
+    expect(manifest.content.editor.pages[0].contentMd).toBe('See Notes');
+    await expect(
+      service.import('new', exported.buffer, false),
+    ).resolves.toMatchObject({
+      draft: false,
+      pages: 1,
+      cards: 0,
+      sourceCourse: 'OLD',
+    });
+  });
+
   it('previews, remaps references, appends a draft and deduplicates the same package', async () => {
     const png = await sharp({
       create: { width: 2, height: 2, channels: 3, background: 'green' },
@@ -27,7 +220,7 @@ describe('cross-course knowledge migration', () => {
             contentMd:
               '![](/api/files/images/source/' +
               imageName +
-              ') [ref](refobj:ref-id)',
+              ') [ref](refobj:Ref_ID)',
             externalId: 'source-lesson',
             sortOrder: 0,
             syncState: 'SYNCED',
@@ -35,10 +228,10 @@ describe('cross-course knowledge migration', () => {
         ],
         cards: [
           {
-            id: 'ref-id',
+            id: 'Ref_ID',
             draft: {
               type: 'ref_obj',
-              approvedPayload: { sourcePageId: 'source-page' },
+              approvedPayload: { sourcePageId: 'source-page', code: 'F1' },
             },
             revision: 2,
             createdAt: null,
@@ -69,15 +262,7 @@ describe('cross-course knowledge migration', () => {
     const db = {
       course: {
         findUnique: jest.fn(({ where }: { where: { id: string } }) => {
-          if (where.id === 'source')
-            return Promise.resolve({
-              externalId: 'legacy',
-              commerceCourse: {
-                id: 'cms-old',
-                code: 'C001',
-                archivedAt: new Date(),
-              },
-            });
+          expect(where.id).toBe('target');
           return Promise.resolve({
             commerceCourse: { id: 'cms-next', code: 'C027', archivedAt: null },
           });
@@ -91,6 +276,11 @@ describe('cross-course knowledge migration', () => {
         createMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       tutorTeachingCard: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue([
+            { draft: { approvedPayload: { code: 'f1', aliases: ['F1-2'] } } },
+          ]),
         aggregate: jest
           .fn()
           .mockResolvedValue({ _max: { additionPosition: 4 } }),
@@ -116,21 +306,22 @@ describe('cross-course knowledge migration', () => {
       {} as IndexingService,
       jest.fn() as TeachingPackageCompiler,
     );
-    const preview = await service.migrate('target', data, false, 'actor');
+    const preview = await service.import('target', data, false, 'actor');
     expect(preview).toMatchObject({
       sourceCourse: 'C001',
       pages: 1,
       cards: 1,
       images: 1,
-      conflicts: [],
+      draft: true,
+      conflicts: ['F1 → F1-3'],
       id: null,
     });
     expect(db.$transaction).not.toHaveBeenCalled();
     await expect(
-      service.migrate('target', data, true, 'actor'),
+      service.import('target', data, true, 'actor'),
     ).resolves.toMatchObject({ id: '9', duplicate: false });
     await expect(
-      service.migrate('target', data, true, 'actor'),
+      service.import('target', data, true, 'actor'),
     ).resolves.toMatchObject({ id: '9', duplicate: true });
     const [append] = db.page.createMany.mock.calls[0] as [
       { data: { id: string; contentMd: string }[] },
@@ -142,7 +333,9 @@ describe('cross-course knowledge migration', () => {
     expect(append.data[0].contentMd).toContain('/api/files/images/target/');
     expect(append.data[0].contentMd).toContain('refobj:' + cards.data[0].id);
     expect(cards.data[0]).toMatchObject({
-      draft: { approvedPayload: { sourcePageId: append.data[0].id } },
+      draft: {
+        approvedPayload: { sourcePageId: append.data[0].id, code: 'F1-3' },
+      },
     });
     expect(db.page.createMany).toHaveBeenCalledTimes(1);
     expect(files.stageReleaseImage).toHaveBeenCalledTimes(1);

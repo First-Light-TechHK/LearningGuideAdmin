@@ -80,6 +80,7 @@ export function TypedTimeInput({
   testId,
   describedBy,
   issueField,
+  ariaLabel,
 }: {
   text: string;
   onText: (text: string) => void;
@@ -89,9 +90,11 @@ export function TypedTimeInput({
   testId?: string;
   describedBy?: string;
   issueField?: string;
+  ariaLabel?: string;
 }) {
   return (
     <input
+      aria-label={ariaLabel}
       data-testid={testId}
       data-issue-field={issueField}
       value={text}

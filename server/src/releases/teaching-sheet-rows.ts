@@ -23,6 +23,8 @@ export type SheetRow = {
     asset?: string;
   };
   reservedId?: string;
+  origin?: string;
+  socraticOnly?: boolean;
   wordMath?: string;
   nativeSourceMatches?: true;
   issues?: { column: number; code: string; cell?: string; detail?: string }[];
@@ -148,34 +150,15 @@ function inProse(value: string, replace: (line: string) => string) {
     })
     .join('\n');
 }
-export function prepareSheetRow(
-  kind: SheetKind,
+export function resolveSheetBody(
+  body: string,
   row: SheetRow,
   refs: References,
-  previous?: Prisma.JsonValue,
+  issues: NonNullable<SheetRow['issues']>,
   fingerprints?: RefFingerprints,
+  definition = false,
 ) {
-  const definition = kind === 'concept';
-  const omittedQuestions =
-    !definition && (row.similarQuestionsOmitted || row.values.length === 2);
-  const values =
-    row.values.length === 2 && omittedQuestions
-      ? [row.values[0], '', row.values[1]]
-      : row.values;
-  const [name, middle, body] = values.map((value) => value.trim());
   const last = 2;
-  const limits = definition ? [100, undefined, 12000] : [400, 32767, 12000];
-  const issues: { column: number; code: string; detail?: string }[] =
-    row.errors.map((column) => ({ column, code: 'textOnly' }));
-  for (const [column, limit] of limits.entries()) {
-    if (limit === undefined) continue;
-    if (issues.some((issue) => issue.column === column)) continue;
-    const value = values[column]?.trim();
-    if (column === 1 && !value) continue;
-    if (!value) issues.push({ column, code: 'required' });
-    else if (value.length > limit || value.includes('\0'))
-      issues.push({ column, code: 'length' });
-  }
   const bindings = new Map<string, LectureReference>();
   const checkRef = (id: string | undefined, column: number, code: string) => {
     const ref = id ? refs.ids.get(id) : undefined;
@@ -237,6 +220,58 @@ export function prepareSheetRow(
   if (answerMd.length > 12000 && body && body.length <= 12000)
     issues.push({ column: last, code: 'length' });
 
+  return {
+    answerMd,
+    references: [...bindings.values()],
+    binding: transferHash(
+      JSON.stringify([
+        // Keep the position formerly occupied by the resolved Wiki page ID.
+        null,
+        ...[...bindings.values()].map((ref) => [
+          ref.id,
+          ref.value,
+          fingerprints?.get(ref.id),
+        ]),
+      ]),
+    ),
+  };
+}
+
+export function prepareSheetRow(
+  kind: SheetKind,
+  row: SheetRow,
+  refs: References,
+  previous?: Prisma.JsonValue,
+  fingerprints?: RefFingerprints,
+) {
+  const definition = kind === 'concept';
+  const omittedQuestions =
+    !definition && (row.similarQuestionsOmitted || row.values.length === 2);
+  const values =
+    row.values.length === 2 && omittedQuestions
+      ? [row.values[0], '', row.values[1]]
+      : row.values;
+  const [name, middle, body] = values.map((value) => value.trim());
+  const limits = definition ? [100, undefined, 12000] : [400, 32767, 12000];
+  const issues: { column: number; code: string; detail?: string }[] =
+    row.errors.map((column) => ({ column, code: 'textOnly' }));
+  for (const [column, limit] of limits.entries()) {
+    if (limit === undefined) continue;
+    if (issues.some((issue) => issue.column === column)) continue;
+    const value = values[column]?.trim();
+    if (column === 1 && !value) continue;
+    if (!value) issues.push({ column, code: 'required' });
+    else if (value.length > limit || value.includes('\0'))
+      issues.push({ column, code: 'length' });
+  }
+  const { answerMd, references, binding } = resolveSheetBody(
+    body,
+    row,
+    refs,
+    issues,
+    fingerprints,
+    definition,
+  );
   const prior = record(previous);
   const priorPayload = record(prior.approvedPayload);
   const similarQuestions = omittedQuestions
@@ -262,18 +297,8 @@ export function prepareSheetRow(
     draft,
     issues,
     cells: [name, definition ? '' : similarQuestions.join('\n'), answerMd],
-    references: [...bindings.values()],
-    binding: transferHash(
-      JSON.stringify([
-        // Keep the position formerly occupied by the resolved Wiki page ID.
-        null,
-        ...[...bindings.values()].map((ref) => [
-          ref.id,
-          ref.value,
-          fingerprints?.get(ref.id),
-        ]),
-      ]),
-    ),
+    references,
+    binding,
   };
 }
 
@@ -286,7 +311,15 @@ export function portableTeachingCells(
   const row = teachingCells(kind, draft);
   if (!row) return null;
   const last = row.length - 1;
-  row[last] = inProse(row[last], (part) =>
+  row[last] = portableSheetBody(row[last], refs, referenced);
+  return row;
+}
+export function portableSheetBody(
+  value: string,
+  refs: References,
+  referenced?: Set<string>,
+) {
+  return inProse(value, (part) =>
     part.replace(
       /\[([^\]\n]+)\]\(refobj:([a-z0-9-]+)\)/g,
       (original: string, label: string, id: string) => {
@@ -308,5 +341,4 @@ export function portableTeachingCells(
       },
     ),
   );
-  return row;
 }

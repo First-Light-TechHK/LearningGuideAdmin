@@ -66,7 +66,7 @@ describe('OpenRouterProvider', () => {
             },
           },
         }),
-        { status: 403 },
+        { status: 403, headers: { 'Retry-After': '12' } },
       ),
     );
     let failure: unknown;
@@ -85,6 +85,7 @@ describe('OpenRouterProvider', () => {
     expect(failure).toBeInstanceOf(OpenRouterHttpError);
     expect(failure).toMatchObject({
       upstreamStatus: 403,
+      retryAfterMs: 12000,
       diagnostic:
         'code=403 limitSource=openrouter_workspace_budget provider=Google',
     });
@@ -446,6 +447,11 @@ describe('OpenRouter structured completion', () => {
     };
     const response = Response.json({
       choices: [{ finish_reason: 'length', message: { content: '{"value":' } }],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 25,
+        completion_tokens_details: { reasoning_tokens: 20 },
+      },
     });
     const fetchMock = jest
       .spyOn(globalThis, 'fetch')
@@ -460,7 +466,11 @@ describe('OpenRouter structured completion', () => {
           messages: [],
           schema,
         }),
-      ).resolves.toEqual({ content: '{"value":', finishReason: 'length' });
+      ).resolves.toEqual({
+        content: '{"value":',
+        finishReason: 'length',
+        usage: { inputTokens: 100, outputTokens: 25, reasoningTokens: 20 },
+      });
       const body = fetchMock.mock.calls[0][1]?.body;
       if (typeof body !== 'string') throw new Error('Expected a JSON request');
       const requestBody: unknown = JSON.parse(body);

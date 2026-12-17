@@ -1,3 +1,4 @@
+import { publishedApplications } from '../commerce-courses/published-applications';
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { lockCourseRow } from '../prisma/course-lock';
 import {
@@ -120,6 +121,30 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     return course ? tutorCourse(course) : null;
   }
 
+  async getPublishedApplication(
+    courseId: string,
+    versionId: string,
+    lessonId: string,
+    language: string,
+  ) {
+    const row = await this.prisma.courseVersion.findFirst({
+      where: {
+        id: versionId,
+        courseId,
+        OR: [
+          { wentLiveAt: { not: null } },
+          { course: { liveVersionId: versionId } },
+        ],
+      },
+      select: { snapshotData: true },
+    });
+    return (
+      publishedApplications(row?.snapshotData).find(
+        (item) => item.lessonId === lessonId && item.language === language,
+      )?.test ?? null
+    );
+  }
+
   async resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch> {
     if (ref.source === 'commerce') {
       const row = await this.prisma.course.findUnique({
@@ -190,12 +215,16 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
       pages?: KnowledgeReleasePage[];
       teachingPackage?: unknown;
       socraticPackage?: KnowledgeRelease['socraticPackage'];
+      applicationPlans?: KnowledgeRelease['applicationPlans'];
     } | null;
     return {
       id: release.id,
       courseId: release.courseId,
       versionTag: release.versionTag,
       pages: snapshot?.pages ?? [],
+      ...(snapshot?.applicationPlans?.version === 1
+        ? { applicationPlans: snapshot.applicationPlans }
+        : {}),
       ...(snapshot?.teachingPackage === undefined
         ? {}
         : { teachingPackage: snapshot.teachingPackage }),

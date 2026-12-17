@@ -4,7 +4,10 @@ describe('write a lesson video list', () => {
   it('rejects stale list revisions inside the course lock before writing', async () => {
     const deleteMany = jest.fn();
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([{ id: 'course' }]),
+      $queryRaw: jest.fn().mockResolvedValue([{
+        id: 'course', revision: 1, revisionBy: null, defaultContentLanguage: 'en-GB',
+      }]),
+      $executeRaw: jest.fn().mockResolvedValue(1),
       lesson: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'lesson', code: 'L001', localizations: [],

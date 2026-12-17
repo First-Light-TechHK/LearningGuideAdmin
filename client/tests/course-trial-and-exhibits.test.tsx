@@ -9,6 +9,8 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import type { CourseDetail, TrialSettings } from '../src/backoffice/contracts/course'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
 import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
+import { ExhibitDrawer } from '../src/backoffice/pages/course-editor/ExhibitDrawer'
+import { formatCourseIssue } from '../src/backoffice/lib/courseIssues'
 import { employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -19,6 +21,57 @@ beforeEach(() => {
 })
 
 afterEach(cleanup)
+
+for (const locale of ['en-GB', 'zh-CN']) {
+  test(`exhibit fields keep the full value and recover after a localized limit error (${locale})`, async () => {
+    const server = installFakeServer()
+    try {
+      const lesson = baseDetail.lessons[0]
+      const url = `/api/backoffice/courses/${baseDetail.id}/lessons/${lesson.id}/exhibits/map`
+      server.on('GET', '/api/backoffice/courses/media-limits', { data: {} })
+      server.on('PUT', url, { data: {} })
+      let saved = false
+      render(<MemoryRouter initialEntries={[`/${locale}/course`]}>
+        <ExhibitDrawer locale={locale} courseId={baseDetail.id} lesson={lesson} learningLanguages={['en-GB', 'zh-CN']}
+          exhibit={{ id: 'map', code: 'E001', type: 'IMAGE', media: {id: 'image'}, thumbnail: null, localized: {
+            'en-GB': {title: 'Compass', description: 'Iron needle'},
+            'zh-CN': {title: '指南针', description: '磁针'},
+          } }}
+          busy={false} setBusy={() => {}} onClose={() => {}} onNotice={() => {}} onSaved={async () => { saved = true }} />
+      </MemoryRouter>)
+      const en = locale === 'en-GB'
+      const save = screen.getByRole('button', {name: en ? 'Save exhibit' : '保存展品'})
+      for (const [name, max] of [
+        [en ? 'Chinese · Title' : '中文 · 标题', 255],
+        [en ? 'English · Description' : '英文 · 描述', 5000],
+        [en ? 'Source' : '来源', 2000],
+      ] as const) {
+        const field = screen.getByRole('textbox', {name: new RegExp('^' + name)}) as HTMLInputElement
+        const boundary = '图'.repeat(max - 2) + '🌱'
+        for (const invalid of [boundary + 'x', 'a\u0001b']) {
+          fireEvent.change(field, { target: { value: invalid } })
+          fireEvent.click(save)
+          const warning = screen.getByRole('alert').textContent || ''
+          assert.ok(warning.includes(name), warning)
+          assert.ok(warning.includes(invalid.length > max ? String(max) : en ? 'control' : '控制字符'), warning)
+          assert.equal(field.value, invalid)
+          assert.equal(server.callsTo('PUT', url).length, 0)
+        }
+        fireEvent.change(field, {target: { value: boundary }})
+      }
+      fireEvent.click(save)
+      await waitFor(() => assert.equal(saved, true))
+      assert.equal(server.callsTo('PUT', url).length, 1)
+      const line = formatCourseIssue(locale, {
+        field: 'exhibits[E001].sourceText', code: 'DELIVERY_TEXT_TOO_LONG', message: 'Limit (2000)',
+        step: 'COURSE_CONTENT', lessonCode: 'L001',
+      })
+      for (const token of ['L001', 'E001', en ? 'Source' : '来源', '2000']) assert.ok(line.includes(token), line)
+    } finally {
+      server.restore()
+    }
+  })
+}
 
 function renderEditorWithTrial(detail: CourseDetail, trial: TrialSettings, locale = 'en-GB'): FakeServer {
   const server = installFakeServer()

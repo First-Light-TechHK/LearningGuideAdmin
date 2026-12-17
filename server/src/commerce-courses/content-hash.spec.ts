@@ -1,5 +1,14 @@
-import { canonicalJson, contentHash, snapshotAssetIds } from './content-hash';
-import type { SnapshotLesson, VersionSnapshot } from './version-snapshot';
+import {
+  canonicalJson,
+  contentHash,
+  snapshotAssetIds,
+  snapshotContentHash,
+} from './content-hash';
+import {
+  captureVersionSnapshot,
+  type SnapshotLesson,
+  type VersionSnapshot,
+} from './version-snapshot';
 
 function lesson(overrides: Partial<SnapshotLesson> = {}): SnapshotLesson {
   return {
@@ -121,6 +130,58 @@ describe('canonicalJson (RFC 8785)', () => {
 });
 
 describe('contentHash', () => {
+  it('compares Word image bytes across uploads, scopes reads to the owner and keeps the old asset fallback', async () => {
+    const draft = (owner: string, id: string) => {
+      const row = lesson();
+      row.localizations[0].textHtml = '<img alt="keep" src="/api/backoffice/courses/' + owner + '/media/' + id + '">';
+      return snapshot([row]);
+    };
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 'old', checksum: 'a' }, { id: 'new', checksum: 'a' }, { id: 'changed', checksum: 'b' },
+    ]);
+    const db = { courseMediaAsset: { findMany } } as never;
+    const hash = (id: string) => snapshotContentHash(db, draft('current', id), 'current');
+    expect(await hash('old')).toEqual(await hash('new'));
+    expect(await hash('old')).not.toEqual(await hash('changed'));
+    expect(await hash('no-checksum-1')).not.toEqual(await hash('no-checksum-2'));
+    const current = await hash('old');
+    expect(await snapshotContentHash(db, draft('other', 'old'), 'current')).not.toEqual(current);
+    const request = findMany.mock.lastCall?.[0];
+    expect(request.where.courseId).toBe('current');
+    expect(request.where.id.in).not.toContain('old');
+  });
+
+  it('tracks criteria changes and keeps the legacy hash for blank criteria', async () => {
+    const test = { scenario: 'Q', referenceAnswer: 'A', enabled: true };
+    const original = snapshot([
+      lesson({ applicationTest: test, triggers: [] }),
+    ]);
+    const capture = (assessmentCriteria: string | null) =>
+      captureVersionSnapshot(
+        {
+          commerceCourse: {
+            findUnique: () => ({
+              ...original.course,
+              lessons: [
+                {
+                  ...original.course.lessons[0],
+                  applicationTests: [
+                    { ...test, language: 'en-GB', assessmentCriteria },
+                  ],
+                },
+              ],
+            }),
+          },
+        } as never,
+        'course',
+      );
+    const blank = await capture(null);
+    expect(blank.course.lessons[0].applicationTest).toStrictEqual(test);
+    expect(contentHash(blank, byId)).toBe(contentHash(original, byId));
+    const filled = await capture('Check the model');
+    expect(contentHash(filled, byId)).not.toBe(contentHash(blank, byId));
+  });
+
   it('is a 64-character sha256 hex digest', () => {
     expect(contentHash(snapshot(), byId)).toMatch(/^[0-9a-f]{64}$/);
   });

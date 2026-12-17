@@ -1,10 +1,10 @@
 # 教学条目的保存、检索与 AI Tutor 流程
 
-Backoffice「Knowledge → 教学条目」新建时可选择定义、误区、教授问答、引用对象。新条目和本地修改显示「未保存」，保存成功后显示「已保存」。已有旧类型可按原类型保存，也可改为适用的现行类型。
+Backoffice「Knowledge → 教学条目」新建时可选择定义、误解、教授问答、引用对象。新条目和本地修改显示「未保存」，保存成功后显示「已保存」。已有旧类型可按原类型保存，也可改为适用的现行类型。
 
 ## 1. 保存与发布
 
-四种类型共用 PostgreSQL 的 `TutorTeachingCard` 表。单条保存与批量导入都会校验并更新同一个修订，同时写入 `draft` 和 Release 使用的 `approved`。原有 `reviewerId` 字段记录保存人，`approvedRevision` 对应此次保存的 `revision`。历史上尚未通过的修改可重新保存，再纳入下一次 Release。 [数据库模型](../../server/prisma/schema.prisma#L56) · [保存服务](../../server/src/releases/teaching-cards.service.ts)
+四种类型共用 PostgreSQL 的 `TutorTeachingCard` 表。单条保存与批量导入都会校验并更新同一个修订，同时写入 `draft` 和 Release 使用的 `approved`。原有 `reviewerId` 字段记录保存人，`approvedRevision` 对应此次保存的 `revision`。历史上尚未通过的修改可重新保存，再纳入下一次 Release。 [数据库模型](../../server/prisma/schema.prisma#L57) · [保存服务](../../server/src/releases/teaching-cards.service.ts)
 
 ```mermaid
 flowchart TD
@@ -20,7 +20,7 @@ flowchart TD
     Snapshot --> Live["设为 Live，供 Online 课程的学员使用"]
 ```
 
-定义可以只填写概念名称和定义正文。如果填写教材摘录，发布时会在同次 Wiki 快照中核验并生成来源锚点。误区需要摘录，教授问答和引用对象可以没有摘录。编译后的教学包保存在 `Release.snapshotData.teachingPackage`，与原始编辑记录分开。已发布版本可独立读取，课程可以分别指向编辑、测试和 Live 版本。 [Release 创建和上线](../../server/src/releases/releases.service.ts) · [教学包编译](../../server/src/ai/tutor/teaching-package-publication.ts)
+定义可以只填写概念名称和定义正文。如果填写教材摘录，发布时会在同次 Wiki 快照中核验并生成来源锚点。旧版误区需要摘录，误解、教授问答和引用对象可以没有摘录。编译后的教学包保存在 `Release.snapshotData.teachingPackage`，与原始编辑记录分开。已发布版本可独立读取，课程可以分别指向编辑、测试和 Live 版本。 [Release 创建和上线](../../server/src/releases/releases.service.ts) · [教学包编译](../../server/src/ai/tutor/teaching-package-publication.ts)
 
 ## 2. 四种类型如何存储和匹配
 
@@ -29,11 +29,35 @@ flowchart TD
 | 类型 | Backoffice 保存的主要内容 | Lecture 运行时的匹配方式 |
 | --- | --- | --- |
 | **定义** `concept` | 概念名称、定义正文、可选原文摘录。 | 在所选 Release 内匹配名称和已有词表别名。精确命中用于定义问法，正文索引可召回未点名概念的问法。选中的定义和已有课文锚点进入 Prompt。 |
-| **误区** `misreading` | 与定义共用表单和 JSON 结构。触发词描述学生常见的错误说法，核心知识和解释记录如何纠正，原文摘录提供依据。 | 在概念理解或解释应用类输入中，按触发词、适用条件、排除条件和主题筛选。系统识别为提问时会排除误区条目，避免把提问当成错误断言。误区用于提供纠正线索，单独命中时还需要定义等主条目才能走教学包生成路径。 |
+| **误解** `misunderstanding` | 误解名称与正确回答必填，可关联定义、各深度的教授问答及一条前置误解。 | Release 生成 Socratic Package，应用题按页面已保存的关联使用误解。随误解新建的追问可仅用于苏格拉底教学。 |
+| **旧版误区** `misreading` | 与定义共用表单和 JSON 结构。触发词描述学生常见的错误说法，核心知识和解释记录如何纠正，原文摘录提供依据。 | 在概念理解或解释应用类输入中，按触发词、适用条件、排除条件和主题筛选。系统识别为提问时会排除误区条目，避免把提问当成错误断言。误区用于提供纠正线索，单独命中时还需要定义等主条目才能走教学包生成路径。 |
 | **教授问答** `professor_qa` | 学生主问题、教授答复 Markdown、可选引用。主问题参与精确匹配。 | 唯一且适用的精确问法优先。启用语义检索的 Lecture 在同版索引内并行查全文和生成查询向量，按主问题和答复段的名次融合候选。完整覆盖时根据教授答案生成，部分覆盖时采用已核实的原文片段，并用课程材料补充。无可用候选时继续原有课程材料路径。[手测与启用](Professor_QA_Retrieval_Implementation_Plan.md#手动试跑与运行配置) |
 | **引用对象** `ref_obj` | 图片和公式使用课程内编号、名称及解释，手工编辑时预览「编号 · 名称」。书籍使用书名、作者、推荐理由和可选来源，支持自动编号。对象 ID 与条目 ID 相同，旧编号继续作为系统映射。 | 可通过 `[标题](refobj:对象ID)` 按 ID 引用。图式可按课程编号、名称或上下文匹配。Tutor 推荐书目时，从当前 Release 返回书名、作者、完整推荐理由及已有来源链接。 |
 
-Teaching Entries 的批量上传、下载、模板和示例使用同一份 Excel 工作簿。第一步可选 `Definitions`、`Professor Q&A`、`Image References`、`Formula References` 和 `Reading List`。上传解析选中的业务工作表，下载将选中的业务工作表放入同一份文件。
+Teaching Entries 的批量上传、下载、模板和示例使用同一份 Excel 工作簿。第一步可选 `Definitions`、`Misunderstandings`、`Professor Q&A`、`Image References`、`Formula References` 和 `Reading List`。上传解析选中的业务工作表，下载将选中的业务工作表放入同一份文件。
+
+### 误解工作表
+
+`Misunderstandings` 每行一条。可按表头调换列顺序，支持中英文表头。更新时省略选填列会保留原值，保留表头但清空单元格会清除该列的内容或关联。删除整行不会删除课程条目。
+
+| 表头 | 中文表头 | 填写方式 |
+| --- | --- | --- |
+| Misunderstanding name | 误解名称 | 必填，最多 200 字符 |
+| Common misunderstanding | 常见误解描述 | 最多 4000 字符 |
+| Correction | 正确回答 | 必填，最多 12000 字符，可写 `{{ref:L3-F01}}` |
+| Related definitions | 关联定义 | 每行一个定义名称，最多 30 个 |
+| Low depth questions | 低深度追问 | 每行一个学生主问题 |
+| Medium depth questions | 中深度追问 | 每行一个学生主问题 |
+| High depth questions | 高深度追问 | 三列合计最多 30 道，同一问题只能出现一次 |
+| Parent misunderstanding | 前置误解 | 填一条误解名称，不能形成循环。后置关系自动反查 |
+
+下载时勾选「同时导出关联的教学条目」会带出前置误解、关联定义、教授问答和所需引用对象。确认页分别列出手选及自动带出的数量。旧版误区不会自动转为误解。导出文件中的隐藏列用于识别原有条目及版本，排序时请选择整行，避免单独排序某一列。
+
+在同一课程回导时，改名可保留条目 ID 及页面上的应用题关联。若版本已过期，请重新下载。跨课导入时请选择依赖的工作表，按目标课程内的名称或主问题匹配，重名时在预览中选择。应用题关联仍在目标课程的知识页面维护。含误解的工作簿中，教授问答的 `Socratic only` 列使用 `Yes` 或 `No`，原有问答的用途不能通过导入切换。
+
+预览会列出依赖关系和拟解除的关联。只导入选中的有效行，确认前请核对关联目标。低深度追问少于两道或缺少中、高深度时会提示补充，仍可保存。导入保存到当前编辑区，已有 Live 版本维持原样。
+
+### 定义、教授问答及引用对象
 
 `Definitions` 使用 `Definition name` 和 `Definition`。旧文件的 `Textbook excerpt` 列会跳过，已有来源可在编辑器维护。教授问答的 `Similar Questions` 为选填，在同一单元格中每行填写一个问题。更新时省略该列会保留旧问法，在该列留空会清除旧问法。导入按表头文本匹配字段，支持调整列顺序、大小写、加粗和填色。
 

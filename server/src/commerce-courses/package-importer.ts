@@ -11,6 +11,9 @@ import type {
   PackageTrial,
 } from './contracts/manifest';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
+import { deliveryIssue } from './lesson-delivery';
+import { imageSources } from './inline-images';
+import { invalidPackageImage, packageImageDigest } from './package-images';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import {
@@ -167,6 +170,7 @@ export function resolvePackageTrialCutoffs(
 
 interface ImportedMediaMeta {
   assetId: string;
+  checksum: string;
   kind: string;
   extension: string;
   storageKey: string;
@@ -192,17 +196,21 @@ function effectiveVideoDuration(
   return probed ?? null;
 }
 
-function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
+export function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
   return {
     questions: (lesson.knowledgeTest?.questions ?? []).map((question, index) => ({
       code: question.code, question: question.question, referenceAnswer: question.referenceAnswer ?? null,
       sortOrder: index, enabled: true,
     })),
-    applicationTest: lesson.applicationTest?.enabled ? {
-      scenario: lesson.applicationTest.scenario,
-      referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-      enabled: true,
-    } : null,
+    applicationTest: lesson.applicationTest
+      ? {
+          ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
+          scenario: lesson.applicationTest.scenario,
+          referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
+          assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
+          enabled: lesson.applicationTest.enabled,
+        }
+      : null,
   };
 }
 
@@ -289,6 +297,8 @@ export class PackageImporter {
     }
 
     const courseId = randomUUID();
+    // Rewriting package image references must not affect a retry of the same input.
+    manifest = structuredClone(manifest);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
 
     // 1) 媒体转存（视频顺手按 mvhd 探测时长；探测失败只产生 warning）
@@ -352,6 +362,8 @@ export class PackageImporter {
       );
     }
 
+    // Rewriting package image references must not affect a retry of the same input.
+    manifest = structuredClone(manifest);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
     let warnings: PackageValidationIssue[];
     try {
@@ -561,6 +573,7 @@ export class PackageImporter {
           ([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -626,6 +639,7 @@ export class PackageImporter {
                     exhibitCode: trigger.exhibitRef,
                     language,
                     timeSeconds: trigger.timeSeconds,
+                    endTimeSeconds: trigger.endTimeSeconds ?? null,
                     videoSegmentId: trigger.segmentId,
                   })),
               ),
@@ -710,8 +724,9 @@ export class PackageImporter {
     map: Map<string, ImportedMediaMeta>,
   ): Promise<PackageValidationIssue[]> {
     const { course } = manifest;
-    const store = async (relPath: string) => {
-      const bytes = files.get(relPath);
+    const store = async (relPath: string, bytes = files.get(relPath)) => {
+      const existing = map.get(relPath);
+      if (existing) return existing.assetId;
       if (!bytes)
         throw new ImportError(
           'PACKAGE_MEDIA_INVALID',
@@ -736,6 +751,11 @@ export class PackageImporter {
         validated.kind === 'VIDEO'
           ? probeVideoDurationSeconds(validated.extension, bytes)
           : null;
+      const checksum = CourseStorageService.sha256(bytes);
+      const digest = packageImageDigest(relPath);
+      if (digest && digest !== checksum) {
+        throw new ImportError('PACKAGE_CHECKSUM_MISMATCH', 422, 'Lesson image checksum mismatch.');
+      }
       const assetId = randomUUID();
       const storageKey = this.storage.mediaKey(
         courseId,
@@ -745,6 +765,7 @@ export class PackageImporter {
       await this.storage.putMedia(storageKey, bytes);
       map.set(relPath, {
         assetId,
+        checksum,
         kind: validated.kind,
         extension: validated.extension,
         storageKey,
@@ -753,12 +774,42 @@ export class PackageImporter {
         originalName: validated.originalName,
         durationSeconds,
       });
-      return { assetId, validated };
+      return assetId;
     };
 
+    const extractImages = async (html: string) => {
+      const parts: string[] = [];
+      let cursor = 0;
+      for (const { src, start, end } of imageSources(html)) {
+        if (invalidPackageImage(src)) {
+          throw new ImportError('PACKAGE_MEDIA_INVALID', 422, 'Lesson images must be included in the package.');
+        }
+        // The raw Word converter and older packages may still use data URLs.
+        const embedded = /^data:image\/(png|jpeg|gif|webp);base64,([a-zA-Z0-9+/=]+)$/i.exec(src);
+        let id: string;
+        if (embedded) {
+          const bytes = Buffer.from(embedded[2], 'base64');
+          const ext = embedded[1].toLowerCase().replace('jpeg', 'jpg');
+          const path = 'media/inline/' + CourseStorageService.sha256(bytes) + '.' + ext;
+          id = await store(path, bytes);
+        } else if (packageImageDigest(src)) {
+          id = await store(src);
+        } else {
+          continue;
+        }
+        parts.push(html.slice(cursor, start), '/api/backoffice/courses/', courseId, '/media/', id);
+        cursor = end;
+      }
+      const result = cursor ? parts.join('') + html.slice(cursor) : html;
+      if (deliveryIssue([{ html: result }])) {
+        throw new ImportError('LESSON_DELIVERY_LIMIT', 422, 'Unsupported inline image or oversized lesson text.');
+      }
+      return result;
+    };
     if (course.cover) await store(course.cover);
     for (const lesson of course.lessons ?? []) {
       for (const [, loc] of Object.entries(lesson.localized ?? {})) {
+        if (loc.text?.html) loc.text.html = await extractImages(loc.text.html);
         for (const video of packageVideos(loc)) if (video.file) await store(video.file);
       }
       for (const ex of lesson.exhibits ?? []) {
@@ -814,6 +865,7 @@ export class PackageImporter {
         extension: meta.extension,
         size: meta.size,
         storageKey: meta.storageKey,
+        checksum: meta.checksum,
         durationSeconds: meta.durationSeconds,
       })),
     });
@@ -865,6 +917,7 @@ export class PackageImporter {
           create: Object.entries(course.localized).map(([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -886,7 +939,8 @@ export class PackageImporter {
           extension: meta.extension,
           size: meta.size,
           storageKey: meta.storageKey,
-        durationSeconds: meta.durationSeconds,
+          checksum: meta.checksum,
+          durationSeconds: meta.durationSeconds,
         },
       });
     }
@@ -1005,6 +1059,7 @@ export class PackageImporter {
                 language,
                 videoSegmentId: trigger.segmentId,
                 timeSeconds: trigger.timeSeconds,
+                endTimeSeconds: trigger.endTimeSeconds ?? null,
               },
             });
           }

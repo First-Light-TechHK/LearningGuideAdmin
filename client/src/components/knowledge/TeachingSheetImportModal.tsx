@@ -22,6 +22,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
   const [pending, setPending] = useState<{ file: File; review: Awaited<ReturnType<typeof teachingCardsApi.previewWorkbook>> } | null>(null)
   const [file, setFile] = useState<File | null>(null)
   const [targets, setTargets] = useState<Record<string, string>>({})
+  const [overrides, setOverrides] = useState<Record<string, string>>({})
   const [checked, setChecked] = useState<string[]>([])
   const [pages, setPages] = useState<Partial<Record<TeachingSheetKind, number>>>({})
   const [error, setError] = useState('')
@@ -48,8 +49,17 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
       try { katex.renderToString(row.values[3], { throwOnError: true, displayMode: true, trust: false, maxExpand: 100 }); return false }
       catch { return true }
     }).map(row => row.row)), [pending])
-  const isRequired = (required: { key: string }) => !selectedKeys.has(required.key) ||
-    (required.key.startsWith('latex:') && invalidFormulas.has(Number(required.key.slice(6))))
+  const rowsByKey = new Map(sheets.flatMap(sheet => sheet.rows.map(row => [sheet.kind + ':' + row.row, row] as const)))
+  const available = new Map<string, boolean>()
+  function isRequired({ key }: { key: string }): boolean {
+    if (available.has(key)) return !available.get(key)
+    available.set(key, false)
+    const row = rowsByKey.get(key)
+    if (!row || !selectedKeys.has(key) || (key.startsWith('latex:') && invalidFormulas.has(row.row)) ||
+      row.requires?.some(isRequired)) return true
+    available.set(key, true)
+    return false
+  }
   const picks = sheets.flatMap(({ kind, rows, targets: choices }) => rows.flatMap<SheetPick>(row => {
     const key = kind + ':' + row.row
     if (!selectedKeys.has(key) || (kind === 'latex' && invalidFormulas.has(row.row)) || row.requires?.some(isRequired)) return []
@@ -68,6 +78,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
     setPending(null)
     setChecked([])
     setPages({})
+    setOverrides({})
     setProgress({ phase: 'uploading', percent: 0 })
     const abort = new AbortController()
     current.current = abort
@@ -88,6 +99,32 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
     } finally {
       current.current = null
       setProgress(undefined)
+      setBusy(false)
+      unlock()
+    }
+  }
+
+  async function choose(key: string, id: string) {
+    if (!pending || busy) return
+    const next = { ...overrides, [key]: id }
+    const unlock = actions.acquire()
+    if (!unlock) return
+    setBusy(true)
+    setError('')
+    try {
+      const { sessionId } = pending.review
+      const review = await teachingCardsApi.reviewWorkbook(courseId, sessionId, next)
+      setOverrides(next)
+      setPending({ file: pending.file, review: { ...review, sessionId } })
+      setTargets(Object.fromEntries(review.sheets.flatMap(sheet => sheet.rows.map(row => [sheet.kind + ':' + row.row, row.targetId ?? '']))))
+      const reviewed = new Map(review.sheets.flatMap(sheet => sheet.rows.map(row => [sheet.kind + ':' + row.row, row] as const)))
+      setChecked(current => current.filter(k => {
+        const row = reviewed.get(k)
+        return row && k !== key && row.status === rowsByKey.get(k)?.status && row.binding === rowsByKey.get(k)?.binding
+      }))
+    } catch (cause) {
+      setError(teachingImportErrors(text, cause, pending.file.name).join('\n'))
+    } finally {
       setBusy(false)
       unlock()
     }
@@ -123,7 +160,8 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
         <Button size="small" href={teachingCardsApi.workbookTemplate(courseId, 'example', kinds)}>{t('workbookExample')}</Button></Space>}>
       <div className="teaching-transfer-inset">
         <p>{t('fileFormat')} · {t('excelFormat')}</p>
-        <p>{t('workbookHint')}</p>
+        {kinds.some(kind => kind !== 'misunderstanding') && <p>{t('workbookHint')}</p>}
+        {kinds.includes('misunderstanding') && <p>{t('misunderstandingHint')}</p>}
         {kinds.includes('book') && <p>{t('readingListHint')}</p>}
         <p>{t('referenceHint', { example: kinds.includes('book') ? '{{ref:BK-01}}' : '{{ref:L3-F01}}' })}</p>
         <p>{t('workbookSize', { size: 100, image: 8 })}</p>
@@ -159,13 +197,18 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
       </fieldset>
     </TeachingTransferSection>
     {sheets.map(({ kind, name, invalid, issues, rows, targets: choices }) => {
-      const reference = kind !== 'concept' && kind !== 'professor_qa'
-      const columns = kind === 'book' ? ['code', 'bookTitle', 'bookAuthor', 'bookReason', 'bookSource']
+      const misunderstanding = kind === 'misunderstanding'
+      const reference = kind === 'image' || kind === 'latex' || kind === 'book'
+      const columns = misunderstanding ? ['misunderstandingName', 'misunderstandingDescription', 'correction', 'relatedDefinitions', 'low', 'medium', 'high', 'parent']
+        : kind === 'book' ? ['code', 'bookTitle', 'bookAuthor', 'bookReason', 'bookSource']
         : reference ? ['code', 'referenceName', 'referenceSummary', kind === 'image' ? 'image' : 'formula']
           : kind === 'concept' ? ['definitionName', '', 'definitionBody'] : ['studentQuestion', 'similarQuestions', 'professorAnswer']
-      const displayColumns = reference ? columns.map((_, column) => column) : kind === 'concept' ? [0, 2] : [0, 2, 1]
+      const displayColumns = reference || misunderstanding ? columns.map((_, column) => column) : kind === 'concept' ? [0, 2] : [0, 2, 1]
       const fieldLabel = (column: number) => {
         if (kind === 'concept' && column === 2) return t('definitionColumn')
+        if (misunderstanding && column >= 4 && column <= 7) return t('column.' + columns[column])
+        if (kind === 'professor_qa' && column === 3) return t('purpose')
+        if (!columns[column]) return t('metadata')
         const field = text('teaching.' + columns[column])
         const optional = (kind === 'professor_qa' && column === 1) || (kind === 'book' && (column === 0 || column === 4))
         return optional ? t('optionalField', { field }) : field
@@ -175,7 +218,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
       const conflicts = rows.filter(row => row.status === 'invalid' || row.status === 'duplicate').length
       const page = pages[kind] ?? 1
       const visible = rows.slice((page - 1) * TEACHING_TRANSFER_PAGE_SIZE, page * TEACHING_TRANSFER_PAGE_SIZE)
-      const options = choices.map(item => ({ value: item.id, label: `${item.title} · ${item.id.slice(0, 8)}` }))
+      const options = choices.map(item => ({ value: item.id, label: `${item.title} · v${item.revision} · ${item.values[2]?.slice(0, 60)} · ${item.id.slice(0, 8)}` }))
       return <TeachingTransferSection key={kind} title={name}>
         <fieldset disabled={busy} className="teaching-transfer-input">
           <div className="teaching-transfer-inset">
@@ -194,7 +237,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
             const status = target && ['new','rename'].includes(row.status) ? 'update' : row.status
             const statusColor = status === 'new' ? 'success' : status === 'update' ? 'processing' : status === 'invalid' || status === 'duplicate' ? 'error' : undefined
             return <section key={key} className="teaching-transfer-row">
-              <label className="teaching-transfer-choice"><input type="checkbox" checked={selectedKeys.has(key)} disabled={!selectable || (!target && !canAdd)} onChange={event => {
+              <label className="teaching-transfer-choice"><input type="checkbox" checked={selectedKeys.has(key) && selectable} disabled={!selectable || (!target && !canAdd)} onChange={event => {
                 const selected = event.target.checked
                 setChecked(current => selected ? [...current, key] : current.filter(value => value !== key))
                 }} /><span>{t('row', { row: row.row })} · {kind === 'book' ? row.values[1] || row.values[0] : row.values[0]}</span><Tag color={statusColor}>{t(status)}</Tag></label>
@@ -203,10 +246,26 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
               </div>)}
               {invalidFormula && <div role="alert">{row.cells?.[3] ? row.cells[3] + ' · ' : ''}{fieldLabel(3)} · {t('formulaRender')}</div>}
               {missing.map(required => <div key={required.key} role="alert">{t('issues.workbookReferenceSelection', { actual: required.code })}</div>)}
-              {selectable && !reference && !!choices.length && <Space wrap>
+              {misunderstanding && <>
+                <p className="teaching-transfer-muted">{t('linkSummary', {
+                  definitions: row.values[3].split('\n').filter(Boolean).length,
+                  low: row.values[4].split('\n').filter(Boolean).length, medium: row.values[5].split('\n').filter(Boolean).length,
+                  high: row.values[6].split('\n').filter(Boolean).length, parent: row.values[7] || '—',
+                })}</p>
+                {row.warning && !row.issues.length && <p>{t('coverageWarning')}</p>}
+                {!!row.removed && <strong>{t('removedLinks', { count: row.removed })}</strong>}
+              </>}
+              {row.socraticOnly && <Tag>{t('purpose')}</Tag>}
+              {row.choices?.map(choice => <label key={choice.key}>{choice.label}
+                <Select<string> className="teaching-import-target" disabled={busy} aria-label={choice.label} showSearch optionFilterProp="label"
+                  value={choice.selected} placeholder={t('chooseLink')} onChange={id => void choose(choice.key, id)}
+                  options={choice.options.map(item => ({ value: item.id, label: item.title }))} />
+              </label>)}
+              {!reference && !row.fixed && !!choices.length && (selectable || (row.choices && overrides[key])) && <Space wrap>
                 <span>{t('target')}</span>
                 <Select<string> className="teaching-import-target" aria-label={t('target')} disabled={busy} size="small" showSearch
                   optionFilterProp="label" value={target?.id ?? ''} onChange={id => {
+                  if (row.choices) { void choose(key, id); return }
                   setTargets(current => ({ ...current, [key]: id }))
                   setChecked(current => current.filter(value => value !== key))
                 }} options={[
@@ -215,6 +274,7 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
                     ? { ...option, label: option.label + ' · ' + t('suggestedTarget') } : option),
                 ]} />
               </Space>}
+              {!reference && target && target.title !== row.values[0] && <p>{target.title} → {row.values[0]}</p>}
               <details>
                 <summary>{text('refImport.details')}</summary>
                 {!!row.references?.length && <>

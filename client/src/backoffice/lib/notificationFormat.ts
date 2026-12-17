@@ -351,6 +351,9 @@ export function broadcastLanguageLabel(
     : t(locale, 'notification.broadcasts.languageEnOnly')
 }
 
+export const BROADCAST_TITLE_MAX_LENGTH = 60
+export const BROADCAST_BODY_MAX_LENGTH = 300
+
 export type BroadcastDraftIssues = { fields: Array<{ field: string; message: string }> }
 
 /** 新建/编辑广播的保存前校验（NTF-BC-012）：标题/正文限长、按钮成对、链接前缀。 */
@@ -363,11 +366,15 @@ export function validateBroadcastDraft(
   const title = input.titleEn.trim()
   const body = input.bodyEn.trim()
   if (!title) fields.push({ field: 'titleEn', message: t(locale, 'notification.broadcasts.titleRequired') })
-  if (title.length > 60) fields.push({ field: 'titleEn', message: tooLong(60) })
+  if (title.length > BROADCAST_TITLE_MAX_LENGTH)
+    fields.push({ field: 'titleEn', message: tooLong(BROADCAST_TITLE_MAX_LENGTH) })
   if (!body) fields.push({ field: 'bodyEn', message: t(locale, 'notification.broadcasts.messageRequired') })
-  if (body.length > 300) fields.push({ field: 'bodyEn', message: tooLong(300) })
-  if ((input.titleZh ?? '').trim().length > 60) fields.push({ field: 'titleZh', message: tooLong(60) })
-  if ((input.bodyZh ?? '').trim().length > 300) fields.push({ field: 'bodyZh', message: tooLong(300) })
+  if (body.length > BROADCAST_BODY_MAX_LENGTH)
+    fields.push({ field: 'bodyEn', message: tooLong(BROADCAST_BODY_MAX_LENGTH) })
+  if ((input.titleZh ?? '').trim().length > BROADCAST_TITLE_MAX_LENGTH)
+    fields.push({ field: 'titleZh', message: tooLong(BROADCAST_TITLE_MAX_LENGTH) })
+  if ((input.bodyZh ?? '').trim().length > BROADCAST_BODY_MAX_LENGTH)
+    fields.push({ field: 'bodyZh', message: tooLong(BROADCAST_BODY_MAX_LENGTH) })
   const buttonText = (input.buttonText ?? '').trim()
   const buttonLink = (input.buttonLink ?? '').trim()
   if (Boolean(buttonText) !== Boolean(buttonLink))
