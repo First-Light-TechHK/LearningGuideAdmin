@@ -1,4 +1,7 @@
 import type { EvaluationExecution } from './evaluation-execution';
+import { withSocraticOpening } from './tutor/socratic-opening';
+import { teachingContent } from './tutor/teaching-content';
+import { languageRequest, teachingLanguage } from './tutor/teaching-language';
 import {
   BadRequestException,
   ConflictException,
@@ -110,7 +113,6 @@ import {
   writeSocraticTrace,
   type SocraticScope,
 } from './tutor/socratic-trace';
-import { mapTeachingReferenceLinks } from '../ks/contract/teaching-references';
 import {
   buildTutorContext,
   loadTutorRelease,
@@ -164,6 +166,7 @@ export class AiChatService {
       locale: dto.locale ?? null,
       channel: 'admin',
       quota: 'admin-test',
+      quotaIdentity: ownerId,
       signal,
       onComplete,
       resolve: async () => {
@@ -210,6 +213,7 @@ export class AiChatService {
       locale: evaluation?.locale ?? dto.locale ?? null,
       channel: 'admin',
       quota: evaluation?.batch ? 'batch-test' : 'admin-test',
+      quotaIdentity: evaluation?.batch ? undefined : ownerId,
       signal,
       evaluation,
       onComplete,
@@ -243,7 +247,17 @@ export class AiChatService {
       socraticOwner: dto.userId && `learner:${dto.userId}`,
       locale: dto.locale,
       channel: 'learner',
-      quota: dto.channel ?? 'portal',
+      quota:
+        dto.channel === 'study-group'
+          ? 'study-group'
+          : dto.userId
+            ? dto.mode === 'SOCRATIC'
+              ? 'socratic'
+              : 'lecture'
+            : 'portal',
+      quotaIdentity:
+        dto.channel === 'study-group' ? dto.groupSessionId : dto.userId,
+      regenerate: dto.regenerate,
       userId: dto.userId,
       signal,
       onComplete,
@@ -292,6 +306,8 @@ export class AiChatService {
     channel: 'admin' | 'learner';
     /** 限流分桶（2026-10-23）：直播间与后台测试各自单独配额，默认按学员个人对话计 */
     quota?: AiRateLimitChannel;
+    quotaIdentity?: string;
+    regenerate?: boolean;
     /** Portal 学员 userId（2026-10-28）：用于日志审计和用户级限流分桶；后台测试/直播间不传 */
     userId?: string;
     signal?: AbortSignal;
@@ -371,7 +387,8 @@ export class AiChatService {
       await this.rateLimit.assertAllowed(
         courseId,
         input.quota ?? 'portal',
-        input.userId,
+        input.quotaIdentity,
+        input.regenerate,
       );
       progress('release_resolved');
       const release = await loadTutorRelease(
@@ -432,6 +449,68 @@ export class AiChatService {
         ? readSocraticTrace(trace, scope, true)
         : undefined;
       const firstAttempt = studentAttempt(guidance?.firstAttempt, history);
+      const priorTurn = previousState ?? guidance;
+      const language = teachingLanguage(
+        question,
+        priorTurn?.view,
+        input.locale,
+      );
+      const delivery =
+        input.mode === 'SOCRATIC'
+          ? teachingContent({
+              release,
+              version: release.id,
+              externalId:
+                input.channel === 'learner' ? input.courseIdHint : undefined,
+              owner: JSON.stringify([
+                input.socraticOwner,
+                input.conversationId,
+              ]),
+              language,
+              previous: priorTurn?.view,
+              signal: input.signal,
+              connect: async () => {
+                const { runtime } = await resolveDialogueRun();
+                return {
+                  provider: this.registry.get(runtime.provider),
+                  runtime: {
+                    ...runtime,
+                    model: input.testRoute?.model ?? runtime.model,
+                  },
+                };
+              },
+            })
+          : undefined;
+      const remember = (state?: SocraticState | GuidanceState) => {
+        if (!delivery) return state;
+        if (
+          !state &&
+          !delivery.view.locked &&
+          !delivery.outcomes.length &&
+          !priorTurn?.view?.locked
+        )
+          return;
+        return {
+          ...(state ?? { cardId: '', answered: [], lowMisses: 0 }),
+          view: delivery.view,
+        };
+      };
+      const access = delivery && languageRequest(question);
+      if (access && delivery) {
+        providerName = 'local';
+        answer =
+          access === 'switch'
+            ? language.locale === 'zh-CN'
+              ? '接下来我会用中文。'
+              : 'I’ll continue in English.'
+            : delivery.render(
+                await delivery.recall(question, access === 'original'),
+              );
+        socraticState = remember(priorTurn);
+        yield answer;
+        finished = true;
+        return;
+      }
       const reading =
         input.testRoute?.useKnowledge !== false
           ? readingListAnswer(
@@ -455,9 +534,7 @@ export class AiChatService {
         socraticScope &&
         input.testRoute?.useKnowledge !== false &&
         pack?.version === 1 &&
-        pack.misunderstandings.length &&
-        (!guidance ||
-          pack.misunderstandings.some((card) => !card.questions.length))
+        pack.misunderstandings.length
       ) {
         const { runtime, dialoguePrompts } = await resolveDialogueRun();
         const decisionModel = input.testRoute?.model ?? runtime.model;
@@ -466,14 +543,12 @@ export class AiChatService {
           prompts: dialoguePrompts,
           state: previousState,
           guidance,
-          firstAttempt: studentAttempt(previousState?.firstAttempt, history),
+          firstAttempt: previousState
+            ? studentAttempt(previousState.firstAttempt, history)
+            : firstAttempt,
           message: question,
           topic: previousUser?.content ?? '',
-          locale:
-            lectureLanguage(question, previousUser?.content, input.locale) ===
-            'zh-CN'
-              ? 'zh-CN'
-              : 'en-GB',
+          locale: language.locale,
           pages: release.pages,
           practiceSeed: input.conversationId,
           retrievePracticePassages: async (topic) => {
@@ -499,29 +574,22 @@ export class AiChatService {
           model = decisionModel;
           providerName = runtime.provider;
           promptHash = socraticPromptHash;
-          socraticState = turn.resumeGuidance ?? turn.state;
-          const refs = new Map(pack.references.map((ref) => [ref.id, ref]));
-          const externalId =
-            input.channel === 'learner' ? input.courseIdHint : undefined;
-          answer = mapTeachingReferenceLinks(
-            turn.blocks.join('\n\n'),
-            (link, id) => {
-              const ref = refs.get(id);
-              return ref
-                ? lectureReferenceMarkdown(
-                    ref,
-                    courseId,
-                    externalId,
-                    release.id,
-                  )
-                : link;
-            },
+          const visible = await delivery!.present(turn.blocks);
+          socraticState = remember(
+            visible ? (turn.resumeGuidance ?? turn.state) : priorTurn,
           );
-          if (externalId)
-            answer = answer.replaceAll(
-              `/api/files/images/${courseId}/`,
-              `/api/user/courses/${encodeURIComponent(externalId)}/images/`,
-            );
+          answer = delivery!.render(visible?.join('\n\n') ?? delivery!.notice);
+          if (
+            visible &&
+            !guidance &&
+            !previousState?.questionId &&
+            turn.state?.questionId &&
+            ['matched', 'correction_check'].includes(turn.log.action)
+          ) {
+            answer = withSocraticOpening(answer, language.locale === 'zh-CN', {
+              start: turn.log.action === 'matched' ? 'card' : 'correction',
+            });
+          }
           yield answer;
           finished = true;
           return;
@@ -834,11 +902,9 @@ export class AiChatService {
       if (resolvedQuestion) reviewed = undefined;
       const externalCourseId =
         input.channel === 'learner' ? input.courseIdHint : undefined;
-      const answerLanguage = lectureLanguage(
-        question,
-        previousQuestion,
-        input.locale,
-      );
+      const answerLanguage =
+        delivery?.view.locale ??
+        lectureLanguage(question, previousQuestion, input.locale);
       const renderApproved = async (
         text: string,
         references: LectureReference[],
@@ -2199,7 +2265,10 @@ export class AiChatService {
         basePrompt: dialoguePrompts.basePrompt,
         socraticRules:
           input.mode === 'SOCRATIC'
-            ? guidanceRules(guidance, firstAttempt)
+            ? guidanceRules(guidance, firstAttempt) +
+              ' Respond in ' +
+              language.locale +
+              '.'
             : undefined,
         modePrompt: [
           dialoguePrompts.modePrompt,
@@ -2351,8 +2420,15 @@ export class AiChatService {
             history,
           });
           socratic = turn.log;
-          socraticState = turn.state;
-          answer = turn.text;
+          const visible = await delivery!.message(turn.text);
+          socraticState = remember(visible ? turn.state : priorTurn);
+          answer = delivery!.render(visible ?? delivery!.notice);
+          if (visible && turn.opening)
+            answer = withSocraticOpening(
+              answer,
+              answerLanguage === 'zh-CN',
+              turn.opening,
+            );
           progress('first_delta', 1);
           yield answer;
           input.signal?.throwIfAborted();

@@ -1,4 +1,5 @@
 import { validateSync } from 'class-validator';
+import { learnerIntents } from './tutor/question-cycle';
 import { ApplicationAssessmentDto } from './dto/application-assessment.dto';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -111,21 +112,184 @@ const input = {
 describe('application reference selection', () => {
   it('selects the reference by question ID when prompts are identical', async () => {
     const { service, knowledge } = setup();
-    Object.assign(knowledge, { getPublishedApplication: jest.fn().mockResolvedValue({
-      scenario: question, referenceAnswer: 'First answer',
-      questions: [
-        { id: 'first', question, referenceAnswer: 'First answer' },
-        { id: 'second', question, referenceAnswer: 'Second answer' },
-      ],
-    }) });
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue({
+        scenario: question,
+        referenceAnswer: 'First answer',
+        questions: [
+          { id: 'first', question, referenceAnswer: 'First answer' },
+          { id: 'second', question, referenceAnswer: 'Second answer' },
+        ],
+      }),
+    });
     const ref = { source: 'commerce' as const, key: 'catalogue' };
-    const args = { ...input, courseVersionId: 'v1', lessonId: 'lesson', contentLanguage: 'en-GB',
-      attempt: 0, attemptId: 'prep', accepted: [] };
-    const first = await service.step({ ...args, applicationQuestionId: 'first' }, undefined, ref);
-    const second = await service.step({ ...args, applicationQuestionId: 'second' }, undefined, ref);
-    expect(first).toMatchObject({ referenceAnswer: { contentMarkdown: 'First answer' } });
-    expect(second).toMatchObject({ referenceAnswer: { contentMarkdown: 'Second answer' } });
-    await expect(service.step({ ...args, applicationQuestionId: 'missing' }, undefined, ref)).rejects.toMatchObject({ status: 409 });
+    const args = {
+      ...input,
+      courseVersionId: 'v1',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      attempt: 0,
+      attemptId: 'prep',
+      accepted: [],
+    };
+    const first = await service.step(
+      { ...args, applicationQuestionId: 'first' },
+      undefined,
+      ref,
+    );
+    const second = await service.step(
+      { ...args, applicationQuestionId: 'second' },
+      undefined,
+      ref,
+    );
+    expect(first).toMatchObject({
+      referenceAnswer: { contentMarkdown: 'First answer' },
+    });
+    expect(second).toMatchObject({
+      referenceAnswer: { contentMarkdown: 'Second answer' },
+    });
+    await expect(
+      service.step(
+        { ...args, applicationQuestionId: 'missing' },
+        undefined,
+        ref,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('R01–R06 replays the reported bilingual assessment without diagnosing a quoted condition', async () => {
+    const { service, knowledge, completeStructured, limits } = setup();
+    const condition =
+      'If a hawk competes with another hawk for food, its survival rate decreases by a factor of 3 when it fights and loses and increases by 2 if it wins. It has a 50% chance of winning. If it competes with a dove, it always increases its survival rate by 2 , since the dove doesn’t fight.';
+    const scenario = [
+      'Suppose an animal population has two genotypes: black hawks and white doves.  They continually compete for the same food source.',
+      'Hawks always fight when they meet other birds. Doves never fight. They either let hawks eat all the food or share the food with another dove.',
+      condition +
+        ' A dove’s survival rate is unchanged if it meets a hawk. If it meets another dove, the food would increase its survival rate by the same value of 2, but it shares the food equally with the other dove.',
+      '',
+      'What mixed population of hawks and doves will be a stable equilibrium?',
+    ].join('\r\n');
+    const referenceAnswer = [
+      'Mathematically, this sounds like a problem to find the equilibrium points of a differential equation with two variables. And specifically in biology this seems like a straightforward ecological system without any constraints on upper or lower limits where two genotypes interact. That calls for a game theoretic approach and the place to start is the payoff matrix for the hawk and dove encounters.',
+      'Let’s start with the Hawks. When a Hawk meets a Hawk, then 50% of the time the first hawk wins (+2), and 50% of the time it loses (-3). So expected payoff = (0.5 * 2) + (0.5*-3) = -0.5. If a Hawk meets a Dove, then that’s always +2, so payoff is +2. If a Dove meets a Hawk, it never competes for food, so there is no impact on survival, and payoff is 0. If a Dove meets another Dove, then the food (+2) is shared, so payoff is (0.5 * 2) = 1.',
+      'If one genotype’s proportion of the population is ¼, then the other genotype’s proportion is 1 – ¼, i.e. ¾.',
+      'Assume again that X is the proportion of Hawks in a population.',
+    ].join('\r\n');
+    const source = jest.fn().mockResolvedValue({ scenario, referenceAnswer });
+    Object.assign(knowledge, { getPublishedApplication: source });
+    const course = { source: 'commerce' as const, key: 'catalogue' };
+    const args = {
+      ...input,
+      releaseId: release.id,
+      courseVersionId: 'v1',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      locale: 'zh-CN' as const,
+      dialogueVersion: 'socratic.v2' as const,
+      teachingVersion: 'teaching.v1' as const,
+      discipline: 'Science' as const,
+      question: scenario,
+      answer: '我认为30%是老鹰，70%是鸽子',
+    };
+    const firstAttempt = '我是根据 ' + condition + ' 来确定的';
+    for (const stance of ['quotation', 'none']) {
+      const intent = stance === 'quotation' ? 'partial_answer' : 'unknown';
+      completeStructured.mockResolvedValueOnce({
+        finishReason: 'stop',
+        content: JSON.stringify({
+          intent,
+          verdict: stance === 'quotation' ? 'partial' : 'insufficient',
+          additionalGoal: '',
+          additionalQuote: '',
+          remainingQuestion: '',
+          hint: '',
+          prerequisite: 'no',
+          resolved: 'no',
+          learnerQuote: '',
+          match: 'none',
+          depth: 'low',
+          relation: 'none',
+          evidence: '',
+          analysis: {
+            intent,
+            answerForm:
+              stance === 'quotation' ? 'mixed_response' : 'no_attempt',
+            stance,
+            certainty: 'unclear',
+            claim: '',
+            reasoning: '',
+            correctPart: '',
+            incorrectPart: '',
+            missingPart: 'method',
+            confusionTarget: '',
+            claimedCalculation: false,
+          },
+        }),
+      });
+    }
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    try {
+      const opening = await service.tutor({ ...args, message: '' }, course);
+      expect(limits.assertAllowed).toHaveBeenCalledWith(
+        expect.any(String),
+        'assessment-tutor',
+        'user',
+        false,
+      );
+      expect(opening.text).toMatch(
+        /判断依据.*相遇.*平均适应度.*平衡比例.*稳定。\n\n你是根据题目中的哪个条件确定这个比例的？$/u,
+      );
+      expect(opening.state?.question).toBe(
+        '你是根据题目中的哪个条件确定这个比例的？',
+      );
+      expect(opening.state?.session?.recap).toBeUndefined();
+      expect(opening.state?.prompted).toBe(false);
+      expect(opening.text.match(/？/gu)).toHaveLength(1);
+      expect(completeStructured).not.toHaveBeenCalled();
+      const hint = await service.tutor(
+        { ...args, state: opening.state, message: firstAttempt },
+        course,
+      );
+      expect(hint.text).toMatch(/鹰.*50%.*事件？$/u);
+      expect(hint.text).not.toMatch(/期望|占比|[−-]0\.5/u);
+      expect(hint.state).toMatchObject({
+        key: 'basis',
+        firstAttempt,
+        prompted: true,
+        completed: [],
+      });
+      expect(hint.state?.session?.card).toBeUndefined();
+      const reply = await service.tutor(
+        { ...args, state: hint.state, message: '我不知道' },
+        course,
+      );
+      expect(reply.text).toMatch(/两只鹰.*50%.*获胜.*种群/u);
+      expect(reply.state?.question).toContain('生存率会增加多少');
+      expect(reply.text.match(/[?？]/gu)).toHaveLength(1);
+      expect(reply.text).not.toMatch(/暂时无法|R\d|0\.5|平衡|2\/3/u);
+      expect(reply.state).toMatchObject({
+        key: 'task',
+        prompted: false,
+        progress: [],
+        completed: [{ key: 'basis', outcome: 'explained' }],
+      });
+      expect(reply.text.endsWith(reply.state!.question)).toBe(true);
+      expect(completeStructured).toHaveBeenCalledTimes(2);
+      expect(completeStructured.mock.calls[0][0].schema).toMatchObject({
+        properties: { analysis: { type: 'object' } },
+      });
+      expect(source).toHaveBeenCalledWith('catalogue', 'v1', 'lesson', 'en-GB');
+      const lines = log.mock.calls.map(([line]) => String(line)).join('\n');
+      expect(lines).toContain('"matchSkipped":"quoted_condition"');
+      expect(lines).toContain('"candidateEvidenceIds":[');
+      expect(lines).toContain('"evidenceIds":["R5"]');
+      expect(lines).toContain('"explanationMode":"computed"');
+      expect(lines).not.toMatch(
+        /我认为|我不知道|我是根据|first hawk wins|matchedCardId/u,
+      );
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('pins the published lesson and ignores the conflicting KS answer and plan', async () => {
@@ -387,6 +551,48 @@ describe('application reference selection', () => {
     },
   );
 
+  it('W01 W02 accepts semantic help in the existing judgement with no classifier call', async () => {
+    const { service, completeStructured } = setup();
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        verdict: 'insufficient',
+        intent: 'confusion',
+        additionalGoal: '',
+        additionalQuote: '',
+        hint: 'Which quantity describes the whole group?',
+        prerequisite: 'no',
+        resolved: 'no',
+        learnerQuote: '',
+      }),
+    });
+    const reply = await service.tutor({
+      ...input,
+      releaseId: release.id,
+      dialogueVersion: 'socratic.v2',
+      teachingVersion: 'teaching.v1',
+      message: 'The jump to fractions has lost me.',
+      state: {
+        key: 'basis',
+        question: 'How did you obtain that fraction?',
+        prompted: false,
+        completed: [],
+        returns: [],
+      },
+    });
+    expect(completeStructured).toHaveBeenCalledTimes(1);
+    const schema = completeStructured.mock.calls[0][0].schema;
+    expect(schema).toMatchObject({
+      properties: {
+        intent: { enum: learnerIntents },
+        verdict: { enum: ['correct', 'incorrect', 'partial', 'insufficient'] },
+      },
+    });
+    expect(reply.state?.prompted).toBe(true);
+    expect(reply.text).toContain('Which quantity describes the whole group?');
+    expect(reply.text).not.toMatch(/incorrect|wrong/i);
+  });
+
   it('keeps a single tutor turn through two invalid verdicts', async () => {
     const { service, configs, completeStructured } = setup();
     const args = {
@@ -599,6 +805,7 @@ describe('application reference selection', () => {
           state: {
             key: 'task',
             question: '表型由什么决定？',
+            firstAttempt: '我只考虑了基因型',
             hint: '环境对表型有什么影响？',
             prompted: true,
             recovery: 3,
@@ -619,11 +826,29 @@ describe('application reference selection', () => {
         /Socratic template|Ask one open question|## 5\. LANGUAGE|## 7\. CITATION FORMAT/,
       );
       expect(first.messages[1].content).not.toContain('42');
+      expect(JSON.parse(first.messages[1].content)).toMatchObject({
+        original: input.answer,
+        firstAttempt: '我只考虑了基因型',
+        hint: '环境对表型有什么影响？',
+        student: '不知道',
+      });
       expect(first.schema).toMatchObject({
         properties: { evidenceIds: { type: 'array', items: { enum: ['R1'] } } },
       });
       expect(second.messages[0].content).toContain('Use only IDs');
-      expect(reply.text).toContain(repaired ? explanation : reference);
+      if (!repaired) {
+        expect(reply.text).toContain('暂时无法核实译文');
+        expect(reply.text).not.toContain(reference);
+        expect(reply.state).toMatchObject({
+          key: 'task',
+          completed: [],
+          recovery: 3,
+        });
+        expect(deltas).toHaveLength(0);
+        expect(reply.presentationOnly).toBe(true);
+        return;
+      }
+      expect(reply.text).toContain(explanation);
       expect(reply.text).not.toMatch(/Unverified|R1|R2|42|举例/);
       expect(deltas).toHaveLength(1);
       expect(reply.text.startsWith(deltas[0])).toBe(true);
@@ -761,11 +986,35 @@ describe('application reference selection', () => {
       ],
     };
     const diagnosis = 'Your argument supports your conclusion.';
+    const semantic = {
+      analysis: {
+        intent: 'explain_reasoning',
+        stance: 'assertion',
+        certainty: 'asserted',
+        answerForm: 'complete_reasoning',
+        claim: args.answer,
+        reasoning: args.answer,
+        claimedCalculation: false,
+        correctPart: args.answer,
+        incorrectPart: '',
+        missingPart: '',
+        confusionTarget: '',
+      },
+      audit: dimensions.map(({ key }, i) => ({
+        key,
+        resultEvidence: i === 1 ? '' : args.answer,
+        processEvidence: i === 1 ? '' : args.answer,
+        propagatedFrom: '',
+        disclosure: 'safe',
+      })),
+      summaryDisclosure: 'safe',
+    };
     completeStructured.mockResolvedValueOnce({
       finishReason: 'stop',
       content: JSON.stringify({
         ...feedback,
         schemaVersion: args.feedbackVersion,
+        ...semantic,
         dimensions,
         diagnosis,
         teaching,
@@ -775,6 +1024,8 @@ describe('application reference selection', () => {
     expect(result.feedback.overallBand).toBe('strong');
     expect(result.feedback.dimensions?.map((d) => d.name)).toEqual(names);
     expect(result.feedback).not.toHaveProperty('teaching');
+    expect(result.feedback).not.toHaveProperty('analysis');
+    expect(result.teaching?.answerForm).toBe('complete_reasoning');
     expect(result.teaching?.optionalKeys).toEqual(['c2']);
     const turn = await service.tutor({
       ...args,
@@ -786,6 +1037,7 @@ describe('application reference selection', () => {
     expect(turn.status).toBe('completed');
     expect(completeStructured).toHaveBeenCalledTimes(1);
     const batch = {
+      ...semantic,
       diagnosis,
       teaching,
       dimensions: Object.fromEntries(dimensions.map((d) => [d.key, d])),
@@ -905,6 +1157,117 @@ describe('application reference selection', () => {
     expect(completeStructured).toHaveBeenCalledTimes(2);
   });
 
+  it('X01 X15 X21 X25 completes the real missing c4 from a single audited retry', async () => {
+    const { service, knowledge, completeStructured } = setup('{}');
+    const answer = '通过计算，应该是1/3的鹰和2/3的鸽子',
+      claim = '1/3的鹰和2/3的鸽子';
+    const question =
+      'What mixed population of hawks and doves will be a stable equilibrium?';
+    const names = [
+      'Conceptual Understanding',
+      'Knowledge Recall',
+      'Mathematical Modelling',
+      'Mathematical Operations',
+    ];
+    knowledge.getRelease.mockResolvedValue({
+      ...release,
+      pages: [
+        {
+          title: 'Application Assessment',
+          contentMd:
+            'Q1: ' +
+            question +
+            '\nA1: Hawks 2/3, doves 1/3.\nC1:\n' +
+            names
+              .map((n) => '- [' + n + '] Check submitted evidence.')
+              .join('\n'),
+        },
+      ],
+    });
+    const prepared = await service.step({
+      ...input,
+      question,
+      answer,
+      discipline: 'Science',
+      locale: 'zh-CN',
+      evaluationId: '272ca1aa-aa87-484e-8bc4-f9e3a1cddaa6',
+      attemptId: 'retry',
+      attempt: 0,
+      accepted: [],
+      releaseId: release.id,
+    });
+    if (!('dimensions' in prepared)) throw Error('missing plan');
+    expect(prepared.dimensions.map((d) => d.name)).toEqual(names);
+    const accepted = prepared.dimensions.slice(0, 3).map(({ name }, i) => ({
+      name,
+      key: 'c' + (i + 1),
+      process: 'unknown',
+      result: 'unknown',
+      reason: '没有展示依据。',
+      evidence: '没有展示依据。',
+    }));
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        analysis: {
+          intent: 'submit_answer',
+          stance: 'assertion',
+          certainty: 'tentative',
+          answerForm: 'conclusion_only',
+          claimedCalculation: true,
+          claim,
+          reasoning: '',
+          correctPart: '',
+          incorrectPart: claim,
+          missingPart: 'method',
+          confusionTarget: '',
+        },
+        audit: [
+          {
+            key: 'c4',
+            resultEvidence: claim,
+            processEvidence: '',
+            propagatedFrom: '',
+            disclosure: 'indirect',
+          },
+        ],
+        summaryDisclosure: 'safe',
+        dimensions: {
+          c4: {
+            process: 'unknown',
+            result: 'incorrect',
+            reason: '交换两个比例即可。',
+            evidence: claim,
+          },
+        },
+      }),
+    });
+    const step = await service.step({
+      ...input,
+      answer,
+      question,
+      discipline: 'Science',
+      locale: 'zh-CN',
+      evaluationId: '272ca1aa-aa87-484e-8bc4-f9e3a1cddaa6',
+      attemptId: 'retry',
+      attempt: 4,
+      accepted,
+      issues: ['c4.unsafeReason'],
+      releaseId: release.id,
+    });
+    if (!('feedback' in step)) throw Error('missing marks');
+    expect(step.accepted.slice(0, 3)).toEqual(accepted);
+    expect(step.feedback?.dimensions).toHaveLength(4);
+    expect(JSON.stringify(step.feedback)).not.toMatch(
+      /交换|analysis|audit|1\/3/u,
+    );
+    expect(completeStructured).toHaveBeenCalledTimes(1);
+    const call = completeStructured.mock.calls[0][0];
+    expect(call.messages[0].content).toContain('Omit all values');
+    expect(call.schema).toMatchObject({
+      properties: { analysis: { type: 'object' }, audit: { type: 'array' } },
+    });
+  });
   it('reduces the target set after repeated malformed JSON', async () => {
     const { service, completeStructured } = setup('{');
     const args = {
@@ -963,9 +1326,13 @@ describe('application reference selection', () => {
       ...data,
       feedbackVersion: 'application_feedback.v4',
     });
-    expect(completeStructured.mock.calls[0][0].schema).toEqual(
-      APPLICATION_REPORT_SCHEMA,
-    );
+    expect(completeStructured.mock.calls[0][0].schema).toMatchObject({
+      properties: {
+        ...APPLICATION_REPORT_SCHEMA.properties,
+        analysis: { type: 'object' },
+        audit: { type: 'array' },
+      },
+    });
     expect(result.feedback.dimensions?.[0]).toMatchObject({
       key: 'd1',
       process: 'unknown',
@@ -1449,11 +1816,7 @@ describe('application assessment orchestration', () => {
       'live',
       'ASSESSMENT',
     ]);
-    expect(limits.assertAllowed.mock.calls[0]).toEqual([
-      'course',
-      'portal',
-      'user',
-    ]);
+    expect(limits.assertAllowed).not.toHaveBeenCalled();
     expect(completeStructured).toHaveBeenCalledTimes(1);
     expect(
       JSON.parse(completeStructured.mock.calls[0][0].messages[1].content),
@@ -1491,7 +1854,7 @@ describe('application assessment orchestration', () => {
       releaseId: 'live',
     });
     expect(completeStructured).toHaveBeenCalledTimes(2);
-    expect(limits.assertAllowed).toHaveBeenCalledTimes(1);
+    expect(limits.assertAllowed).not.toHaveBeenCalled();
   });
 
   it('uses one retry budget across transport and feedback failures', async () => {

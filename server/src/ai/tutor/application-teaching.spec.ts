@@ -61,7 +61,11 @@ const data = {
   demonstrated: [],
   gaps: [gap],
 };
-function open(answer: string, diagnosis: unknown) {
+function open(
+  answer: string,
+  diagnosis: unknown,
+  dialogueVersion?: 'socratic.v2',
+) {
   const input = { ...request, answer };
   const teaching = readTeaching(
     diagnosis,
@@ -72,7 +76,7 @@ function open(answer: string, diagnosis: unknown) {
     'binding',
   );
   return applicationDialogue(
-    { ...input, assessment, teaching, plan, message: '' },
+    { ...input, assessment, teaching, plan, dialogueVersion, message: '' },
     reference,
     criteria,
     cards,
@@ -90,6 +94,99 @@ function open(answer: string, diagnosis: unknown) {
   );
 }
 
+it('v2 A01-A07 respects evidence, review, root causes and the original report', async () => {
+  const version = 'socratic.v2';
+  const initial = await open(
+    'I do not know',
+    { ...data, answerCondition: 'no_attempt' },
+    version,
+  );
+  expect(initial.text).toBe('How do two doves divide the food they find?');
+  expect((await open('50%', data, version)).state?.key).toBe('basis');
+  const root = await open(
+    request.answer,
+    {
+      ...data,
+      gaps: [
+        gap,
+        {
+          ...gap,
+          key: 'c2',
+          goal: 'reasoning',
+          kind: 'propagated',
+          cardId: '',
+        },
+      ],
+    },
+    version,
+  );
+  expect(root.state?.key).toBe('M01');
+  expect(root.state?.route).not.toContain('reasoning');
+  const strong = {
+    ...assessment,
+    overallBand: 'strong' as const,
+    dimensions: assessment.dimensions.map((d) => ({
+      ...d,
+      result: 'correct',
+      process: 'correct',
+    })),
+  };
+  const start = (needsReview: boolean) =>
+    applicationDialogue(
+      {
+        ...request,
+        answer: 'The shares are stable because each invasion is disadvantaged.',
+        assessment: { ...strong, needsReview },
+        dialogueVersion: version,
+        plan,
+        message: '',
+      },
+      reference,
+      criteria,
+      cards,
+      links,
+      () => Promise.resolve({ question: 'What follows?' }),
+    );
+  expect((await start(false)).completion).toBe('demonstrated');
+  expect((await start(true)).status).toBe('active');
+  const missing = {
+    ...gap,
+    goal: 'stability',
+    kind: 'missing',
+    cardId: '',
+    quote: '',
+  };
+  const partial = await open(
+    'I solved for the mixed share.',
+    { ...data, answerCondition: 'partially_correct', gaps: [missing] },
+    version,
+  );
+  expect(partial.state?.key).toBe('stability');
+  const message =
+    'I verified the direction on both sides and checked the stable population.';
+  const final = await applicationDialogue(
+    {
+      ...request,
+      assessment,
+      plan,
+      state: partial.state,
+      dialogueVersion: version,
+      message,
+    },
+    reference,
+    criteria,
+    cards,
+    links,
+    () =>
+      Promise.resolve({
+        verdict: 'correct',
+        learnerQuote: message,
+        resolved: 'yes',
+      }),
+  );
+  expect(final.status).toBe('completed');
+  expect(final.state).toBeUndefined();
+});
 it('never adopts a stale diagnosis or a card outside the question', () => {
   const saved = readTeaching(
     data,
@@ -250,7 +347,7 @@ it('keeps exact diagnosis private and rechecks the release before resuming', asy
     false,
     source,
   );
-  expect(saved?.exampleId).toBe('M01');
+  expect(saved).not.toHaveProperty('exampleId');
   expect(saved?.gaps).toEqual([]);
   const replay = readTeaching(
     saved,
@@ -268,7 +365,12 @@ it('keeps exact diagnosis private and rechecks the release before resuming', asy
     criteria,
     source,
     links,
-    () => Promise.resolve({ question: 'Which event is random?' }),
+    () =>
+      Promise.resolve({
+        question: 'Which event is random?',
+        match: 'M01',
+        evidence: request.answer,
+      }),
   );
   expect(entered.state?.key).toBe('M01');
   expect(
@@ -281,7 +383,7 @@ it('keeps exact diagnosis private and rechecks the release before resuming', asy
       'binding',
       true,
       [],
-    )?.exampleId,
-  ).toBeUndefined();
+    ),
+  ).not.toHaveProperty('exampleId');
   expect(JSON.stringify(assessment)).toBe(before);
 });

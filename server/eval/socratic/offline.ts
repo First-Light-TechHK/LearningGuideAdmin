@@ -118,7 +118,7 @@ export function offlineReply(opts: LlmStreamOptions) {
       evidence: excerpt,
     });
   }
-  if (system.includes('You classify a Socratic')) {
+  if (system.startsWith('You classify a Socratic')) {
     const { message, pending } = JSON.parse(raw) as {
       message: string;
       pending?: { question: string; prompted: boolean };

@@ -1,5 +1,6 @@
 import {
   IsArray,
+  IsBoolean,
   IsIn,
   IsObject,
   IsOptional,
@@ -72,6 +73,16 @@ export class LearnerChatStreamDto {
   @IsOptional()
   @IsIn(['portal', 'study-group'])
   channel?: 'portal' | 'study-group';
+
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(128)
+  groupSessionId?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  regenerate?: boolean;
 
   /** Portal 学员 userId（2026-10-28）：用于 KS 侧日志审计 + 用户级限流分桶；后台测试不填 */
   @IsOptional()

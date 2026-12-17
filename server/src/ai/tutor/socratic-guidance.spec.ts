@@ -51,7 +51,7 @@ it('checks the two contributions together and lets a complete second attempt con
     explanation: source,
   };
   expect(reply(decision, prompted)).toMatchObject({
-    text: source,
+    text: '答对了。\n\n' + source,
     log: { action: 'conclude', outcome: 'prompted' },
   });
   expect(reply(decision, state).log.outcome).toBe('independent');
@@ -107,6 +107,7 @@ it('never uses unsupported explanations or leaks course answers through the open
     ),
   ).toMatchObject({ state: prompted, log: { action: 'decision_unavailable' } });
 });
+
 it('recaps only previously delivered conclusions, never arbitrary model claims', () => {
   const prior = '读数可以改变。';
   const result = guidedReply({
@@ -120,6 +121,27 @@ it('recaps only previously delivered conclusions, never arbitrary model claims',
   expect(result.text).toContain(prior);
   expect(result.text).not.toContain(source);
   expect(result.state).toEqual(state);
+});
+
+it('V06 V11 V12 refuses to reopen a spent question or advance without the current answer', () => {
+  const grade = {
+    kind: 'correct',
+    evidence: '所有可能状态',
+    resolved: false,
+    question: '换个说法，' + question,
+  };
+  for (const attempt of [grade, { ...grade, source, explanation: source }]) {
+    expect(reply(attempt, prompted)).toMatchObject({
+      state: prompted,
+      log: { action: 'decision_unavailable' },
+    });
+  }
+  const finished = reply(
+    { ...grade, source, explanation: source, question: '状态空间有哪些应用？' },
+    prompted,
+  );
+  expect(finished.text).toContain(source);
+  expect(finished.state?.firstAttempt).toBeUndefined();
 });
 
 it('separates ordinary and card signatures and never signs an oversized payload', () => {

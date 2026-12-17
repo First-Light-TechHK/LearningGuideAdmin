@@ -1,3 +1,4 @@
+import { assertedMistake } from './student-response.fixture';
 import {
   applicationDialogue,
   type ApplicationDialogueState,
@@ -60,6 +61,348 @@ const state: ApplicationDialogueState = {
 };
 const ids = deck.map((c) => c.id);
 const offline = () => Promise.resolve({} as Record<string, string>);
+
+const excerpt = input.question.slice(input.question.indexOf('If a hawk'));
+const quoted = '我是根据 ' + excerpt + ' 来确定的';
+const stalled = {
+  ...state,
+  hint: '先看题目给出的概率，它描述的是哪一个事件？',
+  firstAttempt: quoted,
+  recovery: 1,
+};
+const replay = {
+  ...input,
+  answer: '我认为30%是老鹰，70%是鸽子',
+  dialogueVersion: 'socratic.v2' as const,
+};
+
+it('L29–31 verifies the reported uncertainty before accepting an explicit dependence on counts', async () => {
+  const shares = [
+    {
+      ...deck[0],
+      id: 'counts',
+      name: 'Translating the two population shares into variables',
+      description:
+        'I understand the encounter rules, but I need to know the number of each bird before I can write the equation.',
+      answerMd: 'The absolute counts are unnecessary.',
+    },
+  ];
+  const decision: TutorDecision = {};
+  const call = jest.fn(() =>
+    Promise.resolve({
+      verdict: 'insufficient',
+      intent: 'confusion',
+      relation: 'suspected',
+      match: 'counts',
+      hint: '如果暂时不知道每种鸟的具体数量，你会怎样表示鹰在种群中的比例？',
+    }),
+  );
+  const prior = {
+    ...stalled,
+    key: 'reasoning',
+    prompted: false,
+    firstAttempt: undefined,
+    hint: undefined,
+  };
+  const result = await applicationDialogue(
+    {
+      ...replay,
+      state: prior,
+      message: '对手是老鹰，组成关系不知道',
+      decision,
+    },
+    ref,
+    undefined,
+    shares,
+    ['counts'],
+    call,
+  );
+  expect(call).toHaveBeenCalledTimes(1);
+  expect(decision.matchResult).toBe('suspected');
+  expect(result.state?.completed).toEqual([]);
+  expect(result.text).toContain('具体数量');
+  const message = '我必须知道老鹰和鸽子各有多少只，否则根本没有办法列出方程。';
+  const confirmed: TutorDecision = {};
+  const answer = await applicationDialogue(
+    { ...replay, message, state: result.state, decision: confirmed },
+    ref,
+    undefined,
+    shares,
+    ['counts'],
+    (_rules, _data, fields) =>
+      Promise.resolve(
+        fields.includes('match')
+          ? {
+              match: 'counts',
+              evidence: message,
+              verdict: 'incorrect',
+              ...assertedMistake(message),
+            }
+          : { verdict: 'incorrect' },
+      ),
+  );
+  expect(confirmed.matchResult).toBe('confirmed');
+  expect(answer.state?.key).toBe('counts');
+  expect(answer.text).toContain('$1-x$');
+  expect(answer.state?.prompted).toBe(false);
+  const old = await applicationDialogue(
+    {
+      ...replay,
+      state: {
+        ...prior,
+        prompted: true,
+        firstAttempt: '不知道',
+        hint: '随机遇到的对手是谁，这和种群组成有什么关系？',
+      },
+      message: '对手是老鹰，组成关系不知道',
+    },
+    ref + '\nX is the proportion of Hawks and frequency of meeting a Hawk.',
+    undefined,
+    shares,
+    ['counts'],
+    (_rules, data, fields) => {
+      if (!fields.includes('explanation'))
+        return Promise.resolve({
+          verdict: 'insufficient',
+          intent: 'confusion',
+        });
+      const { evidence } = data as {
+        evidence: Array<{ id: string; text: string }>;
+      };
+      const source = evidence.find((item) =>
+        item.text.includes('proportion of Hawks'),
+      );
+      return Promise.resolve({
+        explanation: '种群中鹰的比例等于遇到鹰的概率。',
+        evidenceIds: source ? [source.id] : [],
+      });
+    },
+  );
+  expect(old.text).not.toContain('具体数量');
+  expect(old.text).toMatch(/遇到鹰的概率|proportion of Hawks/u);
+  expect(old.state?.key).not.toBe('counts');
+  expect(answer.state?.completed).toEqual([]);
+  expect(answer.text).not.toContain('期望收益');
+});
+
+it.each([
+  quoted,
+  '我是根据「' + excerpt + '」来确定的。',
+  'The question states: “' + excerpt + '”',
+  'Based on ' + excerpt.replace('It has', 'It  has'),
+])(
+  'R01 R02 distinguishes a selected condition from an inference %#',
+  async (message) => {
+    expect(learnerReason(message, input.question)).toBe(false);
+    expect(
+      supportedMatch('m0', message, ids, input.question, message),
+    ).toBeUndefined();
+    const call = jest.fn(() =>
+      Promise.resolve({ verdict: 'partial', intent: 'partial_answer' }),
+    );
+    const hint = await applicationDialogue(
+      {
+        ...replay,
+        message,
+        state: {
+          ...state,
+          prompted: false,
+          hint: undefined,
+          firstAttempt: undefined,
+        },
+      },
+      ref,
+      undefined,
+      deck,
+      ids,
+      call,
+    );
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(hint.state?.firstAttempt).toBe(message);
+    expect(hint.state?.key).toBe('basis');
+    expect(hint.text).toContain('事件');
+  },
+);
+
+it('R02 accepts a new supported inference after quoting, never the quote or a denial', async () => {
+  const claim = '因为老鹰获胜概率是50%，所以种群里老鹰也应该占50%。';
+  const decision: TutorDecision = {};
+  const message = quoted + '。' + claim;
+  expect(
+    supportedMatch('m0', excerpt, ids, input.question, message),
+  ).toBeUndefined();
+  expect(learnerReason('我不同意，' + claim, input.question)).toBe(false);
+  const turn = await applicationDialogue(
+    { ...replay, state: stalled, message, decision },
+    ref,
+    undefined,
+    deck,
+    ids,
+    () =>
+      Promise.resolve({
+        match: 'm0',
+        evidence: claim,
+        verdict: 'incorrect',
+        ...assertedMistake(claim),
+      }),
+  );
+  expect(turn.state?.key).toBe('m0');
+  expect(decision).toMatchObject({
+    matchResult: 'confirmed',
+    match: 'semantic',
+  });
+});
+
+it('R03 uses the selected condition for retrieval without using it as a reference', () => {
+  const target = state.question + ' ' + stalled.hint;
+  const reference = ref + '\nAssume X is the proportion of hawks.';
+  const packet = stepEvidence(
+    reference,
+    input.question,
+    target,
+    'basis',
+    true,
+    {
+      condition: excerpt,
+    },
+  );
+  expect(
+    packet.evidence.some((entry) => entry.text.includes('first hawk wins')),
+  ).toBe(true);
+  expect(packet.evidence.every((entry) => reference.includes(entry.text))).toBe(
+    true,
+  );
+  expect(packet.excerpt).toBeUndefined();
+});
+
+it.each(['zh-CN', 'en-GB'] as const)(
+  'R03 R04 restores the stalled event from a shifted source in %s',
+  async (locale) => {
+    const decision: TutorDecision = {};
+    const call = jest.fn(offline);
+    const restored = await applicationDialogue(
+      { ...replay, locale, state: stalled, message: '我不知道', decision },
+      'Assume X is the proportion of hawks.\n' + ref,
+      undefined,
+      deck,
+      ids,
+      call,
+    );
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(restored.text).toMatch(/50%.*(?:获胜|wins)/u);
+    expect(restored.text).not.toMatch(/R2|0\.5|2\/3|暂时|cannot verify/u);
+    expect(restored.state?.recovery).toBeUndefined();
+    expect(restored.state?.focus).toBe('hawk-win');
+    expect(restored.state?.question).toMatch(/增加多少|how much/iu);
+    expect(restored.state?.completed).toEqual([
+      { key: 'basis', outcome: 'explained' },
+    ]);
+    expect(decision.evidenceIds).toEqual(['R2']);
+    expect(decision.candidateEvidenceIds).toContain('R2');
+    expect(decision.matchedCardId).toBeUndefined();
+    const answer = await applicationDialogue(
+      { ...replay, locale, state: restored.state, message: '2' },
+      ref,
+      undefined,
+      deck,
+      ids,
+      () =>
+        Promise.resolve({
+          verdict: 'correct',
+          learnerQuote: '2',
+          resolved: 'yes',
+        }),
+    );
+    expect(answer.state?.key).toBe('task');
+    expect(answer.state?.completed).toEqual(restored.state?.completed);
+    expect(answer.state?.question).toMatch(/期望收益|expected payoff/iu);
+    expect(answer.state?.focus).toBeUndefined();
+  },
+);
+
+it.each([false, true])(
+  'X19 provider failure during a request for help does not consume a reply (prompted %s)',
+  async (prompted) => {
+    const prior = {
+      ...stalled,
+      prompted,
+      firstAttempt: prompted ? quoted : undefined,
+    };
+    const response = await applicationDialogue(
+      { ...replay, state: prior, message: '我不知道' },
+      ref,
+      undefined,
+      deck,
+      ids,
+      () => Promise.resolve({ verdict: '' }),
+    );
+    expect(response.state?.prompted).toBe(prompted);
+    expect(response.state?.firstAttempt).toBe(prior.firstAttempt);
+    expect(response.state?.completed).toEqual([]);
+    expect(response.state?.key).toBe(prior.key);
+  },
+);
+it('R04 keeps repeated requests for help on the single outcome before teaching the mean', async () => {
+  const call = jest.fn(offline);
+  const help = (pending?: ApplicationDialogueState) =>
+    applicationDialogue(
+      { ...replay, state: pending, message: '我不知道' },
+      ref,
+      undefined,
+      deck,
+      ids,
+      call,
+    );
+  const event = await help(stalled);
+  const hint = await help(event.state);
+  expect(hint.text).toMatch(/获胜.*增加了多少/u);
+  expect(hint.text).not.toMatch(/2|0\.5|期望/u);
+  const explanation = await help(hint.state);
+  expect(explanation.text).toContain('+2');
+  expect(explanation.text).not.toMatch(/0\.5|2\/3/u);
+  expect(explanation.state?.question).toContain('期望收益');
+  expect(explanation.state?.completed).toEqual(event.state?.completed);
+  expect(call).toHaveBeenCalledTimes(3);
+  const message = '把输赢的收益按概率加权得到负零点五';
+  const next = await applicationDialogue(
+    { ...replay, state: explanation.state, message },
+    ref,
+    undefined,
+    deck,
+    ids,
+    () => Promise.resolve({ verdict: 'correct', learnerQuote: message }),
+  );
+  expect(next.state?.completed).toContainEqual({
+    key: 'task',
+    outcome: 'explained',
+  });
+});
+
+it.each([
+  'Only the dove payoff is known.',
+  ref.replace('50%', '60%'),
+  ref.replace('= -0.5', '= 0.5'),
+])(
+  'R05 retains the event when the source is missing or contradictory %#',
+  async (reference) => {
+    const call = jest.fn(offline);
+    const result = await applicationDialogue(
+      { ...replay, state: stalled, message: '我不知道' },
+      reference,
+      undefined,
+      deck,
+      ids,
+      call,
+    );
+    expect(result.state).toMatchObject({
+      key: 'basis',
+      completed: [],
+      firstAttempt: quoted,
+    });
+    expect(result.text).not.toMatch(/50%|0\.5|2\/3/u);
+    expect(call).toHaveBeenCalledTimes(1);
+  },
+);
 
 const encounter: ApplicationDialogueState = {
   key: 'task',
@@ -130,7 +473,7 @@ it.each([
   expect(turn.state?.prompted).toBe(true);
 });
 
-it('keeps a named value as an exact authored example only', async () => {
+it('does not diagnose a named value even if it copies the example', async () => {
   const message = '收益为0';
   const cards = [{ ...deck[0], description: '其他样例\n' + message }];
   const args = { ...input, message, state };
@@ -143,7 +486,7 @@ it('keeps a named value as an exact authored example only', async () => {
     links,
     offline,
   );
-  expect(turn.state?.key).toBe('m0');
+  expect(turn.state?.key).not.toBe('m0');
   const claim = '我认为收益为0，因为没有发生争斗。';
   expect(learnerReason(claim, input.question)).toBe(true);
   expect(
@@ -352,7 +695,13 @@ it('does not lose an exact hit to the shortlist, invalid judge, or opening summa
     })),
     deck[0],
   ];
-  const call = jest.fn(offline);
+  const call = jest.fn(() =>
+    Promise.resolve({
+      match: 'm0',
+      evidence: sample,
+      ...assertedMistake(sample),
+    }),
+  );
   for (const old of [false, true]) {
     const args = old
       ? { ...input, state, message: sample }
@@ -381,7 +730,7 @@ it('does not lose an exact hit to the shortlist, invalid judge, or opening summa
     });
     expect(result.text).not.toContain('Correction');
   }
-  expect(call).not.toHaveBeenCalled();
+  expect(call).toHaveBeenCalledTimes(2);
 });
 
 it.each([
@@ -460,18 +809,10 @@ it('recovers a prompted calculation locally and keeps the next encounter open on
   expect(again.text).not.toBe(r.text);
   expect(again.text).toContain('−0.5');
   expect(again.state?.completed).toEqual(r.state?.completed);
-  const clue = await applicationDialogue(
-    { ...input, state: again.state, message: '我不知道' },
-    ref,
-    undefined,
-    deck,
-    ids,
-    call,
-  );
-  expect(clue.text).toContain('拿到食物');
+  expect(again.state?.prompted).toBe(true);
   expect(call).not.toHaveBeenCalled();
   const after = await applicationDialogue(
-    { ...input, state: clue.state, message: '我还是不懂' },
+    { ...input, state: again.state, message: '我还是不懂' },
     ref,
     undefined,
     deck,
@@ -678,7 +1019,12 @@ it('uses different answers per question and advances within the same card before
     undefined,
     deck,
     ids,
-    offline,
+    () =>
+      Promise.resolve({
+        match: 'm0',
+        evidence: sample,
+        ...assertedMistake(sample),
+      }),
   );
   const supported = () =>
     Promise.resolve({

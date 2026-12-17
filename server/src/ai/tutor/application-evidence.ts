@@ -65,6 +65,7 @@ export function alignReport(
   input: ApplicationAssessmentRequest,
   plan: Plan,
   reference: string,
+  answerForm?: string,
 ) {
   const rows = feedback.dimensions ?? [];
   if (
@@ -73,7 +74,9 @@ export function alignReport(
   )
     return false;
   const zh = input.locale === 'zh-CN';
-  const bare = input.discipline === 'Science' && bareResult(input.answer);
+  const bare = answerForm
+    ? answerForm === 'conclusion_only'
+    : input.discipline === 'Science' && bareResult(input.answer);
   const missing = zh
     ? '原答没有展示这一步的推理，暂时无法判断。'
     : 'This step was not shown in the submitted reasoning.';
@@ -92,7 +95,7 @@ export function alignReport(
     )
       row.name = dimension.name;
     else if (unsafe(row.name)) row.name = dimension.name;
-    if (bare) {
+    if (bare && !answerForm) {
       row.process = 'unknown';
       if (plan.source === 'general' && i !== rows.length - 1)
         row.result = 'unknown';

@@ -39,7 +39,12 @@ export function applicationCandidates(
       ? [input.message, input.state.firstAttempt]
       : [input.answer, input.message]
   )
-    .filter((s) => s && learnerReason(s, input.question))
+    .filter(
+      (s) =>
+        s &&
+        (input.dialogueVersion === 'socratic.v2' ||
+          learnerReason(s, input.question)),
+    )
     .join(' ');
   const chinese = /\p{Script=Han}/u.test(evidence);
   const english = /[a-z]{2,}/i.test(evidence);

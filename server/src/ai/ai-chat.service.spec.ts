@@ -1,3 +1,5 @@
+import { withSocraticOpening } from './tutor/socratic-opening';
+import { assertedMistake } from './tutor/student-response.fixture';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
 import type { TutorRunMetadata } from './tutor/lecture-turn-source';
 import { lectureQuestionLookup } from './tutor/lecture-question-reference';
@@ -206,6 +208,52 @@ it('answers reading requests from the selected release without involving the mod
   expect(response).not.toHaveBeenCalled();
 });
 
+it('L07 L10 L19 translates the ordinary Socratic question and reads only its signed original', async () => {
+  const q = 'Which direction does the balance move?';
+  const claim = '减少一定会让余额变大。';
+  const { service, knowledge } = setup(async function* (opts) {
+    if (opts.messages[0].content.includes('You classify a Socratic')) {
+      yield JSON.stringify({
+        kind: 'match',
+        cardId: 'loss',
+        depth: 'low',
+        evidence: claim,
+        ...assertedMistake(claim),
+      });
+      return;
+    }
+    yield await Promise.resolve('余额会朝哪个方向变化？');
+  });
+  jest.mocked(knowledge.getRelease).mockImplementation(async (id) => ({
+    id,
+    courseId: COURSE_ID,
+    versionTag: 'v1',
+    pages: [],
+    socraticPackage: {
+      version: 1,
+      references: [],
+      misunderstandings: [
+        {
+          id: 'loss',
+          name: 'Sign',
+          description: claim,
+          answerMd: 'A decrease lowers the balance.',
+          definitions: [],
+          questions: [
+            { id: 'q', depth: 'low', question: q, answerMd: 'It falls.' },
+          ],
+        },
+      ],
+    },
+  }));
+  const send = socraticChat(service, 'portal');
+  expect((await send(claim)).text).toMatch(
+    /^我们先[^？]+\n\n余额会朝哪个方向变化？$/u,
+  );
+  expect((await send('查看原文')).text).toBe(q);
+  expect((await send('查看答案原文')).text).not.toContain('It falls.');
+});
+
 function socraticChat(service: AiChatService, channel: string) {
   const history: NonNullable<ChatStreamDto['history']> = [];
   return async function send(message: string) {
@@ -288,9 +336,16 @@ it.each(['portal', 'backoffice'])(
     }));
     const send = socraticChat(service, channel);
     const first = await send('What is a state space?');
-    expect(first.text).toBe(prompt);
+    expect(first.text).toBe(
+      withSocraticOpening(prompt, false, {
+        start: 'task',
+        route: ['task', 'reasoning'],
+      }),
+    );
     expect(first.trace).toBeTruthy();
-    expect((await send('Hint')).text).toBe(hint);
+    expect((await send('Hint')).text).toBe(
+      'Let’s break this into a smaller step.\n\n' + hint,
+    );
     expect((await send('What books do you recommend?')).text).not.toContain(
       bookReason,
     );
@@ -304,7 +359,7 @@ it.each(['portal', 'backoffice'])(
 );
 
 it.each(['portal', 'backoffice'])(
-  'interrupts ordinary guidance for a confirmed error without Q&A and resumes it on %s',
+  'closes the ordinary question before a confirmed correction and never reopens it on %s',
   async (channel) => {
     const goal = 'How can we compare the speed of two runners?';
     const original =
@@ -330,6 +385,7 @@ it.each(['portal', 'backoffice'])(
             : message === mistake
               ? {
                   kind: 'match',
+                  ...assertedMistake(message),
                   cardId: 'speed',
                   depth: 'low',
                   evidence: message,
@@ -350,10 +406,9 @@ it.each(['portal', 'backoffice'])(
           prompts.length === 1
             ? { kind: 'ask', question: original }
             : {
-                kind: 'correct',
-                evidence: 'Time taken',
+                kind: 'insufficient',
                 resolved: true,
-                explanation: source,
+                explanation: 'For the same distance, measure the time taken.',
                 source,
               },
         );
@@ -380,19 +435,27 @@ it.each(['portal', 'backoffice'])(
       },
     }));
     const send = socraticChat(service, channel);
-    expect((await send(goal)).text).toBe(original);
-    const opened = await send(mistake);
-    expect(opened.text).toBe(`${correction}\n\n${question}`);
-    expect(opened.trace).toBeTruthy();
-    const resumed = await send('The average speed is higher.');
-    expect(resumed.text).toBe(
-      `Correct.\n\nLet’s return to the original question.\n\n${original}`,
+    expect((await send(goal)).text).toBe(
+      withSocraticOpening(original, false, {
+        start: 'task',
+        route: ['task', 'reasoning'],
+      }),
     );
-    expect(resumed.trace).toBeTruthy();
-    expect(await send('Time taken')).toEqual({
-      text: source,
-      trace: undefined,
-    });
+    const firstMiss = await send(mistake);
+    expect(firstMiss.text).toMatch(/\?$/u);
+    expect(firstMiss.text).not.toContain(correction);
+    const opened = await send('I still don’t know how to do this.');
+    expect(opened.text).toBe(
+      [
+        'For the same distance, measure the time taken.',
+        correction,
+        question,
+      ].join('\n\n'),
+    );
+    expect(opened.trace).toBeTruthy();
+    const verified = await send('The average speed is higher.');
+    expect(verified.text).toBe('Correct.\n\n' + source);
+    expect(verified.trace).toBeUndefined();
     expect(prompts).toHaveLength(2);
     expect(prompts[1]).toContain(original);
     expect(prompts[1]).toContain(goal);
@@ -441,7 +504,13 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
     }
     yield JSON.stringify(
       message === statement
-        ? { kind: 'match', cardId: 'speed', depth: 'low', evidence: statement }
+        ? {
+            kind: 'match',
+            cardId: 'speed',
+            depth: 'low',
+            evidence: statement,
+            ...assertedMistake(statement),
+          }
         : { kind: 'none' },
     );
   });
@@ -539,7 +608,9 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
         trace = runtime.socraticTrace;
       }),
     );
-    expect(first).toBe(lowQuestion);
+    expect(first).toBe(
+      withSocraticOpening(lowQuestion, false, { start: 'card' }),
+    );
     expect(first).not.toContain(correction);
     expect(trace).toBeTruthy();
     const history = [
@@ -570,7 +641,7 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
         mediumTrace = runtime.socraticTrace;
       }),
     );
-    expect(second).toBe(`Correct.\n\n${mediumQuestion}`);
+    expect(second).toBe(`Correct.\n\n${lowAnswer}\n\n${mediumQuestion}`);
     const gradedHistory = [
       ...history,
       { role: 'user' as const, content: testReply },
@@ -594,7 +665,7 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
         },
       ),
     );
-    expect(third).toBe(`Correct.\n\n${practiceQuestion}`);
+    expect(third).toBe(`Correct.\n\n${mediumAnswer}\n\n${practiceQuestion}`);
     expect(practiceTrace).toBeTruthy();
     const gradedPractice = await collect(
       send('The starting state.', [
@@ -607,7 +678,7 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
       ]),
     );
     expect(gradedPractice.startsWith('Correct.')).toBe(true);
-    expect(gradedPractice).not.toContain(practiceAnswer);
+    expect(gradedPractice).toContain(practiceAnswer);
     expect(write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
       decision: 'correct',
       action: 'practice_answer',
@@ -621,7 +692,9 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
           { role: 'assistant', content: 'Lecture answer' },
         ]),
       ),
-    ).toBe('What observation could you use?');
+    ).toBe(
+      'Let’s identify the key conditions, then work through the reasoning.\n\nWhat observation could you use?',
+    );
     const onAbort = jest.fn();
     const interrupted = send(statement, [], onAbort);
     await interrupted.next();
@@ -2984,13 +3057,18 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     expect(decisions).toBe(6);
   });
 
-  it('registers the active chat service directly for chat and evaluation', () => {
+  it('registers AI testing and learner assessment without an admin assessment preview', () => {
     const registration = AiModule.register({
       adminApi: true,
       learnerApi: true,
+      evaluationDb: { provide: 'EVALUATION_DB', useValue: {} },
       knowledge: { provide: 'test-knowledge', useValue: {} },
     });
     expect(registration.providers).toContain(AiChatService);
+    const controllers = registration.controllers?.map((item) => item.name);
+    expect(controllers).toContain('EvaluationController');
+    expect(controllers).toContain('ApplicationAssessmentController');
+    expect(controllers).not.toContain('AssessmentPreviewController');
   });
 
   it('on Portal, grounds the exact question in professor QA and uses D7 evidence for the nearby question', async () => {
@@ -3148,7 +3226,9 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
             history: [],
           }),
         ),
-      ).resolves.toBe('你会先检查哪个条件？');
+      ).resolves.toBe(
+        '我们先理清问题的关键条件，再梳理推理过程。\n\n你会先检查哪个条件？',
+      );
       expect(configs.resolveTutorRun).toHaveBeenCalledWith(
         COURSE_ID,
         LIVE_RELEASE,
@@ -3792,14 +3872,30 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
       COURSE_ID,
       'portal',
       undefined,
+      undefined,
     );
 
     await collect(
-      service.streamLearnerChat(learnerDto({ channel: 'study-group' })),
+      service.streamLearnerChat(
+        learnerDto({ userId: 'student', regenerate: true }),
+      ),
+    );
+    expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
+      COURSE_ID,
+      'lecture',
+      'student',
+      true,
+    );
+
+    await collect(
+      service.streamLearnerChat(
+        learnerDto({ channel: 'study-group', groupSessionId: 'room-a' }),
+      ),
     );
     expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
       COURSE_ID,
       'study-group',
+      'room-a',
       undefined,
     );
   });
@@ -3864,7 +3960,9 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
         message: 'Is (3,7) a location in the ocean?',
       }),
     );
-    expect(answer).toBe('Which quantity changes?');
+    expect(answer).toBe(
+      'Let’s identify the key conditions, then work through the reasoning.\n\nWhich quantity changes?',
+    );
     expect(knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
     expect(knowledge.retrieveChunks).toHaveBeenCalledWith(
       TEST_RELEASE,
@@ -4860,6 +4958,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     expect(rateLimit.assertAllowed).toHaveBeenLastCalledWith(
       expect.any(String),
       'admin-test',
+      undefined,
       undefined,
     );
   });

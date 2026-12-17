@@ -5,7 +5,11 @@ import type {
 } from '../../contracts/application-assessment';
 import type { planFor } from '../../ks/contract/application-plan';
 import type { SocraticMisunderstanding } from '../../ks/contract/socratic-package';
-import { applicationExample } from './application-explanation';
+import {
+  forms,
+  supportsInference,
+  type ResponseAnalysis,
+} from './student-response-analysis';
 import { bareResult } from './application-evidence';
 
 type Plan = ReturnType<typeof planFor>;
@@ -52,14 +56,14 @@ export const teachingRules = [
   'answerCondition: no_attempt for no substantive attempt, incorrect for no valid progress, partially_correct for meaningful progress or a correct result without sound justification, correct only for a complete justified answer.',
   'optionalKeys lists only unshown abilities bypassed by a valid equivalent solution. Never waive an explicitly required step. Record demonstrated steps with key, goal and exact short quote from studentAnswer.',
   'List only necessary gaps in teaching order, earliest blocker first. Use error for an explicit mistake with an exact quote, missing for unshown work, uncertain for a neutral probe, propagated for consequences. Give a short cause and use an empty quote if absent.',
-  'Use only the supplied teachingGoals for goal. Give the linked cardId only for a supported mistake or a tentative uncertain probe, otherwise empty. Never assign a card from a bare result. No cards for no_attempt. Never include these private details in public text.',
+  'Use only the supplied teachingGoals for goal. Supply a linked cardId only when analysis.incorrectPart explicitly asserts the specific mistaken reasoning contradicted by its correction. A matching example alone never suffices. Leave empty for any uncertainty. Never assign a card from a bare result. No cards for no_attempt. Never include these private details in public text.',
 ].join('\n');
 
 type Step = { key: string; goal: string; quote: string };
 type Gap = Step & { kind: string; cause: string; cardId: string };
 export type Teaching = {
   version: 'teaching.v1';
-  exampleId?: string;
+  answerForm?: string;
   scope: string;
   answerCondition: Condition;
   optionalKeys: string[];
@@ -103,6 +107,7 @@ export function readTeaching(
   bindingId?: string,
   restore = false,
   cards: SocraticMisunderstanding[] = [],
+  analysis?: ResponseAnalysis,
 ): Teaching | undefined {
   if (
     input.teachingVersion !== 'teaching.v1' ||
@@ -138,8 +143,20 @@ export function readTeaching(
     return;
   const ids = new Set(plan.dimensions.map((d) => d.key));
   const goals = Object.keys(teachingGoals(plan));
-  const bare = input.discipline === 'Science' && bareResult(input.answer);
-  const condition = conditions.find((c) => c === data.answerCondition);
+  const answerForm =
+    analysis?.answerForm ??
+    (restore &&
+    typeof data.answerForm === 'string' &&
+    forms.includes(data.answerForm)
+      ? data.answerForm
+      : undefined);
+  const bare = answerForm
+    ? ['conclusion_only', 'unclear'].includes(answerForm)
+    : input.discipline === 'Science' && bareResult(input.answer);
+  const condition =
+    answerForm === 'no_attempt'
+      ? 'no_attempt'
+      : conditions.find((c) => c === data.answerCondition);
   if (
     !condition ||
     !Array.isArray(data.gaps) ||
@@ -181,12 +198,14 @@ export function readTeaching(
       const row = record(item);
       if (!proof || !kinds.some((k) => k === row.kind)) continue;
       const claimed = short(row.cardId);
-      const supported =
-        proof.quote.length >= 2 && /\p{L}|[=+×*/−-]/u.test(proof.quote);
+      const supported = analysis
+        ? supportsInference(input.answer, proof.quote, 'explicit', analysis)
+        : proof.quote.length >= 2 && /\p{L}|[=+×*/−-]/u.test(proof.quote);
       const kind =
         row.kind === 'error' && !supported ? 'uncertain' : short(row.kind);
       const cardId =
         plan.links.includes(claimed) &&
+        (!answerForm || cards.some((c) => c.id === claimed)) &&
         (kind === 'error' || kind === 'uncertain')
           ? claimed
           : '';
@@ -224,14 +243,9 @@ export function readTeaching(
         ? 'partially_correct'
         : 'incorrect'
       : condition;
-  // Revalidate against the pinned release even when restoring a saved diagnosis.
-  const exampleId =
-    answerCondition !== 'correct' && !bare && answerCondition !== 'no_attempt'
-      ? applicationExample(cards, input.answer, input.question)?.id
-      : undefined;
   return {
     version: 'teaching.v1',
-    ...(exampleId && { exampleId }),
+    ...(answerForm && { answerForm }),
     scope,
     answerCondition,
     optionalKeys,

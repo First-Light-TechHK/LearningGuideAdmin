@@ -47,6 +47,8 @@ export function writeSocraticTrace(
   state: SocraticState | GuidanceState,
   scope: SocraticScope,
 ) {
+  if (!fitsSocraticTrace(state) && state.view?.shown)
+    state = { ...state, view: { ...state.view, shown: undefined } };
   if (!fitsSocraticTrace(state)) return undefined;
   const payload = Buffer.from(JSON.stringify(state)).toString('base64url');
   return (

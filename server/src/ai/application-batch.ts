@@ -10,6 +10,8 @@ import {
   exposesSolution,
 } from './tutor/application-evidence';
 
+import { excerpt, readAnalysis } from './tutor/student-response-analysis';
+
 type Plan = ReturnType<typeof planFor>;
 type Targets = Plan['dimensions'];
 export type AcceptedRow = NonNullable<
@@ -46,6 +48,91 @@ const record = (value: unknown): Record<string, unknown> =>
 const clean = (value: unknown) =>
   typeof value === 'string' && value.length <= 2000 ? value.trim() : '';
 
+export function repairInstruction(issues: string[] = []) {
+  const actions: Record<string, string> = {
+    unsafeReason:
+      'Omit all values, quotes and solution clues. Describe only the observed gap.',
+    missing: 'Supply the missing requested key.',
+    reason: 'Describe the observed limitation without revealing an answer.',
+    evidence:
+      'Quote exact student spans in the audit or leave unobserved work unknown.',
+    state: 'Use the allowed result and process labels independently.',
+    conflict:
+      'Resolve the contradiction using only the student submission and give one judgement per target.',
+    analysis:
+      'Return a consistent analysis of the original response, with verbatim evidence.',
+    length: 'Shorten all fields and quote only the shortest supporting spans.',
+  };
+  return [
+    ...new Set(
+      issues.map(
+        (issue) =>
+          actions[issue.split('.').at(-1)!] ??
+          'Return a complete JSON object using only the required fields.',
+      ),
+    ),
+  ].join(' ');
+}
+
+function publicEvidence(row: AcceptedRow, zh: boolean) {
+  const result = row.result !== 'unknown',
+    method = row.process !== 'unknown';
+  if (result && method)
+    return zh
+      ? '原答展示了结论及其依据。'
+      : 'The submission shows both the result and the reasoning.';
+  if (result)
+    return zh
+      ? '原答给出了结论，尚未展示可核对的推理。'
+      : 'The submission states a result without a verifiable method.';
+  if (method)
+    return zh
+      ? '原答展示了推理，这一项的结论尚未核实。'
+      : 'The submission shows reasoning without a verified conclusion.';
+  return zh
+    ? '原答中没有足够信息核实这一项。'
+    : 'The submission contains insufficient evidence for this criterion.';
+}
+
+function safeReason(
+  result: string,
+  process: string,
+  zh: boolean,
+  calculation: boolean,
+) {
+  if (result === 'incorrect' && process === 'unknown')
+    return zh
+      ? calculation
+        ? '你给出的结果不符合题目要求。没有展示计算过程，暂时无法判断原因。'
+        : '你的结论不符合题目要求，推理过程尚未展示。'
+      : 'The result does not meet the task requirements. The reasoning was not shown.';
+  if (process === 'incorrect')
+    return zh
+      ? '请检查推理步骤与题目条件是否一致。'
+      : 'Check the reasoning against the conditions of the task.';
+  if (result === 'incorrect')
+    return zh
+      ? '给出的结果未满足题目要求。'
+      : 'The result does not meet the task requirements.';
+  if (result === 'partial' || process === 'partial')
+    return zh
+      ? '这部分已有进展，还需补全依据。'
+      : 'Some progress is evident. More support is needed.';
+  if (result === 'correct')
+    return process === 'correct'
+      ? zh
+        ? '结论与推理均符合要求。'
+        : 'The conclusion and reasoning meet this requirement.'
+      : zh
+        ? '结果正确，过程尚未展示。'
+        : 'The result is correct. The method was not shown.';
+  if (process === 'correct')
+    return zh
+      ? '所展示的推理符合要求。'
+      : 'The reasoning shown meets the requirement.';
+  return zh ? '原答未展示可核对的依据。' : 'No supporting work was shown.';
+}
+
 export function collectBatch(
   input: ApplicationAssessmentRequest,
   plan: Plan,
@@ -69,7 +156,11 @@ export function collectBatch(
   const missing = zh
     ? '原答未展示可核对的依据。'
     : 'No supporting work was shown.';
-  const bare = input.discipline === 'Science' && bareResult(input.answer);
+  const analysis = readAnalysis(data.analysis, input.answer);
+  const semantic = data.analysis !== undefined || data.audit !== undefined;
+  const audit = Array.isArray(data.audit) ? data.audit.map(record) : [];
+  const bare =
+    !semantic && input.discipline === 'Science' && bareResult(input.answer);
   for (const [index, dimension] of plan.dimensions.entries()) {
     const { key, name } = dimension;
     const existing = previous.map(record).filter((row) => row.key === key);
@@ -94,6 +185,10 @@ export function collectBatch(
     }
     if (candidates.length > 1) repairs.push(key + '.duplicate');
     const row: Record<string, unknown> = candidates[0];
+    if (existing.length && (!clean(row.reason) || !clean(row.evidence))) {
+      errors.push(key + '.evidence');
+      continue;
+    }
     let result = clean(row.result),
       process = clean(row.process),
       evidence = clean(row.evidence),
@@ -102,37 +197,130 @@ export function collectBatch(
       errors.push(key + '.state');
       continue;
     }
-    if (bare) {
+    if (bare && !existing.length) {
       if (process !== 'unknown') repairs.push(key + '.unobserved');
       process = 'unknown';
       if (plan.source === 'general' && index !== plan.dimensions.length - 1)
         result = 'unknown';
     }
-    if (!evidence || !reason) {
-      if (result !== 'unknown' || process !== 'unknown') {
-        errors.push(key + (!evidence ? '.evidence' : '.reason'));
+    let fallback = false;
+    if (!existing.length && semantic) {
+      if (!analysis) {
+        errors.push(key + '.analysis');
         continue;
       }
-      evidence ||= missing;
-      reason ||= missing;
-      repairs.push(key + '.unshown');
+      const checks = audit.filter((item) => item.key === key);
+      if (checks.length !== 1) {
+        errors.push(key + (checks.length ? '.conflict' : '.evidence'));
+        continue;
+      }
+      const check = checks[0];
+      const resultQuote = excerpt(check.resultEvidence, input.answer);
+      const methodQuote = excerpt(check.processEvidence, input.answer);
+      if (
+        (check.resultEvidence && !resultQuote) ||
+        (check.processEvidence && !methodQuote)
+      ) {
+        errors.push(key + '.evidence');
+        continue;
+      }
+      if (
+        check.propagatedFrom &&
+        !plan.dimensions
+          .slice(0, index)
+          .some((d) => d.key === check.propagatedFrom)
+      ) {
+        errors.push(key + '.conflict');
+        continue;
+      }
+      const unseen =
+        analysis.answerForm === 'no_attempt' ||
+        analysis.answerForm === 'unclear';
+      if (unseen || !resultQuote) result = 'unknown';
+      if (
+        unseen ||
+        !analysis.reasoning ||
+        !methodQuote ||
+        (check.propagatedFrom && process === 'incorrect')
+      )
+        process = 'unknown';
+      if (result !== row.result || process !== row.process) {
+        repairs.push(key + '.unobserved');
+        fallback = true;
+      }
+      if (
+        (result === 'correct' && resultQuote === analysis.incorrectPart) ||
+        (result === 'incorrect' && resultQuote === analysis.correctPart) ||
+        (process === 'correct' && methodQuote === analysis.incorrectPart) ||
+        (process === 'incorrect' && methodQuote === analysis.correctPart)
+      ) {
+        errors.push(key + '.conflict');
+        continue;
+      }
+      if (
+        check.disclosure === 'student_quote' ||
+        check.disclosure === 'direct' ||
+        check.disclosure === 'indirect'
+      )
+        repairs.push(key + '.' + check.disclosure);
+      if (
+        check.disclosure !== 'safe' ||
+        unseen ||
+        analysis.answerForm === 'conclusion_only'
+      )
+        fallback = true;
+      evidence = resultQuote || methodQuote || missing;
+    }
+    if (!evidence && (result !== 'unknown' || process !== 'unknown')) {
+      errors.push(key + '.evidence');
+      continue;
     }
     if (
       !existing.length &&
-      (reason === input.answer.trim() ||
+      (fallback ||
+        !reason ||
+        reason === input.answer.trim() ||
+        (input.answer.trim().length > 4 &&
+          reason.includes(input.answer.trim())) ||
         exposesSolution(reason, input.question, reference))
     ) {
-      if (result !== 'unknown' || process !== 'unknown') {
-        errors.push(key + '.unsafeReason');
+      if (
+        !semantic &&
+        (result !== 'unknown' || process !== 'unknown') &&
+        !excerpt(evidence, input.answer)
+      ) {
+        errors.push(key + '.evidence');
         continue;
       }
-      reason = missing;
+      reason = safeReason(
+        result,
+        process,
+        zh,
+        analysis?.claimedCalculation ?? false,
+      );
+      repairs.push(key + '.safeFeedback');
     }
-    accepted.push({ key, name, result, process, evidence, reason });
+    accepted.push({
+      key,
+      name,
+      result,
+      process,
+      evidence: evidence || missing,
+      reason,
+    });
   }
+  const safeSummary =
+    !semantic ||
+    (data.summaryDisclosure === 'safe' &&
+      analysis &&
+      !['conclusion_only', 'no_attempt', 'unclear'].includes(
+        analysis.answerForm,
+      ));
   const reviewReason = clean(data.reviewReason);
   const review =
-    reviewReason && !exposesSolution(reviewReason, input.question, reference)
+    safeSummary &&
+    reviewReason &&
+    !exposesSolution(reviewReason, input.question, reference)
       ? reviewReason
       : reviewReason
         ? zh
@@ -154,7 +342,7 @@ export function collectBatch(
   const progress = accepted.some((r) =>
     [r.process, r.result].some((s) => s === 'partial' || s === 'correct'),
   );
-  const diagnosis = clean(data.diagnosis);
+  const diagnosis = safeSummary ? clean(data.diagnosis) : '';
   const gap = accepted.find(
     (r) => r.process !== 'correct' || r.result !== 'correct',
   );
@@ -167,7 +355,10 @@ export function collectBatch(
   const feedback: ApplicationFeedback = {
     schemaVersion: 'application_feedback.v4',
     // alignReport rewrites learner-facing reasons. Keep the accepted evidence stable across repairs.
-    dimensions: accepted.map((row) => ({ ...row })),
+    dimensions: accepted.map((row) => ({
+      ...row,
+      ...(semantic && { evidence: publicEvidence(row, zh) }),
+    })),
     diagnosis: previous.length ? fallback : diagnosis || fallback,
     overallBand: review
       ? 'needs_review'
@@ -181,7 +372,7 @@ export function collectBatch(
     areasToImprove: [],
     whatYouDidWell: [],
   };
-  if (!alignReport(feedback, input, plan, reference))
+  if (!alignReport(feedback, input, plan, reference, analysis?.answerForm))
     throw new Error('INVALID_DIMENSIONS');
   return { ...partial, feedback: parseApplicationFeedback(feedback) };
 }
