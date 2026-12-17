@@ -3,7 +3,7 @@ import MDEditor from '@uiw/react-md-editor'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { tutorAnswerParts } from './tutorAnswerParts'
+import { tutorAnswerParts } from './chatAnswerParts'
 import { safeMarkdownPlugins } from './safeMarkdownPlugins'
 
 const KATEX = { throwOnError: false, strict: 'ignore', trust: false, maxExpand: 100, output: 'html' } as const
