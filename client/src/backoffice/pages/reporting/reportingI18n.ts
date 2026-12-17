@@ -3,7 +3,7 @@ import { getMessages, t, type Messages } from '../../lib/i18n/messages'
 
 type ParametersByKey = {
   observed: { label: string }
-  datedSubtotal: { label: string }
+  verifiedSubtotal: { label: string }
   perViewer: { value: string }
   viewAll: { count: number }
   chartPoint: { date: string; label: string; value: string }
@@ -29,7 +29,7 @@ export function reportingI18n(locale: Locale) {
     percentage: percentage.format,
     currency: (value: number, currency: string) => new Intl.NumberFormat(locale, { style: 'currency', currency }).format(value),
     observed: (label: string) => message('observed', { label }),
-    datedSubtotal: (label: string) => message('datedSubtotal', { label }),
+    verifiedSubtotal: (label: string) => message('verifiedSubtotal', { label }),
     perViewer: (ratio: number) => message('perViewer', { value: fixed.format(ratio) }),
     viewAll: (count: number) => message('viewAll', { count }),
     chartPoint: (date: string, label: string, value: string) => message('chartPoint', { date, label, value }),

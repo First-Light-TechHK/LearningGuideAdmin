@@ -64,7 +64,8 @@ test('course metrics distinguish missing viewers from zero and do not invent a r
   } finally { server.restore() }
 })
 
-test('orders show the recorded payment amount in USD and handle a legacy response without an amount', async () => {
+const verified = { mode: 'live', unverifiedOrders: 0, demoOrders: 0, otherModeOrders: 0 }
+test('orders request verified, through-today USD totals and withhold legacy amounts without evidence', async () => {
   const server = installFakeServer()
   const dates = { startDate: '2026-12-02', endDate: '2026-12-08', timeZone: 'Asia/Hong_Kong' }
   server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
@@ -72,7 +73,9 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
   server.on('GET', '/api/reporting/orders', call => {
     const period = call.query.get('period')
     return { data: { ...dates, scope: 'order_records', currency: 'USD', recordedOrders: period === '1' ? 0 : 2,
-      ...(period === '7' ? { recordedAmountMinor: 13800 } : period === '1' ? { recordedAmountMinor: 0 } : {}),
+      window: 'through-today', todayDate: dates.endDate,
+      ...(period === '30' ? {} : { evidence: verified }),
+      recordedAmountMinor: period === '7' ? 13800 : period === '1' ? 0 : 89200,
       undatedOrders: 0, daily: [] } }
   })
   try {
@@ -81,21 +84,24 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
     fireEvent.click(screen.getByRole('button', { name: '订单' }))
     const amount = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
     await screen.findByText(amount.format(138))
-    const amountLabel = screen.getByText('已付款订单总额 · USD')
+    const amountLabel = screen.getByText('正式付款金额 · USD')
+    assert.equal(server.callsTo('GET', '/api/reporting/orders')[0].query.toString(), 'period=7&window=through-today&evidence=verified')
+    assert.ok(screen.getByRole('option', {name:'今天'}))
     assert.equal(amountLabel.nextElementSibling?.textContent, amount.format(138))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '1' } })
     await screen.findByText(amount.format(0))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '30' } })
-    await waitFor(() => assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, '—'))
+    await screen.findByText('ORDER_EVIDENCE_UNSUPPORTED')
+    assert.equal(screen.queryAllByText(amount.format(892)).length, 0)
   } finally { server.restore() }
 })
 
 test('undated order history distinguishes unknown periods from dated subtotals in both locales', async () => {
   for (const copy of [
-    { locale: 'en-GB', tab: 'Orders', period: 'Period', empty: 'No activity in this period', unknown: 'Data source unavailable',
-      subtotal: 'Paid order records (dated subtotal)', pointUnknown: 'Data unavailable' },
-    { locale: 'zh-CN', tab: '订单', period: '统计周期', empty: '所选期间暂无活动', unknown: '此数据源暂不可用',
-      subtotal: '已付款订单记录（有付款时间的小计）', pointUnknown: '数据暂不可用' },
+    { locale: 'en-GB', tab: 'Orders', period: 'Period', empty: 'No activity in this period',
+      subtotal: 'Test payments (verified subtotal)', pointUnknown: 'Data unavailable' },
+    { locale: 'zh-CN', tab: '订单', period: '统计周期', empty: '所选期间暂无活动',
+      subtotal: '测试付款笔数（已核验小计）', pointUnknown: '数据暂不可用' },
   ]) {
     const server = installFakeServer()
     const dates = { startDate: '2026-12-04', endDate: '2026-12-10', timeZone: 'Asia/Hong_Kong' }
@@ -105,6 +111,7 @@ test('undated order history distinguishes unknown periods from dated subtotals i
       const period = call.query.get('period')
       const recordedOrders = period === '30' ? 2 : 0
       return { data: { ...dates, scope: 'order_records', currency: 'USD', recordedOrders, recordedAmountMinor: recordedOrders * 6900,
+        window: 'completed', evidence: { ...verified, mode: 'test' },
         paidOrders: null, netCollectedMinor: null, undatedOrders: period === '1' ? 0 : 18,
         daily: [{ date: '2026-12-08', recordedOrders }, { date: '2026-12-09', recordedOrders: 0 }] } }
     })
@@ -115,10 +122,10 @@ test('undated order history distinguishes unknown periods from dated subtotals i
       // Wait for the capability-bearing Students response before opening Orders.
       await waitFor(() => assert.equal(values()[0], '5'))
       fireEvent.click(screen.getByRole('button', { name: copy.tab }))
-      await screen.findByText(/ · 18$/)
+      await screen.findByText('18')
       assert.deepEqual(values(), ['—', '—', '—'])
-      assert.ok(screen.getByText(copy.unknown))
-      assert.equal(screen.queryByText(copy.empty), null)
+      assert.ok(screen.getByText('ORDER_VERIFICATION_INCOMPLETE'))
+      assert.equal(screen.queryAllByText(copy.empty).length, 0)
       fireEvent.change(screen.getByLabelText(copy.period), { target: { value: '30' } })
       await screen.findByText(usd(138))
       assert.deepEqual(values(), ['2', usd(138), '—'])
@@ -128,7 +135,7 @@ test('undated order history distinguishes unknown periods from dated subtotals i
       await screen.findByText(usd(0))
       assert.deepEqual(values(), ['0', usd(0), '—'])
       assert.ok(screen.getByText(copy.empty))
-      assert.equal(screen.queryByText(/ · 18$/), null)
+      assert.equal(screen.queryAllByText('18').length, 0)
     } finally {
       server.restore()
       cleanup()
@@ -224,7 +231,7 @@ test('only a strict legacy report with complete consecutive verified dates can s
   } finally { server.restore() }
 })
 
-test('today’s registrations are separate from completed Hong Kong days in both locales', async () => {
+test('older servers that only return completed days keep today separate and do not double count', async () => {
   for (const copy of [
     { locale: 'en-GB', label: 'New registrations today', hint: 'Hong Kong time, as of this query', registrations: 'Registrations', average: 'Average per day', unavailable: 'Data unavailable' },
     { locale: 'zh-CN', label: '今日新增注册', hint: '香港时间，截至本次查询', registrations: '注册', average: '每日平均', unavailable: '数据暂不可用' },
@@ -264,6 +271,50 @@ test('today’s registrations are separate from completed Hong Kong days in both
         assert.equal(screen.queryByRole('button', { name: /^2026-12-11/ }), null)
         view.unmount()
       }
+    } finally { server.restore() }
+  }
+})
+
+test('live registration totals, the last chart point and refresh all include today, even at zero', async () => {
+  for (const [locale, registrations, refresh, today] of [
+    ['zh-CN', '注册', '刷新报表', '今天'], ['en-GB', 'Registrations', 'Refresh report', 'Today'],
+  ]) {
+    const server = installFakeServer()
+    let count = 2
+    const calls: string[] = []
+    server.on('GET', '/api/reporting/students', call => {
+      calls.push(call.query.toString())
+      const days = Number(call.query.get('period'))
+      const daily = Array.from({length: days}, (_, i) => ({
+        date: '2026-12-' + (18 - days + i), visitors: 1, paying: null,
+        registrations: i === days - 1 ? count : 1,
+      }))
+      return { data: {
+        window: 'through-today', asOf: '2026-12-17T04:12:30Z', todayDate: '2026-12-17', todayRegistrations: count,
+        timeZone: 'Asia/Hong_Kong', startDate: daily[0].date, endDate: '2026-12-17',
+        uniqueVisitors: 1, newRegistrations: days - 1 + count, newPayingStudents: null,
+        totalRegisteredStudents: 50 + count, daily,
+      } }
+    })
+    try {
+      const view = render(<MemoryRouter initialEntries={[`/${locale}/reporting`]}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      fireEvent.click(await screen.findByRole('button', { name: registrations }))
+      assert.ok(screen.getByRole('option', { name: today }))
+      assert.match(document.querySelector('.reportPeriod')!.textContent, /2026-12-11 – 2026-12-17.*12:12/)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '8')
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 7)
+      assert.ok(screen.getByRole('button', { name: '2026-12-17 · ' + registrations + ' 2' }))
+      count = 3
+      fireEvent.click(screen.getByRole('button', { name: refresh }))
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 3' })
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '9')
+      count = 0
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: '1' } })
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 0' })
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 1)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '0')
+      assert.deepEqual(calls, [7, 7, 1].map(period => `period=${period}&coverage=observed&window=through-today`))
+      view.unmount()
     } finally { server.restore() }
   }
 })

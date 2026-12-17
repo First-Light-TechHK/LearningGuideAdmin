@@ -39,18 +39,63 @@ function sql(statement, database = portalName) {
     '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', 'BEGIN; ' + guard + statement + '; COMMIT;'],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH, PGPASSWORD: cfg.password } })
 }
-async function checkUi(page, count) {
+async function checkUi(page, count, requestedWindow) {
+  const request = page.waitForResponse(r => r.url().startsWith(admin + '/api/reporting/students?'))
   await page.goto(admin + '/en-GB/reporting')
+  const response = await request
+  assert.equal(new URL(response.url()).searchParams.get('window'), 'through-today')
+  const report = (await response.json()).data
+  if (requestedWindow) assert.equal(report.window, requestedWindow)
   const line = page.locator('p').filter({ hasText: 'New registrations today' })
   await line.waitFor({ timeout: 20_000 })
   assert.equal(await line.locator('strong').textContent(), count)
   assert.equal(await line.locator('time').textContent(), cfg.today)
-  assert.match(await page.locator('.reportPeriod').textContent(), /Today is excluded/)
+  if (report.window === 'through-today') {
+    assert.match(await page.locator('.reportPeriod').textContent(), /including today/)
+    assert.equal(report.endDate, cfg.today)
+    await page.getByRole('button', { name: 'Registrations', exact: true }).click()
+    if (count === 'Data unavailable') {
+      await page.getByText('REGISTRATION_SOURCE_FAILED', { exact: true }).waitFor()
+    } else {
+      await page.getByRole('button', { name: cfg.today + ' · Registrations ' + count, exact: true }).waitFor()
+    }
+    if (count === '1') {
+      await page.locator('.reportFilters select').selectOption('30')
+      await page.getByRole('button', { name: 'Course Views', exact: true }).click()
+      await page.locator('.reportCourseGrid').waitFor()
+      assert.equal(await page.locator('.reportKpi dd').first().textContent(), '6')
+      assert.equal(await page.locator('.reportPlot rect').count(), 11)
+    }
+  } else {
+    // Backward compatibility with the pinned completed-day Portal.
+    assert.match(await page.locator('.reportPeriod').textContent(), /Today is excluded/)
+  }
+}
+async function checkOrderUi(page, report) {
+  await page.goto(admin + '/en-GB/reporting')
+  await page.getByText('New registrations today', { exact: false }).first().waitFor()
+  await page.locator('.reportFilters select').selectOption('1')
+  await page.locator('.reportPeriod strong').filter({ hasText: cfg.today + ' – ' + cfg.today }).waitFor()
+  const request = page.waitForResponse(r => r.url().startsWith(admin + '/api/reporting/orders?'))
+  await page.getByRole('button', { name: 'Orders', exact: true }).click()
+  const response = await request
+  assert.equal(response.status(), 200)
+  const params = new URL(response.url()).searchParams
+  assert.equal(params.get('period'), '1')
+  assert.equal(params.get('window'), 'through-today')
+  assert.equal(params.get('evidence'), 'verified')
+  const e = report.evidence
+  assert.equal(Object.hasOwn(e, 'verificationConfigured'), false)
+  await page.getByText('ORDER_VERIFICATION_INCOMPLETE', { exact: true }).waitFor()
+  assert.deepEqual(await page.locator('.reportKpi dd').allTextContents(), ['—', '—', '—'])
+  assert.equal(await page.locator('.reportPlot').count(), 0)
+  assert.deepEqual(await page.locator('.reportExcluded dd').allTextContents(),
+    [e.unverifiedOrders, e.demoOrders, e.otherModeOrders, report.undatedOrders, e.undatedDemoOrders, e.invalidOrders].map(String))
 }
 ;(async () => {
   checkPrivateRun()
   const { chromium } = require(cfg.playwright)
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ args: ['--mute-audio'] })
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true })
     stage = 'authentication'
@@ -97,13 +142,27 @@ async function checkUi(page, count) {
     const summary = await require(cfg.contract)({
       portal, token, today: cfg.today, sql, stage: mark,
       observe: {
-        ui: count => checkUi(page, count),
+        ui: (count, requestedWindow) => checkUi(page, count, requestedWindow),
         async report(tab, period, expected, upstream) {
-          const response = await context.request.get(admin + `/api/reporting/${tab}?period=${period}&coverage=observed`)
+          const params = new URLSearchParams({ period: String(period) })
+          if (tab !== 'orders') params.set('coverage', 'observed')
+          if (upstream?.window === 'through-today') params.set('window', 'through-today')
+          if (tab === 'orders') params.set('evidence', 'verified')
+          const response = await context.request.get(admin + `/api/reporting/${tab}?${params}`)
           assert.equal(response.status(), expected)
           if (expected === 200) {
             assert.equal(response.headers()['cache-control'], 'private, no-store')
-            assert.deepEqual((await response.json()).data, upstream)
+            const actual = (await response.json()).data
+            if (upstream.window === 'through-today' && upstream.asOf !== undefined) {
+              // Two separate requests have different query timestamps.
+              assert.ok(Number.isFinite(Date.parse(actual.asOf)))
+              assert.ok(Date.parse(actual.asOf) >= Date.parse(upstream.asOf))
+              assert.deepEqual({ ...actual, asOf: upstream.asOf }, upstream)
+            } else assert.deepEqual(actual, upstream)
+            if (tab === 'orders' && period === 1 && upstream.window === 'through-today' &&
+                upstream.recordedOrders === 0 && upstream.evidence.unverifiedOrders > 0) {
+              await checkOrderUi(page, upstream)
+            }
           }
         },
       },
