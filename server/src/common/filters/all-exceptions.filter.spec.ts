@@ -2,6 +2,7 @@ import {
   ArgumentsHost,
   BadRequestException,
   ConflictException,
+  HttpException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
@@ -11,6 +12,7 @@ import { AllExceptionsFilter } from './all-exceptions.filter';
 describe('AllExceptionsFilter（§5.3 统一错误格式、§9 不泄露内部细节）', () => {
   const filter = new AllExceptionsFilter();
   let mockResponse: {
+    setHeader: jest.Mock;
     status: jest.Mock;
     json: jest.Mock<void, [Record<string, unknown>]>;
   };
@@ -21,6 +23,7 @@ describe('AllExceptionsFilter（§5.3 统一错误格式、§9 不泄露内部�
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     mockResponse = {
+      setHeader: jest.fn(),
       status: jest.fn().mockReturnThis(),
       json: jest.fn<void, [Record<string, unknown>]>(),
     };
@@ -33,6 +36,20 @@ describe('AllExceptionsFilter（§5.3 统一错误格式、§9 不泄露内部�
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('preserves the actual cooldown and rounds Retry-After up', () => {
+    filter.catch(
+      new HttpException(
+        { code: 'AI_USER_RATE_LIMITED', message: 'wait', retryAfterMs: 1201 },
+        429,
+      ),
+      mockHost,
+    );
+    expect(mockResponse.setHeader).toHaveBeenCalledWith('Retry-After', '2');
+    expect(getBody()).toMatchObject({
+      error: { code: 'AI_USER_RATE_LIMITED', details: { retryAfterMs: 1201 } },
+    });
   });
 
   function getBody(): Record<string, unknown> {
