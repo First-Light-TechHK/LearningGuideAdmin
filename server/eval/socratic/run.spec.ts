@@ -2,6 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { AiConfigService } from '../../src/ai/ai-config.service';
 import { OpenRouterProvider } from '../../src/ai/providers/openrouter.provider';
 import { PrismaKnowledgeClient } from '../../src/ks/prisma-knowledge.client';
+import { assertedMistake } from '../../src/ai/tutor/student-response.fixture';
 import { run } from './run';
 import { scenarios } from './scenarios';
 
@@ -20,7 +21,7 @@ it('preflights without generation, then carries the actual signed tutor state ac
   const correction =
     'Two birds share two units equally. Each receives one unit.';
   const question =
-    'How much food goes to the second bird when the pair split it equally?';
+    'How much food goes to the second bird when the pair split it equally, and why?';
   jest.spyOn(PrismaKnowledgeClient.prototype, 'getCourse').mockResolvedValue({
     id: 'c',
     title: 'Course',
@@ -63,6 +64,13 @@ it('preflights without generation, then carries the actual signed tutor state ac
     dialoguePrompts: { basePrompt: 'test', modePrompt: 'test' },
   });
   const outputs = [
+    JSON.stringify({
+      kind: 'match',
+      cardId: 'share',
+      depth: 'low',
+      evidence: claim,
+      ...assertedMistake(claim),
+    }),
     JSON.stringify({ question, source: 0, evidence: correction }),
     JSON.stringify({
       supported: true,
@@ -105,12 +113,14 @@ it('preflights without generation, then carries the actual signed tutor state ac
   expect(calls.mock.calls.map(([opts]) => opts.model)).toEqual([
     'tutor',
     'tutor',
+    'tutor',
     'judge',
     'tutor',
     'judge',
   ]);
-  expect(calls.mock.calls[2][0].messages[1].content).toContain(question);
-  expect(calls.mock.calls[3][0].messages[1].content).toContain(
+  expect(calls.mock.calls[0][0].messages[1].content).toContain(claim);
+  expect(calls.mock.calls[3][0].messages[1].content).toContain(question);
+  expect(calls.mock.calls[4][0].messages[1].content).toContain(
     '"correctionCheck":true',
   );
   const report = jest.mocked(writeFile).mock.calls[0][1];
@@ -138,12 +148,12 @@ it('runs all seven scenarios offline with no provider, database or network acces
   const results = await run(args);
   expect(results).toHaveLength(7);
   expect(results.map((r) => r.status)).toEqual(Array(7).fill('通过'));
-  expect(results[4].turns[3].answer).toContain('expected payoff');
+  expect(results[4].turns[4].answer).toContain('expected payoff');
   expect(fetch).not.toHaveBeenCalled();
   expect(stream).not.toHaveBeenCalled();
   expect(getRelease).not.toHaveBeenCalled();
   const text = jest.mocked(writeFile).mock.calls[0][1];
   expect(text).toContain('离线流程验证');
-  expect(text).toContain('共 7 组，完成 20 轮。');
+  expect(text).toContain('共 7 组，完成 21 轮。');
   expect(text).not.toContain('真实模型验收');
 });

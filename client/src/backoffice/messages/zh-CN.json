@@ -1633,7 +1633,7 @@
       "ASSESSMENT": "测评"
     },
     "systemPrompt": "系统提示词",
-    "systemPromptHint": "当前编辑「{mode}」模式的系统提示词；欢迎语与 LLM 模型为所有模式共享。",
+    "systemPromptHint": "当前编辑「{mode}」。主提示词用于两种辅导场景，讲授用于讲解，苏格拉底用于日常与评后辅导，评估用于批改原答。模型与欢迎语共享。",
     "welcomeMessage": "欢迎语",
     "llmModel": "LLM 模型",
     "runningSolution": "运行方案",
@@ -2147,9 +2147,9 @@
       "labelCourse": "课程"
     },
     "publish": {
-      "downloadPackage": "下载可迁移 ZIP",
+      "downloadPackage": "下载版本包",
       "packageDeleted": "已删除的记录",
-      "legacyPackage": "旧版本缺少教学条目编辑快照，仅提供阅读文档。",
+      "legacyPackage": "旧版本缺少编辑快照，版本包只能恢复已发布页面和可用图片，不能恢复教学条目。",
       "uploadPackage": "上传版本包",
       "packageCounts": "{version} · 来源 {course} · {pages} 页、{cards} 条教学条目、{images} 张图片",
       "packageConflicts": "当前课程下这些编号的内容与包内不同：{codes}。导入版本使用包内对象。",
@@ -2194,7 +2194,7 @@
       "selectedVersionFiles": "已选 {count} / {total} 项",
       "readingDocuments": "阅读文档",
       "readingDocumentsHint": "包含该版本的 Markdown 或 Word 页面",
-      "downloadPackageHint": "用于在另一环境上传版本包",
+      "downloadPackageHint": "可上传到同一课程、其他课程或其他环境",
       "filesToDownload": "将下载的文件",
       "individualFiles": "{count} 个独立文件",
       "downloadFileCount": "下载 {count} 个文件",
@@ -2212,9 +2212,10 @@
       "rebuildIndex": "重建索引",
       "archivedLibraries": "失效知识库",
       "downloadDraft": "下载当前草稿",
-      "migrationUpload": "从失效课程迁移内容",
+      "unlinkedCards": "以下教学卡片已保留，但部分应用题无法唯一匹配，请在导入后重新关联：{cards}",
       "migrationTarget": "导入目标为 {course}",
-      "confirmMigration": "导入为待审阅草稿",
+      "draftCodes": "追加草稿时将自动调整已占用的引用编号：{codes}",
+      "confirmMigration": "追加到当前草稿",
       "migrationImported": "内容已导入目标课程草稿"
     },
     "sync": {

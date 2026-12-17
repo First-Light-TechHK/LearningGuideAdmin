@@ -319,13 +319,11 @@ export function PublishPanel() {
             finally { setDownloadingDraft(false) }
           }}>{text('publish.downloadDraft')}</Button>}
         {historyCourse && access.canPublish && !historyInactive && <ReleasePackageUpload key={historyCourse} courseId={historyCourse} disabled={historyBusy}
+          target={historyIdentity ? courseLabelText(historyIdentity) : historyCourse}
           acquire={() => actions.acquire(historyCourse)}
-          onImported={() => loadReleaseList(historyCourse, true)} />}
-        {historyCourse && historyIdentity?.courseCode && access.canPublish && !historyInactive &&
-          <ReleasePackageUpload key={historyCourse + ':migration'} courseId={historyCourse}
-            migrationTarget={courseLabelText(historyIdentity)} disabled={historyBusy}
-            acquire={() => actions.acquire(historyCourse)}
-            onImported={() => useKnowledgeStore.getState().refreshDetail(historyCourse, true)} />}
+          onImported={draft => draft
+            ? useKnowledgeStore.getState().refreshDetail(historyCourse, true)
+            : loadReleaseList(historyCourse, true)} />}
         {historyList.length === 0 ? (
           <Typography.Text type="secondary">{text('publish.noHistory')}</Typography.Text>
         ) : (
@@ -381,7 +379,7 @@ export function PublishPanel() {
         )}
       </Modal>
 
-      {downloadRelease && <ReleaseDownloadModal key={downloadRelease.id} release={downloadRelease} allowLegacyPackage={historyInactive}
+      {downloadRelease && <ReleaseDownloadModal key={downloadRelease.id} release={downloadRelease}
         close={() => setDownloadReleaseId(null)} />}
 
       <Modal open={!!previewId} title={text('publish.versionPreviewTitle')} width={800} centered style={{ margin: 0 }}

@@ -162,29 +162,10 @@ export class ReleasesController {
     res.type('application/zip').send(buffer);
   }
 
-  @Post('courses/:id/knowledge-migration/:action')
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: PACKAGE_BYTES + 1, files: 1 },
-    }),
-  )
-  async migrateKnowledge(
-    @Param('id') id: string,
-    @Param('action') action: string,
-    @Req() request: TeachingCardRequest,
-    @UploadedFile() file?: Express.Multer.File,
-  ) {
-    if (!file || !['preview', 'apply'].includes(action))
-      throw new BadRequestException('请选择知识版本 ZIP');
-    return this.packages.migrate(
-      id,
-      file.buffer,
-      action === 'apply',
-      employeeId(request),
-    );
-  }
-
-  @Post('courses/:id/release-package/:action')
+  @Post([
+    'courses/:id/release-package/:action',
+    'courses/:id/knowledge-migration/:action',
+  ])
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: PACKAGE_BYTES + 1, files: 1 },
@@ -193,11 +174,17 @@ export class ReleasesController {
   async importPackage(
     @Param('id') id: string,
     @Param('action') action: string,
+    @Req() request: TeachingCardRequest,
     @UploadedFile() file?: Express.Multer.File,
   ) {
     if (!file || !['preview', 'apply'].includes(action))
       throw new BadRequestException('请选择知识版本 ZIP');
-    return this.packages.import(id, file.buffer, action === 'apply');
+    return this.packages.import(
+      id,
+      file.buffer,
+      action === 'apply',
+      request.employee?.employeeId,
+    );
   }
 
   @Get('courses/:id/teaching-cards')

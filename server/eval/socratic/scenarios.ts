@@ -69,6 +69,10 @@ export const scenarios: Scenario[] = [
       ['What does a cell in the hawk–dove payoff matrix represent?', 'ask'],
       [
         'I think the four cells show how many hawks and doves there are in the population.',
+        'hint',
+      ],
+      [
+        'I still think each cell counts the birds because the labels name the two populations.',
         'correctThenAsk',
       ],
       ['@correct', 'resume'],

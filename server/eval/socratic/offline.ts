@@ -4,6 +4,7 @@ import type {
   KnowledgeClient,
   KnowledgeRelease,
 } from '../../src/ks/contract/knowledge-client';
+import { assertedMistake } from '../../src/ai/tutor/student-response.fixture';
 import { scenarios } from './scenarios';
 
 const share = 'Two doves divide two units equally. Each receives one unit.';
@@ -104,10 +105,10 @@ export function offlineReply(opts: LlmStreamOptions) {
     const { correction } = JSON.parse(raw) as { correction: string };
     const question =
       correction === share
-        ? 'If the first bird takes half, what remains for the other bird?'
+        ? 'If the first bird takes half, what remains for the other bird and why?'
         : correction === payoff
           ? 'In the hawk row and dove column, whose payoff is shown and why?'
-          : 'Which equality matters when the two populations differ in size?';
+          : 'Which equality matters when the two populations differ in size, and why?';
     return JSON.stringify({ question, source: 0, evidence: correction });
   }
   if (system.startsWith('Verify a corrective')) {
@@ -118,7 +119,7 @@ export function offlineReply(opts: LlmStreamOptions) {
       evidence: excerpt,
     });
   }
-  if (system.includes('You classify a Socratic')) {
+  if (system.includes('You classify a Socratic tutoring turn.')) {
     const { message, pending } = JSON.parse(raw) as {
       message: string;
       pending?: { question: string; prompted: boolean };
@@ -142,17 +143,34 @@ export function offlineReply(opts: LlmStreamOptions) {
       s.steps.some(
         ([text, expectation]) =>
           text === message &&
-          (expectation === 'qa' || expectation === 'correctThenAsk'),
+          (expectation === 'qa' ||
+            expectation === 'correctThenAsk' ||
+            (s === scenarios[4] && expectation === 'hint')),
       ),
     );
     return JSON.stringify(
       match
-        ? { kind: 'match', cardId: match.card, depth: 'low', evidence: message }
+        ? {
+            kind: 'match',
+            cardId: match.card,
+            depth: 'low',
+            evidence: message,
+            hint: 'What does the row identify in a single encounter?',
+            ...assertedMistake(message),
+          }
         : { kind: 'none' },
     );
   }
   if (!system.includes('SOCRATIC TURN')) throw new Error('UNEXPECTED_PROMPT');
   const message = opts.messages.at(-1)!.content;
+  if (message.includes('I still think each cell counts'))
+    return JSON.stringify({
+      kind: 'incorrect',
+      explanation: payoff,
+      source: payoff,
+      resolved: false,
+      question: 'How would you interpret the entry for two doves?',
+    });
   if (message.includes('have a hint'))
     return JSON.stringify({
       kind: 'hint',
@@ -168,7 +186,7 @@ export function offlineReply(opts: LlmStreamOptions) {
       resolved: true,
     });
   if (message.includes('summarise our progress'))
-    return JSON.stringify({ kind: 'summary_stop' });
+    return JSON.stringify({ kind: 'summary_stop', points: [payoff] });
   if (message.includes('stop the exercise'))
     return JSON.stringify({ kind: 'stop' });
   return JSON.stringify({

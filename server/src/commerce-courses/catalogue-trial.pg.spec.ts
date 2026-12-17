@@ -80,17 +80,28 @@ describeDb(
                 textHtml:
                   '<h1 data-lp="T' +
                   index +
-                  '">Public</h1><p>Public</p><h1 data-lp="P' + index + '">Private</h1><p>Private</p>',
+                  '">Public</h1><p>Public</p><h1 data-lp="P' +
+                  index +
+                  '">Private</h1><p>Private</p>',
               })),
             },
             learningPoints: {
-              create: languages.flatMap((language, index) => [{
-                language,
-                code: 'T' + index,
-                title: 'Public',
-                source: 'TEXT',
-                sortOrder: 1,
-              }, { language, code: 'P' + index, title: 'Private', source: 'TEXT', sortOrder: 2 }]),
+              create: languages.flatMap((language, index) => [
+                {
+                  language,
+                  code: 'T' + index,
+                  title: 'Public',
+                  source: 'TEXT',
+                  sortOrder: 1,
+                },
+                {
+                  language,
+                  code: 'P' + index,
+                  title: 'Private',
+                  source: 'TEXT',
+                  sortOrder: 2,
+                },
+              ]),
             },
           },
           include: { learningPoints: true },
@@ -112,7 +123,9 @@ describeDb(
           data: { liveVersionId: version.id },
         });
         const cutoffs = Object.fromEntries(
-          lesson.learningPoints.filter(point => point.code.startsWith('T')).map((point) => [point.language, point.id]),
+          lesson.learningPoints
+            .filter((point) => point.code.startsWith('T'))
+            .map((point) => [point.language, point.id]),
         );
         await trial.save(course.id, {
           enabled: true,
@@ -121,9 +134,17 @@ describeDb(
         if (legacy)
           await prisma.trialSetting.updateMany({
             where: { courseId: course.id },
-            data: { cutoffs: {},
-              textCutoffLearningPointId: lesson.learningPoints.find(point => point.code === 'P0')!.id,
-              textCutoffByLanguage: { ...cutoffs, 'en-GB': lesson.learningPoints.find(point => point.code === 'P0')!.id },
+            data: {
+              cutoffs: {},
+              textCutoffLearningPointId: lesson.learningPoints.find(
+                (point) => point.code === 'P0',
+              )!.id,
+              textCutoffByLanguage: {
+                ...cutoffs,
+                'en-GB': lesson.learningPoints.find(
+                  (point) => point.code === 'P0',
+                )!.id,
+              },
               confirmedTextCutoffCode: 'T0',
             },
           });
@@ -143,15 +164,31 @@ describeDb(
         expect(await readCodes()).toEqual(['T0', 'T1']);
         const settings = await trial.get(course.id);
         expect(settings.rows[0].status).toBe('READY');
-        await trial.save(course.id, { enabled: true, rows: [{
-          lessonId: lesson.id, textCutoffByLanguage: settings.rows[0].textCutoffByLanguage ?? {},
-        }] });
+        await trial.save(course.id, {
+          enabled: true,
+          rows: [
+            {
+              lessonId: lesson.id,
+              textCutoffByLanguage: settings.rows[0].textCutoffByLanguage ?? {},
+            },
+          ],
+        });
         const detail = await projection.getCourseById(course.id);
         for (const language of languages) {
-          const preview = detail!.sections[0].lessons[0].mediaByLanguage[language].contents
-            .find(content => content.type === 'text') as { previewHtml: string };
-          expect(preview.previewHtml).toContain('Public');
-          expect(preview.previewHtml).not.toContain('Private');
+          const preview = detail!.sections[0].lessons[0].mediaByLanguage[
+            language
+          ].contents.find(
+            (content): content is { type: 'text'; previewHtml: string } =>
+              typeof content === 'object' &&
+              content !== null &&
+              'type' in content &&
+              content.type === 'text' &&
+              'previewHtml' in content &&
+              typeof content.previewHtml === 'string',
+          );
+          expect(preview).toBeDefined();
+          expect(preview?.previewHtml).toContain('Public');
+          expect(preview?.previewHtml).not.toContain('Private');
         }
         expect(await readCodes()).toEqual(['T0', 'T1']);
       },

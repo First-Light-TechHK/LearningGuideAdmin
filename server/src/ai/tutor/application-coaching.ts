@@ -124,8 +124,11 @@ export function scaffold(
 }
 
 export function outcomeSummary(
-  completed: ApplicationDialogueState['completed'],
+  completed: Array<
+    Pick<ApplicationDialogueState['completed'][number], 'outcome'>
+  >,
   zh: boolean,
+  byQuestion = true,
 ) {
   const labels = zh
     ? {
@@ -148,7 +151,13 @@ export function outcomeSummary(
     .map(
       ([label, numbers]) =>
         label +
-        (zh ? ' · 第' + numbers.join('、') + '问' : ' · ' + numbers.join(', ')),
+        (byQuestion
+          ? zh
+            ? ' · 第' + numbers.join('、') + '问'
+            : ' · ' + numbers.join(', ')
+          : zh
+            ? ' · ' + numbers.length + ' 项学习目标'
+            : ' · ' + numbers.length + ' learning goals'),
     )
     .join('\n');
 }

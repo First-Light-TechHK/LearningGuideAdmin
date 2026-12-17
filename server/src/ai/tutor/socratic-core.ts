@@ -1,3 +1,4 @@
+import { needsHelp, isTechnicalFeedback } from './question-cycle';
 import { retrievalTerms } from '../../common/retrieval-terms';
 import {
   SOCRATIC_DEPTHS,
@@ -55,6 +56,11 @@ export function isLearnerClaim(message: string) {
   const text = message.trim();
   if (
     !text ||
+    needsHelp(text) ||
+    isTechnicalFeedback(text) ||
+    /^(?:我不同意|我不认为|并不是|并非|i disagree\b|i (?:do not|don['’]t) (?:think|believe|agree)\b)|(?:这个说法是错的|这种说法不成立|\bis (?:false|not true))\s*[.!。！]*$/iu.test(
+      text,
+    ) ||
     /^(?:我?(?:不知道|不确定|不清楚|不会(?:[。.!！\s]|$))|(?:请)?(?:给我|给个|提示|直接告诉)|有人说|听说|同学说|老师说|[“「『"]|(?:i (?:do not|don['’]t) know|i['’]m not sure|someone (?:said|says)|hint|tell me|give me)\b)/iu.test(
       text,
     )

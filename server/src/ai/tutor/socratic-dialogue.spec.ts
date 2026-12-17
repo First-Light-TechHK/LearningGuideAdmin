@@ -1,3 +1,4 @@
+import { assertedMistake } from './student-response.fixture';
 import type {
   SocraticDepth,
   SocraticMisunderstanding,
@@ -66,8 +67,18 @@ describe('Epicureanism published misconception example', () => {
   };
 
   function replay(message: string, cards = [extension], state?: SocraticState) {
-    const stream = jest.fn(() => {
-      throw new Error('Classifier unavailable');
+    const stream = jest.fn(async function* () {
+      if (message !== statement.slice(0, -1))
+        throw new Error('Classifier unavailable');
+      yield await Promise.resolve(
+        JSON.stringify({
+          kind: 'match',
+          depth: 'low',
+          cardId: extension.id,
+          evidence: message,
+          ...assertedMistake(message),
+        }),
+      );
     });
     const result = runSocraticTurn({
       pack: { ...pack, misunderstandings: cards },
@@ -87,9 +98,10 @@ describe('Epicureanism published misconception example', () => {
     await expect(result).resolves.toMatchObject({
       blocks: [extension.questions[0].question],
       state: { cardId: extension.id, questionId: 'extension-low' },
-      log: { action: 'matched', decision: 'published_example' },
+      log: { action: 'matched' },
     });
-    expect(stream).not.toHaveBeenCalled();
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect((await replay(statement).result).blocks).toBeUndefined();
   });
 
   it.each([
@@ -158,8 +170,9 @@ describe('Epicureanism published misconception example', () => {
       decision: 'correct',
       action: 'concluded',
     });
-    expect(result.blocks?.slice(0, 2)).toEqual([
+    expect(result.blocks).toEqual([
       '答对了。',
+      extension.questions[0].answerMd,
       extension.answerMd,
     ]);
   });
@@ -202,7 +215,19 @@ describe('misunderstandings without Professor Q&A', () => {
         // eslint-disable-next-line @typescript-eslint/require-await
         async *stream(options) {
           calls.push(options.messages[1].content);
-          yield JSON.stringify(replies.shift() ?? {});
+          if (
+            !state?.questionId &&
+            message === claim &&
+            options.messages[0].content.includes('You classify a Socratic')
+          )
+            yield JSON.stringify({
+              kind: 'match',
+              depth: 'low',
+              cardId: selected.id,
+              evidence: message,
+              ...assertedMistake(message),
+            });
+          else yield JSON.stringify(replies.shift() ?? {});
         },
       },
       runtime: { model: 'fake', apiKey: '', baseUrl: '' },
@@ -243,6 +268,7 @@ describe('misunderstandings without Professor Q&A', () => {
       },
     });
     expect(prompted.blocks).toEqual([hint]);
+    expect(prompted.blocks?.join('')).not.toContain(guess);
     expect(prompted.state?.questionId).toBe(state?.questionId);
     const recap = await replay(
       '总结一下',
@@ -256,15 +282,22 @@ describe('misunderstandings without Professor Q&A', () => {
       [{ kind: 'incorrect', evidence: guess }],
       recap.state,
     ).result;
-    expect(last.blocks).toEqual(['这题答错了。', evidence]);
+    expect(last.blocks).toEqual([evidence]);
     expect(last.log.outcome).toBe('explained');
     expect(last.state).toBeUndefined();
     const correct = await replay(
       '重新编码',
-      [{ kind: 'correct', evidence: '重新编码' }],
+      [
+        {
+          kind: 'correct',
+          evidence: '重新编码',
+          explanation: '非常好！ [1]',
+          source: evidence,
+        },
+      ],
       state,
     ).result;
-    expect(correct.blocks).toEqual(['答对了。']);
+    expect(correct.blocks).toEqual(['答对了。', evidence]);
     expect(correct.log.outcome).toBe('independent');
     expect(correct.state).toBeUndefined();
   });
@@ -306,7 +339,7 @@ describe('misunderstandings without Professor Q&A', () => {
     },
   );
 
-  it('retains the original question and reserves room for a hint even with a long trace', async () => {
+  it('closes a spent question and keeps only the next requirement across a correction', async () => {
     const guidance = {
       goal: '学'.repeat(350),
       question: '问'.repeat(236) + '？',
@@ -314,16 +347,53 @@ describe('misunderstandings without Professor Q&A', () => {
     const long = { ...generated, question: '想'.repeat(235) + '？' };
     const opened = replay(
       '会',
-      [{ kind: 'match', cardId: entry.id, evidence: '会' }, long, verified],
+      [
+        {
+          kind: 'match',
+          cardId: entry.id,
+          evidence: '会',
+          ...assertedMistake('会'),
+        },
+      ],
       undefined,
       entry,
       guidance,
     );
-    const result = await opened.result;
-    expect(opened.calls[1]).toContain(guidance.question);
+    const first = await opened.result;
+    expect(first.blocks?.join('')).not.toContain(correction);
+    expect(first.resumeGuidance?.pendingCardId).toBe(entry.id);
+    const retry = replay(
+      '会',
+      [
+        {
+          kind: 'match',
+          cardId: entry.id,
+          evidence: '会',
+          ...assertedMistake('会'),
+        },
+        {
+          kind: 'incorrect',
+          explanation: correction,
+          source: correction,
+          resolved: false,
+          question: '接下来怎样验证输出的编码？',
+        },
+        long,
+        verified,
+      ],
+      undefined,
+      entry,
+      first.resumeGuidance,
+    );
+    const result = await retry.result;
+    expect(retry.calls[1]).toContain(guidance.question);
+    expect(retry.calls[2]).toContain(guidance.question);
     expect(result.blocks?.[0]).toBe(correction);
     expect(result.blocks).toHaveLength(2);
-    expect(result.state?.returnTo?.goal).toBe(guidance.goal);
+    expect(result.state?.returnTo).toMatchObject({
+      goal: guidance.goal,
+      question: '接下来怎样验证输出的编码？',
+    });
     const hint = await replay(
       '不知道',
       [{ kind: 'insufficient' }],
@@ -337,8 +407,8 @@ describe('misunderstandings without Professor Q&A', () => {
     expect(state?.questionId).toBe(result.state?.questionId);
     const last = await replay('还不会', [{ kind: 'insufficient' }], state)
       .result;
-    expect(last.resumeGuidance?.question).toBe(guidance.question);
-    expect(last.blocks?.at(-1)).toBe(guidance.question);
+    expect(last.resumeGuidance?.question).toBe('接下来怎样验证输出的编码？');
+    expect(last.blocks).not.toContain(guidance.question);
   });
 
   it('never grades a generated question against replaced or missing source text', async () => {
@@ -363,7 +433,7 @@ describe('misunderstandings without Professor Q&A', () => {
     );
     expect((await exhausted.result).log.action).toBe('missing_question');
     expect((await exhausted.result).blocks).not.toContain(correction);
-    expect(exhausted.calls).toHaveLength(0);
+    expect(exhausted.calls).toHaveLength(1);
   });
 });
 
@@ -388,7 +458,15 @@ function turn(
     async *stream() {
       yield kind === 'unavailable'
         ? 'invalid JSON'
-        : JSON.stringify({ kind, evidence: message, ...options });
+        : JSON.stringify({
+            kind,
+            evidence: message,
+            ...options,
+            ...(options.cardId &&
+              assertedMistake(
+                options.nextEvidence ?? options.evidence ?? message,
+              )),
+          });
     },
   };
   return runSocraticTurn({
@@ -418,11 +496,23 @@ it('confirms intermediate steps and concludes the misconception once', async () 
   const first = await start();
   expect(first.blocks).toEqual([child.questions[0].question]);
   const second = await turn('correct', first.state);
-  expect(second.blocks).toEqual(['Correct.', child.questions[2].question]);
+  expect(second.blocks).toEqual([
+    'Correct.',
+    child.questions[0].answerMd,
+    child.questions[2].question,
+  ]);
   const third = await turn('correct', second.state);
-  expect(third.blocks).toEqual(['Correct.', child.questions[3].question]);
+  expect(third.blocks).toEqual([
+    'Correct.',
+    child.questions[2].answerMd,
+    child.questions[3].question,
+  ]);
   const last = await turn('correct', third.state);
-  expect(last.blocks?.slice(0, 2)).toEqual(['Correct.', child.answerMd]);
+  expect(last.blocks).toEqual([
+    'Correct.',
+    child.questions[3].answerMd,
+    child.answerMd,
+  ]);
   expect(last.state).toBeUndefined();
   expect(last.log.action).toBe('passed');
 });
@@ -433,7 +523,6 @@ it('gives the last low answer before the parent lesson and starts a fresh parent
   expect(first.state?.questionId).toBe(child.questions[0].id);
   const prerequisite = await turn('incorrect', first.state);
   expect(prerequisite.blocks).toEqual([
-    'That answer is incorrect.',
     child.questions[0].answerMd,
     'Let’s start with the prerequisite “trajectory”.',
     parent.questions[0].question,
@@ -499,7 +588,11 @@ it('can start a different related exercise after passing high', async () => {
     { cardId: other.id, depth: 'low', nextEvidence: 'in my own words' },
     { ...pack, misunderstandings: [...pack.misunderstandings, other] },
   );
-  expect(next.blocks).toEqual(['Correct.', other.questions[0].question]);
+  expect(next.blocks).toEqual([
+    'Correct.',
+    child.questions[3].answerMd,
+    other.questions[0].question,
+  ]);
   expect(next.log.action).toBe('passed_then_matched');
 });
 
@@ -512,8 +605,12 @@ it('corrects a separate explicit misunderstanding without Q&A after a teacher qu
     { cardId: other.id, depth: 'low', nextEvidence: 'in my own words' },
     { ...pack, misunderstandings: [...pack.misunderstandings, other] },
   );
-  expect(next.blocks?.slice(0, 2)).toEqual(['Correct.', other.answerMd]);
-  expect(next.blocks?.[2]).toContain('other');
+  expect(next.blocks?.slice(0, 3)).toEqual([
+    'Correct.',
+    child.questions[3].answerMd,
+    other.answerMd,
+  ]);
+  expect(next.blocks?.[3]).toContain('other');
   expect(next.state?.cardId).toBe(other.id);
   expect(next.state?.clarified).toBe(false);
 });
@@ -521,8 +618,8 @@ it('corrects a separate explicit misunderstanding without Q&A after a teacher qu
 it('recommends the linked published course material when the root is still unclear', async () => {
   const first = await turn('incorrect', (await start(parent.id)).state);
   const last = await turn('incorrect', first.state);
-  expect(last.blocks?.[1]).toBe(parent.questions[0].answerMd);
-  expect(last.blocks?.[2]).toContain(
+  expect(last.blocks?.[0]).toBe(parent.questions[0].answerMd);
+  expect(last.blocks?.[1]).toContain(
     '“Trajectory” in “State space and trajectories”',
   );
   expect(last.state).toBeUndefined();
@@ -541,7 +638,11 @@ it('lowers the difficulty after a wrong answer and closes when the requested dep
   const exhausted = await turn('correct', low.state);
   expect(exhausted.log.action).toBe('concluded');
   expect(exhausted.state).toBeUndefined();
-  expect(exhausted.blocks?.slice(0, 2)).toEqual(['Correct.', child.answerMd]);
+  expect(exhausted.blocks).toEqual([
+    'Correct.',
+    child.questions[0].answerMd,
+    child.answerMd,
+  ]);
 });
 
 describe('independent practice after a correct answer', () => {
@@ -581,7 +682,7 @@ describe('independent practice after a correct answer', () => {
   it('avoids repeating the approved answer, excludes prerequisite question copies, and grades the next question separately', async () => {
     const first = await turn('correct', current, {}, publication);
     expect(first.blocks?.[0]).toBe('Correct.');
-    expect(first.blocks).not.toContain(source.questions[0].answerMd);
+    expect(first.blocks).toContain(source.questions[0].answerMd);
     expect(first.blocks?.join(' ')).not.toMatch(/review|prerequisite/);
     expect(first.log).toMatchObject({
       action: 'missing_question',
@@ -700,7 +801,7 @@ describe('independent practice after a correct answer', () => {
       provider: provider(generated),
     });
     expect(next.blocks?.[0]).toBe('Correct.');
-    expect(next.blocks).not.toContain(evidence);
+    expect(next.blocks).toContain(evidence);
     const invalid = await runSocraticTurn({
       ...input,
       provider: provider({
@@ -709,7 +810,7 @@ describe('independent practice after a correct answer', () => {
       }),
     });
     expect(invalid.state).toBeUndefined();
-    expect(invalid.blocks).not.toContain(source.questions[0].answerMd);
+    expect(invalid.blocks).toContain(source.questions[0].answerMd);
     expect(invalid.blocks).not.toContain(generated.question);
 
     const unsupported = {

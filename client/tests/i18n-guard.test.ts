@@ -173,6 +173,7 @@ test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('课程不存在', 'en-GB'), 'The course does not exist.')
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
   assert.equal(serverText('AI 服务暂时不可用，请稍后重试', 'en-GB'), 'The AI service is temporarily unavailable. Try again shortly.')
+  assert.equal(serverText('请求过于频繁，请稍后再试', 'en-GB'), 'Too many requests. Please try again later.')
   assert.equal(serverText('AI 导师课程标识无效', 'en-GB'), 'The AI Tutor course identifier is invalid.')
   assert.equal(serverText('旧知识库课程映射不唯一', 'en-GB'), 'More than one knowledge course matches this legacy course reference.')
   assert.equal(serverText('不支持的 LLM 模型：gpt-x', 'en-GB'), 'Unsupported LLM model: gpt-x')

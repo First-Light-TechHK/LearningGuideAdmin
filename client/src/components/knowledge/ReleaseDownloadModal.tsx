@@ -17,15 +17,14 @@ type VersionFile = typeof files[number]
 type FileId = VersionFile['id']
 type Result = { status: 'requested' } | { status: 'failed'; error: string }
 
-export function ReleaseDownloadModal({ release, close, allowLegacyPackage = false }: { release: ReleaseSummary; close: () => void; allowLegacyPackage?: boolean }) {
+export function ReleaseDownloadModal({ release, close }: { release: ReleaseSummary; close: () => void }) {
   const { locale, text } = useKText()
   const [confirming, setConfirming] = useState(false)
   const [selected, setSelected] = useState<FileId[]>([])
   const [busy, setBusy] = useState(false)
   const actions = useActionLock()
   const [results, setResults] = useState<Partial<Record<FileId, Result>>>({})
-  const available = files.filter(file => file.id === 'export' || release.hasEditorSnapshot || allowLegacyPackage)
-  const chosen = available.filter(file => selected.includes(file.id))
+  const chosen = files.filter(file => selected.includes(file.id))
   const remaining = chosen.filter(file => results[file.id]?.status !== 'requested')
   const attempted = chosen.some(file => results[file.id])
 
@@ -80,13 +79,13 @@ export function ReleaseDownloadModal({ release, close, allowLegacyPackage = fals
     </TeachingTransferStep> : <TeachingTransferStep close={close}
       action={() => setConfirming(true)} label={text('batchTeaching.stepNext')} disabled={!chosen.length}>
       <TeachingTransferSection title={text('publish.downloadableFiles')} actions={<Space wrap>
-        <span className="teaching-transfer-muted" role="status">{text('publish.selectedVersionFiles', { count: chosen.length, total: available.length })}</span>
-        <Button size="small" onClick={() => setSelected(available.map(file => file.id))}>{text('batchTeaching.selectAll')}</Button>
+        <span className="teaching-transfer-muted" role="status">{text('publish.selectedVersionFiles', { count: chosen.length, total: files.length })}</span>
+        <Button size="small" onClick={() => setSelected(files.map(file => file.id))}>{text('batchTeaching.selectAll')}</Button>
         <Button size="small" onClick={() => setSelected([])}>{text('refImport.clear')}</Button>
       </Space>}>
         <fieldset className="teaching-transfer-input" aria-label={text('publish.downloadableFiles')}>
           {files.map(file => <label className="teaching-transfer-row teaching-transfer-choice" key={file.id}>
-            <input type="checkbox" checked={selected.includes(file.id)} disabled={file.id !== 'export' && !release.hasEditorSnapshot}
+            <input type="checkbox" checked={selected.includes(file.id)}
               onChange={event => {
                 const checked = event.target.checked
                 setSelected(current => checked ? [...current, file.id] : current.filter(id => id !== file.id))

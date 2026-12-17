@@ -90,10 +90,14 @@ export async function createCorrectionCheck(
     misconception: card.name,
     correction: card.answerMd.slice(0, 2000),
   };
-  const result = await request(CORRECTION_PROMPT, {
-    ...context,
-    passages: passages.map(({ title, text }) => ({ title, text })),
-  });
+  const result = await request(
+    CORRECTION_PROMPT +
+      ' Require an application to a new case or an explanation of why. Never ask for a value or formula just supplied in the correction.',
+    {
+      ...context,
+      passages: passages.map(({ title, text }) => ({ title, text })),
+    },
+  );
   const candidate = groundedPractice(result, passages, asked, []);
   if (candidate?.source === 'course') {
     const { question, page, offset, length } = candidate;
@@ -115,13 +119,37 @@ export async function createCorrectionCheck(
         typeof check.evidence === 'string' &&
         check.evidence.trim() &&
         excerpt.includes(check.evidence.trim()) &&
-        openPrompt(question, check.answer, zh) === question
+        openPrompt(question, check.answer, zh) === question &&
+        !repeatsGivenAnswer(question, check.answer, card.answerMd)
       )
         return candidate;
     }
   }
 
   return contrastCheck(card, zh);
+}
+
+function repeatsGivenAnswer(
+  question: string,
+  answer: string,
+  correction: string,
+) {
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[\s$。.!！]/gu, '')
+      .replace(/−/gu, '-');
+  if (/为什么|说明理由|怎样验证|\b(?:why|justify|explain)\b/iu.test(question))
+    return false;
+  const formula = clean(answer).match(/(?:\d+[-+*/][a-z]|\d+%)/iu)?.[0];
+  return (
+    clean(correction).includes(clean(answer)) ||
+    (!!formula && clean(correction).includes(formula)) ||
+    (/1-x/iu.test(clean(correction)) &&
+      /鸽|doves?/iu.test(question) &&
+      /\bx\b/iu.test(question) &&
+      !/\d+%/u.test(question))
+  );
 }
 
 export function contrastCheck(
@@ -135,6 +163,7 @@ export function contrastCheck(
   return {
     source: 'contrast',
     question:
+      /\p{Script=Han}/u.test(subject) === zh &&
       openPrompt(question, card.answerMd, zh) === question
         ? question
         : zh

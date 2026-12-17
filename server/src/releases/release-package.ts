@@ -1,4 +1,8 @@
 import { compileApplicationPlans } from '../ks/contract/application-plan';
+import {
+  applicationLinks,
+  type ApplicationLink,
+} from '../ks/contract/application-link';
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
@@ -131,7 +135,86 @@ export interface Origin {
 export interface Transfer {
   origin: Origin;
   mapping: IdMaps;
+  lessonIds?: Record<string, string>;
+  applicationLinks?: Record<string, ApplicationLink[]>;
 }
+
+// 保留原始绑定，避免经过缺少对应课时的课程转存后丢失关联。
+export function bindPackageContent(
+  content: Content,
+  transfer: Transfer,
+  applications: ApplicationLink[],
+  sameCourse: boolean,
+) {
+  const byQuestion = new Map<string, ApplicationLink[]>();
+  for (const link of applications) {
+    const key = link.language + ':' + link.questionHash;
+    const entries = byQuestion.get(key) ?? [];
+    entries.push(link);
+    byQuestion.set(key, entries);
+  }
+  const unlinked = new Set<string>();
+  for (const page of content.editor.pages) {
+    if (page.externalId && !sameCourse) {
+      (transfer.lessonIds ??= {})[page.id] = page.externalId;
+      page.externalId = null;
+    }
+  }
+  for (const card of content.editor.cards) {
+    for (const field of ['draft', 'approved'] as const) {
+      const payload = card[field]?.approvedPayload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+        continue;
+      const links = applicationLinks(payload.applicationLinks);
+      if (!links.length) continue;
+      const key = card.id + ':' + field;
+      (transfer.applicationLinks ??= {})[key] = links;
+      const matched = new Set<ApplicationLink>();
+      for (const link of links) {
+        const options = byQuestion.get(link.language + ':' + link.questionHash);
+        const match =
+          options?.length === 1
+            ? options[0]
+            : options?.find(
+                (item) =>
+                  item.courseId === link.courseId &&
+                  item.lessonId === link.lessonId,
+              );
+        if (match) matched.add(match);
+        else if (!card.deletedAt) {
+          const name = payload.misunderstandingName;
+          unlinked.add(
+            typeof name === 'string' && name.trim() ? name : card.id,
+          );
+        }
+      }
+      if (matched.size) payload.applicationLinks = [...matched];
+      else delete payload.applicationLinks;
+    }
+  }
+  return [...unlinked];
+}
+
+export function restorePackageBindings(content: Content, transfer: Transfer) {
+  for (const page of content.editor.pages) {
+    const lesson = transfer.lessonIds?.[page.id];
+    if (lesson) page.externalId = lesson;
+  }
+  for (const card of content.editor.cards) {
+    for (const field of ['draft', 'approved'] as const) {
+      const links = transfer.applicationLinks?.[card.id + ':' + field];
+      const payload = card[field]?.approvedPayload;
+      if (
+        links &&
+        payload &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload)
+      )
+        payload.applicationLinks = links;
+    }
+  }
+}
+
 export function makeMapping(
   content: Content,
   origin: Origin,
@@ -139,7 +222,7 @@ export function makeMapping(
   namespace?: string,
 ): IdMaps {
   function mapped(kind: string, value: string) {
-    if (origin.courseId === target) return value;
+    if (origin.courseId === target && !namespace) return value;
     const parts = [origin.courseId, target, kind, value];
     if (namespace) parts.push(namespace);
     const hash = sha256(JSON.stringify(parts));
@@ -214,7 +297,7 @@ export function translate(
               ? part
               : part
                   .replace(
-                    /(\]\(refobj:)([a-z0-9-]+)(?=\))/g,
+                    /(\]\(refobj:)([a-zA-Z0-9_-]+)(?=\))/g,
                     (_, prefix: string, k: string) =>
                       prefix + lookup(m.cards, k),
                   )

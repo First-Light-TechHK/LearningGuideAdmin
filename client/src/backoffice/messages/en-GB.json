@@ -1633,7 +1633,7 @@
       "ASSESSMENT": "Assessment"
     },
     "systemPrompt": "System Prompt",
-    "systemPromptHint": "Editing the {mode} System Prompt. Welcome Message and LLM Model are shared by all modes.",
+    "systemPromptHint": "Editing {mode}. Main applies to both tutors. Lecture explains, Socratic guides both study and assessment, and Assessment grades the original submission. The model and welcome message are shared.",
     "welcomeMessage": "Welcome Message",
     "llmModel": "LLM Model",
     "runningSolution": "Running Solution",
@@ -2147,9 +2147,9 @@
       "labelCourse": "course"
     },
     "publish": {
-      "downloadPackage": "Download migration ZIP",
+      "downloadPackage": "Download version package",
       "packageDeleted": "Deleted entries",
-      "legacyPackage": "This version predates teaching entry snapshots. Reading documents are available.",
+      "legacyPackage": "This version has no editor snapshot. The package restores published pages and available images only. Teaching entries cannot be restored.",
       "uploadPackage": "Upload version package",
       "packageCounts": "{version} · Source {course} · {pages} pages, {cards} teaching entries, {images} images",
       "packageConflicts": "These reference codes use different content in the current course: {codes}. The imported version uses the packaged objects.",
@@ -2194,7 +2194,7 @@
       "selectedVersionFiles": "{count} of {total} files selected",
       "readingDocuments": "Reading documents",
       "readingDocumentsHint": "Contains the pages from this version in Markdown or Word format",
-      "downloadPackageHint": "Upload this package to migrate the version to another environment",
+      "downloadPackageHint": "Upload to this course, another course or another environment",
       "filesToDownload": "Files to download",
       "individualFiles": "{count} separate files",
       "downloadFileCount": "Download files ({count})",
@@ -2212,9 +2212,10 @@
       "rebuildIndex": "Rebuild index",
       "archivedLibraries": "Inactive knowledge libraries",
       "downloadDraft": "Download current draft",
-      "migrationUpload": "Migrate content from an inactive course",
+      "unlinkedCards": "These entries will be kept. Some application questions have no unique match. Relink them after importing: {cards}",
       "migrationTarget": "Import into {course}",
-      "confirmMigration": "Import as draft for review",
+      "draftCodes": "Reference codes already in use will be renamed in the appended draft: {codes}",
+      "confirmMigration": "Append to current draft",
       "migrationImported": "Content imported into the target course draft"
     },
     "sync": {

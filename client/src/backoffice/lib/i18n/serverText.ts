@@ -83,6 +83,7 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["课程不存在", "The course does not exist."],
   ["所属课程不存在", "The course this belongs to does not exist."],
   ["该课程 AI 导师未开放", "AI Tutor is not available for this course."],
+  ["请求过于频繁，请稍后再试", "Too many requests. Please try again later."],
   ["AI 导师课程标识无效", "The AI Tutor course identifier is invalid."],
   ["旧知识库课程映射不唯一", "More than one knowledge course matches this legacy course reference."],
   ["该课程尚未发布可用版本", "This course has no published version yet."],
