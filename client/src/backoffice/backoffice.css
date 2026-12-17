@@ -80,7 +80,8 @@ body {
 .shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  /* The sandbox branch always renders the persistent 37px environment banner above the shell. */
+  height: calc(100vh - 37px);
   background: var(--lg-canvas);
 }
 
