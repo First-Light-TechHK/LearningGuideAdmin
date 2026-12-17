@@ -1009,7 +1009,7 @@ function ImportPanel({
         {job.package && (
           <>
             {' · '}{zh ? '课程' : 'Course'} {job.package.courseCode} · {job.package.lessons} {zh ? '课时' : 'lessons'} · {job.package.mediaFiles} {zh ? '媒体' : 'media'}
-            {job.package.incomplete ? (zh ? ' · 未完成' : ' · incomplete') : ''}
+            {job.package.incomplete ? ` · ${t(locale, 'course.preview.incomplete')}` : ''}
           </>
         )}
       </p>
