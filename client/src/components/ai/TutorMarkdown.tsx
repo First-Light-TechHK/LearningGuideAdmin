@@ -3,7 +3,7 @@ import MDEditor from '@uiw/react-md-editor'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { tutorAnswerParts } from './chatAnswerParts'
+import { remarkTutorNoIndentedCode, remarkTutorLines, tutorAnswerParts } from './chatAnswerParts'
 import { safeMarkdownPlugins } from './safeMarkdownPlugins'
 
 const KATEX = { throwOnError: false, strict: 'ignore', trust: false, maxExpand: 100, output: 'html' } as const
@@ -25,7 +25,7 @@ export const TutorMarkdown = memo(function TutorMarkdown({ content, courseId, so
     },
   }), [courseId])
   return <div className="tutor-answer">
-    <MDEditor.Markdown source={markdown} remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={[[rehypeKatex, KATEX]]} pluginsFilter={safeMarkdownPlugins} components={components} />
+    <MDEditor.Markdown source={markdown} remarkPlugins={[remarkTutorNoIndentedCode, remarkMath, remarkGfm, remarkTutorLines]} rehypePlugins={[[rehypeKatex, KATEX]]} pluginsFilter={safeMarkdownPlugins} components={components} />
     {sources.length > 0 && <div className="tutor-answer-sources"><p>{sourcesLabel}</p>{sources.map((source) => <p key={source}>{source}</p>)}</div>}
   </div>
 })
