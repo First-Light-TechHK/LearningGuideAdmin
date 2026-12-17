@@ -102,6 +102,15 @@ describe('parseTriggers', () => {
     ]);
   });
 
+  it('keeps explicit end times and omits legacy empty ends', () => {
+    expect(parseTriggers([{ exhibitId: 'e', timeSeconds: 5, endTimeSeconds: 9 },
+      { exhibitId: 'e', timeSeconds: 12, endTimeSeconds: null }])).toEqual([
+      { exhibitId: 'e', timeSeconds: 5, endTimeSeconds: 9 },
+      { exhibitId: 'e', timeSeconds: 12, endTimeSeconds: null },
+    ]);
+    expect(refusal(() => parseTriggers([{ timeSeconds: 1, endTimeSeconds: 'bad' }]))?.code).toBe('INVALID_TIME');
+  });
+
   it('refuses a time that is not a whole number and an exhibit that is not text', () => {
     expect(
       refusal(() => parseTriggers([{ exhibitId: null, timeSeconds: 'x' }]))

@@ -242,3 +242,10 @@ test('validates broadcast content and optional button pair (NTF-BC-012)', () => 
     }).some((issue) => issue.field === 'buttonLink'),
   )
 })
+
+test('only enabled notification channels require the English default in the editor', () => {
+  const inApp = template({ locked: false, channels: ['in_app'], en: { title: 'Reminder', message: 'A session starts soon.' } })
+  assert.deepEqual(validateTemplateDraft(inApp, inApp.en, {}, []).fields, [])
+  assert.deepEqual(validateTemplateDraft(inApp, {}, {}, []).fields.map(issue => issue.field), ['en.title', 'en.message'])
+  assert.deepEqual(validateTemplateDraft({ ...inApp, enabled: false }, {}, {}, []).fields, [])
+})

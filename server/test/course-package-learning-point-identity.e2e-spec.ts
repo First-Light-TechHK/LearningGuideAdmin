@@ -297,6 +297,56 @@ describe('Course package learning-point identity (e2e)', () => {
     });
   }
 
+  it('keeps a second-segment exhibit on that segment through both import paths', async () => {
+    const suffix = randomBytes(4).toString('hex');
+    const manifest = v1Manifest(`E2E-SEG-${suffix}`, `e2e-seg-${suffix}`);
+    manifest.formatVersion = 2;
+    const lesson = manifest.course.lessons[0];
+    const loc = lesson.localized['en-GB'];
+    const zip = new JSZip();
+    const segments = ['first', 'second'].map((id) => ({
+      id, file: `media/video/L001/${id}.mp4`, durationSeconds: 120,
+    }));
+    const mvhd = Buffer.alloc(28);
+    mvhd.write('mvhd', 0, 'ascii');
+    mvhd.writeUInt32BE(1000, 16);
+    mvhd.writeUInt32BE(120000, 20);
+    for (const segment of segments) zip.file(segment.file, Buffer.concat([videoBytes(), mvhd]));
+    const file = 'media/exhibits/L001/E01.png';
+    zip.file(file, Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(16)]));
+    Object.assign(lesson, {
+      exhibits: [{ code: 'E01', type: 'IMAGE', file, localized: { 'en-GB': { title: 'Second only' } } }],
+      localized: {
+        'en-GB': {
+          title: loc.title, text: loc.text, videoSegments: segments,
+          videoLearningPoints: [{ code: 'V1', title: 'Point', segmentId: 'second', timeSeconds: 10 }],
+          videoExhibitTriggers: [{ exhibitRef: 'E01', segmentId: 'second', timeSeconds: 37 }],
+        },
+      },
+    });
+    zip.file('manifest.json', JSON.stringify(manifest));
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    let courseId: string | undefined;
+    for (const action of ['CREATE_NEW_COURSE', 'ABORT'] as const) {
+      const uploaded = await uploadPackage(bytes, { courseId, fileName: 'segment.lgcourse.zip' });
+      expect(uploaded.body.data.error).toBeFalsy();
+      expect(uploaded.body.data.status).toBe('AWAITING_CONFIRM');
+      expect(uploaded.body.data.report.errors).toEqual([]);
+      const result = await confirmImport(uploaded.body.data.jobId, action);
+      expect(result.status).toBe(200);
+      expect(result.body.data?.status).toBe('READY');
+      if (!courseId) {
+        courseId = result.body.data!.courseId!;
+        fixtures.track(courseId);
+      }
+      const triggers = await prisma.exhibitTrigger.findMany({
+        where: { lesson: { courseId } },
+        select: { videoSegmentId: true, timeSeconds: true, exhibit: { select: { code: true } } },
+      });
+      expect(triggers).toEqual([{ videoSegmentId: 'second', timeSeconds: 37, exhibit: { code: 'E01' } }]);
+    }
+  }, 60_000);
+
   it('imports a video+text package sharing code 1.1, keeps both rows, binds the text cut-off to the TEXT row, and round-trips through export', async () => {
     const suffix = randomBytes(4).toString('hex');
     const courseCode = `E2E-LPID-${suffix}`;

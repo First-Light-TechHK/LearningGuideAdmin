@@ -4,6 +4,7 @@ import {
   formatLearningPointCode,
   learningPointCounterKey,
 } from './code-allocator';
+import { validateTriggerWindows, type LessonVideoSegment } from './lesson-video-segments';
 import type { CourseTx } from './course-write';
 import { optionalNonNegativeInt, requireArray } from './input';
 
@@ -58,6 +59,7 @@ export interface VideoPointRow {
   code?: string;
   title: string;
   timeSeconds: number | null;
+  videoSegmentId?: string;
 }
 
 export function parseVideoPoints(input: unknown): VideoPointRow[] {
@@ -71,7 +73,9 @@ export function parseVideoPoints(input: unknown): VideoPointRow[] {
         row,
       });
     }
+    const videoSegmentId = keyOf(raw.videoSegmentId, row, `${path}.videoSegmentId`);
     return {
+      ...(videoSegmentId ? { videoSegmentId } : {}),
       id: keyOf(raw.id, row, `${path}.id`),
       code: keyOf(raw.code, row, `${path}.code`),
       title: textOf(raw.title, row, `${path}.title`),
@@ -85,6 +89,7 @@ export interface SavedVideoPoint {
   code: string;
   title: string;
   timeSeconds: number | null;
+  videoSegmentId?: string;
   sortOrder: number;
 }
 
@@ -127,6 +132,7 @@ export async function saveVideoPointsInTx(
     const data = {
       title: row.title,
       timeSeconds: row.timeSeconds,
+      ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}),
       sortOrder: index,
     };
     if (found) {
@@ -155,8 +161,10 @@ export async function saveVideoPointsInTx(
 }
 
 export interface TriggerRow {
+  endTimeSeconds?: number | null;
   exhibitId: string | null;
   timeSeconds: number | null;
+  videoSegmentId?: string;
 }
 
 export function parseTriggers(input: unknown): TriggerRow[] {
@@ -170,7 +178,11 @@ export function parseTriggers(input: unknown): TriggerRow[] {
         row,
       });
     }
+    const videoSegmentId = keyOf(raw.videoSegmentId, row, `${path}.videoSegmentId`);
+    const endTimeSeconds = timeOf(raw.endTimeSeconds, row, `${path}.endTimeSeconds`);
     return {
+      ...(videoSegmentId ? { videoSegmentId } : {}),
+      ...(Object.prototype.hasOwnProperty.call(raw, 'endTimeSeconds') ? { endTimeSeconds } : {}),
       exhibitId: keyOf(raw.exhibitId, row, `${path}.exhibitId`) ?? null,
       timeSeconds: timeOf(raw.timeSeconds, row, `${path}.timeSeconds`),
     };
@@ -187,9 +199,34 @@ export async function saveTriggersInTx(
   language: string,
   rows: TriggerRow[],
   lessonExhibitIds: ReadonlySet<string>,
+  segments: readonly LessonVideoSegment[],
 ): Promise<{ triggers: number }> {
+  // Old clients omit the end field. Keep a saved explicit end when that
+  // client edits the same trigger. An explicit null clears it.
+  const existing = await tx.exhibitTrigger.findMany({ where: { lessonId, language } });
+  const resolved = rows.map((row, index) => {
+    if ('endTimeSeconds' in row) return row;
+    const candidates = existing.filter((old) => old.exhibitId === row.exhibitId &&
+      (!row.videoSegmentId || !old.videoSegmentId || old.videoSegmentId === row.videoSegmentId) &&
+      old.endTimeSeconds !== null);
+    const exact = candidates.find((old) => old.timeSeconds === row.timeSeconds);
+    const match = exact ?? (candidates.length === 1 &&
+      rows.filter((other) => other.exhibitId === row.exhibitId).length === 1 ? candidates[0] : undefined);
+    if (match) return { ...row, endTimeSeconds: match.endTimeSeconds };
+    if (candidates.length) refuse('TRIGGER_END_REQUIRED', 'Include the end time when changing this trigger.', { row: index + 1, field: 'endTimeSeconds' });
+    return row;
+  });
+  // Only grandfather a pair when both default windows are unchanged in this
+  // lesson, language and clip. Neither omitting the field nor sending null
+  // makes a new or moved trigger a historical one.
+  const windowKey = (row: { exhibitId: string | null; videoSegmentId?: string | null; timeSeconds: number | null }) =>
+    JSON.stringify([row.exhibitId, row.videoSegmentId ?? segments[0]?.id, row.timeSeconds]);
+  const previousDefaults = new Set(existing.filter(row => row.endTimeSeconds == null).map(windowKey));
+  validateTriggerWindows(resolved.map(row => ({
+    ...row, unchangedDefault: row.endTimeSeconds == null && previousDefaults.has(windowKey(row)),
+  })), segments);
   const seen = new Set<string>();
-  for (const [index, row] of rows.entries()) {
+  for (const [index, row] of resolved.entries()) {
     if (row.exhibitId && !lessonExhibitIds.has(row.exhibitId)) {
       refuse(
         'EXHIBIT_NOT_IN_LESSON',
@@ -198,7 +235,7 @@ export async function saveTriggersInTx(
       );
     }
     if (row.exhibitId && row.timeSeconds !== null) {
-      const key = `${row.exhibitId}@${row.timeSeconds}`;
+      const key = JSON.stringify([row.exhibitId, row.timeSeconds, row.videoSegmentId]);
       if (seen.has(key)) {
         refuse(
           'DUPLICATE_TRIGGER',
@@ -210,13 +247,15 @@ export async function saveTriggersInTx(
     }
   }
   await tx.exhibitTrigger.deleteMany({ where: { lessonId, language } });
-  for (const [index, row] of rows.entries()) {
+  for (const [index, row] of resolved.entries()) {
     await tx.exhibitTrigger.create({
       data: {
         lessonId,
         language,
         exhibitId: row.exhibitId,
         timeSeconds: row.timeSeconds,
+        endTimeSeconds: row.endTimeSeconds ?? null,
+        ...(row.videoSegmentId ? { videoSegmentId: row.videoSegmentId } : {}),
         sortOrder: index,
       },
     });

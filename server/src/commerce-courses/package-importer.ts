@@ -4,10 +4,16 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
   PackageManifest,
+  PackageLessonLocalization,
+  PackageLesson,
   PackageExhibit,
   PackageValidationIssue,
   PackageTrial,
 } from './contracts/manifest';
+import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
+import { deliveryIssue } from './lesson-delivery';
+import { imageSources } from './inline-images';
+import { invalidPackageImage, packageImageDigest } from './package-images';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import {
@@ -16,11 +22,9 @@ import {
   lessonNumber,
 } from './code-allocator';
 import { validateMediaFile } from './media-validate';
-import { mp4DurationSeconds } from './media-duration';
-import {
-  applyVersionSnapshotInTx,
-  type VersionSnapshot,
-} from './version-snapshot';
+import { probeVideoDurationSeconds } from './media-duration';
+export { probeVideoDurationSeconds } from './media-duration';
+import { applyVersionSnapshotInTx, type SnapshotUnderstanding, type VersionSnapshot } from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
 
 export interface ImportOptions {
@@ -166,6 +170,7 @@ export function resolvePackageTrialCutoffs(
 
 interface ImportedMediaMeta {
   assetId: string;
+  checksum: string;
   kind: string;
   extension: string;
   storageKey: string;
@@ -174,21 +179,6 @@ interface ImportedMediaMeta {
   originalName: string;
   /** 视频文件从容器 mvhd 探测到的时长（秒）；非视频或探测失败为 null。 */
   durationSeconds?: number | null;
-}
-
-/**
- * 视频时长：包内声明优先；省略（或非法）时用真实文件的 mvhd 探测。
- * 探测只支持 mp4/mov（ISO BMFF），其他容器返回 null（不猜测）。
- */
-export function probeVideoDurationSeconds(
-  extension: string,
-  bytes: Buffer,
-): number | null {
-  if (extension !== 'mp4' && extension !== 'mov') return null;
-  const seconds = mp4DurationSeconds(bytes);
-  if (seconds === null || !Number.isFinite(seconds)) return null;
-  const rounded = Math.round(seconds);
-  return rounded > 0 ? rounded : null;
 }
 
 /** 包内 durationSeconds 合法（正数）就用它；否则用探测值（没有就是 null）。 */
@@ -205,6 +195,46 @@ function effectiveVideoDuration(
   }
   return probed ?? null;
 }
+
+export function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>): SnapshotUnderstanding {
+  return {
+    questions: (lesson.knowledgeTest?.questions ?? []).map((question, index) => ({
+      code: question.code, question: question.question, referenceAnswer: question.referenceAnswer ?? null,
+      sortOrder: index, enabled: true,
+    })),
+    applicationTest: lesson.applicationTest
+      ? {
+          ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
+          scenario: lesson.applicationTest.scenario,
+          referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
+          assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
+          enabled: lesson.applicationTest.enabled,
+        }
+      : null,
+  };
+}
+
+function importedVideoFields(loc: PackageLessonLocalization, media: ReadonlyMap<string, ImportedMediaMeta>) {
+  const videoSegments = loc.videoSegments?.map((segment) => {
+    const asset = media.get(segment.file);
+    if (!asset || asset.kind !== 'VIDEO') {
+      throw new ImportError('PACKAGE_MEDIA_INVALID', 422, 'A lesson video segment file is missing or invalid.');
+    }
+    return {
+      id: segment.id,
+      assetId: asset.assetId,
+      durationSeconds: asset.durationSeconds ?? effectiveVideoDuration(segment.durationSeconds, null),
+    };
+  });
+  const first = videoSegments?.[0];
+  const legacy = loc.video?.file ? media.get(loc.video.file) : undefined;
+  return {
+    videoAssetId: first?.assetId ?? legacy?.assetId ?? null,
+    videoDurationSeconds: first?.durationSeconds ?? effectiveVideoDuration(loc.video?.durationSeconds, legacy?.durationSeconds),
+    ...(videoSegments?.length ? { videoSegments } : {}),
+  };
+}
+
 
 export interface PackageImportResult {
   courseId: string;
@@ -267,6 +297,8 @@ export class PackageImporter {
     }
 
     const courseId = randomUUID();
+    // Rewriting package image references must not affect a retry of the same input.
+    manifest = structuredClone(manifest);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
 
     // 1) 媒体转存（视频顺手按 mvhd 探测时长；探测失败只产生 warning）
@@ -330,6 +362,8 @@ export class PackageImporter {
       );
     }
 
+    // Rewriting package image references must not affect a retry of the same input.
+    manifest = structuredClone(manifest);
     const mediaKeyMap = new Map<string, ImportedMediaMeta>();
     let warnings: PackageValidationIssue[];
     try {
@@ -539,6 +573,7 @@ export class PackageImporter {
           ([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -569,15 +604,7 @@ export class PackageImporter {
                   language,
                   title: loc.title,
                   description: loc.description ?? null,
-                  videoAssetId: loc.video?.file
-                    ? (mediaKeyMap.get(loc.video.file)?.assetId ?? null)
-                    : null,
-                  videoDurationSeconds: effectiveVideoDuration(
-                    loc.video?.durationSeconds,
-                    loc.video?.file
-                      ? mediaKeyMap.get(loc.video.file)?.durationSeconds
-                      : undefined,
-                  ),
+                  ...importedVideoFields(loc, mediaKeyMap),
                   textHtml: loc.text?.html ?? null,
                   textLearningPoints: loc.text?.learningPoints ?? [],
                 }),
@@ -585,11 +612,12 @@ export class PackageImporter {
               exhibits,
               learningPoints: Object.entries(lesson.localized).flatMap(
                 ([language, loc]) => [
-                  ...(loc.video?.learningPoints ?? []).map((lp, index) => ({
+                  ...packageVideoLearningPoints(loc).map((lp, index) => ({
                     language,
                     code: lp.code,
                     title: lp.title,
                     source: 'VIDEO',
+                    videoSegmentId: lp.segmentId,
                     timeSeconds: lp.timeSeconds,
                     anchorHeading: null,
                     sortOrder: index,
@@ -601,16 +629,18 @@ export class PackageImporter {
                     source: 'TEXT',
                     timeSeconds: null,
                     anchorHeading: lp.heading,
-                    sortOrder: (loc.video?.learningPoints?.length ?? 0) + index,
+                    sortOrder: packageVideoLearningPoints(loc).length + index,
                   })),
                 ],
               ),
               triggers: Object.entries(lesson.localized).flatMap(
                 ([language, loc]) =>
-                  (loc.video?.exhibitTriggers ?? []).map((trigger) => ({
+                  packageVideoTriggers(loc).map((trigger) => ({
                     exhibitCode: trigger.exhibitRef,
                     language,
                     timeSeconds: trigger.timeSeconds,
+                    endTimeSeconds: trigger.endTimeSeconds ?? null,
+                    videoSegmentId: trigger.segmentId,
                   })),
               ),
               readings: Object.entries(lesson.recommendedReading ?? {}).flatMap(
@@ -624,23 +654,11 @@ export class PackageImporter {
                     sortOrder: index,
                   })),
               ),
-              questions: (lesson.knowledgeTest?.questions ?? []).map(
-                (question, index) => ({
-                  code: question.code,
-                  question: question.question,
-                  referenceAnswer: question.referenceAnswer ?? null,
-                  sortOrder: index,
-                  enabled: true,
-                }),
-              ),
-              applicationTest: lesson.applicationTest?.enabled
-                ? {
-                    scenario: lesson.applicationTest.scenario,
-                    referenceAnswer:
-                      lesson.applicationTest.referenceAnswer ?? null,
-                    enabled: true,
-                  }
-                : null,
+              ...importedUnderstanding(lesson),
+              ...(lesson.understandingByLanguage ? {
+                understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
+                  .map(([language, variant]) => [language, importedUnderstanding(variant)])),
+              } : {}),
             };
           }),
       },
@@ -706,8 +724,9 @@ export class PackageImporter {
     map: Map<string, ImportedMediaMeta>,
   ): Promise<PackageValidationIssue[]> {
     const { course } = manifest;
-    const store = async (relPath: string) => {
-      const bytes = files.get(relPath);
+    const store = async (relPath: string, bytes = files.get(relPath)) => {
+      const existing = map.get(relPath);
+      if (existing) return existing.assetId;
       if (!bytes)
         throw new ImportError(
           'PACKAGE_MEDIA_INVALID',
@@ -732,6 +751,11 @@ export class PackageImporter {
         validated.kind === 'VIDEO'
           ? probeVideoDurationSeconds(validated.extension, bytes)
           : null;
+      const checksum = CourseStorageService.sha256(bytes);
+      const digest = packageImageDigest(relPath);
+      if (digest && digest !== checksum) {
+        throw new ImportError('PACKAGE_CHECKSUM_MISMATCH', 422, 'Lesson image checksum mismatch.');
+      }
       const assetId = randomUUID();
       const storageKey = this.storage.mediaKey(
         courseId,
@@ -741,6 +765,7 @@ export class PackageImporter {
       await this.storage.putMedia(storageKey, bytes);
       map.set(relPath, {
         assetId,
+        checksum,
         kind: validated.kind,
         extension: validated.extension,
         storageKey,
@@ -749,13 +774,43 @@ export class PackageImporter {
         originalName: validated.originalName,
         durationSeconds,
       });
-      return { assetId, validated };
+      return assetId;
     };
 
+    const extractImages = async (html: string) => {
+      const parts: string[] = [];
+      let cursor = 0;
+      for (const { src, start, end } of imageSources(html)) {
+        if (invalidPackageImage(src)) {
+          throw new ImportError('PACKAGE_MEDIA_INVALID', 422, 'Lesson images must be included in the package.');
+        }
+        // The raw Word converter and older packages may still use data URLs.
+        const embedded = /^data:image\/(png|jpeg|gif|webp);base64,([a-zA-Z0-9+/=]+)$/i.exec(src);
+        let id: string;
+        if (embedded) {
+          const bytes = Buffer.from(embedded[2], 'base64');
+          const ext = embedded[1].toLowerCase().replace('jpeg', 'jpg');
+          const path = 'media/inline/' + CourseStorageService.sha256(bytes) + '.' + ext;
+          id = await store(path, bytes);
+        } else if (packageImageDigest(src)) {
+          id = await store(src);
+        } else {
+          continue;
+        }
+        parts.push(html.slice(cursor, start), '/api/backoffice/courses/', courseId, '/media/', id);
+        cursor = end;
+      }
+      const result = cursor ? parts.join('') + html.slice(cursor) : html;
+      if (deliveryIssue([{ html: result }])) {
+        throw new ImportError('LESSON_DELIVERY_LIMIT', 422, 'Unsupported inline image or oversized lesson text.');
+      }
+      return result;
+    };
     if (course.cover) await store(course.cover);
     for (const lesson of course.lessons ?? []) {
       for (const [, loc] of Object.entries(lesson.localized ?? {})) {
-        if (loc.video?.file) await store(loc.video.file);
+        if (loc.text?.html) loc.text.html = await extractImages(loc.text.html);
+        for (const video of packageVideos(loc)) if (video.file) await store(video.file);
       }
       for (const ex of lesson.exhibits ?? []) {
         if (ex.file) await store(ex.file);
@@ -769,24 +824,26 @@ export class PackageImporter {
     const warned = new Set<string>();
     for (const lesson of course.lessons ?? []) {
       for (const [language, loc] of Object.entries(lesson.localized ?? {})) {
-        const file = loc.video?.file;
-        if (!file) continue;
-        const declared = loc.video?.durationSeconds;
-        const declaredValid =
-          typeof declared === 'number' &&
-          Number.isFinite(declared) &&
-          declared > 0;
-        if (declaredValid) continue;
-        if (map.get(file)?.durationSeconds) continue;
-        const key = `${lesson.code}|${language}|${file}`;
-        if (warned.has(key)) continue;
-        warned.add(key);
-        warnings.push({
-          level: 'warning',
-          code: 'VIDEO_DURATION_UNREADABLE',
-          path: `lessons.${lesson.code}.localized.${language}.video`,
-          message: `Video duration could not be read from ${file} (${language}); the lesson cannot be published until a duration is set.`,
-        });
+        for (const video of packageVideos(loc)) {
+          const file = video.file;
+          if (!file) continue;
+          const declared = video.durationSeconds;
+          const declaredValid =
+            typeof declared === 'number' &&
+            Number.isFinite(declared) &&
+            declared > 0;
+          if (declaredValid) continue;
+          if (map.get(file)?.durationSeconds) continue;
+          const key = `${lesson.code}|${language}|${file}`;
+          if (warned.has(key)) continue;
+          warned.add(key);
+          warnings.push({
+            level: 'warning',
+            code: 'VIDEO_DURATION_UNREADABLE',
+            path: `lessons.${lesson.code}.localized.${language}.video`,
+            message: `Video duration could not be read from ${file} (${language}); the lesson cannot be published until a duration is set.`,
+          });
+        }
       }
     }
     return warnings;
@@ -808,6 +865,8 @@ export class PackageImporter {
         extension: meta.extension,
         size: meta.size,
         storageKey: meta.storageKey,
+        checksum: meta.checksum,
+        durationSeconds: meta.durationSeconds,
       })),
     });
   }
@@ -858,6 +917,7 @@ export class PackageImporter {
           create: Object.entries(course.localized).map(([language, loc]) => ({
             language,
             title: loc.title,
+            licensor: loc.licensor?.trim() || null,
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -879,6 +939,8 @@ export class PackageImporter {
           extension: meta.extension,
           size: meta.size,
           storageKey: meta.storageKey,
+          checksum: meta.checksum,
+          durationSeconds: meta.durationSeconds,
         },
       });
     }
@@ -910,23 +972,20 @@ export class PackageImporter {
           code: lesson.code,
           sortOrder: lesson.order,
           localizations: {
-            create: Object.entries(lesson.localized).map(([language, loc]) => ({
-              language,
-              title: loc.title,
-              description: loc.description ?? null,
-              videoAssetId: loc.video?.file
-                ? (mediaKeyMap.get(loc.video.file)?.assetId ?? null)
-                : null,
-              videoDurationSeconds: effectiveVideoDuration(
-                loc.video?.durationSeconds,
-                loc.video?.file
-                  ? mediaKeyMap.get(loc.video.file)?.durationSeconds
-                  : undefined,
-              ),
-              textHtml: loc.text?.html ?? null,
-              textLearningPoints: (loc.text?.learningPoints ??
-                []) as unknown as Prisma.InputJsonValue,
-            })),
+            create: Object.entries(lesson.localized).map(([language, loc]) => {
+              const { videoSegments, ...legacyFields } = importedVideoFields(loc, mediaKeyMap);
+              return {
+                language,
+                title: loc.title,
+                description: loc.description ?? null,
+                ...legacyFields,
+                ...(videoSegments ? {
+                  videoSegments: { create: videoSegments.map((segment, sortOrder) => ({ ...segment, sortOrder })) },
+                } : {}),
+                textHtml: loc.text?.html ?? null,
+                textLearningPoints: (loc.text?.learningPoints ?? []) as unknown as Prisma.InputJsonValue,
+              };
+            }),
           },
         },
       });
@@ -947,7 +1006,7 @@ export class PackageImporter {
 
       // 学习点 + 触发器
       for (const [language, loc] of Object.entries(lesson.localized)) {
-        const videoLps = loc.video?.learningPoints ?? [];
+        const videoLps = packageVideoLearningPoints(loc);
         const textLps = loc.text?.learningPoints ?? [];
         let order = 0;
         for (const lp of videoLps) {
@@ -958,6 +1017,7 @@ export class PackageImporter {
               code: lp.code,
               title: lp.title,
               source: 'VIDEO',
+              videoSegmentId: lp.segmentId,
               timeSeconds: lp.timeSeconds,
               sortOrder: order++,
             },
@@ -989,7 +1049,7 @@ export class PackageImporter {
             id: createdLp.id,
           });
         }
-        for (const trigger of loc.video?.exhibitTriggers ?? []) {
+        for (const trigger of packageVideoTriggers(loc)) {
           const exId = exhibitIdByCode.get(trigger.exhibitRef);
           if (exId) {
             await tx.exhibitTrigger.create({
@@ -997,7 +1057,9 @@ export class PackageImporter {
                 lessonId,
                 exhibitId: exId,
                 language,
+                videoSegmentId: trigger.segmentId,
                 timeSeconds: trigger.timeSeconds,
+                endTimeSeconds: trigger.endTimeSeconds ?? null,
               },
             });
           }
@@ -1024,49 +1086,24 @@ export class PackageImporter {
         }
       }
 
-      // 知识测试（包格式在 B14 之前不带语言：归默认内容语言；编号在课程内唯一，重复或为空的重新给）
-      if (lesson.knowledgeTest?.questions?.length) {
-        let order = 0;
-        let sequence = 0;
-        for (const q of lesson.knowledgeTest.questions) {
-          let code = q.code;
-          while (!code || takenKnowledgeCodes.has(code)) {
-            sequence += 1;
-            code = formatKnowledgeCode(
-              lessonNumber(lesson.code, lesson.order ?? 0),
-              sequence,
-            );
-          }
+      const variants = { ...lesson.understandingByLanguage, [course.defaultContentLanguage]: lesson };
+      let knowledgeSequence = 0;
+      let applicationSequence = 0;
+      const lessonNo = lessonNumber(lesson.code, lesson.order ?? 0);
+      for (const [language, variant] of Object.entries(variants)) {
+        const definition = importedUnderstanding(variant);
+        for (const question of definition.questions) {
+          let code = question.code;
+          while (!code || takenKnowledgeCodes.has(code)) code = formatKnowledgeCode(lessonNo, ++knowledgeSequence);
           takenKnowledgeCodes.add(code);
-          await tx.knowledgeQuestion.create({
-            data: {
-              lessonId,
-              courseId,
-              language: course.defaultContentLanguage,
-              code,
-              question: q.question,
-              referenceAnswer: q.referenceAnswer ?? null,
-              sortOrder: order++,
-            },
-          });
+          await tx.knowledgeQuestion.create({ data: { ...question, lessonId, courseId, language, code } });
         }
-      }
-      // 应用测试
-      if (lesson.applicationTest?.enabled) {
-        await tx.applicationTest.create({
-          data: {
-            lessonId,
-            courseId,
-            language: course.defaultContentLanguage,
-            code: formatApplicationCode(
-              lessonNumber(lesson.code, lesson.order ?? 0),
-              1,
-            ),
-            scenario: lesson.applicationTest.scenario,
-            referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-            enabled: true,
-          },
-        });
+        if (definition.applicationTest) {
+          await tx.applicationTest.create({ data: {
+            ...definition.applicationTest, lessonId, courseId, language,
+            code: formatApplicationCode(lessonNo, ++applicationSequence),
+          } });
+        }
       }
     }
 

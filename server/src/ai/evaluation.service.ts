@@ -394,6 +394,9 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
               ...task.config,
               useKnowledge: true,
               mode: result.mode,
+              ...(result.mode === 'SOCRATIC' && {
+                conversationId: `${task.id}:${result.conversationId}`,
+              }),
               message: result.question,
               history: previous.flatMap((r) => [
                 { role: 'user' as const, content: r.question },
@@ -401,6 +404,9 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
                   role: 'assistant' as const,
                   content: r.answer,
                   ...(r.lectureTrace ? { lectureTrace: r.lectureTrace } : {}),
+                  ...(r.socraticTrace
+                    ? { socraticTrace: r.socraticTrace }
+                    : {}),
                 },
               ]),
             },
@@ -412,7 +418,10 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
             },
             (runtime) => {
               result.lectureTrace = runtime.lectureTrace;
+              if (runtime.socraticTrace)
+                result.socraticTrace = runtime.socraticTrace;
             },
+            task.owner,
           )) {
             result.answer += delta;
           }

@@ -365,33 +365,42 @@ describe('FAQ editor: focus and announcements after each action', () => {
     server.on('DELETE', /^\/api\/helpdesk\/faq-phrasings\//, { data: { deleted: true } })
     const dialog = await openEditor(PARENT_FAQ, [faq('c9', { questionEn: 'Refund policy' })])
 
+    // The live region updates during commit. Focus follows in a passive effect.
+    // Verify both on the same render, including the exact target in this dialog.
+    const expectFeedback = (message: string, target: () => HTMLElement) =>
+      waitFor(() => {
+        assert.equal(announced(dialog), message)
+        assert.ok(document.activeElement === target(), `focus after ${message}`)
+      })
+
     // saving a chip text: focus goes back to that row's Edit button
     fireEvent.click(await within(dialog).findByRole('button', { name: 'Edit the text of Contact support' }))
     fireEvent.change(within(dialog).getByLabelText('Text shown (English)'), { target: { value: 'Talk to us' } })
     fireEvent.change(within(dialog).getByLabelText('Text shown (Chinese)'), { target: { value: '联系我们' } })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save text' }))
-    await waitFor(() => assert.ok(document.activeElement === within(dialog).getByRole('button', { name: 'Edit the text of Talk to us' }), 'focus'))
-    assert.equal(announced(dialog), 'Text saved.')
+    await expectFeedback('Text saved.', () => within(dialog).getByRole('button', { name: 'Edit the text of Talk to us' }))
 
     // adding an existing question: focus goes back to "Add existing question"
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add existing question' }))
     fireEvent.click(await within(dialog).findByRole('button', { name: 'Add Refund policy' }))
-    await waitFor(() => assert.ok(document.activeElement === within(dialog).getByRole('button', { name: 'Add existing question' }), 'focus'))
-    assert.equal(announced(dialog), 'Added: Refund policy')
+    await expectFeedback('Added: Refund policy', () => within(dialog).getByRole('button', { name: 'Add existing question' }))
 
     // removing a link: focus goes to the list heading
-    fireEvent.click(await within(dialog).findByRole('button', { name: 'Remove Refund policy' }))
-    await waitFor(() => assert.equal(announced(dialog), 'Removed: Refund policy'))
-    assert.equal((document.activeElement as HTMLElement).id.endsWith('-children'), true)
+    const remove = await within(dialog).findByRole('button', { name: 'Remove Refund policy' })
+    remove.focus()
+    fireEvent.click(remove)
+    await expectFeedback('Removed: Refund policy', () => within(dialog).getByText('Follow-ups (up to 6, the first 4 are shown)'))
+    absent(within(dialog).queryByRole('button', { name: 'Remove Refund policy' }))
 
     // phrasings: adding keeps focus in the input, removing moves it to the input
     const input = within(dialog).getByLabelText('New phrasing')
     fireEvent.change(input, { target: { value: 'charged but failed' } })
     fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => assert.equal(announced(dialog), 'Phrasing added.'))
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove the phrasing card declined' }))
-    await waitFor(() => assert.equal(announced(dialog), 'Phrasing removed.'))
-    assert.ok(document.activeElement === within(dialog).getByLabelText('New phrasing'), 'focus')
+    await expectFeedback('Phrasing added.', () => within(dialog).getByLabelText('New phrasing'))
+    const removePhrasing = within(dialog).getByRole('button', { name: 'Remove the phrasing card declined' })
+    removePhrasing.focus()
+    fireEvent.click(removePhrasing)
+    await expectFeedback('Phrasing removed.', () => within(dialog).getByLabelText('New phrasing'))
   })
 
   test('cancelling a chip text form returns focus to its Edit button', async () => {

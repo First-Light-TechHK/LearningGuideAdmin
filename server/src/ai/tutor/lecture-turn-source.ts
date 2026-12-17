@@ -20,6 +20,7 @@ export interface TutorRunMetadata {
   model: string;
   promptHash?: string;
   lectureTrace?: string;
+  socraticTrace?: string;
 }
 
 interface TraceScope {

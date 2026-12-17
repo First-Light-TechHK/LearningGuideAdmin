@@ -102,4 +102,19 @@ describe('AiChatLogger（§4.4.2 第 7 步）', () => {
     mockedAppend.mockRejectedValueOnce(new Error('disk full'));
     await expect(new AiChatLogger().write(entry)).resolves.toBeUndefined();
   });
+
+  it('按请求 ID 记录清洗后的上游错误阶段与错误码', async () => {
+    const upstreamError = {
+      stage: 'response_headers' as const,
+      codes: ['UND_ERR_SOCKET'],
+    };
+    await new AiChatLogger().write({
+      ...entry,
+      requestId: 'request-1',
+      status: 'error',
+      upstreamError,
+    });
+    const parsed: unknown = JSON.parse(mockedAppend.mock.calls[0][1] as string);
+    expect(parsed).toMatchObject({ requestId: 'request-1', upstreamError });
+  });
 });

@@ -4,9 +4,10 @@ import {
   beforePublishedQuestions,
   type PublishedQuestion,
 } from './lecture-question-reference';
-import type {
-  KnowledgeClient,
-  KnowledgeRelease,
+import {
+  isApplicationAssessmentPage,
+  type KnowledgeClient,
+  type KnowledgeRelease,
 } from '../../ks/contract/knowledge-client';
 
 const CONTEXT_TOKEN_BUDGET = 8000;
@@ -252,13 +253,20 @@ export async function loadTutorRelease(
   knowledge: KnowledgeClient,
   courseId: string,
   releaseId: string,
+  includeAssessmentPages = false,
 ) {
   const release = await knowledge.getRelease(releaseId);
   if (!release) throw new NotFoundException('所选知识库版本不存在');
   if (release.id !== releaseId || release.courseId !== courseId) {
     throw new BadRequestException('知识库版本不属于当前课程');
   }
-  return release;
+  if (includeAssessmentPages) return release;
+  const pages = release.pages.filter(
+    (page) => !isApplicationAssessmentPage(page.title),
+  );
+  return pages.length === release.pages.length
+    ? release
+    : { ...release, pages };
 }
 
 async function buildRetrievedContext(

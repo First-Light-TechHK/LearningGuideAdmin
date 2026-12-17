@@ -6,9 +6,10 @@ import {
   Post,
   Put,
   Query,
+  Req,
   Res,
 } from '@nestjs/common';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { AiChatService } from './ai-chat.service';
 import { AiConfigService } from './ai-config.service';
 import { ChatStreamDto } from './dto/chat-stream.dto';
@@ -19,6 +20,9 @@ import { SaveAiConfigDto } from './dto/save-config.dto';
 import { ResetAiConfigDto } from './dto/reset-config.dto';
 import { SetOnlineDto } from './dto/set-online.dto';
 import { SetActiveReleaseDto } from './dto/set-active-release.dto';
+import { parseTutorCourseRef } from '../ks/contract/knowledge-client';
+
+type BackofficeRequest = Request & { employee?: { employeeId: string } };
 
 /**
  * AI Tutor 后端接口（开发文档 §5.2）。
@@ -92,13 +96,22 @@ export class AiController {
    * 输出标准错误信封；流中途失败则下发 error 帧后结束。
    */
   @Post('chat-stream')
-  async chatStream(@Body() dto: ChatStreamDto, @Res() res: Response) {
+  async chatStream(
+    @Body() dto: ChatStreamDto,
+    @Res() res: Response,
+    @Req() req: BackofficeRequest,
+  ) {
     let runtime: unknown;
     await pipeSseWithAbort(
       (signal) =>
-        this.chat.streamChat(dto, signal, (result) => {
-          runtime = result;
-        }),
+        this.chat.streamChat(
+          dto,
+          signal,
+          (result) => {
+            runtime = result;
+          },
+          req.employee?.employeeId,
+        ),
       res,
       () => runtime,
     );
@@ -108,13 +121,20 @@ export class AiController {
   async dialogueTestStream(
     @Body() dto: DialogueTestStreamDto,
     @Res() res: Response,
+    @Req() req: BackofficeRequest,
   ) {
     let runtime: unknown;
     await pipeSseWithAbort(
       (signal) =>
-        this.chat.streamDialogueTest(dto, signal, undefined, (result) => {
-          runtime = result;
-        }),
+        this.chat.streamDialogueTest(
+          dto,
+          signal,
+          undefined,
+          (result) => {
+            runtime = result;
+          },
+          req.employee?.employeeId,
+        ),
       res,
       () => runtime,
     );
@@ -134,8 +154,14 @@ export class UserAiController {
 
   /** 用户侧读取 Online AI Tutor 列表（仅 online + 有上线 Release 的课程） */
   @Get('ai-tutors')
-  listOnlineTutors() {
-    return this.configs.listOnlineTutorsForUser();
+  listOnlineTutors(
+    @Query('source') source?: unknown,
+    @Query('courseKey') courseKey?: unknown,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
+  ) {
+    return this.configs.listOnlineTutorsForUser(
+      parseTutorCourseRef(source, courseKey, knowledgeCourseId),
+    );
   }
 
   /** 学员端读取某课程两种模式的欢迎语（2026-10-22，只读上线 Release；locale 决定默认模板语言） */
@@ -143,10 +169,17 @@ export class UserAiController {
   getTutorWelcome(
     @Param('externalId') externalId: string,
     @Query('locale') locale?: string,
+    @Query('source') source?: unknown,
+    @Query('knowledgeCourseId') knowledgeCourseId?: unknown,
   ) {
     return this.configs.resolveLearnerWelcome(
       externalId,
       locale === 'en-GB' ? 'en-GB' : 'zh-CN',
+      parseTutorCourseRef(
+        source,
+        source === undefined ? undefined : externalId,
+        knowledgeCourseId,
+      ),
     );
   }
 

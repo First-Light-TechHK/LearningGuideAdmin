@@ -2,7 +2,7 @@
 // 锁住：页面本体不滚动（KPI：document / .content / 页面卡片三层都不滚）、吸顶页签、
 // 面板内部滚动（版本列表、历史记录、课程列表表格）、无横向溢出、
 // 版本页 Current / Versions / History 分段不纵向堆叠、1672×941 与 1280×800 两种视口。
-// 运行：cd client && node --test e2e/course-layout.e2e.test.mjs（本地跑，CI 不装浏览器）。
+// 运行：cd client && npm run test:e2e:course-layout（CI 与本地使用同一个脚本）。
 // 截图：仅在设置了 UIUX_SHOTS 时保存（与其它 e2e 的 E2E_SHOTS 约定一致）。
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
@@ -103,6 +103,9 @@ async function open(viewport, locale = 'en-GB') {
     if (path === '/api/backoffice/courses/c1') return route.fulfill(ok(DETAIL))
     if (path === '/api/backoffice/courses/c1/trial') return route.fulfill(ok(TRIAL))
     if (path === '/api/backoffice/courses/c1/versions') return route.fulfill(ok(VERSIONS))
+    if (/^\/api\/backoffice\/courses\/c1\/lessons\/l\d+\/video-segments$/.test(path)) {
+      return route.fulfill(ok({ videoRevision: '1', segments: [{ id: 'segment-1', assetId: 'a1', durationSeconds: 60, originalName: 'x.mp4' }] }))
+    }
     if (path === '/api/backoffice/courses/c1/history') return route.fulfill(ok(HISTORY))
     return route.fulfill(fail(404, 'NOT_FOUND', '请求的资源不存在'))
   })
@@ -229,6 +232,7 @@ async function editorTabState(page, viewportName, tabId) {
   await page.getByTestId(`course-tab-${tabId}`).click()
   await page.waitForTimeout(200)
   const label = `${viewportName} 课程编辑/${tabId}`
+  if (tabId === 'content') await page.getByTestId('lesson-video-row').waitFor({ state: 'attached' })
   await assertPageDoesNotScroll(page, 'course-editor-page', label)
   await assertTabsStickyAndPanelBounded(page, label)
   await shot(page, `editor-${tabId}-${viewportName}`)
@@ -376,5 +380,93 @@ test('880×800（<900）：页面本体不滚动、无横向溢出（壳层 card
     await shot(page, 'course-overview-880')
   } finally {
     await context.close()
+  }
+})
+
+test('the top course language selector is reachable on narrow screens and preserves the study draft', async () => {
+  DETAIL.lessons[0].learningPoints.push({ id: 'point-en-video', language: 'en-GB', code: 'V1', title: 'Old video point', source: 'VIDEO', timeSeconds: 22, sortOrder: 0 })
+  for (const locale of ['en-GB', 'zh-CN']) {
+    for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }, { width: 880, height: 800 }]) {
+      const { context, page } = await open(viewport, locale)
+      try {
+        await page.goto(`${base}/${locale}/course/c1`)
+        await page.getByTestId('course-tab-content').click()
+        const language = page.getByRole('combobox', { name: locale === 'en-GB' ? 'Content language' : '内容语言', exact: true })
+        await language.waitFor()
+        const reachable = await language.evaluate(element => {
+          const { x, y, width, height } = element.getBoundingClientRect()
+          return x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight &&
+            document.elementFromPoint(x + width / 2, y + height / 2) === element
+        })
+        assert.ok(reachable, `${locale}, ${viewport.width}px: top course language is visible and hit-testable`)
+        assert.equal(await language.count(), 1)
+        const switchLocale = page.getByRole('button', { name: /切换到|Switch to/i })
+        await switchLocale.click({ trial: true })
+        const point = page.getByTestId('point-title').last()
+        await point.fill('Uncommitted editable point')
+        await page.getByTestId('course-tab-versions').focus()
+        await page.keyboard.press('Tab')
+        assert.equal(await language.evaluate(element => document.activeElement === element), true)
+        await language.selectOption('zh-CN')
+        await page.getByTestId('study-lang-dirty-en-GB').waitFor()
+        assert.equal(await page.getByTestId('study-lang-zh-CN').getAttribute('aria-current'), 'true')
+        await language.selectOption('en-GB')
+        assert.equal(await point.inputValue(), 'Uncommitted editable point')
+      } finally {
+        await context.close()
+      }
+    }
+  }
+})
+
+test('course preview reflows without obscuring lessons or metadata in either language', async () => {
+  const slug = 'ocean-' + 'current'.repeat(8)
+  const projection = {
+    id: 'c1', code: 'CRS-1', slug, title: 'Oceans and climate',
+    titlesByLanguage: { 'en-GB': 'Oceans and climate', 'zh-CN': '海洋与气候' },
+    description: 'How do currents affect the climate?', whatYouLearn: ['Compare the currents'],
+    learningLanguages: ['en-GB', 'zh-CN'], defaultContentLanguage: 'en-GB',
+    lessonCount: 1, totalDurationSeconds: 60, plans: [],
+    preview: { source: 'version', versionLabel: '1.1' },
+    sections: [{ id: 's', lessons: [{
+      id: 'lesson', title: 'Ocean currents', titlesByLanguage: { 'zh-CN': '探索洋流' },
+      contents: [{ id: 'text', type: 'text', html: '<p>Currents</p>' }],
+    }] }],
+  }
+  for (const locale of ['en-GB', 'zh-CN']) {
+    const { context, page } = await open({width: 1440, height: 900}, locale)
+    try {
+      await page.route('**/api/backoffice/courses/c1/portal-preview/content?*', route => route.fulfill(ok(projection)))
+      await page.goto(base + '/' + locale + '/portal-preview/c1?token=local-test')
+      const preview = page.locator('[data-portal-preview]')
+      await preview.getByRole('heading', {name: projection.titlesByLanguage[locale],exact:true}).waitFor()
+      await preview.getByText(slug,{exact:true}).waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      for (const width of [1440, 880, 768, 390, 320]) {
+        await page.setViewportSize({width,height:800})
+        const result = await preview.evaluate(root => {
+          const content = root.querySelector('article').closest('section').parentElement
+          const side = root.querySelector('aside')
+          const a = content.getBoundingClientRect()
+          const b = side.getBoundingClientRect()
+          const clipped = Array.from(root.querySelectorAll('article, h1, h2, h3, dd, a, video')).filter(el => {
+            const r = el.getBoundingClientRect()
+            return r.left < -1 || r.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0
+          }).map(el => el.tagName)
+          return {
+            clipped, overflow: root.scrollWidth > root.clientWidth + 1,
+            beside: a.right <= b.left + 1, below: a.bottom <= b.top + 1,
+          }
+        })
+        const label = locale + ' at ' + width + 'px'
+        assert.deepEqual(result.clipped, [], label + ' clips content')
+        assert.equal(result.overflow, false, label + ' overflows')
+        assert.ok(result.beside || result.below, label + ' columns overlap')
+        if (width <= 390) assert.ok(result.below, label + ' stacks metadata')
+        if (width >= 1280) assert.ok(result.beside, label + ' keeps the desktop layout')
+      }
+    } finally {
+      await context.close()
+    }
   }
 })

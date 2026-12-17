@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, Outlet } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { boRequest } from './lib/api';
@@ -158,7 +158,9 @@ export function ShellRoute() {
         initialCollapsed={state.sidebarState === 'collapsed'}
         environment={environment}
       >
-        <Outlet />
+        <Suspense fallback={<div role="status" aria-busy="true">…</div>}>
+          <Outlet />
+        </Suspense>
       </AppShell>
     </EmployeeContext.Provider>
   )

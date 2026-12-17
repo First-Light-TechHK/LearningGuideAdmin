@@ -1,3 +1,4 @@
+import { publishedApplications } from '../commerce-courses/published-applications';
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { lockCourseRow } from '../prisma/course-lock';
 import {
@@ -8,13 +9,16 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchProfessorQa } from './professor-qa-search';
 import { mergeRetrievedChunks, retrievalTerms } from './keyword-retrieval';
-import type {
-  KnowledgeClient,
-  KnowledgeCourse,
-  KnowledgeRelease,
-  KnowledgeReleaseMeta,
-  KnowledgeReleasePage,
-  RetrievedChunk,
+import {
+  APPLICATION_ASSESSMENT_PAGE_TITLE,
+  type KnowledgeClient,
+  type KnowledgeCourse,
+  type KnowledgeRelease,
+  type KnowledgeReleaseMeta,
+  type KnowledgeReleasePage,
+  type LearnerTutorMatch,
+  type RetrievedChunk,
+  type TutorCourseRef,
 } from './contract/knowledge-client';
 
 /** RAG 检索参数（对齐系统设计 §9.4） */
@@ -117,6 +121,55 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     return course ? tutorCourse(course) : null;
   }
 
+  async getPublishedApplication(
+    courseId: string,
+    versionId: string,
+    lessonId: string,
+    language: string,
+  ) {
+    const row = await this.prisma.courseVersion.findFirst({
+      where: {
+        id: versionId,
+        courseId,
+        OR: [
+          { wentLiveAt: { not: null } },
+          { course: { liveVersionId: versionId } },
+        ],
+      },
+      select: { snapshotData: true },
+    });
+    return (
+      publishedApplications(row?.snapshotData).find(
+        (item) => item.lessonId === lessonId && item.language === language,
+      )?.test ?? null
+    );
+  }
+
+  async resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch> {
+    if (ref.source === 'commerce') {
+      const row = await this.prisma.course.findUnique({
+        where: { commerceCourseId: ref.key },
+        select: COURSE_STATE_FIELDS,
+      });
+      if (!row?.commerceCourse) return null;
+      const course = tutorCourse(row);
+      return course.inactive ? null : course;
+    }
+
+    const candidates = await this.prisma.course.findMany({
+      where: {
+        externalId: ref.key,
+        id: ref.knowledgeCourseId,
+        commerceCourseId: null,
+        retiredSource: { equals: Prisma.DbNull },
+      },
+      select: COURSE_STATE_FIELDS,
+      take: 2,
+    });
+    if (candidates.length > 1) return 'ambiguous';
+    return candidates[0] ? tutorCourse(candidates[0]) : null;
+  }
+
   async listCourses(
     options: { mappedOnly?: boolean } = {},
   ): Promise<KnowledgeCourse[]> {
@@ -161,15 +214,23 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     const snapshot = release.snapshotData as {
       pages?: KnowledgeReleasePage[];
       teachingPackage?: unknown;
+      socraticPackage?: KnowledgeRelease['socraticPackage'];
+      applicationPlans?: KnowledgeRelease['applicationPlans'];
     } | null;
     return {
       id: release.id,
       courseId: release.courseId,
       versionTag: release.versionTag,
       pages: snapshot?.pages ?? [],
+      ...(snapshot?.applicationPlans?.version === 1
+        ? { applicationPlans: snapshot.applicationPlans }
+        : {}),
       ...(snapshot?.teachingPackage === undefined
         ? {}
         : { teachingPackage: snapshot.teachingPackage }),
+      ...(snapshot?.socraticPackage?.version === 1
+        ? { socraticPackage: snapshot.socraticPackage }
+        : {}),
       indexedChunkCount: release._count.knowledgeChunks,
     };
   }
@@ -247,10 +308,12 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         `SELECT "pageTitle", "heading", "content",
              1 - (embedding <=> $1::vector(1536)) AS score, "tokenCount"
          FROM "KnowledgeChunk" WHERE "releaseId" = $2
+           AND lower(btrim("pageTitle")) <> $4
          ORDER BY embedding <=> $1::vector(1536) LIMIT $3`,
         JSON.stringify(vector),
         releaseId,
         topK,
+        APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
     };
     const terms = retrievalTerms(query);
@@ -262,6 +325,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
                "tokenCount"
         FROM "KnowledgeChunk"
         WHERE "releaseId" = $1
+          AND lower(btrim("pageTitle")) <> $4
           AND EXISTS (
             SELECT 1 FROM unnest($2::text[]) AS term
             WHERE strpos(lower("content"), term) > 0
@@ -280,6 +344,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         releaseId,
         terms,
         topK,
+        APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
     const lexicalLookup = async () => {
       if (!terms.length) return [];

@@ -1,3 +1,6 @@
+import { validateCourseContent } from './package-validate';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
@@ -131,6 +134,7 @@ function timedWorkbook(
   starts: unknown[],
   trigger: unknown,
   readingType: string,
+  secondTrigger?: string,
 ): Buffer {
   const wb = XLSX.utils.book_new();
   const sheet = (rows: unknown[][], name: string) =>
@@ -184,6 +188,7 @@ function timedWorkbook(
         '',
         trigger,
       ],
+      ...(secondTrigger ? [['L001', 'Lesson 1', 'E02', 'Image', 'Tea', '', 'd', '', '-', '', secondTrigger]] : []),
     ],
     'Exhibits',
   );
@@ -204,19 +209,126 @@ async function readManifest(bytes: Buffer): Promise<PackageManifest> {
   ) as PackageManifest;
 }
 
+describe('lesson and exhibit identity in raw course packages', () => {
+  it('reads all four numbered exhibits from the shipped authoring workbook', async () => {
+    const zip = new JSZip();
+    zip.file('course.xlsx', readFileSync(resolve(__dirname, '../../../docs/Course_Content_Template_modeling_life.xlsx')));
+    for (const number of [1, 2, 3, 4]) {
+      const lesson = number <= 2 ? 1 : 2;
+      zip.file(`lesson${lesson}-exhibit-${number}.png`, Buffer.from(String(number)));
+    }
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    const { course } = await readManifest(built.bytes);
+    expect(course.lessons.map(lesson => lesson.exhibits?.map(item => item.code)))
+      .toEqual([['E01', 'E02'], ['E03', 'E04']]);
+  });
+
+  async function convert(rows: string[][]) {
+    const workbook = XLSX.read(timedWorkbook([], '00:37', 'Other'), { type: 'buffer' });
+    workbook.Sheets.Lessons = XLSX.utils.aoa_to_sheet([
+      ['Lesson', 'Lesson 1'], ['Lesson ID', 'L1'], ['Lesson title (EN)', 'First'],
+      ['Lesson', 'Lesson 10'], ['Lesson ID', 'L10'], ['Lesson title (EN)', 'Tenth'],
+    ]);
+    workbook.Sheets.Exhibits = XLSX.utils.aoa_to_sheet([
+      ['Lesson ID', 'Lesson', 'Exhibit ID', 'Media type', 'Title'],
+      ...rows,
+    ]);
+    const zip = new JSZip();
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    for (const n of [10, 1]) {
+      zip.file(`lesson${n}-exhibit-2.mp4`, fakeMp4(13));
+      zip.file(`Lesson ${n}视频课件.mp4`, fakeMp4(n * 100));
+      zip.file(`lesson${n}-exhibit-${n}.png`, Buffer.from(`image-${n}`));
+      zip.file(`lesson${n}-exhibit-${n}-thumb.png`, Buffer.from(`thumb-${n}`));
+    }
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    return { manifest: await readManifest(built.bytes), archive: await JSZip.loadAsync(built.bytes) };
+  }
+
+  it('keeps L1 and L10 separate regardless of archive order', async () => {
+    const { manifest, archive } = await convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First image'],
+      ['C001-L10-E10', 'Lesson 10', 'E10', 'Image', 'Tenth image'],
+    ]);
+    for (const [i, n] of [1, 10].entries()) {
+      const lesson = manifest.course.lessons[i];
+      expect(lesson.localized['en-GB'].video?.durationSeconds).toBe(n * 100);
+      expect(lesson.exhibits).toHaveLength(1);
+      const exhibit = lesson.exhibits![0];
+      expect(await archive.file(exhibit.file!)!.async('string')).toBe(`image-${n}`);
+      expect(await archive.file(exhibit.thumbnail!)!.async('string')).toBe(`thumb-${n}`);
+    }
+  });
+
+  it('blocks another lesson from reusing the same exhibit number', async () => {
+    await expect(convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First'],
+      ['L10', 'Lesson 10', 'E001', 'Image', 'Second'],
+    ])).rejects.toThrow(/Exhibits.*2.*3.*L1.*L10.*E001/);
+  });
+
+  it('reports both conflicting rows instead of silently renumbering a duplicate', async () => {
+    await expect(convert([
+      ['L1', 'Lesson 1', 'E01', 'Image', 'First'],
+      ['L1', 'Lesson 1', 'e01', 'Image', 'Second'],
+    ])).rejects.toThrow(/Exhibits.*2.*3.*L1.*E01/);
+  });
+
+  it('rejects a contradictory lesson ID and label before assigning the exhibit', async () => {
+    await expect(convert([['L10', 'Lesson 1', 'E01', 'Image', 'Tenth']]))
+      .rejects.toThrow(/Exhibits.*2.*L10.*Lesson 1/);
+  });
+});
+
+describe('legacy exhibit media ownership', () => {
+  async function convert(names: string[]) {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['课程标题', 'Test']]), 'course info');
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([1, 10].flatMap(n => [
+      ['Lesson ' + n], ['标题', 'Title ' + n], ['视频开始节点'], ['', '', '', 0, 'Image ' + n],
+    ])), 'Lessons');
+    for (const name of ['exploration-reading list', 'knowledge test', 'application test']) {
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([]), name);
+    }
+    const zip = new JSZip();
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    for (const name of names) zip.file(name, name);
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    return { manifest: await readManifest(built.bytes), archive: await JSZip.loadAsync(built.bytes) };
+  }
+
+  it('matches lesson and exhibit numbers exactly even with reversed files', async () => {
+    const { manifest, archive } = await convert([
+      'Lesson 1-exhibit-10.png', 'Lesson 10-exhibit-1.png', 'Lesson 1-exhibit-1.png',
+      'Lesson 10-exhibit1缩略图.png', 'Lesson 1-exhibit1缩略图.png',
+    ]);
+    for (const [i, n] of [1, 10].entries()) {
+      const exhibit = manifest.course.lessons[i].exhibits![0];
+      expect(await archive.file(exhibit.file!)!.async('string')).toBe('Lesson ' + n + '-exhibit-1.png');
+      expect(await archive.file(exhibit.thumbnail!)!.async('string')).toBe('Lesson ' + n + '-exhibit1缩略图.png');
+    }
+  });
+
+  it('rejects an unscoped file that could belong to either lesson', async () => {
+    await expect(convert(['exhibit-1.png'])).rejects.toThrow(/exhibit-1.png.*课时/);
+  });
+});
+
 describe('buildPackageFromRawZip video times (Modeling life)', () => {
   async function build(
     starts: unknown[],
     trigger: unknown,
     readingType = 'Other',
+    secondTrigger?: string,
   ) {
     const zip = new JSZip();
     zip.file(
       'Course_Content_Template_modeling_life.xlsx',
-      timedWorkbook(starts, trigger, readingType),
+      timedWorkbook(starts, trigger, readingType, secondTrigger),
     );
     zip.file('Lesson 1视频课件.mp4', fakeMp4(1469));
     zip.file('lesson1-exhibit-1.png', Buffer.from('png'));
+    if (secondTrigger) zip.file('lesson1-exhibit-2.png', Buffer.from('png-2'));
     const built = await buildPackageFromRawZip(
       await zip.generateAsync({ type: 'nodebuffer' }),
     );
@@ -237,9 +349,36 @@ describe('buildPackageFromRawZip video times (Modeling life)', () => {
       19 * 60 + 35,
     ]);
     expect(video?.exhibitTriggers).toEqual([
-      { timeSeconds: 160, exhibitRef: 'E01' },
+      { timeSeconds: 160, endTimeSeconds: null, exhibitRef: 'E01' },
     ]);
     expect(built.warnings.join('\n')).not.toContain('超出视频时长');
+  });
+
+  it('preserves explicit exhibit windows and legacy point times in the video template', async () => {
+    const { manifest } = await build(['00:10'], '02:40–03:05, 05:00');
+    expect(manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers).toEqual([
+      { timeSeconds: 160, endTimeSeconds: 185, exhibitRef: 'E01' },
+      { timeSeconds: 300, endTimeSeconds: null, exhibitRef: 'E01' },
+    ]);
+  });
+
+  it('reports the exact cell of a malformed range and accepts a legacy dash', async () => {
+    await expect(build(['00:01'], '00:03, 00:10–bad')).rejects.toThrow(/Exhibits K2/);
+    await expect(build(['00:01'], '00:10–00:12–00:15')).rejects.toThrow(/Exhibits K2/);
+    const { manifest } = await build(['00:01'], '-');
+    expect(manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers ?? []).toEqual([]);
+  });
+
+  it('rejects two overlapping new default windows created by an Excel import', async () => {
+    const { manifest } = await build(['00:01'], '00:10', 'Other', '00:20');
+    const triggers = manifest.course.lessons[0].localized['en-GB'].video?.exhibitTriggers;
+    expect(triggers).toEqual([
+      { timeSeconds: 10, endTimeSeconds: null, exhibitRef: 'E01' },
+      { timeSeconds: 20, endTimeSeconds: null, exhibitRef: 'E02' },
+    ]);
+    expect(validateCourseContent(manifest.course).errors).toContainEqual(
+      expect.objectContaining({ code: 'OVERLAPPING_TRIGGER_WINDOWS' }),
+    );
   });
 
   it('flags learning points and triggers beyond the video length', async () => {

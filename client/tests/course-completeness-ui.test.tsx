@@ -1,3 +1,4 @@
+import { acceptStudy } from './support/study-fixture'
 import './support/dom'
 
 import assert from 'node:assert/strict'
@@ -140,21 +141,20 @@ test('bilingual video issues stay in their language pane and save/reload keeps E
     assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*English/)
     assert.doesNotMatch(screen.getByTestId('video-study-panel').textContent ?? '', /Video is required|At least 1 learning point/)
 
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}`, { data: sample })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`, { data: { points: [{ id: 'video-point-1', code: 'V1' }, { id: 'video-point-2', code: 'V2' }] } })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/triggers`, { data: { triggers: [] } })
-    server.on('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/readings`, { data: { readings: [] } })
+    const path = `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/study`
+    server.on('PUT', path, call => acceptStudy(sample,call))
+    fireEvent.change(screen.getAllByTestId('point-title')[0],{target:{value:'English edit'}})
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`).length, 1))
-    const saved = server.callsTo('PUT', `/api/backoffice/courses/${sample.id}/lessons/${lesson.id}/learning-points`)[0].body as { language: string; points: Array<{ title: string; timeSeconds: number }> }
-    assert.equal(saved.language, 'en-GB')
-    assert.deepEqual(saved.points.map(({ title, timeSeconds }) => ({ title, timeSeconds })), [
-      { title: 'English title', timeSeconds: 17 },
-      { title: '中文标题', timeSeconds: 17 },
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+    const saved = server.callsTo('PUT',path)[0].body as { language:string; patch:{points:Array<{title:string;timeSeconds:number}>} }
+    assert.equal(saved.language,'en-GB')
+    assert.deepEqual(saved.patch.points.map(({title,timeSeconds})=>({title,timeSeconds})),[
+      {title:'English edit',timeSeconds:17},
+      {title:'中文标题',timeSeconds:17},
     ])
     assert.equal(server.callsTo('GET', `/api/backoffice/courses/${sample.id}`).length, 2, 'save reloads the course detail')
 
-    fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
     await waitFor(() => assert.match(screen.getByTestId('video-learning-points-title').textContent ?? '', /Video learning points.*Chinese/))
     const content = screen.getByTestId('video-study-panel').textContent ?? ''
     assert.match(content, /Video is required/)
@@ -252,7 +252,7 @@ test('Bug 1: zh-CN without localization entry or video does not inherit en-GB vi
     assert.match(screen.getByTestId('video-study-panel').textContent ?? '', /demo-en\.mp4/)
     assert.match(screen.getByTestId('content-lessons').textContent ?? '', /8:17/)
 
-    fireEvent.click(screen.getByTestId('study-lang-zh-CN'))
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
     await waitFor(() => assert.match(screen.getByTestId('video-study-panel').textContent ?? '', /No video yet/))
     assert.doesNotMatch(screen.getByTestId('video-study-panel').textContent ?? '', /demo-en\.mp4/)
     assert.doesNotMatch(screen.getByTestId('content-lessons').textContent ?? '', /8:17/)
@@ -296,12 +296,16 @@ test('Bug 2 & BUG-0399: Content tab keeps the top language dropdown and in-card 
     await screen.findByTestId('study-lang-en-GB')
 
     // The shared language selector stays available in the page header on Course Content.
-    assert.ok(document.querySelector('.course-ui-lang select'))
+    assert.equal(screen.getAllByRole('combobox', { name: 'Content language' }).length, 1)
 
     const enPill = screen.getByTestId('study-lang-en-GB')
     const zhPill = screen.getByTestId('study-lang-zh-CN')
-    assert.equal(enPill.getAttribute('aria-pressed'), 'true')
-    assert.equal(zhPill.getAttribute('aria-pressed'), 'false')
+    assert.equal(enPill.getAttribute('aria-current'), 'true')
+    assert.equal(zhPill.getAttribute('aria-current'), null)
+    assert.equal(enPill.tagName, 'SPAN')
+    assert.equal(zhPill.tagName, 'SPAN')
+    fireEvent.click(zhPill)
+    assert.equal(enPill.getAttribute('aria-current'), 'true')
     assert.match(enPill.textContent ?? '', /English.*✓/)
     assert.match(zhPill.textContent ?? '', /Chinese.*!/)
 
@@ -310,20 +314,20 @@ test('Bug 2 & BUG-0399: Content tab keeps the top language dropdown and in-card 
     assert.match(videoBtn.textContent ?? '', /Video.*✓/)
     assert.match(textBtn.textContent ?? '', /Text.*✓/)
 
-    // Edit EN video LP title so EN becomes dirty, then switch to ZH via in-card pill
+    // Edit EN video LP title so EN becomes dirty, then switch to ZH via top selector
     fireEvent.change(screen.getByTestId('point-title'), { target: { value: 'Dirty EN LP' } })
-    fireEvent.click(zhPill)
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
 
-    assert.equal(screen.getByTestId('study-lang-zh-CN').getAttribute('aria-pressed'), 'true')
+    assert.equal(screen.getByTestId('study-lang-zh-CN').getAttribute('aria-current'), 'true')
     assert.match(screen.getByTestId('study-tab-video').textContent ?? '', /Video.*!/)
     assert.match(screen.getByTestId('study-tab-text').textContent ?? '', /Text.*!/)
     await waitFor(() => {
       assert.ok(screen.getByTestId('study-lang-dirty-en-GB'))
     })
 
-    // Switch back via in-card EN pill and verify dirty dot disappears on active pill
-    fireEvent.click(screen.getByTestId('study-lang-en-GB'))
-    assert.equal(screen.getByTestId('study-lang-en-GB').getAttribute('aria-pressed'), 'true')
+    // Switch back via top selector and verify dirty dot disappears on active pill
+    fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'en-GB' } })
+    assert.equal(screen.getByTestId('study-lang-en-GB').getAttribute('aria-current'), 'true')
     absent(screen.queryByTestId('study-lang-dirty-en-GB'))
   } finally {
     server.restore()

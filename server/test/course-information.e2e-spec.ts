@@ -19,6 +19,7 @@ interface CourseDetail {
   localizations: Array<{
     language: string;
     title: string;
+    licensor?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;
@@ -381,6 +382,22 @@ describe('Course Information (e2e)', () => {
   });
 
   describe('PUT :id/information', () => {
+    it('round-trips both licensors and clears just one without changing credits from an old client', async () => {
+      const course = await fixtures.createCourse(agent, { title: 'Licence' });
+      const path = `/api/backoffice/courses/${course.id}`;
+      const save = (localizations: Record<string, unknown>) =>
+        agent.put(path + '/information').send({ localizations }).expect(200);
+      const read = async () => {
+        const response: SuccessResponse<CourseDetail> = await agent.get(path).expect(200);
+        return Object.fromEntries(response.body.data.localizations.map(loc => [loc.language, loc.licensor]));
+      };
+      await save({ 'en-GB': { licensor: 'Academy, S&T' }, 'zh-CN': { licensor: '理工学院' } });
+      await save({ 'en-GB': { title: 'New title' } });
+      expect(await read()).toMatchObject({ 'en-GB': 'Academy, S&T', 'zh-CN': '理工学院' });
+      await save({ 'zh-CN': { licensor: '' } });
+      expect(await read()).toMatchObject({ 'en-GB': 'Academy, S&T', 'zh-CN': null });
+    });
+
     it('saves the whole of step 1 in one request and returns the course with its issues', async () => {
       const category = await createCategory();
       const course = await fixtures.createCourse(agent, {

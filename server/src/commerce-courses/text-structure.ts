@@ -61,6 +61,32 @@ export function parseTextStructure(
   });
 }
 
+/**
+ * Text up to and including a configured learning point. Stamps take precedence
+ * over historical titles. An ambiguous boundary never grants the whole article.
+ */
+export function previewTextThroughPoint(
+  html: string,
+  code: string | null,
+  points: ReadonlyArray<{ code: string; title: string }>,
+): string {
+  if (!code) return '';
+  const matches = [...html.matchAll(HEADING)];
+  const headings = parseTextStructure(html);
+  const stamped = headings.filter((heading) => heading.code === code);
+  if (stamped.length > 1) return '';
+  let cutoff = stamped[0];
+  if (!cutoff) {
+    const point = points.find((row) => row.code === code);
+    const named = headings.filter(
+      (heading) => !heading.code && heading.title === point?.title,
+    );
+    if (named.length !== 1) return '';
+    cutoff = named[0];
+  }
+  return html.slice(0, matches[cutoff.index + 1]?.index ?? html.length);
+}
+
 /** 一个 H1 开头标签，或任何带展品 id / 编号的标签（编辑器插入的展品卡片）。 */
 const HEADING_OR_EXHIBIT_REF =
   /<h1\b[^>]*>|<[a-z][a-z0-9]*\b[^>]*\bdata-exhibit-(?:code|id)\s*=[^>]*>/gi;
@@ -78,8 +104,14 @@ export function exhibitCardPositions(
   html: string | null | undefined,
   exhibit: { id: string; code: string },
 ): number[] {
+  return exhibitCards(html)
+    .filter((card) => card.id === exhibit.id || card.code === exhibit.code)
+    .map((card) => card.position);
+}
+
+export function exhibitCards(html: string | null | undefined) {
   if (!html) return [];
-  const positions: number[] = [];
+  const cards: Array<{ id: string; code: string; position: number }> = [];
   let headings = 0;
   for (const match of html.matchAll(HEADING_OR_EXHIBIT_REF)) {
     const tag = match[0];
@@ -91,11 +123,9 @@ export function exhibitCardPositions(
     const code = EXHIBIT_CODE_ATTRIBUTE.exec(tag);
     const cardId = (id?.[1] ?? id?.[2] ?? '').trim();
     const cardCode = (code?.[1] ?? code?.[2] ?? '').trim();
-    if (cardId === exhibit.id || cardCode === exhibit.code) {
-      positions.push(headings);
-    }
+    cards.push({ id: cardId, code: cardCode, position: headings });
   }
-  return positions;
+  return cards;
 }
 
 /**

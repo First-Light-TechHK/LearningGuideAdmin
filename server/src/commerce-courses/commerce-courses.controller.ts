@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Headers,
   Param,
   Post,
   Put,
@@ -33,17 +34,22 @@ import {
 import { PackageJobsService } from './package-jobs.service';
 import { PackageWorker } from './package-worker';
 import { PackageError } from './package-inspector';
-import { PublishingService } from './publishing.service';
+import { parseChangeStatusBody, PublishingService } from './publishing.service';
 import { TrialService } from './trial.service';
 import { PricingService } from './pricing.service';
 import { PreviewService } from './preview.service';
-import { CourseAuthoringService } from './course-authoring.service';
+import {
+  type ApplicationTestBody,
+  CourseAuthoringService,
+} from './course-authoring.service';
 import { MediaUploadService } from './media-upload.service';
 import { PortalPreviewService } from './portal-preview.service';
 import { PortalProjectionService } from './portal-projection.service';
 import { sendMedia } from './media-stream';
 import { CourseStorageService } from './storage.service';
-import { DraftRevisionInterceptor } from './draft-revision';
+import type { LegacyRevision } from './course-write';
+import { StudySaveService } from './study-save.service';
+import { DraftRevisionInterceptor, DraftRevision, etagFor } from './draft-revision';
 import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
 import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
@@ -79,6 +85,7 @@ export class CommerceCoursesController {
     private readonly pricing: PricingService,
     private readonly preview: PreviewService,
     private readonly authoring: CourseAuthoringService,
+    private readonly study: StudySaveService,
     private readonly mediaUploads: MediaUploadService,
     private readonly portalPreview: PortalPreviewService,
     private readonly portalProjection: PortalProjectionService,
@@ -172,8 +179,9 @@ export class CommerceCoursesController {
   previewCourse(
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
-    return this.preview.preview(id, versionId || undefined);
+    return this.preview.preview(id, versionId || undefined, contentLanguage);
   }
 
   /** 生成短时效课程预览链接（Admin 自建 Portal 风格预览页）。 */
@@ -182,11 +190,13 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Query('versionId') versionId?: string,
     @Query('locale') locale?: string,
+    @Query('contentLanguage') contentLanguage?: string,
   ) {
     return this.portalPreview.createLink(
       id,
       versionId || undefined,
       locale || undefined,
+      contentLanguage,
     );
   }
 
@@ -257,7 +267,11 @@ export class CommerceCoursesController {
         'Preview token does not match this course.',
       );
     }
-    const media = await this.portalProjection.getPreviewMediaBytes(id, assetId);
+    const media = await this.portalProjection.getPreviewMediaBytes(
+      id,
+      assetId,
+      payload.versionId ?? undefined,
+    );
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new PackageError('COURSE_MEDIA_NOT_FOUND', 404, 'Media not found.');
     }
@@ -298,8 +312,9 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Body() body: CourseUpdateBody,
     @Req() request: BackofficeRequest,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.courses.updateCourse(id, body, actor(request));
+    return this.courses.updateCourse(id, body, actor(request), revision);
   }
 
   /** 第一步（Course Information）整体保存：分类、两种语言的基本信息、追加学习语言，一个事务。 */
@@ -310,8 +325,9 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Body() body: unknown,
     @Req() request: BackofficeRequest,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.courses.updateInformation(id, body, actor(request));
+    return this.courses.updateInformation(id, body, actor(request), revision);
   }
 
   /** 只改这次发来的键：没发的课程名、概述、条目列表保持原样。 */
@@ -322,15 +338,16 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('language') language: string,
     @Body() body: unknown,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.courses.updateLocalization(id, language, body);
+    return this.courses.updateLocalization(id, language, body, revision);
   }
 
   @Post(':id/lessons')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(201)
-  createLesson(@Param('id') id: string, @Body() body: LessonCreateBody) {
-    return this.courses.createLesson(id, body);
+  createLesson(@Param('id') id: string, @Body() body: LessonCreateBody, @DraftRevision() revision: LegacyRevision) {
+    return this.courses.createLesson(id, body, revision);
   }
 
   @Put(':id/lessons/reorder')
@@ -339,8 +356,24 @@ export class CommerceCoursesController {
   reorderLessons(
     @Param('id') id: string,
     @Body() body: { lessonIds: string[] },
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.courses.reorderLessons(id, body.lessonIds);
+    return this.courses.reorderLessons(id, body.lessonIds, revision);
+  }
+
+  @Put(':id/lessons/:lessonId/study')
+  @HttpCode(200)
+  async saveStudy(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Req() request: BackofficeRequest,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const result = await this.study.save(id, lessonId, actor(request), ifMatch, body);
+    response.setHeader('ETag', etagFor(result.revision));
+    return result;
   }
 
   @Put(':id/lessons/:lessonId')
@@ -350,15 +383,16 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body() body: LessonUpdateBody,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.courses.updateLesson(id, lessonId, body);
+    return this.courses.updateLesson(id, lessonId, body, revision);
   }
 
   @Delete(':id/lessons/:lessonId')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
-  deleteLesson(@Param('id') id: string, @Param('lessonId') lessonId: string) {
-    return this.courses.deleteLesson(id, lessonId);
+  deleteLesson(@Param('id') id: string, @Param('lessonId') lessonId: string, @DraftRevision() revision: LegacyRevision) {
+    return this.courses.deleteLesson(id, lessonId, revision);
   }
 
   // ===== 课程内容创作（CM05–CM07）=====
@@ -427,42 +461,61 @@ export class CommerceCoursesController {
   }
 
   @Post(':id/cover')
-  @UseInterceptors(DraftRevisionInterceptor)
   @UseInterceptors(FileInterceptor('file'))
   uploadCover(
     @Param('id') id: string,
     @UploadedFile()
     file:
       { originalname: string; mimetype?: string; buffer: Buffer } | undefined,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.uploadCover(id, file);
+    return this.authoring.uploadCover(id, file, revision);
   }
 
   @Delete(':id/cover')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
-  deleteCover(@Param('id') id: string) {
-    return this.authoring.deleteCover(id);
+  deleteCover(@Param('id') id: string, @DraftRevision() revision: LegacyRevision) {
+    return this.authoring.deleteCover(id, revision);
+  }
+
+  @Get(':id/lessons/:lessonId/video-segments')
+  getLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Query('language') language: string,
+  ) {
+    return this.authoring.getLessonVideoSegments(id, lessonId, language);
+  }
+
+  @Put(':id/lessons/:lessonId/video-segments')
+  @HttpCode(200)
+  setLessonVideoSegments(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @Body() body: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+    @DraftRevision() revision: LegacyRevision,
+  ) {
+    return this.authoring.setLessonVideoSegments(id, lessonId, body ?? {}, revision);
   }
 
   @Put(':id/lessons/:lessonId/video')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   setLessonVideo(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body() body: { language: string; assetId: string },
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.setLessonVideo(
       id,
       lessonId,
       body.language,
       body.assetId,
+      revision,
     );
   }
 
   @Put(':id/lessons/:lessonId/learning-points')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveLearningPoints(
     @Param('id') id: string,
@@ -473,17 +526,18 @@ export class CommerceCoursesController {
       /** 每行：id、code（认已有的行）、title、timeSeconds（可以空）。 */
       points?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveVideoLearningPoints(
       id,
       lessonId,
       body.language,
       body.points ?? [],
+      revision,
     );
   }
 
   @Put(':id/lessons/:lessonId/triggers')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveTriggers(
     @Param('id') id: string,
@@ -494,17 +548,18 @@ export class CommerceCoursesController {
       /** 每行：exhibitId（可以还没选）、timeSeconds（可以空）。 */
       triggers?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveTriggers(
       id,
       lessonId,
       body.language,
       body.triggers ?? [],
+      revision,
     );
   }
 
   @Post(':id/lessons/:lessonId/exhibits')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(201)
   createExhibit(
     @Param('id') id: string,
@@ -519,13 +574,13 @@ export class CommerceCoursesController {
       sourceText?: string | null;
       localized?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.createExhibit(id, lessonId, body);
+    return this.authoring.createExhibit(id, lessonId, body, revision);
   }
 
   /** 必须写在 `:exhibitId` 之前，否则 `order` 会被当成展品 id。 */
   @Put(':id/lessons/:lessonId/exhibits/order')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   reorderExhibits(
     @Param('id') id: string,
@@ -535,12 +590,12 @@ export class CommerceCoursesController {
       /** 本课时全部展品的新顺序。 */
       exhibitIds?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.reorderExhibits(id, lessonId, body.exhibitIds);
+    return this.authoring.reorderExhibits(id, lessonId, body.exhibitIds, revision);
   }
 
   @Put(':id/lessons/:lessonId/exhibits/:exhibitId')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   updateExhibit(
     @Param('id') id: string,
@@ -554,124 +609,137 @@ export class CommerceCoursesController {
       sourceText?: string | null;
       localized?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.updateExhibit(id, lessonId, exhibitId, body);
+    return this.authoring.updateExhibit(id, lessonId, exhibitId, body, revision);
   }
 
   @Delete(':id/lessons/:lessonId/exhibits/:exhibitId')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   deleteExhibit(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Param('exhibitId') exhibitId: string,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.deleteExhibit(id, lessonId, exhibitId);
+    return this.authoring.deleteExhibit(id, lessonId, exhibitId, revision);
   }
 
   @Put(':id/lessons/:lessonId/readings')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveReadings(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       /** 已忽略：推荐阅读只有一份英文列表，存成 en-GB。 */
       language?: string;
       /** 每行：id（已有的行）、type（Book / Article / Paper / Other）、title、author、whyRecommended。 */
       readings?: unknown;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveReadings(
       id,
       lessonId,
       body.language,
       body.readings ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
+      revision,
     );
   }
 
   @Post(':id/docx')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 64 * 1024 * 1024 } }))
   parseDocx(
+    @Param('id') courseId: string,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
   ): Promise<{
     html: string;
     messages: Array<{ type: string; message: string }>;
   }> {
-    return this.authoring.parseDocx(file);
+    return this.authoring.parseDocx(file, courseId);
   }
 
   @Post(':id/readings/import')
-  @UseInterceptors(DraftRevisionInterceptor)
   @UseInterceptors(FileInterceptor('file'))
   importReadings(
     @Param('id') id: string,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.importReadings(id, file);
+    return this.authoring.importReadings(id, file, revision);
   }
 
   @Get(':id/readings/template')
   async readingsTemplate(@Param('id') id: string, @Res() res: Response) {
-    const csv = await this.authoring.downloadReadingTemplate(id);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    const workbook = await this.authoring.downloadReadingTemplate(id);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="readings-template.csv"',
+      'attachment; filename="readings-template.xlsx"',
     );
-    res.send(csv);
+    res.send(workbook);
   }
 
   @Put(':id/lessons/:lessonId/knowledge-test')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveKnowledgeTest(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
+    @Headers('if-match') ifMatch: string | undefined,
     @Body()
     body: {
+      expectedVersion?: string;
       enabled: boolean;
+      language?: string;
       questions: Array<{
         code?: string;
         question: string;
         referenceAnswer: string;
       }>;
     },
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.saveKnowledgeTest(
       id,
       lessonId,
       Boolean(body.enabled),
       body.questions ?? [],
+      body.expectedVersion ?? (ifMatch ? null : undefined),
+      body.language,
+      revision,
     );
   }
 
   @Put(':id/lessons/:lessonId/application-test')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   saveApplicationTest(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
     @Body()
-    body: { enabled: boolean; scenario?: string; referenceAnswer?: string },
+    body: ApplicationTestBody,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.saveApplicationTest(id, lessonId, body);
+    return this.authoring.saveApplicationTest(id, lessonId, body, revision);
   }
 
   @Post(':id/understanding/import')
-  @UseInterceptors(DraftRevisionInterceptor)
   @UseInterceptors(FileInterceptor('file'))
   importUnderstanding(
     @Param('id') id: string,
     @Body() body: { language?: string; lessonId?: string } | undefined,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
+    @DraftRevision() revision: LegacyRevision,
   ) {
     return this.authoring.importUnderstanding(
       id,
-      body?.language || 'en-GB',
+      body?.language,
       file,
       body?.lessonId,
+      revision,
     );
   }
 
@@ -688,21 +756,20 @@ export class CommerceCoursesController {
 
   // ===== 草稿 / 发布 / 版本（PRD §15）=====
   @Post(':id/publish')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   publish(
     @Param('id') id: string,
-    @Body() body: { notifyLearners?: boolean },
+    @Body() body: { notifyLearners?: boolean; confirmDuplicateTitle?: string },
     @Req() request: BackofficeRequest,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.publishing.publish(id, actor(request), body ?? {});
+    return this.publishing.publish(id, actor(request), body ?? {}, revision);
   }
 
   @Post(':id/delete-draft')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
-  deleteDraft(@Param('id') id: string, @Req() request: BackofficeRequest) {
-    return this.publishing.deleteDraft(id, actor(request));
+  deleteDraft(@Param('id') id: string, @Req() request: BackofficeRequest, @DraftRevision() revision: LegacyRevision) {
+    return this.publishing.deleteDraft(id, actor(request), revision);
   }
 
   // 契约：{ status: "ONLINE"|"HIDDEN"|"OFFLINE", reason } 两项都必填；
@@ -717,15 +784,48 @@ export class CommerceCoursesController {
     return this.publishing.changeStatus(id, body, actor(request));
   }
 
+  @Post(':id/archive')
+  @HttpCode(200)
+  async archiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    const { archivedAt } = await this.courses.archiveCourse(
+      id,
+      actor(request),
+      reason,
+    );
+    return { archivedAt, liveStatus: 'OFFLINE' };
+  }
+
+  @Post(':id/unarchive')
+  @HttpCode(200)
+  unarchiveCourse(
+    @Param('id') id: string,
+    @Body() body: { reason?: unknown },
+    @Req() request: BackofficeRequest,
+  ) {
+    const { reason } = parseChangeStatusBody({
+      status: 'OFFLINE',
+      reason: body?.reason,
+    });
+    return this.courses.unarchiveCourse(id, actor(request), reason);
+  }
+
   @Post(':id/restore')
-  @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
   restore(
     @Param('id') id: string,
     @Body() body: { versionId: string },
     @Req() request: BackofficeRequest,
+    @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.publishing.restore(id, body.versionId, actor(request));
+    return this.publishing.restore(id, body.versionId, actor(request), revision);
   }
 
   // ===== Trial（不生成版本，PRD §14）=====

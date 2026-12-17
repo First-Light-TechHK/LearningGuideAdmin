@@ -3,6 +3,8 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
 import { convertDocxToHtml } from './docx-to-html';
+import { exhibitCodeKey, lessonNumber } from './code-allocator';
+import { packageMediaPath } from './snapshot';
 import { mp4DurationSeconds } from './media-duration';
 import type {
   ExhibitType,
@@ -103,7 +105,7 @@ function warnTimesBeyondVideo(
   video: {
     durationSeconds?: number;
     learningPoints: { timeSeconds: number; title: string }[];
-    exhibitTriggers?: { timeSeconds: number; exhibitRef: string }[];
+    exhibitTriggers?: { timeSeconds: number; endTimeSeconds?: number | null; exhibitRef: string }[];
   } | null,
   warnings: string[],
 ): void {
@@ -115,7 +117,7 @@ function warnTimesBeyondVideo(
         `Lesson ${lessonNo} 视频学习点「${lp.title}」时间 ${formatClock(lp.timeSeconds)} 超出视频时长 ${formatClock(duration)}（${language}）`,
       );
   for (const trigger of video.exhibitTriggers ?? [])
-    if (trigger.timeSeconds > duration)
+    if (trigger.timeSeconds > duration || (trigger.endTimeSeconds != null && trigger.endTimeSeconds > duration))
       warnings.push(
         `Lesson ${lessonNo} 展品 ${trigger.exhibitRef} 触发时间 ${formatClock(trigger.timeSeconds)} 超出视频时长 ${formatClock(duration)}（${language}）`,
       );
@@ -252,17 +254,17 @@ function parseKnowledge(
   return map;
 }
 
-function parseApplications(
-  rows: unknown[][],
-): Map<number, { scenario: string; referenceAnswer?: string }> {
-  const map = new Map<number, { scenario: string; referenceAnswer?: string }>();
+function parseApplications(rows: unknown[][]) {
+  const map = new Map<number, { scenario: string; referenceAnswer?: string; assessmentCriteria?: string; questions: Array<{ id: string; question: string; referenceAnswer: string }> }>();
   for (const row of rows.slice(1)) {
     const m = /Lesson\s+(\d+)/i.exec(cell(row?.[0]));
-    if (m)
-      map.set(Number(m[1]), {
-        scenario: cell(row[1]),
-        referenceAnswer: cell(row[2]) || undefined,
-      });
+    const question = cell(row[1]);
+    if (!m || !question) continue;
+    const lesson = Number(m[1]), existing = map.get(lesson);
+    const answer = cell(row[2]);
+    const questions = [...(existing?.questions ?? []), { id: `A-${lesson}-${(existing?.questions.length ?? 0) + 1}`, question, referenceAnswer: answer }];
+    map.set(lesson, { scenario: questions[0].question, referenceAnswer: questions[0].referenceAnswer || undefined,
+      assessmentCriteria: existing?.assessmentCriteria ?? (cell(row[3]) || undefined), questions });
   }
   return map;
 }
@@ -286,14 +288,10 @@ function lessonNameMatch(
   lessonId: string,
   lessonNo: number,
 ): boolean {
-  const id = lessonId.toLowerCase();
-  if (id && name.includes(id)) return true;
-  return (
-    name.includes(`lesson ${lessonNo}`) ||
-    name.includes(`lesson${lessonNo}`) ||
-    name.includes(`lesson_${lessonNo}`) ||
-    name.includes(`l${String(lessonNo).padStart(3, '0')}`)
-  );
+  const numbered = /(?:^|[^a-z0-9])lesson[\s_-]*(\d+)/i.exec(name);
+  if (numbered) return Number(numbered[1]) === lessonNo;
+  const escaped = lessonId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^a-z0-9])' + escaped + '(?![a-z0-9])', 'i').test(name);
 }
 
 function parseStudyMode(value: string): LearningMode {
@@ -386,7 +384,14 @@ export async function buildPackageFromRawZip(
       xlsxFiles.push({ base, entry: file });
       continue;
     }
-    media.set(base.toLowerCase(), await file.async('nodebuffer'));
+    const key = base.toLowerCase();
+    const bytes = await file.async('nodebuffer');
+    const previous = media.get(key);
+    if (previous && !previous.equals(bytes) &&
+        (isImageName(key) || isVideoName(key) || isModelName(key) || isDocxName(key))) {
+      throw new Error(`素材文件重名且内容不同：${base}，请在文件名中注明课时和展品编号`);
+    }
+    media.set(key, bytes);
   }
   if (!xlsxFiles.length)
     throw new Error('原始素材 ZIP 中找不到 Excel（.xlsx）模板文件');
@@ -494,16 +499,23 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
   return out.filter((l) => l.titleEn || l.titleZh || l.points.length > 0);
 }
 
-function parseTriggerTimes(value: unknown): number[] {
+function parseTriggerTimes(value: unknown, address: string): Array<{ timeSeconds: number; endTimeSeconds: number | null }> {
   if (value === null || value === undefined || value === '') return [];
-  if (typeof value === 'number') {
-    const s = templateSeconds(value);
-    return s === null ? [] : [s];
-  }
-  return cell(value)
-    .split(/[,，]/)
-    .map((part) => templateSeconds(part.trim()))
-    .filter((n): n is number => n !== null && Number.isFinite(n));
+  const parts = typeof value === 'number' ? [value] : cell(value).split(/[,，]/);
+  return parts.flatMap((part) => {
+    const range = typeof part === 'string' ? part.trim().split(/\s*[-–—]\s*/) : [part];
+    // A dash is a common placeholder in old templates. A nonempty range,
+    // however, must never silently disappear when either endpoint is malformed.
+    if (typeof part === 'string' && /^(?:[-–—]|n\/a)?$/i.test(part.trim())) return [];
+    const start = templateSeconds(range[0]);
+    const end = range.length === 2 ? templateSeconds(range[1]) : null;
+    if (range.length > 2 || start === null || (range.length === 2 && end === null)) {
+      throw new Error(`Exhibits ${address} 展品触发时间无效，请填写 mm:ss 或 mm:ss–mm:ss`);
+    }
+    // This is a new authoring operation, even when the default duration
+    // is selected. Only a historical package can omit the field entirely.
+    return [{ timeSeconds: start, endTimeSeconds: end }];
+  });
 }
 
 function mapExhibitType(value: string, fileName?: string): ExhibitType {
@@ -528,6 +540,7 @@ function mapReadingType(value: string): PackageReading['type'] {
 }
 
 interface ExhibitRow {
+  rowNumber: number;
   refId: string;
   lessonLabel: string;
   code: string;
@@ -537,28 +550,30 @@ interface ExhibitRow {
   descEn: string;
   descZh: string;
   sourceEn: string;
-  triggersEn: number[];
-  triggersZh: number[];
+  triggersEn: Array<{ timeSeconds: number; endTimeSeconds: number | null }>;
+  triggersZh: Array<{ timeSeconds: number; endTimeSeconds: number | null }>;
 }
 
 function parseExhibitRows(rows: unknown[][]): ExhibitRow[] {
   const out: ExhibitRow[] = [];
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     if (!row) continue;
     const refId = cell(row[0]).toUpperCase();
     const codeRaw = cell(row[2]).toUpperCase();
     // 跳过表头 / 说明行（如 "Exhibit ID / Exhibit ID"）
     if (/^EXHIBIT\s*ID$/.test(refId) || /^EXHIBIT\s*ID$/.test(codeRaw))
       continue;
-    if (!refId && !codeRaw) continue;
+    // The distributed workbook starts with a section title and single-cell instructions.
+    if (!codeRaw && !row.slice(1).some(value => cell(value)) && !/-E\d+$/i.test(refId)) continue;
     // 展品编号优先取第 3 列；没有则从第一列全 ID 末尾推导（SCI001-L01-E01 -> E01）
     let code = codeRaw;
     if (!code) {
-      const m = /([A-Za-z]*\d+)$/.exec(refId);
+      const m = /-([A-Za-z]*\d+)$/.exec(refId);
       code = m ? m[1] : '';
     }
-    if (!code) continue;
+    if (!code) throw new Error(`Exhibits 第 ${index + 1} 行缺少展品编号`);
     out.push({
+      rowNumber: index + 1,
       refId,
       lessonLabel: cell(row[1]),
       code,
@@ -568,11 +583,52 @@ function parseExhibitRows(rows: unknown[][]): ExhibitRow[] {
       descEn: cell(row[6]),
       descZh: cell(row[7]),
       sourceEn: cell(row[8]),
-      triggersEn: parseTriggerTimes(row[10]),
-      triggersZh: parseTriggerTimes(row[11]),
+      triggersEn: parseTriggerTimes(row[10], `K${index + 1}`),
+      triggersZh: parseTriggerTimes(row[11], `L${index + 1}`),
     });
   }
   return out;
+}
+
+function groupExhibits(rows: ExhibitRow[], lessons: NewLesson[], courseCode: string) {
+  const groups = new Map<string, ExhibitRow[]>();
+  const lessonNumbers = new Set<number>();
+  const owners = new Map<number, string>();
+  const exhibits = new Map<string, { lessonId: string; row: number }>();
+  for (const lesson of lessons) {
+    if (groups.has(lesson.id) || lessonNumbers.has(lesson.no)) {
+      throw new Error('Lessons 课时编号或序号重复：' + lesson.id + ' / Lesson ' + lesson.no);
+    }
+    const number = lessonNumber(lesson.id, lesson.no);
+    const owner = owners.get(number);
+    if (owner) throw new Error(`Lessons 课时编号重复：${owner} / ${lesson.id}`);
+    owners.set(number, lesson.id);
+    groups.set(lesson.id, []);
+    lessonNumbers.add(lesson.no);
+  }
+  for (const row of rows) {
+    const label = /lesson\s*(\d+)/i.exec(row.lessonLabel);
+    const matches = lessons.filter(({ id, no }) => {
+      if (label && Number(label[1]) !== no) return false;
+      if (!row.refId) return Boolean(label);
+      return row.refId === id || row.refId === id + '-' + row.code ||
+        row.refId === courseCode + '-' + id + '-' + row.code;
+    });
+    if (matches.length !== 1) {
+      throw new Error(`Exhibits 第 ${row.rowNumber} 行，课时编号与序号无法唯一匹配：${row.refId} / ${row.lessonLabel}`);
+    }
+    const lessonId = matches[0].id;
+    const group = groups.get(lessonId)!;
+    const key = exhibitCodeKey(row.code);
+    const existing = exhibits.get(key);
+    if (existing) {
+      const lessonNames = existing.lessonId === lessonId ? lessonId : existing.lessonId + ' / ' + lessonId;
+      throw new Error(`Exhibits 第 ${existing.row}、${row.rowNumber} 行，课时 ${lessonNames} 的展品编号 ${row.code} 重复，请修改编号并核对媒体文件`);
+    }
+    exhibits.set(key, { lessonId, row: row.rowNumber });
+    group.push(row);
+  }
+  return groups;
 }
 
 async function buildNewTemplatePackage(
@@ -709,14 +765,15 @@ async function buildNewTemplatePackage(
     (a, b) => a.no - b.no,
   );
   if (!lessonDefs.length) throw new Error('Lessons 工作表没有可导入的课时');
-  const exhibitRows = parseExhibitRows(sheetRows(wb, 'Exhibits'));
+  for (const def of lessonDefs) def.id ||= `L${String(def.no).padStart(3, '0')}`;
+  const exhibitRows = groupExhibits(parseExhibitRows(sheetRows(wb, 'Exhibits')), lessonDefs, courseCode);
   const readingRows = sheetRows(wb, 'Reading list');
   const knowledgeRows = sheetRows(wb, 'Knowledge test');
   const applicationRows = sheetRows(wb, 'Application test');
 
   const pkgLessons: PackageLesson[] = [];
   for (const def of lessonDefs) {
-    const lessonId = def.id || `L${String(def.no).padStart(3, '0')}`;
+    const lessonId = def.id;
     const localized: Record<string, PackageLesson['localized'][string]> = {};
 
     // 文本正文：优先同目录 docx
@@ -746,7 +803,7 @@ async function buildNewTemplatePackage(
       const videoFile = findMedia(
         media,
         (n) =>
-          isVideoName(n) &&
+          isVideoName(n) && !/exhibit/i.test(n) &&
           lessonNameMatch(n, lessonId, def.no) &&
           isZhName(n) === isZh,
       );
@@ -795,33 +852,17 @@ async function buildNewTemplatePackage(
     }
 
     // 展品
-    const lessonExhibitRows = exhibitRows.filter((r) => {
-      if (r.refId.startsWith(lessonId.toUpperCase())) return true;
-      const m = /lesson\s*(\d+)/i.exec(r.lessonLabel);
-      return m ? Number(m[1]) === def.no : false;
-    });
-    const usedCodes = new Set<string>();
     const exhibits: PackageExhibit[] = [];
-    for (const ex of lessonExhibitRows) {
-      let code = ex.code;
-      if (usedCodes.has(code)) {
-        let n = 2;
-        while (usedCodes.has(`${ex.code}-${n}`)) n++;
-        code = `${ex.code}-${n}`;
-        warnings.push(
-          `Lesson ${def.no} 展品编号 ${ex.code} 重复，已改为 ${code}`,
-        );
-      }
-      usedCodes.add(code);
+    for (const ex of exhibitRows.get(lessonId)!) {
+      const code = ex.code;
       // 媒体匹配：按“课时号 + 展品号”匹配（lesson1-exhibit-1.png / lesson1-exhibit1缩略图.png 等）
       const exNum = Number((/\d+/.exec(ex.code) || [])[0] || 0);
-      const lessonNoRe = new RegExp(`lesson\\s*0*${def.no}(?!\\d)`, 'i');
       const exhibitRe = exNum
         ? new RegExp(`exhibit[\\s_-]?0*${exNum}(?!\\d)`, 'i')
         : null;
       const matchExhibitMedia = (n: string) => {
         const base = (n.split('/').pop() ?? n).toLowerCase();
-        if (!lessonNoRe.test(base)) return false;
+        if (!lessonNameMatch(base, lessonId, def.no)) return false;
         return exhibitRe ? exhibitRe.test(base) : /exhibit/i.test(base);
       };
       const image = findMedia(
@@ -837,7 +878,7 @@ async function buildNewTemplatePackage(
         );
         continue;
       }
-      const file = `media/exhibits/${code}${extOf(image.name)}`;
+      const file = packageMediaPath.exhibit(lessonId, code, extOf(image.name).slice(1));
       pkg.add(file, image.bytes);
       const thumb = findMedia(
         media,
@@ -845,7 +886,7 @@ async function buildNewTemplatePackage(
       );
       let thumbnail: string | undefined;
       if (thumb) {
-        thumbnail = `media/exhibits/${code}.thumb${extOf(thumb.name)}`;
+        thumbnail = packageMediaPath.exhibitThumb(lessonId, code, extOf(thumb.name).slice(1));
         pkg.add(thumbnail, thumb.bytes);
       }
       const localizedEx: PackageExhibit['localized'] = {};
@@ -873,7 +914,7 @@ async function buildNewTemplatePackage(
           loc.video.exhibitTriggers = loc.video.exhibitTriggers ?? [];
           for (const t of times)
             loc.video.exhibitTriggers.push({
-              timeSeconds: t,
+              ...t,
               exhibitRef: code,
             });
         }
@@ -916,16 +957,25 @@ async function buildNewTemplatePackage(
         referenceAnswer: cell(row[4]) || cell(row[6]) || undefined,
       });
     }
-    const appRow = applicationRows.find(
-      (row) => row && cell(row[0]).toUpperCase() === lessonId,
+    const appRows = applicationRows.filter(row => row && cell(row[0]).toUpperCase() === lessonId);
+    const applicationFor = (language: string) => {
+      const zh = language === 'zh-CN';
+      const rows = appRows.flatMap((row, index) => {
+        const question = cell(row[zh ? 4 : 2]);
+        return question ? [{ id: `A-${def.no}-${index + 1}`, question, referenceAnswer: cell(row[zh ? 5 : 3]) }] : [];
+      });
+      if (!rows.length) return;
+      return { enabled: true, scenario: rows[0].question, referenceAnswer: rows[0].referenceAnswer,
+        assessmentCriteria: cell(appRows[0][zh ? 7 : 6]) || undefined, questions: rows };
+    };
+    const otherApplications = Object.fromEntries(
+      languages.flatMap((language) => {
+        const applicationTest = applicationFor(language);
+        return language !== defaultContentLanguage && applicationTest
+          ? [[language, { applicationTest }]]
+          : [];
+      }),
     );
-    const appTest = appRow
-      ? {
-          enabled: true,
-          scenario: cell(appRow[2]) || cell(appRow[4]),
-          referenceAnswer: cell(appRow[3]) || cell(appRow[5]) || undefined,
-        }
-      : undefined;
 
     pkgLessons.push({
       code: lessonId,
@@ -934,7 +984,10 @@ async function buildNewTemplatePackage(
       exhibits,
       recommendedReading: readings.length ? { 'en-GB': readings } : {},
       knowledgeTest: { enabled: questions.length > 0, questions },
-      applicationTest: appTest && appTest.scenario ? appTest : undefined,
+      applicationTest: applicationFor(defaultContentLanguage),
+      ...(Object.keys(otherApplications).length
+        ? { understandingByLanguage: otherApplications }
+        : {}),
     });
   }
 
@@ -1089,14 +1142,14 @@ async function buildLegacyPackage(
       findMedia(
         media,
         (n) =>
-          n.includes(`lesson ${lesson.no}`) &&
+          lessonNameMatch(n, code, lesson.no) &&
           n.includes('文本课件') &&
           n.endsWith('.docx'),
       ) ||
       findMedia(
         media,
         (n) =>
-          n.includes(`lesson ${lesson.no}`) &&
+          lessonNameMatch(n, code, lesson.no) &&
           n.includes('文本') &&
           n.endsWith('.docx'),
       );
@@ -1111,7 +1164,7 @@ async function buildLegacyPackage(
     const video = findMedia(
       media,
       (n) =>
-        n.includes(`lesson ${lesson.no}`) &&
+        lessonNameMatch(n, code, lesson.no) &&
         n.includes('视频课件') &&
         n.endsWith('.mp4'),
     );
@@ -1128,20 +1181,20 @@ async function buildLegacyPackage(
     for (let i = 0; i < lesson.exhibits.length; i++) {
       const meta = lesson.exhibits[i];
       const no = i + 1;
-      const image = findMedia(
-        media,
-        (n) =>
-          n.includes(`exhibit-${no}`) &&
-          n.endsWith('.png') &&
-          !n.includes('缩略图'),
-      );
-      const thumb = findMedia(
-        media,
-        (n) =>
-          n.includes(`exhibit${no}`) &&
-          n.includes('缩略图') &&
-          n.endsWith('.png'),
-      );
+      const matchLegacy = (name: string, thumbnail: boolean) => {
+        if (!name.endsWith('.png') || /缩略图|thumb/.test(name) !== thumbnail) return false;
+        const exhibit = /exhibit[\s_-]*(\d+)/i.exec(name);
+        if (!exhibit || Number(exhibit[1]) !== no) return false;
+        if (/(?:^|[^a-z0-9])(?:lesson[\s_-]*|l)\d+/i.test(name)) {
+          return lessonNameMatch(name, code, lesson.no);
+        }
+        if (lessons.some(other => other !== lesson && other.exhibits.length >= no)) {
+          throw new Error(`素材 ${name} 对应多个课时，请在文件名中注明 Lesson 序号`);
+        }
+        return true;
+      };
+      const image = findMedia(media, name => matchLegacy(name, false));
+      const thumb = findMedia(media, name => matchLegacy(name, true));
       if (!image) {
         warnings.push(
           `Lesson ${lesson.no} 展品「${meta.title}」缺少图片，已跳过`,
@@ -1149,11 +1202,11 @@ async function buildLegacyPackage(
         continue;
       }
       const exCode = `E${String(lesson.no).padStart(2, '0')}${String(no).padStart(2, '0')}`;
-      const imagePath = `media/exhibits/${exCode}.png`;
+      const imagePath = packageMediaPath.exhibit(code, exCode, 'png');
       pkg.add(imagePath, image.bytes);
       let thumbnailPath: string | undefined;
       if (thumb) {
-        thumbnailPath = `media/exhibits/${exCode}.thumb.png`;
+        thumbnailPath = packageMediaPath.exhibitThumb(code, exCode, 'png');
         pkg.add(thumbnailPath, thumb.bytes);
       }
       exhibits.push({
@@ -1217,8 +1270,10 @@ async function buildLegacyPackage(
       applicationTest: appTest
         ? {
             enabled: true,
+            questions: appTest.questions,
             scenario: appTest.scenario,
             referenceAnswer: appTest.referenceAnswer,
+            assessmentCriteria: appTest.assessmentCriteria,
           }
         : undefined,
     });

@@ -11,19 +11,13 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const imageUrl = '/api/files/images/k1/diagram.png'
 const richTable = `<div class="joplin-table-wrapper"><table><tr><td><p>阅读时间</p><ol><li>虎先锋<img src="${imageUrl}"></li></ol></td><td>第21回</td></tr></table></div>`
 const course = { id: 'k1', title: '回归课程', externalId: null, description: null }
-let server, browser, base, spreadsheet
+let server, browser, base
 
 before(async () => {
   server = await createServer({ root, logLevel: 'error', server: { port: 0, host: '127.0.0.1' } })
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {})
-  const XLSX = serverRequire('xlsx')
-  const { MarkItDown } = serverRequire('markitdown-ts')
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['名称', '备注'], ['唐僧', 'first\nsecond'], ['悟空', 'A|B']]), '工作表')
-  const converted = await new MarkItDown().convertBuffer(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { file_extension: '.xlsx' })
-  spreadsheet = converted.markdown
 })
 
 after(async () => {
@@ -443,6 +437,94 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
   } finally { await context.close() }
 })
 
+test('misunderstanding download sends the exact reviewed dependency digest', async () => {
+  const { context, page, errors } = await open()
+  const draft = {
+    type: 'misunderstanding', topic: '*', conceptId: 'm', canonicalPoint: 'Count parts',
+    bilingual: { conceptLabel: { zh: '词元', en: 'Tokens' }, summary: { zh: '', en: '' }, triggers: { en: [], zh: [] } },
+    approvedPayload: { misunderstandingName: '词元数量', answerMd: 'Count parts', definitionIds: ['d'] },
+    useWhen: ['*'], doNotUseWhen: [], links: ['d'], evidence: [], priority: 10,
+  }
+  const requests = []
+  try {
+    await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: { success: true,
+      data: [{ id: 'm', revision: 1, approvedRevision: 1, draft, approved: draft }] } }))
+    await page.route('**/api/courses/k1/teaching-cards/export/workbook', route => {
+      const body = route.request().postDataJSON()
+      requests.push(body)
+      if (body.previewOnly) return route.fulfill({ json: { success: true, data: { digest: 'version-1', groups: [
+        { kind: 'misunderstanding', count: 1, manual: 1 }, { kind: 'concept', count: 1, manual: 0 },
+      ] } } })
+      return route.fulfill({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers: { 'Content-Disposition': 'attachment; filename="Entries.xlsx"' }, body: Buffer.from('fixture') })
+    })
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    await page.getByRole('button', { name: '下载', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '下载教学条目' })
+    await dialog.getByRole('checkbox', { name: '误解', exact: true }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.getByRole('checkbox', { name: '同时导出关联的教学条目' }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.getByText(/Definitions.*自动带出 1 条/).waitFor()
+    const downloaded = page.waitForEvent('download')
+    await dialog.getByRole('button', { name: '下载 2 条' }).click()
+    assert.equal((await downloaded).suggestedFilename(), 'Entries.xlsx')
+    const selection = { sheets: [{ kind: 'misunderstanding', ids: ['m'] }], includeRelated: true }
+    assert.deepEqual(requests, [{ ...selection, previewOnly: true }, { ...selection, digest: 'version-1' }])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('misunderstanding import rechecks ambiguous links and requires its selected question', async () => {
+  const { context, page, errors } = await open()
+  const url = '**/api/courses/k1/teaching-cards/transfer'
+  const result = data => ({ json: { success: true, data } })
+  let submitted
+  const review = selected => ({ stamp: 'stamp', skippedSheets: [], sheets: [
+    { kind: 'professor_qa', name: 'Professor Q&A', targets: [], rows: [
+      { row: 2, values: ['What is a token?', '', 'A unit.'], status: 'new', issues: [], targetId: null, choices: [] },
+    ] },
+    { kind: 'misunderstanding', name: 'Misunderstandings', targets: [], rows: [
+      { row: 2, values: ['Token count', '', 'Count the parts', 'Token', 'What is a token?', '', '', ''],
+        status: selected ? 'new' : 'invalid', targetId: null, binding: 'links', requires: [{ key: 'professor_qa:2', code: 'What is a token?' }],
+        choices: [{ key: 'misunderstanding:2:3:0', label: 'Token', options: [{ id: 'd', title: 'Token · v2' }], selected }],
+        issues: selected ? [] : [{ column: 3, cell: 'D2', code: 'ambiguousEntry', detail: 'Token' }] },
+    ] },
+  ] })
+  try {
+    await page.route(url, route => route.fulfill(result({ id: 'sheet', chunkSize: 5242880 })))
+    await page.route(url + '/sheet/chunks/0', route => route.fulfill(result({ received: 1 })))
+    await page.route(url + '/sheet/finish', route => route.fulfill(result({ state: 'reading' })))
+    await page.route(url + '/sheet', route => route.fulfill(result({ state: 'ready', review: review() })))
+    await page.route(url + '/sheet/review', route => route.fulfill(result(review(route.request().postDataJSON().targets['misunderstanding:2:3:0']))))
+    await page.route(url + '/sheet/apply', route => {
+      submitted = route.request().postDataJSON().selection
+      return route.fulfill(result({ saved: submitted.length }))
+    })
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    await page.getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '上传教学条目' })
+    await dialog.getByRole('checkbox', { name: '误解', exact: true }).check()
+    await dialog.getByRole('checkbox', { name: /教授问答/ }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'Entries.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from('fixture') })
+    await dialog.getByRole('button', { name: '预览文件' }).click()
+    await dialog.getByText(/D2.*Token/).waitFor()
+    await dialog.getByRole('combobox', { name: 'Token', exact: true }).click()
+    await page.locator('.ant-select-dropdown:visible').getByText('Token · v2').click()
+    const issue = dialog.getByRole('checkbox', { name: /Token count/ })
+    await issue.check()
+    const question = dialog.getByRole('checkbox', { name: /What is a token/ })
+    await question.uncheck()
+    assert.equal(await issue.isDisabled(), true)
+    await question.check()
+    await dialog.getByRole('button', { name: '导入 2 条' }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(submitted, [{ kind: 'professor_qa', row: 2 }, { kind: 'misunderstanding', row: 2, binding: 'links' }])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
 test('imports two selected reference sheets through a single Excel upload session', async () => {
   const { context, page } = await open()
   let submitted
@@ -563,6 +645,12 @@ test('slow page creation blocks repeated Enter and clicks until the request fini
 })
 
 test('real XLSX conversion survives ten triple-click and edit-exit cycles', async () => {
+  const XLSX = serverRequire('xlsx')
+  const { MarkItDown } = serverRequire('markitdown-ts')
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['名称', '备注'], ['唐僧', 'first\nsecond'], ['悟空', 'A|B']]), '工作表')
+  const converted = await new MarkItDown().convertBuffer(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { file_extension: '.xlsx' })
+  const spreadsheet = converted.markdown
   const { context, page, errors } = await open(`${spreadsheet}\n\n末尾`)
   try {
     const widths = []
@@ -623,7 +711,7 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
     await chooseTeachingType(page, '条目类型', '引用对象')
     await page.getByRole('textbox', { name: '课程内编号' }).fill('L1-F01')
     await page.getByRole('textbox', { name: '名称', exact: true }).fill('Addition')
-    await page.getByRole('textbox', { name: '摘要', exact: true }).fill('Add the components.')
+    await page.getByRole('textbox', { name: '解释', exact: true }).fill('Add the components.')
     const formula = page.getByRole('textbox', { name: '公式', exact: true })
     const hint = page.getByText('只填公式正文。系统会自动在首尾添加 $$，粘贴公式时请去掉这两处标记。', { exact: true })
     await hint.waitFor()
@@ -687,6 +775,86 @@ for (const [locale, tab, add, expectedTypes] of [
     } finally { await context.close() }
   })
 }
+
+test('knowledge pages and teaching entries share the selected course until it is cleared', async () => {
+  const epicureanism = { ...course, id: 'k2', title: 'Epicureanism' }
+  const epicureanPage = { id: 'p2', title: 'Epicureanism 页面', contentMd: 'Epicureanism 正文', sectionTags: {}, sortOrder: 0, syncState: 'SYNCED' }
+  const teachingRequests = []
+  const result = data => ({ json: { success: true, data } })
+  const { context, page, errors } = await open(undefined, [], 'zh-CN', async page => {
+    await page.route('**/api/courses', route => route.fulfill(result([course, epicureanism])))
+    await page.route('**/api/courses/k2', route => route.fulfill(result({ ...epicureanism, pages: [epicureanPage] })))
+    await page.route('**/api/pages/p2', route => route.fulfill(result(epicureanPage)))
+    await page.route(/\/api\/sync\/external-courses\?/, route => route.fulfill(result([
+      { externalId: 'unlinked-course', title: '未同步的课程', localCourseId: null, status: 'not_synced' },
+    ])))
+    await page.route(/\/api\/courses\/k[12]\/teaching-cards$/, route => {
+      teachingRequests.push(new URL(route.request().url()).pathname)
+      return route.fulfill(result([]))
+    })
+  })
+  const tab = name => page.getByRole('tab', { name, exact: true })
+  const picker = name => page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name, exact: true }) })
+  const clear = async name => {
+    await picker(name).hover()
+    await picker(name).locator('.ant-select-clear').click()
+  }
+  const expectCourse = async (id, itemId) => {
+    await page.waitForURL(url => url.searchParams.get('courseId') === id &&
+      (!itemId || url.searchParams.get('pageId') === itemId))
+  }
+  try {
+    await chooseTeachingType(page, '课程目录', 'Epicureanism')
+    await expectCourse('k2')
+    await page.getByText(epicureanPage.title, { exact: true }).click()
+    await expectCourse('k2', 'p2')
+    await tab('教学条目').click()
+    await expectCourse('k2')
+    await picker('课程').getByText('Epicureanism', { exact: true }).waitFor()
+    await page.getByText('本课程暂无教学条目。').waitFor()
+    assert.deepEqual([...new Set(teachingRequests)], ['/api/courses/k2/teaching-cards'])
+
+    await chooseTeachingType(page, '课程', course.title)
+    await tab('知识页面').click()
+    await expectCourse('k1', 'p1')
+    await picker('课程目录').getByText(course.title, { exact: true }).waitFor()
+    await page.locator('.cm-editor').getByText('测试正文').waitFor()
+    assert.equal(await page.getByText(epicureanPage.title, { exact: true }).count(), 0)
+
+    await clear('课程目录')
+    await expectCourse('')
+    await page.locator('.cm-editor').waitFor({ state: 'detached' })
+    await page.getByRole('tree').getByText(epicureanPage.title, { exact: true }).waitFor()
+    const callsBeforeClear = teachingRequests.length
+    await tab('教学条目').click()
+    await expectCourse('')
+    await picker('课程').getByText('请选择课程', { exact: true }).waitFor()
+    await page.reload()
+    await picker('课程').getByText('请选择课程', { exact: true }).waitFor()
+    assert.equal(teachingRequests.length, callsBeforeClear)
+
+    await chooseTeachingType(page, '课程', 'Epicureanism')
+    await tab('知识页面').click()
+    await expectCourse('k2', 'p2')
+    await page.locator('.cm-editor').getByText(epicureanPage.contentMd).waitFor()
+    await tab('教学条目').click()
+    await clear('课程')
+    await tab('知识页面').click()
+    await page.waitForURL(url => !url.searchParams.has('tab') && url.searchParams.get('courseId') === '')
+    await page.getByRole('tab', { name: '知识页面', exact: true, selected: true }).waitFor()
+    await page.locator('.cm-editor').waitFor({ state: 'detached' })
+    await page.locator('.ant-empty-description').getByText('请选择课程', { exact: true }).waitFor()
+
+    const callsBeforeUnlinked = teachingRequests.length
+    await chooseTeachingType(page, '课程目录', '未同步的课程')
+    await tab('教学条目').click()
+    await page.waitForURL(url => url.searchParams.get('tab') === 'teaching' &&
+      url.searchParams.get('catalogueId') === 'unlinked-course')
+    await page.locator('.teaching-editor').getByText('此课程暂无知识库内容。', { exact: true }).waitFor()
+    assert.equal(teachingRequests.length, callsBeforeUnlinked)
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
 
 test('incomplete teaching drafts survive tab, workspace, history, course and reload changes', async () => {
   const { context, page, errors } = await open()

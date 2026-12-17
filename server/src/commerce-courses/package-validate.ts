@@ -1,3 +1,7 @@
+import { exhibitWindowIssues } from './exhibit-windows';
+import { validApplicationQuestionId } from './application-questions';
+import { exhibitCodeKey, lessonNumber } from './code-allocator';
+import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import type {
   PackageCourse,
   PackageLesson,
@@ -28,6 +32,11 @@ export function validateCourseContent(
   const languages = course.learningLanguages ?? [];
   const structureErrors: PackageValidationIssue[] = [];
 
+  for (const [language, copy] of Object.entries(course.localized ?? {})) {
+    if (copy?.licensor != null && typeof copy.licensor !== 'string') {
+      err('COURSE_LICENSOR_INVALID', 'Licensor must be text.', `course.localized.${language}.licensor`);
+    }
+  }
   // 课程级
   if (!course.cover)
     warn('COURSE_COVER_MISSING', 'course has no cover', 'course.cover');
@@ -59,7 +68,29 @@ export function validateCourseContent(
   }
 
   // 课时级
+  const lessonOwners = new Map<number, string>();
+  const exhibitOwners = new Map<string, string>();
   for (const lesson of course.lessons ?? []) {
+    const number = lessonNumber(lesson.code, lesson.order);
+    const owner = lessonOwners.get(number);
+    if (owner !== undefined) {
+      err('LESSON_NUMBER_DUPLICATE',
+        `Lessons ${owner} and ${lesson.code} use the same lesson number ${number}.`,
+        `lessons.${lesson.code}.code`);
+    } else {
+      lessonOwners.set(number, lesson.code);
+    }
+    for (const exhibit of lesson.exhibits ?? []) {
+      const key = exhibitCodeKey(exhibit.code);
+      const previous = exhibitOwners.get(key);
+      if (previous !== undefined) {
+        err('EXHIBIT_DUPLICATE',
+          `Duplicate exhibit ${exhibit.code} in lessons ${previous} and ${lesson.code}.`,
+          `lessons.${lesson.code}.exhibits.${exhibit.code}`);
+      } else {
+        exhibitOwners.set(key, lesson.code);
+      }
+    }
     validateLesson(lesson, languages, course.learningMode, {
       err,
       warn,
@@ -107,6 +138,8 @@ const IMPORT_BLOCKING_CODES = new Set(['LEARNING_POINT_TIME_BEYOND_VIDEO']);
 
 function isStructural(code: string): boolean {
   return (
+    code === 'UNDERSTANDING_INVALID' ||
+    code === 'VIDEO_SEGMENT_NOT_IN_LESSON' ||
     code.includes('UNKNOWN') ||
     code.includes('DUPLICATE') ||
     code.includes('REF_MISSING') ||
@@ -128,13 +161,6 @@ function validateLesson(
   const seenLp = new Map<string, Set<string>>();
   const exhibits = lesson.exhibits ?? [];
   const exhibitCodes = new Set(exhibits.map((e) => e.code));
-  if (exhibitCodes.size !== exhibits.length) {
-    out.err(
-      'EXHIBIT_DUPLICATE',
-      `duplicate exhibit code in ${lesson.code}`,
-      `lessons.${lesson.code}.exhibits`,
-    );
-  }
   for (const ex of exhibits) {
     if (!ex.localized || Object.keys(ex.localized).length === 0) {
       out.err(
@@ -173,16 +199,27 @@ function validateLesson(
       );
 
     if (needsVideo) {
-      if (!loc.video) {
+      if (!packageVideos(loc).length) {
         out.err(
           'LESSON_VIDEO_MISSING',
           `lesson ${lesson.code} requires a video (${lang})`,
           `lessons.${lesson.code}.localized.${lang}.video`,
         );
       } else {
-        const duration = loc.video.durationSeconds;
+        const segments = new Map(loc.videoSegments?.map((segment) => [segment.id, segment]));
+        const durationFor = (segmentId?: string) => segmentId
+          ? segments.get(segmentId)?.durationSeconds : loc.video?.durationSeconds;
+        const validateSegment = (segmentId?: string) => {
+          if (loc.videoSegments && (!segmentId || !segments.has(segmentId))) {
+            out.err('VIDEO_SEGMENT_NOT_IN_LESSON', 'The video segment does not belong to this lesson and language.',
+              `lessons.${lesson.code}.localized.${lang}.videoSegments`);
+          }
+        };
         const seen = new Set<string>();
-        for (const lp of loc.video.learningPoints ?? []) {
+        const points = packageVideoLearningPoints(loc);
+        for (const lp of points) {
+          validateSegment(lp.segmentId);
+          const duration = durationFor(lp.segmentId);
           if (seen.has(lp.code))
             out.err(
               'LEARNING_POINT_DUPLICATE',
@@ -209,17 +246,29 @@ function validateLesson(
             );
           }
         }
-        if (
-          !loc.video.learningPoints ||
-          loc.video.learningPoints.length === 0
-        ) {
+        if (!points.length) {
           out.warn(
             'LESSON_VIDEO_NO_LP',
             `lesson ${lesson.code} video has no learning points (${lang})`,
             `lessons.${lesson.code}.localized.${lang}.video`,
           );
         }
-        for (const trg of loc.video.exhibitTriggers ?? []) {
+        const triggers = packageVideoTriggers(loc);
+        const windows = triggers.map(trg => ({
+          segment: trg.segmentId, duration: durationFor(trg.segmentId),
+          exhibit: trg.exhibitRef, start: trg.timeSeconds ?? NaN, end: trg.endTimeSeconds,
+          legacy: trg.endTimeSeconds === undefined,
+        }));
+        for (const issue of exhibitWindowIssues(windows)) {
+          out.err(issue.code, issue.message, `lessons.${lesson.code}.localized.${lang}.videoExhibitTriggers[${issue.index}]`);
+        }
+        for (const trg of triggers) {
+          validateSegment(trg.segmentId);
+          const duration = durationFor(trg.segmentId);
+          if (loc.videoSegments && (trg.timeSeconds < 0 || (duration !== undefined && trg.timeSeconds > duration))) {
+            out.err('TRIGGER_TIME_BEYOND_VIDEO', 'The exhibit trigger time is outside the video segment.',
+              `lessons.${lesson.code}.localized.${lang}.videoExhibitTriggers`);
+          }
           if (!exhibitCodes.has(trg.exhibitRef)) {
             out.err(
               'TRIGGER_EXHIBIT_UNKNOWN',
@@ -251,6 +300,51 @@ function validateLesson(
     }
 
     seenLp.set(lang, new Set());
+  }
+
+  if (
+    lesson.applicationTest?.assessmentCriteria != null &&
+    typeof lesson.applicationTest.assessmentCriteria !== 'string'
+  ) {
+    out.err(
+      'UNDERSTANDING_INVALID',
+      'Invalid assessment criteria.',
+      'lessons.' + lesson.code + '.applicationTest',
+    );
+  }
+  for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
+    if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
+      test.questions.some(q => !q || !validApplicationQuestionId(q.id) || typeof q.question !== 'string' || typeof q.referenceAnswer !== 'string') ||
+      new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
+      out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
+    }
+  }
+  for (const [language, variant] of Object.entries(
+    lesson.understandingByLanguage ?? {},
+  )) {
+    const path = `lessons.${lesson.code}.understandingByLanguage.${language}`;
+    if (
+      !languages.includes(language) ||
+      !variant ||
+      typeof variant !== 'object' ||
+      (variant.knowledgeTest !== undefined &&
+        (!Array.isArray(variant.knowledgeTest?.questions) ||
+          variant.knowledgeTest.questions.some(
+            (question) =>
+              typeof question?.question !== 'string' ||
+              !question.question.trim(),
+          ))) ||
+      (variant.applicationTest !== undefined &&
+        (typeof variant.applicationTest?.scenario !== 'string' ||
+          (variant.applicationTest.assessmentCriteria != null &&
+            typeof variant.applicationTest.assessmentCriteria !== 'string')))
+    ) {
+      out.err(
+        'UNDERSTANDING_INVALID',
+        'Invalid localized test or learning language.',
+        path,
+      );
+    }
   }
 
   // 推荐阅读

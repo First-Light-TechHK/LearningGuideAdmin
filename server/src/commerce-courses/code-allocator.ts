@@ -36,6 +36,11 @@ export function lessonNumber(code: string, fallback = 0): number {
   return match ? Number(match[1]) : fallback;
 }
 
+/** Excel and older packages use both E1 and E001 for the same exhibit number. */
+export function exhibitCodeKey(code: string): string {
+  return code.trim().toUpperCase().replace(/^E0+(?=\d+$)/, 'E');
+}
+
 export function formatKnowledgeCode(
   lessonNo: number,
   sequence: number,

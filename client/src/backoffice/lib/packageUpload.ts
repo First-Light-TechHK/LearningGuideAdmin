@@ -1,13 +1,15 @@
-import { boRequest } from './api'
+import { boRequest, type ApiFailure } from './api'
 import { uploadFileWithProgress, type UploadResult } from './upload'
 
 /**
- * 课程包上传：≤ 200 MB 走单次 POST；更大的包走分块会话（每块 5 MB），
- * 规避 CloudFront / App Runner 的单请求上限。分块通道只做上传，结构与媒体规格不变。
- * 200 MB 与服务端 PACKAGE_DIRECT_UPLOAD_BYTES 默认值一致；服务端仍会再校验。
+ * 直传请求还要等待服务端解压校验。超过一块就异步上传，避免网关在校验完成前断开。
  */
-export const PACKAGE_DIRECT_UPLOAD_BYTES = 200 * 1024 * 1024
 export const PACKAGE_CHUNK_BYTES = 5 * 1024 * 1024
+export const PACKAGE_DIRECT_UPLOAD_BYTES = PACKAGE_CHUNK_BYTES
+
+function importErrorCode(failure: ApiFailure) {
+  return failure.code ?? (failure.status ? `HTTP_${failure.status}` : failure.error)
+}
 
 type ChunkSession = { jobId: string; chunkSize?: number }
 
@@ -38,8 +40,8 @@ export type ImportPollOutcome<T> =
 /**
  * 轮询导入作业直到终态（AWAITING_CONFIRM / FAILED / CANCELLED）。
  *
- * 直传（≤ 200 MB）服务端同步校验，返回时通常已是终态；
- * 分块通道（> 200 MB）complete 只返回 PACKAGE_QUEUED / VALIDATING，后台才拼包校验，
+ * 直传服务端同步校验，返回时通常已是终态；
+ * 分块通道 complete 只返回 PACKAGE_QUEUED / VALIDATING，后台才拼包校验，
  * 确认按钮与 confirm 都必须等到 AWAITING_CONFIRM，否则服务端按 PACKAGE_CONFLICT(409) 拒绝。
  */
 export async function waitForImportJob<T extends ImportJobStatus>(
@@ -55,7 +57,7 @@ export async function waitForImportJob<T extends ImportJobStatus>(
     await new Promise((resolve) => setTimeout(resolve, IMPORT_POLL_INTERVAL_MS))
     const poll = await boRequest<T>(`/api/backoffice/courses/import/${job.jobId}`)
     if (!poll.success) {
-      return { ok: false, job, reason: 'status-unavailable', code: poll.code ?? poll.error, message: poll.message }
+      return { ok: false, job, reason: 'status-unavailable', code: importErrorCode(poll), message: poll.message }
     }
     job = poll.data
     onUpdate?.(job)
@@ -86,7 +88,7 @@ export async function uploadCoursePackage<T>(
     }),
   })
   if (!session.success) {
-    return { success: false, error: session.code ?? session.error, errorMessage: session.message }
+    return { success: false, error: importErrorCode(session), errorMessage: session.message }
   }
   const { jobId } = session.data
   const chunkSize = Math.max(1, session.data.chunkSize ?? PACKAGE_CHUNK_BYTES)
@@ -107,7 +109,7 @@ export async function uploadCoursePackage<T>(
   }
   const completed = await boRequest<T>(`/api/backoffice/courses/import/package/${jobId}/complete`, { method: 'POST' })
   if (!completed.success) {
-    return { success: false, error: completed.code ?? completed.error, errorMessage: completed.message }
+    return { success: false, error: importErrorCode(completed), errorMessage: completed.message }
   }
   onProgress?.(100)
   return { success: true, data: completed.data }

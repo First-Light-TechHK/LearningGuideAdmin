@@ -180,6 +180,13 @@ function renderCourseReference(context: CourseReferencePreview, id: string, labe
     return `<span class="cm-md-course-reference-missing">${escapeHtml(label)} (${escapeHtml(text('teaching.refUnavailable', { id }))})</span>`
   }
   const caption = escapeHtml(item.label)
+  if (item.kind === 'book') {
+    const title = escapeHtml([item.title ?? item.label, item.author].filter(Boolean).join(' · '))
+    const source = item.sourceUrl && /^https?:\/\//i.test(item.sourceUrl)
+      ? '<br><a href="' + escapeHtml(item.sourceUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(text('teaching.bookSource')) + '</a>'
+      : ''
+    return '<span style="white-space: pre-wrap"><strong>' + title + '</strong><br>' + escapeHtml(item.value) + source + '</span>'
+  }
   if (item.kind === 'latex') {
     return (item.code ? `<span class="cm-md-course-reference-caption">${caption}</span> ` : '') + renderMath(item.value, false)
   }

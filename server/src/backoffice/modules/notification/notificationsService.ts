@@ -1,8 +1,10 @@
 import type { SessionEmployee } from '../../contracts/employee';
 import type { AuditEventInput } from '../../repositories/auditRepository';
 import {
+  IN_APP_LOG_STATUSES,
   NOTIFICATION_CHANNELS,
   NOTIFICATION_LANGUAGES,
+  type NotificationSendLogItem,
   type NotificationTemplate,
 } from './contracts';
 import {
@@ -33,12 +35,34 @@ const BROADCAST_FIELDS = [
 const SEND_LOG_FILTERS = [
   'recipient',
   'template',
-  'broadcast',
-  'status',
   'from',
   'to',
   'page',
 ] as const;
+
+const SEND_LOG_SCOPE = { category: 'subscription', channel: 'in_app' } as const;
+
+function isInAppEvent(value: unknown) {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as Record<string, unknown>;
+  return (
+    event.channel === SEND_LOG_SCOPE.channel &&
+    IN_APP_LOG_STATUSES.some((status) => status === event.status)
+  );
+}
+
+function isSubscriptionEntry(value: unknown): value is NotificationSendLogItem {
+  if (!isInAppEvent(value)) return false;
+  const row = value as Record<string, unknown>;
+  // Older Portal versions omit category. Their subscription templates use SUB_ IDs.
+  return (
+    !row.broadcastId &&
+    (row.category === SEND_LOG_SCOPE.category ||
+      (row.category == null &&
+        typeof row.templateId === 'string' &&
+        row.templateId.startsWith('SUB_')))
+  );
+}
 
 function invalid(message: string): NotificationsError {
   return new NotificationsError(400, 'INVALID_INPUT', message);
@@ -295,31 +319,59 @@ export function createNotificationsService(deps: {
     );
   }
 
-  function sendLogQuery(raw: Record<string, unknown>) {
-    const params = new URLSearchParams();
+  async function sendLog(raw: Record<string, unknown>) {
+    // Scope at the source, before counting and pagination. User-supplied scope is never forwarded.
+    const params = new URLSearchParams(SEND_LOG_SCOPE);
     for (const key of SEND_LOG_FILTERS) {
       const value = raw[key];
       if (value === undefined || value === '') continue;
       if (typeof value !== 'string') throw invalid(`${key} is not valid`);
       params.set(key, value);
     }
-    const channel = raw.channel;
-    if (channel !== undefined && channel !== '')
-      params.set('channel', oneOf(NOTIFICATION_CHANNELS, channel, 'channel'));
-    return params.toString();
+    if (raw.status !== undefined && raw.status !== '')
+      params.set('status', oneOf(IN_APP_LOG_STATUSES, raw.status, 'status'));
+    const result = await portal.get(`/send-log?${params.toString()}`);
+    if (!Array.isArray(result.items))
+      throw new NotificationsError(
+        502,
+        'NOTIFICATIONS_UNAVAILABLE',
+        'Invalid send-log response',
+      );
+    const items = result.items.filter(isSubscriptionEntry);
+    // A mixed response from a stale Portal cannot supply a trustworthy filtered total.
+    return {
+      ok: true,
+      items,
+      page: result.page,
+      pageSize: result.pageSize,
+      total: items.length === result.items.length ? result.total : items.length,
+    };
   }
 
-  async function sendLog(raw: Record<string, unknown>) {
-    const params = new URLSearchParams(sendLogQuery(raw));
-    params.set('category', 'subscription');
-    return portal.get(`/send-log?${params.toString()}`);
-  }
-
-  /** 日志 ID 由 Portal 生成，格式不在这里约束；只挡住空值、过长和 `.` / `..`。 */
   async function sendLogDetail(rawId: string) {
     if (typeof rawId !== 'string' || rawId.length > 120 || /^\.*$/.test(rawId))
       throw invalid('id is not valid');
-    return portal.get(`/send-log/${encodeURIComponent(rawId)}?category=subscription`);
+    const result = await portal.get(
+      `/send-log/${encodeURIComponent(rawId)}?${new URLSearchParams(SEND_LOG_SCOPE).toString()}`,
+    );
+    const { entry, message } = result;
+    const category = (message as { category?: unknown } | null)?.category;
+    if (
+      !isSubscriptionEntry(entry) ||
+      entry.id !== rawId ||
+      (category != null && category !== SEND_LOG_SCOPE.category)
+    )
+      throw new NotificationsError(404, 'NOT_FOUND', 'Request failed');
+    // Pre-upgrade timelines combined channels without labelling each event.
+    // Only the selected row itself has a trusted channel in that case.
+    const timeline = Array.isArray(result.timeline)
+      ? result.timeline.filter(isInAppEvent)
+      : [];
+    if (!timeline.length) {
+      const { channel, status, occurredAt, failureReason } = entry;
+      timeline.push({ channel, status, occurredAt, failureReason });
+    }
+    return { ok: true, entry, message, timeline, isTest: result.isTest };
   }
 
   return {

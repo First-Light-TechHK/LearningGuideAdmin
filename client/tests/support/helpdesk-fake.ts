@@ -14,11 +14,12 @@ export type Call = {
   path: string
   query: URLSearchParams
   idempotencyKey: string | null
+  ifMatch?: string
   body: unknown
 }
 
 export type Reply = { status?: number; data?: unknown; error?: string; details?: Record<string, unknown> }
-type Handler = (call: Call) => Reply | Promise<Reply>
+type Handler = (call: Call) => Reply | Response | Promise<Reply | Response>
 
 export type FakeServer = {
   calls: Call[]
@@ -44,11 +45,13 @@ export function installFakeServer(): FakeServer {
       path: decodeURIComponent(url.pathname),
       query: url.searchParams,
       idempotencyKey: headers.get('Idempotency-Key'),
+      ...(headers.has('if-match') && {ifMatch:headers.get('if-match')!}),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
     }
     calls.push(call)
     const route = [...routes].reverse().find((r) => r.method === method && matches(r.path, call.path))
-    const reply: Reply = route ? await route.handler(call) : { status: 500, error: 'NO_FAKE_ROUTE' }
+    const reply = route ? await route.handler(call) : { status: 500, error: 'NO_FAKE_ROUTE' }
+    if (reply instanceof Response) return reply
     const status = reply.status ?? (reply.error ? 400 : 200)
     const envelope = reply.error
       ? { success: false, data: null, error: { code: reply.error, message: reply.error, ...(reply.details ? { details: reply.details } : {}) } }

@@ -5,6 +5,8 @@ import { fetchFileDownload } from './fileDownload'
 
 export type SyncState = 'SYNCED' | 'STALE'
 export interface ReleasePackagePreview {
+  draft: boolean
+  unlinkedCards: string[]
   id: string | null
   versionTag: string
   sourceCourse: string
@@ -191,15 +193,15 @@ export const knowledgeApi = {
     fetchFileDownload(`/api/courses/${encodeURIComponent(courseId)}/knowledge-draft-package`,
       courseId + '_draft.lgknowledge.zip', { headers: { Accept: 'application/zip' } }),
 
-  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply', acrossCourses = false) => {
+  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply') => {
     const form = new FormData()
     form.append('file', file)
-    return http.post<ReleasePackagePreview>(`/courses/${courseId}/${acrossCourses ? 'knowledge-migration' : 'release-package'}/${action}`, form, { timeout: 180000 }).then(r => r.data)
+    return http.post<ReleasePackagePreview>(`/courses/${courseId}/release-package/${action}`, form, { timeout: 180000 }).then(r => r.data)
   },
 
   // 同步（§5.1.4 / §3.2.2 外部源接管模型）
   listExternalCourses: () =>
-    http.get<ExternalCourseStatus[]>('/sync/external-courses').then((r) => r.data),
+    http.get<ExternalCourseStatus[]>('/sync/external-courses?includeOffline=true').then((r) => r.data),
   syncCourseTitles: () =>
     http.post<SyncSummary>('/sync/course-titles').then((r) => r.data),
   syncStructure: (externalId: string) =>

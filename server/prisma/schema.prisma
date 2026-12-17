@@ -1138,11 +1138,35 @@ model CourseLocalization {
   overview         String?        @db.Text
   whatYouLearn     Json?
   provides         Json?
+  licensor         String?        @db.Text
 
   @@unique([courseId, language])
 }
 
+model LessonStudyReceipt {
+  lessonId    String
+  lesson      Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  actorId     String   @db.Uuid
+  requestId   String   @db.Uuid
+  fingerprint String   @db.Char(64)
+  revision    Int
+  generated   Json
+  createdAt   DateTime @default(now())
+
+  @@id([lessonId, actorId, requestId])
+}
+
+model LessonLegacyWrite {
+  lessonId String   @id
+  lesson   Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  revision Int
+  language String
+  fields   String[]
+}
+
 model Lesson {
+  legacyWrite        LessonLegacyWrite?
+  studyReceipts      LessonStudyReceipt[]
   id                 String         @id @default(uuid())
   courseId           String
   course             CommerceCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
@@ -1183,7 +1207,23 @@ model LessonLocalization {
   knowledgeTestEnabled   Boolean        @default(false)
   applicationTestEnabled Boolean        @default(false)
 
+  videoSegments LessonVideoSegment[]
+
   @@unique([lessonId, language])
+}
+
+model LessonVideoSegment {
+  localizationId  String
+  localization    LessonLocalization @relation(fields: [localizationId], references: [id], onDelete: Cascade)
+  id              String
+  assetId         String
+  asset           CourseMediaAsset @relation(fields: [assetId], references: [id], onDelete: NoAction)
+  durationSeconds Int?
+  sortOrder       Int
+
+  @@id([localizationId, id])
+  @@unique([localizationId, sortOrder])
+  @@index([assetId])
 }
 
 model Exhibit {
@@ -1223,6 +1263,7 @@ model LearningPoint {
   source        LearningPointSource
   timeSeconds   Int?
   anchorHeading String?
+  videoSegmentId String?
   sortOrder     Int
 
   /// 学习点身份 = 课时 + 语言 + 来源 + 编号（包规范 §4.2：视频与文本学习点可以同编号）
@@ -1239,10 +1280,11 @@ model ExhibitTrigger {
   language    String
   /// null = 还没填时间点
   timeSeconds Int?
+  endTimeSeconds Int?
+  videoSegmentId String?
   sortOrder   Int      @default(0)
 
-  /// 同一展品可在多个时间点触发；NULL 值互不相同，所以未填的行不互相冲突
-  @@unique([lessonId, language, exhibitId, timeSeconds])
+  @@unique([lessonId, language, exhibitId, timeSeconds, videoSegmentId], map: "ExhibitTrigger_unique_video_segment_time")
 }
 
 model RecommendedReading {
@@ -1289,6 +1331,9 @@ model ApplicationTest {
   code            String
   scenario        String         @db.Text
   referenceAnswer String?        @db.Text
+  assessmentCriteria String?     @db.Text
+  /// Ordered question list. Null denotes a legacy single-question assessment.
+  questions       Json?
   enabled         Boolean        @default(true)
 
   @@unique([lessonId, language])
@@ -1375,6 +1420,7 @@ model CourseMediaAsset {
   exhibitMedia     Exhibit[]          @relation("ExhibitMedia")
   exhibitThumbnail Exhibit[]          @relation("ExhibitThumbnail")
   lessonVideos     LessonLocalization[] @relation("LessonVideo")
+  lessonVideoSegments LessonVideoSegment[]
 
   @@index([courseId, kind])
 }

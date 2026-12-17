@@ -9,6 +9,9 @@ import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { CourseStorageService } from '../src/commerce-courses/storage.service';
+import { PortalProjectionService } from '../src/commerce-courses/portal-projection.service';
+import { imageSources } from '../src/commerce-courses/inline-images';
+import type { PackageManifest } from '../src/commerce-courses/contracts/manifest';
 import { CourseFixtures } from './helpers/course-fixture';
 import type { ErrorResponse, SuccessResponse } from './helpers/http-response';
 
@@ -627,6 +630,115 @@ describe('Course package QA fixes 2026-11-20 (e2e)', () => {
       return course;
     }
 
+    it('moves bilingual Word images through the live ZIP, a new draft, overwrite and republication', async () => {
+      const base = packageManifest({ code: randomUUID(), slug: randomUUID(), includeDuration: false });
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+sKXYAAAAASUVORK5CYII=', 'base64');
+      const gif = Buffer.from('R0lGODlhAQABAAAAACwAAAAAAQABAAA=', 'base64');
+      const shared = '<img alt="A" src="data:image/png;base64,' + png.toString('base64') + '">';
+      const zhOnly = "<img src='data:image/gif;base64," + gif.toString('base64') + "'>";
+      const info = { ...base.course.localized['en-GB'], provides: ['one', 'two', 'three', 'four'] };
+      const text = (title: string, body: string) => ({
+        title, description: title,
+        text: { html: '<h1>' + title + '</h1><p>' + title + body + '</p>', learningPoints: [{ code: 'T1', heading: title }] },
+      });
+      const legacy = new JSZip();
+      legacy.file('manifest.json', JSON.stringify({
+        ...base,
+        course: {
+          ...base.course, learningMode: 'TEXT_ONLY', learningLanguages: ['en-GB', 'zh-CN'],
+          cover: 'media/cover.png',
+          localized: { 'en-GB': info, 'zh-CN': { ...info, title: '中文 ' + base.course.code } },
+          lessons: [{
+            code: 'L001', order: 1,
+            localized: { 'en-GB': text('First', shared + shared), 'zh-CN': text('第一', zhOnly + shared) },
+            recommendedReading: { 'en-GB': [{ title: 'A', author: 'B', type: 'BOOK', why: 'C' }] },
+          }],
+        },
+      }));
+      legacy.file('media/cover.png', png);
+      const { courseId: source } = await importPackage(await legacy.generateAsync({ type: 'nodebuffer' }));
+      const publish = async (id: string) => agent.post('/api/backoffice/courses/' + id + '/publish').send({}).expect(200);
+      await publish(source);
+      const job = await startExport(source, { version: 'live' });
+      expect((await waitForExport(job.jobId)).status).toBe('READY');
+      const download = await agent.get('/api/backoffice/courses/export/' + job.jobId + '/download')
+        .buffer(true).parse((response, done) => {
+          const chunks: Buffer[] = [];
+          response.on('data', (chunk: Buffer) => chunks.push(chunk));
+          response.on('end', () => done(null, Buffer.concat(chunks)));
+        }).expect(200);
+      const bytes = download.body as Buffer;
+      const zip = await JSZip.loadAsync(bytes);
+      const manifest = JSON.parse(await zip.file('manifest.json')!.async('string')) as PackageManifest;
+      const paths = [png, gif].map((image, i) =>
+        'media/inline/' + CourseStorageService.sha256(image) + (i ? '.gif' : '.png'));
+      expect(Object.keys(zip.files).filter(path => path.startsWith('media/inline/') && !zip.files[path].dir).sort()).toEqual([...paths].sort());
+      const checksums = (await zip.file('checksums.sha256')!.async('string')).split('\n');
+      for (const [index, file] of [png, gif].entries()) {
+        expect(await zip.file(paths[index])!.async('nodebuffer')).toEqual(file);
+        expect(checksums.filter(line => line === CourseStorageService.sha256(file) + '  ' + paths[index])).toHaveLength(1);
+      }
+      const locales = manifest.course.lessons[0].localized;
+      expect(imageSources(locales['en-GB'].text!.html).map(row => row.src)).toEqual([paths[0], paths[0]]);
+      expect(imageSources(locales['zh-CN'].text!.html).map(row => row.src)).toEqual([paths[1], paths[0]]);
+      expect(JSON.stringify(locales)).not.toContain('/api/backoffice/');
+
+      // Remove only this source fixture. The unedited ZIP is now the only source for the new course.
+      const origin = new CourseFixtures(app, prisma);
+      origin.track(source);
+      await origin.removeCourses();
+      expect(await prisma.commerceCourse.findUnique({ where: { id: source } })).toBeNull();
+      const { courseId: target } = await importPackage(bytes);
+      expect(target).not.toBe(source);
+      const storage = app.get(CourseStorageService);
+      const verifyDraft = async () => {
+        const lesson = await prisma.lesson.findFirstOrThrow({ where: { courseId: target }, include: { localizations: true } });
+        const ids = new Set<string>();
+        for (const loc of lesson.localizations) {
+          const expected = loc.language === 'en-GB' ? [png, png] : [gif, png];
+          const refs = imageSources(loc.textHtml!);
+          expect(refs).toHaveLength(expected.length);
+          for (const [index, { src }] of refs.entries()) {
+            const id = src.split('/').pop()!;
+            expect(src).toBe('/api/backoffice/courses/' + target + '/media/' + id);
+            const asset = await prisma.courseMediaAsset.findFirstOrThrow({ where: { id, courseId: target } });
+            expect(asset.checksum).toBe(CourseStorageService.sha256(expected[index]));
+            expect(await storage.getMedia(asset.storageKey)).toEqual(expected[index]);
+            ids.add(id);
+          }
+        }
+        expect(lesson.localizations).toHaveLength(2);
+        expect(ids.size).toBe(2);
+        return ids;
+      };
+      const oldIds = await verifyDraft();
+      const overwrite = await uploadPackage(bytes);
+      const result = await confirm(overwrite.jobId, { overwriteDraft: true });
+      expect(result.status).toBe(200);
+      expect(result.body.data?.courseId).toBe(target);
+      const finalIds = await verifyDraft();
+      await publish(target);
+      const projection = app.get(PortalProjectionService);
+      expect(await projection.getCourseById(target, true)).toBeNull();
+      await agent.post('/api/backoffice/courses/' + target + '/live-status')
+        .send({ status: 'HIDDEN', reason: 'Verify enrolled learner access' }).expect(200);
+      expect(await projection.getCourseById(target)).toBeNull();
+      const live = await projection.getCourseById(target, true);
+      expect(live).not.toBeNull();
+      const variants = live!.sections[0].lessons[0].mediaByLanguage;
+      for (const language of ['en-GB', 'zh-CN']) {
+        const [row] = variants[language].contents as { html: string; nodes: { url: string }[] }[];
+        const expected = new Set(imageSources(row.html).map(({ src }) => src.split('/').pop()!));
+        expect(expected.size).toBe(language === 'en-GB' ? 1 : 2);
+        expect(row.nodes.map(node => node.url)).toEqual([...expected].map(id => '/api/portal/v1/media/' + target + '/assets/' + id));
+        for (const id of expected) {
+          expect(finalIds.has(id)).toBe(true);
+          expect(await projection.getMediaBytes(target, id, true)).not.toBeNull();
+        }
+      }
+      for (const id of oldIds) if (!finalIds.has(id)) expect(await projection.getMediaBytes(target, id, true)).toBeNull();
+    });
+
     it('exports the current live version and rejects draft / specific-version selectors with 400', async () => {
       const course = await createPublishableCourse('Export selectors');
       const live = await prisma.courseVersion.findFirstOrThrow({
@@ -792,6 +904,47 @@ describe('Course package QA fixes 2026-11-20 (e2e)', () => {
       // 原始素材直传超过 PACKAGE_MAX_BYTES 的文案走同一套 formatBytes；内存里造不出
       // 8GB 文件，这里只断言 1MB 直传包不再落到"15MB 限制"文案。
     }, 60_000);
+
+    it.each([false, true])('keeps chunk validation pending until the manifest is durable (write fails: %s)', async fail => {
+      const zip = await zipPackage(packageManifest({
+        code: randomUUID(), slug: randomUUID(), includeDuration: true,
+      }));
+      const session: SuccessResponse<{ jobId: string }> = await agent
+        .post('/api/backoffice/courses/import/package/session')
+        .send({ fileName: 'pending.zip', bytesTotal: zip.length })
+        .expect(200);
+      const { jobId } = session.body.data;
+      createdJobIds.push(jobId);
+      const root = '/api/backoffice/courses/import/package/' + jobId;
+      await agent.put(root + '/chunk?index=0').attach('chunk', zip, 'chunk.bin').expect(200);
+      const storage = app.get(CourseStorageService);
+      const put = storage.putStaging.bind(storage);
+      const observations: string[] = [];
+      const staging = jest.spyOn(storage, 'putStaging').mockImplementation(async (key, data) => {
+        if (key === storage.stagingKey(jobId, '__manifest.json')) {
+          const row = await prisma.coursePackageJob.findUniqueOrThrow({ where: { id: jobId } });
+          observations.push(row.status);
+          if (fail) throw new Error('Test manifest write failure');
+        }
+        await put(key, data);
+      });
+      try {
+        await agent.post(root + '/complete').expect(200);
+        let state: JobView | undefined;
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const response: SuccessResponse<JobView> = await agent.get('/api/backoffice/courses/import/' + jobId).expect(200);
+          state = response.body.data;
+          if (observations.length && state.status !== 'VALIDATING') break;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        expect(observations).toEqual(['VALIDATING']);
+        expect(state?.status).toBe(fail ? 'FAILED' : 'AWAITING_CONFIRM');
+        if (fail) expect(state?.error).toContain('Test manifest write failure');
+        else expect(await storage.getStaging(storage.stagingKey(jobId, '__manifest.json'))).toBeInstanceOf(Buffer);
+      } finally {
+        staging.mockRestore();
+      }
+    });
 
     it('imports a package through the chunked package session (no Excel conversion)', async () => {
       const suffix = randomUUID().slice(0, 8);

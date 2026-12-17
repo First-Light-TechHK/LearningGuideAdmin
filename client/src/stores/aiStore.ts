@@ -21,6 +21,7 @@ export interface ChatMessage {
   content: string
   createdAt: string
   lectureTrace?: string
+  socraticTrace?: string
   status?: 'streaming' | 'complete' | 'error' | 'aborted'
 }
 
@@ -130,7 +131,7 @@ function completeHistory(messages: ChatMessage[], maxTurns: number) {
         user.content.trim() && ai.content.trim()) {
       history.push(
         { role: 'user', content: user.content },
-        { role: 'assistant', content: ai.content.slice(0, 48000), ...(typeof ai.lectureTrace === 'string' ? { lectureTrace: ai.lectureTrace } : {}) },
+        { role: 'assistant', content: ai.content.slice(0, 48000), ...(typeof ai.lectureTrace === 'string' ? { lectureTrace: ai.lectureTrace } : {}), ...(typeof ai.socraticTrace === 'string' ? { socraticTrace: ai.socraticTrace } : {}) },
       )
       i++
     }
@@ -508,11 +509,13 @@ export const useAiStore = create<AiState>((set, get) => ({
     set({ messages: msgs, streaming: true, controller, error: null })
     let completed = false
     try {
-      await chatStream({ courseId: selectedCourseId, expectedReleaseId: releaseId, message: content, mode, history, locale }, (event) => {
+      const conversationId = mode === 'SOCRATIC' ? msgs.find(message => message.role === 'user')?.createdAt : undefined
+      await chatStream({ courseId: selectedCourseId, expectedReleaseId: releaseId, message: content, mode, history, locale, ...(conversationId ? { conversationId } : {}) }, (event) => {
         if ('delta' in event) updateLast({ content: msgs[msgs.length - 1].content + event.delta })
         else if ('done' in event) {
           completed = true
           if (event.lectureTrace) updateLast({ lectureTrace: event.lectureTrace })
+          if (event.socraticTrace) updateLast({ socraticTrace: event.socraticTrace })
         }
       }, controller.signal)
       if (!completed || !msgs[msgs.length - 1].content.trim()) throw new Error(serverText('AI response was not completed'))

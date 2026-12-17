@@ -11,12 +11,11 @@ jobs:
   server:
     name: Server build and test
     runs-on: ubuntu-latest
-    # HelpDesk PostgreSQL specs (version CAS, published-only candidates, GIN index plan,
-    # outcome first-wins, 90-day purge) skip without HELPDESK_TEST_DATABASE_URL.
-    # The specs apply only the helpdesk migrations in their own schema: plain PostgreSQL 16.
+    # HelpDesk applies its own migrations. Full migrations also need vector in
+    # admin_jest and in the throwaway databases created by the bootstrap tests.
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:0.8.7-pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -41,9 +40,20 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npm run build
-      - run: npm test -- --runInBand --passWithNoTests
+      - name: Migrate the isolated test database and run every server test
         env:
           HELPDESK_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/helpdesk_test
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+          RELEASE_WORKSPACE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+          PROFESSOR_QA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+        run: |
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" createdb -U postgres admin_jest
+          npx --no-install prisma migrate deploy
+          report=$(mktemp "$RUNNER_TEMP/admin-jest.XXXXXXXX")
+          npm test -- --runInBand --json --outputFile="$report"
+          python3 -B ../scripts/production-integration/check_server_jest.py "$report"
       - run: npm run test:scripts
 
   helpdesk-eval:
@@ -97,6 +107,8 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -104,5 +116,58 @@ jobs:
           cache-dependency-path: client/package-lock.json
       - run: npm ci
       - run: npm run lint
+
+      - name: Resolve i18n comparison commit
+        id: i18n_base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push)
+              base="$PUSH_BEFORE_SHA"
+              if [[ "$base" =~ ^0{40}$ ]]; then
+                # Full checkout includes origin/dev. Check every commit on the new branch.
+                base="$(git merge-base refs/remotes/origin/dev HEAD)"
+              fi
+              ;;
+            *) echo "Unsupported i18n comparison event" >&2; exit 1 ;;
+          esac
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0{40}$ || "$base" == "$(git rev-parse HEAD)" ]]; then
+            echo "No distinct i18n comparison commit" >&2
+            exit 1
+          fi
+          git rev-parse --verify "$base^{commit}" >/dev/null
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Audit i18n catalogues and source regressions
+        env:
+          I18N_BASE: ${{ steps.i18n_base.outputs.sha }}
+        run: npm run audit:i18n -- --base "$I18N_BASE"
       - run: npm run build
+      - name: Verify production route splitting and initial JavaScript size
+        run: node scripts/check-entry-bundle.cjs
       - run: npm test
+      - name: Install Chromium for course layout tests
+        run: npx --no-install playwright install --with-deps chromium
+      - run: npm run test:e2e:course-layout
+      - name: Verify text and image exhibit linking in Chromium
+        run: npm run test:e2e:inline-exhibit
+      - name: Verify application question editing and recovery in Chromium
+        run: npm run test:e2e:application-multi
+      - name: Check navigation, publishing and bilingual course exports
+        run: npm run test:e2e:environment-frame
+      - name: Compare configured UI languages in Chromium
+        id: admin_i18n
+        env:
+          I18N_BROWSER_REPORT: ${{ runner.temp }}/admin-browser.json
+        run: npm run test:e2e:i18n
+      - name: Retain route and language results
+        if: always() && steps.admin_i18n.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-browser
+          path: ${{ runner.temp }}/admin-browser.json
+          if-no-files-found: error

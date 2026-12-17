@@ -72,6 +72,7 @@ import {
 import { createPgInsightRepository } from '../modules/helpdesk/flywheel/insightRepository';
 import { createPortalHelpdeskClient } from '../modules/helpdesk/portalHelpdeskClient';
 import { createPortalNotificationsClient } from '../modules/notification/portalNotificationsClient';
+import { PortalOrdersClient } from '../modules/orders/portalOrdersClient';
 import { createNotificationsService } from '../modules/notification/notificationsService';
 import { createPortalStudentsClient } from '../modules/students/portalStudentsClient';
 import { createStudentsService } from '../modules/students/studentsService';
@@ -87,6 +88,7 @@ import {
 } from '../modules/user-authentication/services/bootstrap';
 import { BackofficeAuthController } from './auth.controller';
 import { BackofficeReportingController } from './reporting.controller';
+import { BackofficeOrdersController } from './orders.controller';
 import { BackofficeEmployeesController } from './employees.controller';
 import {
   BackofficeHelpdeskFaqChangesController,
@@ -243,11 +245,13 @@ export class BackofficeModule implements OnModuleInit, OnApplicationShutdown {
         BackofficeHelpdeskFlywheelController,
         BackofficeHelpdeskFaqReviewController,
         BackofficeStudentsController,
+        BackofficeOrdersController,
         BackofficeReportingController,
         BackofficeLearningAccessController,
         BackofficeNotificationsController,
       ],
       providers: [
+        PortalOrdersClient,
         // 学生管理（Student Management PRD v1.0）：数据与判定在 Portal，这里经集成接口读写并记审计
         {
           provide: STUDENTS_SERVICE,

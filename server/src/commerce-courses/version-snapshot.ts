@@ -1,11 +1,17 @@
+import { applicationQuestions } from './application-questions';
+import { lessonProjection } from './lesson-projection';
+import { courseImage, imageSources } from './inline-images';
+import { deliveryIssue, rewriteInlineImages } from './lesson-delivery';
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import type { LessonVideoSegment } from './lesson-video-segments';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   formatApplicationCode,
   formatKnowledgeCode,
   lessonNumber,
 } from './code-allocator';
+import { parseLearningLanguages } from './course-info';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
 import type {
   CompletenessInput,
@@ -24,6 +30,8 @@ import type {
 export interface VersionSnapshot {
   formatVersion: 2;
   capturedAt: string;
+  /** Lesson IDs approved by the publish-time Study & Exploration check. */
+  visibleStudyLessonIds?: string[];
   course: {
     code: string;
     slug: string;
@@ -35,6 +43,7 @@ export interface VersionSnapshot {
     localizations: Array<{
       language: string;
       title: string;
+      licensor?: string | null;
       shortDescription: string | null;
       overview: string | null;
       whatYouLearn: unknown;
@@ -42,6 +51,28 @@ export interface VersionSnapshot {
     }>;
     lessons: SnapshotLesson[];
   };
+}
+
+export function isVersionSnapshot(value: unknown): value is VersionSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const course = (value as { course?: unknown }).course;
+  if (!course || typeof course !== 'object') return false;
+  const candidate = course as { localizations?: unknown; lessons?: unknown };
+  return (
+    Array.isArray(candidate.localizations) && Array.isArray(candidate.lessons)
+  );
+}
+
+export function snapshotCategoryId(
+  snapshot: VersionSnapshot,
+  fallback: string | null | undefined,
+): string | null {
+  const course = snapshot?.course as unknown as
+    Record<string, unknown> | undefined;
+  if (course && Object.prototype.hasOwnProperty.call(course, 'categoryId')) {
+    return typeof course.categoryId === 'string' ? course.categoryId : null;
+  }
+  return fallback ?? null;
 }
 
 export interface SnapshotLesson {
@@ -54,6 +85,7 @@ export interface SnapshotLesson {
     description: string | null;
     videoAssetId: string | null;
     videoDurationSeconds: number | null;
+    videoSegments?: LessonVideoSegment[];
     textHtml: string | null;
     textLearningPoints: unknown;
   }>;
@@ -73,14 +105,17 @@ export interface SnapshotLesson {
     title: string;
     source: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
     anchorHeading: string | null;
     sortOrder: number;
   }>;
   /** 展品和时间点都可以还没填（没填完也可以保存），读者按 null 处理为"未选 / 未填"。 */
   triggers: Array<{
+    endTimeSeconds?: number | null;
     exhibitCode: string | null;
     language: string;
     timeSeconds: number | null;
+    videoSegmentId?: string | null;
   }>;
   readings: Array<{
     language: string;
@@ -98,10 +133,21 @@ export interface SnapshotLesson {
     enabled: boolean;
   }>;
   applicationTest: {
+    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
     scenario: string;
     referenceAnswer: string | null;
+    assessmentCriteria?: string | null;
     enabled: boolean;
   } | null;
+  /** Additional content languages. Existing snapshots store only the default fields above. */
+  understandingByLanguage?: Record<string, SnapshotUnderstanding>;
+}
+
+export type SnapshotUnderstanding = Pick<SnapshotLesson, 'questions' | 'applicationTest'>;
+
+export function snapshotUnderstanding(lesson: SnapshotLesson, language: string, defaultLanguage: string): SnapshotUnderstanding {
+  const definition = language === defaultLanguage ? lesson : lesson.understandingByLanguage?.[language];
+  return { questions: definition?.questions ?? [], applicationTest: definition?.applicationTest ?? null };
 }
 
 export async function captureVersionSnapshot(
@@ -116,7 +162,7 @@ export async function captureVersionSnapshot(
         where: { archivedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: {
-          localizations: true,
+          localizations: { include: { videoSegments: { orderBy: { sortOrder: 'asc' } } } },
           exhibits: { orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }] },
           learningPoints: { orderBy: { sortOrder: 'asc' } },
           triggers: {
@@ -134,8 +180,8 @@ export async function captureVersionSnapshot(
       code: 'COURSE_NOT_FOUND',
       message: 'Course not found',
     });
-  // 测试按语言存；快照在 B14 之前只带默认内容语言的那一份。
   const testLanguage = course.defaultContentLanguage;
+  const learningLanguages = parseLearningLanguages(course.learningLanguages) ?? [testLanguage];
 
   return {
     formatVersion: 2,
@@ -147,10 +193,11 @@ export async function captureVersionSnapshot(
       coverAssetId: course.coverAssetId,
       learningMode: course.learningMode,
       defaultContentLanguage: course.defaultContentLanguage,
-      learningLanguages: (course.learningLanguages as string[]) ?? [],
+      learningLanguages,
       localizations: course.localizations.map((loc) => ({
         language: loc.language,
         title: loc.title,
+        ...(loc.licensor ? { licensor: loc.licensor } : {}),
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: loc.whatYouLearn,
@@ -170,6 +217,11 @@ export async function captureVersionSnapshot(
             description: loc.description,
             videoAssetId: loc.videoAssetId,
             videoDurationSeconds: loc.videoDurationSeconds,
+            ...(loc.videoSegments?.length ? {
+              videoSegments: loc.videoSegments.map(({ id, assetId, durationSeconds }) => ({
+                id, assetId, durationSeconds,
+              })),
+            } : {}),
             textHtml: loc.textHtml,
             textLearningPoints: loc.textLearningPoints,
           })),
@@ -182,12 +234,13 @@ export async function captureVersionSnapshot(
             sourceText: exhibit.sourceText,
             localized: exhibit.localized,
           })),
-          learningPoints: lesson.learningPoints.map((lp) => ({
+          learningPoints: (lesson.learningPoints ?? []).map((lp) => ({
             language: lp.language,
             code: lp.code,
             title: lp.title,
             source: lp.source,
             timeSeconds: lp.timeSeconds,
+            ...(lp.videoSegmentId ? { videoSegmentId: lp.videoSegmentId } : {}),
             anchorHeading: lp.anchorHeading,
             sortOrder: lp.sortOrder,
           })),
@@ -197,6 +250,8 @@ export async function captureVersionSnapshot(
               : null,
             language: trigger.language,
             timeSeconds: trigger.timeSeconds,
+            ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
+            ...(trigger.videoSegmentId ? { videoSegmentId: trigger.videoSegmentId } : {}),
           })),
           readings: lesson.readings.map((reading) => ({
             language: reading.language,
@@ -206,35 +261,49 @@ export async function captureVersionSnapshot(
             whyRecommended: reading.whyRecommended,
             sortOrder: reading.sortOrder,
           })),
-          questions: defaultLanguageRows(lesson.questions, testLanguage).map(
-            (question) => ({
-              code: question.code,
-              question: question.question,
-              referenceAnswer: question.referenceAnswer,
-              sortOrder: question.sortOrder,
-              enabled: question.enabled,
-            }),
-          ),
-          applicationTest: capturedTest(
-            defaultLanguageTest(lesson.applicationTests, testLanguage),
-          ),
+          ...capturedUnderstanding(lesson, testLanguage),
+          ...capturedOtherLanguages(lesson, learningLanguages, testLanguage),
         };
       }),
     },
   };
 }
 
+function capturedUnderstanding(lesson: {
+  questions: Array<SnapshotLesson['questions'][number] & { language: string }>;
+  applicationTests: Array<Omit<NonNullable<SnapshotLesson['applicationTest']>, 'questions'> & { language: string; questions?: unknown }>;
+}, language: string): SnapshotUnderstanding {
+  return {
+    questions: defaultLanguageRows(lesson.questions, language).map(({ code, question, referenceAnswer, sortOrder, enabled }) =>
+      ({ code, question, referenceAnswer, sortOrder, enabled })),
+    applicationTest: (() => {
+      const test = defaultLanguageTest(lesson.applicationTests, language);
+      if (!test) return null;
+      const { questions, ...rest } = test;
+      return capturedTest({ ...rest, ...(questions != null ? { questions: applicationQuestions(test) } : {}) });
+    })(),
+  };
+}
+
+function capturedOtherLanguages(lesson: Parameters<typeof capturedUnderstanding>[0], languages: string[], defaultLanguage: string) {
+  const variants = Object.fromEntries(languages.filter(language => language !== defaultLanguage).flatMap(language => {
+    const understanding = capturedUnderstanding(lesson, language);
+    return understanding.questions.length || understanding.applicationTest ? [[language, understanding]] : [];
+  }));
+  return Object.keys(variants).length ? { understandingByLanguage: variants } : {};
+}
+
 function capturedTest(
-  test: {
-    scenario: string;
-    referenceAnswer: string | null;
-    enabled: boolean;
-  } | null,
+  test: SnapshotLesson['applicationTest'],
 ): SnapshotLesson['applicationTest'] {
   return test
     ? {
+        ...(test.questions != null ? { questions: test.questions } : {}),
         scenario: test.scenario,
         referenceAnswer: test.referenceAnswer,
+        ...(test.assessmentCriteria
+          ? { assessmentCriteria: test.assessmentCriteria }
+          : {}),
         enabled: test.enabled,
       }
     : null;
@@ -272,6 +341,8 @@ export async function applyVersionSnapshotInTx(
       learningMode: true,
       code: true,
       slug: true,
+      defaultContentLanguage: true,
+      liveVersionId: true,
     },
   });
   if (!course) throw new Error(`Course ${courseId} not found`);
@@ -288,6 +359,56 @@ export async function applyVersionSnapshotInTx(
     where: { courseId },
     select: { id: true, code: true },
   });
+  // Learning-point IDs are regenerated below. Preserve only references that
+  // can be resolved unambiguously within this course, lesson and language.
+  const trialRows = await tx.trialSetting.findMany({ where: { courseId } });
+  const points = await tx.learningPoint.findMany({
+    where: { lessonId: { in: existingLessons.map(lesson => lesson.id) }, source: 'TEXT' },
+    select: { id: true, lessonId: true, language: true, code: true },
+  });
+  for (const trial of trialRows) {
+    const saved = (trial.cutoffs && typeof trial.cutoffs === 'object' && !Array.isArray(trial.cutoffs)
+      ? { ...trial.cutoffs } : {}) as Record<string, { textLpCode?: string | null; videoSeconds?: number | null }>;
+    const ids = (trial.textCutoffByLanguage && typeof trial.textCutoffByLanguage === 'object' && !Array.isArray(trial.textCutoffByLanguage)
+      ? { ...trial.textCutoffByLanguage } : {}) as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(ids, course.defaultContentLanguage))
+      ids[course.defaultContentLanguage] = trial.textCutoffLearningPointId;
+    let changed = false;
+    for (const [language, id] of Object.entries(ids)) {
+      if (saved[language] && Object.prototype.hasOwnProperty.call(saved[language], 'textLpCode')) continue;
+      // The legacy confirmation is the last approved boundary. A draft ID
+      // may now refer to a different point after authoring changes.
+      if (language === course.defaultContentLanguage && typeof id === 'string' && trial.confirmedTextCutoffCode) {
+        const draftPoint = points.find(point => point.id === id && point.lessonId === trial.lessonId && point.language === language);
+        if (draftPoint?.code !== trial.confirmedTextCutoffCode) {
+          const live = course.liveVersionId ? await tx.courseVersion.findUnique({
+            where: { id: course.liveVersionId }, select: { courseId: true, snapshotData: true },
+          }) : null;
+          const liveSnapshot = live?.courseId === courseId && isVersionSnapshot(live.snapshotData) ? live.snapshotData : null;
+          const lessonCode = existingLessons.find(lesson => lesson.id === trial.lessonId)?.code;
+          const matches = liveSnapshot?.course.lessons.filter(lesson => lesson.code === lessonCode)
+            .flatMap(lesson => lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)) ?? [];
+          if (matches.length !== 1) {
+            saved[language] = { ...saved[language], textLpCode: null };
+            await tx.trialSetting.update({ where: { id: trial.id }, data: { status: 'RE_CONFIRM' } });
+            changed = true;
+            continue;
+          }
+        }
+        saved[language] = { ...saved[language], textLpCode: trial.confirmedTextCutoffCode };
+        changed = true;
+        continue;
+      }
+      if (typeof id !== 'string') continue;
+      const matches = points.filter(point => point.id === id && point.lessonId === trial.lessonId && point.language === language);
+      if (matches.length !== 1) continue;
+      saved[language] = { ...saved[language], textLpCode: matches[0].code };
+      changed = true;
+    }
+    if (changed) await tx.trialSetting.update({
+      where: { id: trial.id }, data: { cutoffs: saved },
+    });
+  }
   const idByCode = new Map(
     existingLessons.map((lesson) => [lesson.code, lesson.id]),
   );
@@ -325,6 +446,7 @@ export async function applyVersionSnapshotInTx(
         courseId,
         language: loc.language,
         title: loc.title,
+        licensor: loc.licensor ?? null,
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
@@ -332,6 +454,7 @@ export async function applyVersionSnapshotInTx(
       },
       update: {
         title: loc.title,
+        licensor: loc.licensor ?? null,
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
@@ -374,6 +497,9 @@ export async function applyVersionSnapshotInTx(
           description: loc.description,
           videoAssetId: loc.videoAssetId,
           videoDurationSeconds: loc.videoDurationSeconds,
+          ...(loc.videoSegments?.length ? {
+            videoSegments: { create: loc.videoSegments.map((segment, sortOrder) => ({ ...segment, sortOrder })) },
+          } : {}),
           textHtml: loc.textHtml,
           textLearningPoints: (loc.textLearningPoints ??
             null) as Prisma.InputJsonValue,
@@ -416,6 +542,7 @@ export async function applyVersionSnapshotInTx(
           title: lp.title,
           source: lp.source as never,
           timeSeconds: lp.timeSeconds,
+          videoSegmentId: lp.videoSegmentId,
           anchorHeading: lp.anchorHeading,
           sortOrder: lp.sortOrder,
         },
@@ -430,6 +557,8 @@ export async function applyVersionSnapshotInTx(
             : null,
           language: trigger.language,
           timeSeconds: trigger.timeSeconds,
+          ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
+          videoSegmentId: trigger.videoSegmentId,
         },
       });
     }
@@ -458,7 +587,11 @@ export async function applyVersionSnapshotInTx(
       ).map((row) => row.code),
     );
     let sequence = 0;
-    for (const question of lesson.questions) {
+    const variants = {
+      ...lesson.understandingByLanguage,
+      [snapshot.course.defaultContentLanguage]: snapshotUnderstanding(lesson, snapshot.course.defaultContentLanguage, snapshot.course.defaultContentLanguage),
+    };
+    for (const [language, variant] of Object.entries(variants)) for (const question of variant.questions) {
       let code = question.code;
       while (!code || takenKnowledge.has(code)) {
         sequence += 1;
@@ -469,7 +602,7 @@ export async function applyVersionSnapshotInTx(
         data: {
           lessonId,
           courseId,
-          language: snapshot.course.defaultContentLanguage,
+          language,
           code,
           question: question.question,
           referenceAnswer: question.referenceAnswer,
@@ -478,7 +611,8 @@ export async function applyVersionSnapshotInTx(
         },
       });
     }
-    if (lesson.applicationTest) {
+    for (const [language, { applicationTest }] of Object.entries(variants)) {
+      if (!applicationTest) continue;
       const takenApplication = new Set(
         (
           await tx.applicationTest.findMany({
@@ -499,11 +633,13 @@ export async function applyVersionSnapshotInTx(
         data: {
           lessonId,
           courseId,
-          language: snapshot.course.defaultContentLanguage,
+          language,
           code: formatApplicationCode(lessonNo, applicationSequence),
-          scenario: lesson.applicationTest.scenario,
-          referenceAnswer: lesson.applicationTest.referenceAnswer,
-          enabled: lesson.applicationTest.enabled,
+          ...(applicationTest.questions != null ? { questions: applicationTest.questions } : {}),
+          scenario: applicationTest.scenario,
+          referenceAnswer: applicationTest.referenceAnswer,
+          assessmentCriteria: applicationTest.assessmentCriteria ?? null,
+          enabled: applicationTest.enabled,
         },
       });
     }
@@ -540,6 +676,71 @@ export function completenessTrial(trial: {
  * 快照 → 完成度输入。草稿、线上版本、导出检查和预览都先拍快照再走这里，
  * 所以同一份内容在哪里算出的 issues 都一样。
  */
+function projectedDeliveryIssue(
+  snapshot: VersionSnapshot,
+  lesson: VersionSnapshot['course']['lessons'][number],
+  language: string,
+) {
+  // A snapshot is portable and has no course UUID. Reuse the media owner for
+  // measurement only. Real projection always uses the authorized course ID.
+  const source =
+    lesson.localizations.find((loc) => loc.language === language)?.textHtml ??
+    '';
+  const courseId =
+    imageSources(source)
+      .map(({ src }) => courseImage(src))
+      .find(Boolean)?.owner ?? '00000000-0000-4000-8000-000000000000';
+  const rows = lessonProjection.rebuildContents(
+    lesson,
+    snapshot,
+    courseId,
+    language,
+  );
+  const problem = deliveryIssue(rows);
+  if (problem) return problem;
+
+  // Measure the largest possible trial (full excerpt), including proxy URLs.
+  const proxy = (asset: string) =>
+    '/api/admin-course-media/' +
+    courseId +
+    '/assets/' +
+    asset +
+    '?language=' +
+    language;
+  const projected = rows.map((raw) => {
+    const row = raw as {
+      type: string;
+      html?: string;
+      url?: string;
+      nodes: { id: string; url?: string; thumbnail?: string }[];
+    };
+    const learnerUrl = (url?: string) =>
+      url?.startsWith('/api/portal/v1/media/')
+        ? proxy(url.split('/').pop()!)
+        : url;
+    const nodes = row.nodes.map((node) => ({
+      ...node,
+      url: learnerUrl(node.url),
+      thumbnail: learnerUrl(node.thumbnail),
+    }));
+    if (row.type !== 'text')
+      return {
+        ...row,
+        nodes,
+        url: learnerUrl(row.url),
+        exhibitMode: 'authored',
+      };
+    const images = new Map(
+      nodes
+        .filter((n) => n.id.startsWith('inline-'))
+        .map((n) => [n.id.slice(7), n.url]),
+    );
+    const html = rewriteInlineImages(row.html ?? '', courseId, images);
+    return { ...row, nodes, html, previewHtml: html, exhibitMode: 'authored' };
+  });
+  return deliveryIssue(projected);
+}
+
 export function snapshotToCompletenessInput(
   snapshot: VersionSnapshot,
   trial: CompletenessTrial,
@@ -556,7 +757,9 @@ export function snapshotToCompletenessInput(
       description: loc.description,
       videoAssetId: loc.videoAssetId,
       videoDurationSeconds: loc.videoDurationSeconds,
+      videoSegments: loc.videoSegments,
       textHtml: loc.textHtml,
+      deliveryProblem: projectedDeliveryIssue(snapshot, lesson, loc.language),
     })),
     learningPoints: lesson.learningPoints.map((lp) => ({
       language: lp.language,
@@ -564,17 +767,21 @@ export function snapshotToCompletenessInput(
       code: lp.code,
       title: lp.title,
       timeSeconds: lp.timeSeconds,
+      videoSegmentId: lp.videoSegmentId,
     })),
     triggers: (lesson.triggers ?? []).map((trigger) => ({
       language: trigger.language,
       exhibitCode: trigger.exhibitCode,
       timeSeconds: trigger.timeSeconds,
+      ...(trigger.endTimeSeconds != null ? { endTimeSeconds: trigger.endTimeSeconds } : {}),
+      videoSegmentId: trigger.videoSegmentId,
     })),
     exhibits: (lesson.exhibits ?? []).map((exhibit) => ({
       code: exhibit.code,
       type: exhibit.type,
       mediaAssetId: exhibit.mediaAssetId,
       thumbnailAssetId: exhibit.thumbnailAssetId,
+      sourceText: exhibit.sourceText,
       localized: exhibit.localized,
     })),
     readings: lesson.readings ?? [],

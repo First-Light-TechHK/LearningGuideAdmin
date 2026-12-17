@@ -1,6 +1,6 @@
 import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { readBuildCommit } from './build-identity';
+import { readBuildIdentity } from './build-identity';
 
 /**
  * App Runner 健康检查（DEV 栈 scripts/provision-admin-dev.mjs）。
@@ -13,11 +13,14 @@ export class HealthController {
 
   @Get()
   check() {
+    const environment = this.config.get<string>('APP_ENV') ?? 'DEV';
+    const { buildCommit, sourceDigest } = readBuildIdentity();
     return {
       status: 'ok',
-      buildCommit: readBuildCommit(),
+      buildCommit,
       service: 'learning-guide-admin',
-      environment: this.config.get<string>('APP_ENV') ?? 'DEV',
+      environment,
+      ...(environment === 'DEV' ? { sourceDigest } : {}),
     };
   }
 }

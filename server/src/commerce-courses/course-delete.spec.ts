@@ -116,6 +116,54 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     ).rejects.toThrow(NotFoundException);
   });
 
+  it('records the explicit archive reason through the existing soft-delete workflow', async () => {
+    const { service, tx } = makeDeps({
+      id: 'course-1',
+      code: 'C013',
+      liveStatus: 'ONLINE',
+      archivedAt: null,
+    });
+    await service.archiveCourse('course-1', 'emp-admin', 'Replace the course');
+    expect(tx.popularCourseEntry.deleteMany).toHaveBeenCalled();
+    expect(tx.courseAuthoringActivity.create.mock.calls).toMatchObject([
+      [
+        {
+          data: {
+            action: HISTORY_ACTIONS.ARCHIVE,
+            reason: 'Replace the course',
+          },
+        },
+      ],
+    ]);
+  });
+
+  it('unarchives an existing course without making it visible to learners', async () => {
+    const { service, tx } = makeDeps({
+      id: 'course-1',
+      code: 'C013',
+      liveStatus: 'OFFLINE',
+      archivedAt: new Date('2026-12-01T00:00:00Z'),
+    });
+    tx.commerceCourse.update.mockResolvedValue({
+      archivedAt: null,
+      liveStatus: 'OFFLINE',
+    });
+    await expect(
+      service.unarchiveCourse('course-1', 'emp-admin', 'Review'),
+    ).resolves.toEqual({
+      archivedAt: null,
+      liveStatus: 'OFFLINE',
+    });
+    expect(tx.commerceCourse.update).toHaveBeenCalledWith({
+      where: { id: 'course-1' },
+      data: { archivedAt: null, liveStatus: 'OFFLINE' },
+      select: { archivedAt: true, liveStatus: true },
+    });
+    expect(tx.courseAuthoringActivity.create.mock.calls).toMatchObject([
+      [{ data: { action: HISTORY_ACTIONS.UNARCHIVE, reason: 'Review' } }],
+    ]);
+  });
+
   it('blocks detail(), assertExists(), and PublishingService.changeStatus() on archived courses', async () => {
     const archivedRow = {
       id: 'course-1',

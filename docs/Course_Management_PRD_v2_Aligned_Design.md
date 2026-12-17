@@ -93,7 +93,7 @@
 - **Lesson info**：标题、描述。
 - **Exhibits**：归属当前 Lesson；列表顺序 = 学生端顺序；批量上传（自动识别类型，进度，未补全行橙色边框+Complete 按钮）；编辑抽屉 + Preview as learner；删除被引用时提示引用位置。
 - **Study content**：Video/Text 子 Tab（Video and Text 模式）；视频 LP 与文本 LP 独立，不校验一致性。
-  - **Video**：按学习语言上传；时长上传后读取，不可人工填；Lesson 时长=视频时长；Course 时长=全部 Lesson 时长之和；Text only 不显示时长；LP 表（编号、时间点 mm:ss、标题）；Exhibit triggers 表（时间点+展品）；时间点必须在视频时长内，超出标红；后台无视频播放器。
+  - **Video**：按学习语言独立维护有序视频段。使用既有分块上传和每文件 500 MB 限额，允许多选、逐行操作和键盘上下移动。系统读取各段时长，Lesson 时长为全部段之和，Course 时长为全部 Lesson 时长之和。LP 与 Exhibit triggers 保存视频段身份和段内 mm:ss。重排保持引用，已有引用时先迁移或删除引用再删除视频段，替换按新时长校验。旧单视频、学习点和触发点分别读作第一段及其引用。沿用已授权的课程预览入口。Text only 不显示时长。
   - **Text**：富文本编辑器（H1/H2/H3/粗斜体/列表 + Insert exhibit）；来源 Google Docs 粘贴或 Import .docx；LP 识别：仅 H1 为 LP，H1 文本即标题；识别区表格与正文同一数据；校验：至少 1 个 LP、标题非空、LP 下必须有正文；有问题标红，可保存但 Incomplete。
 - **Recommended reading**：本 Lesson 延伸阅读；学生端只读展示；只有英文一份列表；字段 type（Book/Article/Paper/Other）、title、author、whyRecommended；可增删排序；批量导入（xlsx/csv，按 Lesson ID 匹配，追加，校验结果按 Lesson 列出新增数，错误行列出行号+原因，错误行不导入；模板预填 Course ID/Lesson ID/标题）。
 
@@ -109,7 +109,7 @@
 - 直接引用正式学习内容，不创建试看副本；视频按截止时间点，文本按截止 LP。
 - Trial enabled 总开关；关闭后无试看，Discovery Banner 也不能选该课程。
 - 试看 Lesson 从 Lesson 01 开始连续选择（In trial 开关）；前面 Lesson 完整开放，截止点只作用于最后一个试看 Lesson。
-- 截止点：Video mm:ss 必须在视频时长内；Text 从该 Lesson 文本 LP 中选；Video and Text 分别设置；按学习语言分别设置。
+- 截止点：Video mm:ss 按课时所有视频累计时长计，截止后的视频段不可从试看读取；Text 从该 Lesson 文本 LP 中选；Video and Text 分别设置；按学习语言分别设置。
 - 试看范围内展品可打开；打开展品不扩大试看范围。
 - 重新确认：截止点所在 Lesson 视频被替换或截止 LP 被删除/重排后，该 Lesson 状态 Re-confirm，顶部提示 + Confirm cut-off；确认前 Incomplete。
 - 每行状态：Ready / Re-confirm / Locked；表格下方汇总 Video trial / Text trial 范围与可打开展品数。
@@ -117,6 +117,7 @@
 
 **Pricing**：
 - Pricing Tab 配置订阅套餐；本期只支持 USD。
+- **分类套餐覆盖（BUG-0422）** 即使未设置有效单课价格，在线课程也纳入所属分类套餐。通过该套餐学习需持有该分类的有效订阅。
 - 页面：套餐列表（名称、Billing 周期、价格 amountMinor、currency、stripeLookupKey）+ Add plan + Save。
 - Stripe 关系：Save 时 Admin 调用 Stripe API 在本环境账号创建/更新：课程 → Stripe Product（每门课一个，metadata 带 Course ID）；套餐 → Stripe Price（订阅，周期按 Billing，USD），lookup key 格式 `CourseID_周期`。
 - Sandbox 连沙盒，Production 连正式，由配置决定，代码相同；两边 Stripe ID 不同，系统内部按 lookup key 对应，不在课程包带 Stripe ID。
@@ -533,7 +534,7 @@ v1 §2.3 结论继续有效：两实体拆分、Admin 单一写入、Portal 只�
 
 ---
 
-## 15. 待开发确认事项（PRD §24，最终确认）
+## 15. 开发确认事项（PRD §24，含已确认结论）
 
 **环境与课程包**
 1. 两套版本编号方式的实现（建议一个配置项）；Sandbox "导出后进入下一系列" 的计数方式。
@@ -546,7 +547,7 @@ v1 §2.3 结论继续有效：两实体拆分、Admin 单一写入、Portal 只�
 **价格与支付**
 7. Stripe Product/Price 的创建与更新方式；lookup key 命名规则；Price 的停用时机。
 8. 改价后已订阅学员的处理（继续按原价，或下一周期按新价）——需业务确认。
-9. 按课程订阅与现有分类套餐（category plan）的关系，以及前台展示方式——需与订阅管理 PRD 对齐。
+9. **已确认（Charis，2026-12-08，BUG-0422）**：课程在线时，即使没有有效单课价格，也纳入所属分类套餐。通过分类套餐访问时，须核验学员持有对应分类的有效订阅。管理端在价格区说明这一规则，保留全站订阅、已购权益和试看各自的判断逻辑。
 10. 微信支付、支付宝对自动续费订阅的支持情况；中国用户的订阅支付方式。
 
 **学员数据**

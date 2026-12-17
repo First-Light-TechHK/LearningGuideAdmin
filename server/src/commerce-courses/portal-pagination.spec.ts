@@ -31,10 +31,19 @@ describe('Portal course pagination', () => {
     controller.list();
     expect(projection.listCourses).toHaveBeenLastCalledWith(undefined);
   });
+
+  it('rejects invalid snapshot limits before accessing the database', () => {
+    const projection = { listCourseSnapshot: jest.fn() };
+    const controller = new PortalCoursesController(projection as never, {} as never, {} as never);
+    for (const limit of ['0', '-1', '201', '1.5', 'NaN', '']) {
+      expect(() => controller.list(limit, '1', undefined, undefined, '1')).toThrow();
+    }
+    expect(projection.listCourseSnapshot).not.toHaveBeenCalled();
+  });
 });
 
 describe('invalid live versions and pagination', () => {
-  it('skips invalid or foreign versions without truncating a page', async () => {
+  it('fails the legacy list when a live version is unavailable', async () => {
     const rows = [
       { id: 'a', liveVersionId: 'missing' },
       { id: 'b', liveVersionId: 'foreign' },
@@ -44,8 +53,8 @@ describe('invalid live versions and pagination', () => {
     const versions = jest.fn().mockResolvedValueOnce([{ id: 'foreign', courseId: 'elsewhere', snapshotData: {} }]).mockResolvedValueOnce([{ id: 'good', courseId: 'c', snapshotData: { course: { localizations: [], lessons: [] } } }]);
     const service = new PortalProjectionService({ commerceCourse: { findMany }, courseVersion: { findMany: versions } } as never);
     jest.spyOn(service as never, 'toSummary' as never).mockImplementation(((row: { id: string }) => ({ id: row.id })) as never);
-    expect(await service.listCourses(2, {})).toEqual([{ id: 'c' }]);
-    expect(findMany).toHaveBeenCalledTimes(2);
+    await expect(service.listCourses(2, {})).rejects.toThrow('Course snapshot unavailable');
+    expect(findMany).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -56,4 +65,21 @@ describe('public media with corrupt live pointer', () => {
     expect(await service.getCoverBytes('c1')).toBeNull();
     expect(await service.getMediaBytes('c1', 'a1')).toBeNull();
   });
+});
+
+test('only the trusted learner projection may resolve Hidden and both routes reject Offline', async () => {
+  const row = { id: 'c1', liveStatus: 'HIDDEN', archivedAt: null, liveVersionId: 'v1', coverAssetId: null,
+    trialRows: [], plans: [] };
+  const snapshotData = { course: { code: 'C001', localizations: [], lessons: [], defaultContentLanguage: 'en-GB', learningLanguages: [] } };
+  const findUnique = jest.fn().mockResolvedValue(row);
+  const service = new PortalProjectionService({
+    commerceCourse: { findUnique },
+    courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: row.id, snapshotData }) },
+  } as never);
+  expect(await service.getCourseById(row.id)).toBeNull();
+  // Apply with a dynamic argument list so the same regression also runs against the older single-argument signature.
+  expect(await Reflect.apply(service.getCourseById, service, [row.id, true])).toMatchObject({ id: row.id, liveStatus: 'HIDDEN' });
+  findUnique.mockResolvedValue({ ...row, liveStatus: 'OFFLINE' });
+  expect(await service.getCourseById(row.id)).toBeNull();
+  expect(await Reflect.apply(service.getCourseById, service, [row.id, true])).toBeNull();
 });

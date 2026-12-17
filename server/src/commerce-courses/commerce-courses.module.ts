@@ -23,6 +23,7 @@ import { PreviewService } from './preview.service';
 import { OperationsService } from './operations.service';
 import { OperationsController } from './operations.controller';
 import { EnvironmentController } from './environment.controller';
+import { StudySaveService } from './study-save.service';
 import { CourseAuthoringService } from './course-authoring.service';
 import { MediaUploadService } from './media-upload.service';
 import { DraftRevisionInterceptor } from './draft-revision';
@@ -72,6 +73,7 @@ import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
     PackageWorker,
     CommerceCoursesService,
     CourseAuthoringService,
+    StudySaveService,
     MediaUploadService,
     PortalProjectionService,
     PortalPreviewService,

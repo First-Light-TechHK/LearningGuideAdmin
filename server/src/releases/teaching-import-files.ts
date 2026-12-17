@@ -45,6 +45,29 @@ export type SheetKind = keyof typeof sheetDefinitions;
 export const teachingSheetKinds = Object.keys(sheetDefinitions) as SheetKind[];
 const workbookDefinitions = {
   ...sheetDefinitions,
+  misunderstanding: {
+    name: 'Misunderstandings',
+    en: [
+      'Misunderstanding name',
+      'Common misunderstanding',
+      'Correction',
+      'Related definitions',
+      'Low depth questions',
+      'Medium depth questions',
+      'High depth questions',
+      'Parent misunderstanding',
+    ],
+    zh: [
+      '误解名称',
+      '常见误解描述',
+      '正确回答',
+      '关联定义',
+      '低深度追问',
+      '中深度追问',
+      '高深度追问',
+      '前置误解',
+    ],
+  },
   image: {
     name: 'Image References',
     en: ['Course reference number', 'Name', 'Explanation', 'Image'],
@@ -55,11 +78,28 @@ const workbookDefinitions = {
     en: ['Course reference number', 'Name', 'Explanation', 'Formula'],
     zh: ['课程引用编号', '名称', '解释', '公式'],
   },
+  book: {
+    name: 'Reading List',
+    en: [
+      'Course reference number',
+      'Book title',
+      'Author',
+      'Recommendation reason',
+      'Source URL',
+    ],
+    zh: ['课程引用编号', '书名', '作者', '推荐理由', '来源链接'],
+  },
 };
 export type WorkbookKind = keyof typeof workbookDefinitions;
 export const workbookKinds = Object.keys(workbookDefinitions) as WorkbookKind[];
 export const isTextSheet = (kind: WorkbookKind): kind is SheetKind =>
   kind === 'concept' || kind === 'professor_qa';
+export type ReferenceSheetKind = 'image' | 'latex' | 'book';
+export const isReferenceSheet = (
+  kind: WorkbookKind,
+): kind is ReferenceSheetKind =>
+  kind === 'image' || kind === 'latex' || kind === 'book';
+const originHeader = '_TeachingEntryV1';
 export const workbookRowLimit = (kind: WorkbookKind) =>
   kind === 'image' ? 300 : TEACHING_BATCH_LIMIT;
 export const TEACHING_BATCH_LIMIT = 500;
@@ -124,6 +164,8 @@ export function selectedWorkbookKinds(kinds: unknown): WorkbookKind[] {
 }
 
 export type SheetOutput = {
+  origins?: string[];
+  purposes?: string[];
   kind: WorkbookKind;
   rows: readonly string[][];
   images?: readonly { row: number; bytes: Buffer; extension: string }[];
@@ -140,7 +182,8 @@ function writeWorkbook(
   const book = XLSX.utils.book_new();
   const nativeRows = new Set(equations.map(({ row }) => row));
   if (format !== undefined) book.Custprops = { TeachingWorkbookFormat: format };
-  for (const { kind, rows } of sheets) {
+  const linked = sheets.some((sheet) => sheet.kind === 'misunderstanding');
+  for (const { kind, rows, origins, purposes } of sheets) {
     const definition = workbookDefinitions[kind];
     const language = chinese ? 'zh' : 'en';
     const columns =
@@ -148,7 +191,7 @@ function writeWorkbook(
         ? definitionColumns
         : kind === 'professor_qa'
           ? workbookColumns
-          : [0, 1, 2, 3];
+          : definition[language].map((_, column) => column);
     const header = columns.map(
       (column) =>
         definition[language][column] +
@@ -158,17 +201,22 @@ function writeWorkbook(
             : ' (optional)'
           : ''),
     );
+    const purpose = linked && kind === 'professor_qa';
+    if (purpose) header.push('Socratic only');
+    if (origins) header.push(originHeader);
     const sheet = XLSX.utils.aoa_to_sheet([
       header,
-      ...rows.map((row, index) =>
-        row.length === 2
+      ...rows.map((row, index) => [
+        ...(row.length === 2
           ? row
           : columns.map((column) =>
               kind === 'latex' && column === 3 && nativeRows.has(index)
                 ? ''
                 : row[column],
-            ),
-      ),
+            )),
+        ...(purpose ? [purposes?.[index] ?? ''] : []),
+        ...(origins ? [origins[index]] : []),
+      ]),
     ]);
     if (kind === 'professor_qa') {
       const optional = sheet['C1'] as XLSX.CellObject;
@@ -178,6 +226,15 @@ function writeWorkbook(
     sheet['!cols'] = Array.from({ length: header.length }, (_, i) => ({
       wch: i === 0 ? 35 : kind === 'latex' && i === 3 ? 85 : 65,
     }));
+    if (origins) {
+      sheet['!cols'][header.length - 1].hidden = true;
+      sheet['!autofilter'] = {
+        ref: XLSX.utils.encode_range(
+          { r: 0, c: 0 },
+          { r: rows.length, c: header.length - 1 },
+        ),
+      };
+    }
     if (kind === 'latex') {
       if (!rows.length) {
         sheet.D2 = { t: 's', v: '', z: '@' };
@@ -394,7 +451,19 @@ function readTeachingSheet(
   const keys = Object.keys(sheet)
     .filter((key) => !key.startsWith('!'))
     .map((key) => XLSX.utils.decode_cell(key));
-  const { zh, en } = workbookDefinitions[kind];
+  const definition = workbookDefinitions[kind];
+  const en = [...definition.en],
+    zh = [...definition.zh];
+  const purposeColumn = kind === 'professor_qa' ? en.length : -1;
+  if (kind === 'professor_qa') {
+    en.push('Socratic only');
+    zh.push('仅用于苏格拉底追问');
+  }
+  const originColumn = en.length;
+  if (!isReferenceSheet(kind)) {
+    en.push(originHeader);
+    zh.push(originHeader);
+  }
   const headingColumns = keys
     .filter(({ r, c }) => r === 0 && cellAt(r, c)?.t !== 'z')
     .map(({ c }) => c);
@@ -418,7 +487,12 @@ function readTeachingSheet(
       issues.push({ ...location, code: 'headerDuplicate', field: en[column] });
     else columns.set(column, c);
   }
-  for (const column of isTextSheet(kind) ? [0, 2] : [0, 1, 2, 3]) {
+  const requiredColumns = !isReferenceSheet(kind)
+    ? [0, 2]
+    : kind === 'book'
+      ? [1, 2, 3]
+      : [0, 1, 2, 3];
+  for (const column of requiredColumns) {
     if (!columns.has(column))
       issues.push({ code: 'headerMissing', sheet: name, field: en[column] });
   }
@@ -457,11 +531,18 @@ function readTeachingSheet(
       const values = cells.map((cell) =>
         typeof cell?.v === 'string' ? cell.v : '',
       );
+      const origin = values[originColumn];
+      const purpose = values[purposeColumn]?.trim().toLowerCase();
+      if (purpose && !['yes', 'no', '是', '否'].includes(purpose))
+        errors.push(purposeColumn);
+      values.length = definition.en.length;
       return {
         row: r + 1,
         values,
         errors,
-        cells: en.map((_, column) => {
+        ...(origin && { origin }),
+        ...(purpose && { socraticOnly: purpose === 'yes' || purpose === '是' }),
+        cells: definition.en.map((_, column) => {
           const c = columns.get(column);
           return c === undefined ? null : XLSX.utils.encode_cell({ r, c });
         }),
@@ -698,6 +779,13 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
     'The two variables at the same time.',
     'x(t)=\\begin{bmatrix}\nS(t) \\\\\nT(t)\n\\end{bmatrix}',
   ];
+  const book = [
+    'BK-01',
+    'Modeling a system',
+    'Example author',
+    'Start with the chapter on state variables.\n\nThen compare its examples of model assumptions.',
+    'https://example.com/books/modeling',
+  ];
   const sheets: SheetOutput[] = [];
   for (const kind of kinds) {
     if (kind === 'image') {
@@ -733,6 +821,26 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
           ],
         ],
       });
+    } else if (kind === 'misunderstanding') {
+      sheets.push({
+        kind,
+        rows: [
+          [
+            'State is a description of every detail',
+            '',
+            'A state describes the variables chosen for a model.',
+            kinds.includes('concept') ? 'State' : '',
+            kinds.includes('professor_qa')
+              ? 'How can a state be described?'
+              : '',
+            '',
+            '',
+            '',
+          ],
+        ],
+      });
+    } else if (kind === 'book') {
+      sheets.push({ kind, rows: [book] });
     } else if (kind === 'concept')
       sheets.push({
         kind,
@@ -742,6 +850,7 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
       const examples = [
         kinds.includes('latex') && '{{ref:L3-F01}}',
         kinds.includes('image') && '{{ref:L3-I01}}',
+        kinds.includes('book') && '{{ref:' + book[0] + '}}',
       ].filter(Boolean);
       sheets.push({
         kind,

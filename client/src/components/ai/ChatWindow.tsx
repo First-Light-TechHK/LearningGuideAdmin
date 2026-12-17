@@ -19,7 +19,7 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { ChatAnswer } from './ChatAnswer'
-import { tutorAnswerPlainText } from './chatAnswerParts'
+import { tutorAnswerPlainText, tutorAnswerPreview } from './chatAnswerParts'
 import { useAiStore, type ChatMessage } from '../../stores/aiStore'
 import { useUnsavedGuard } from './useUnsavedGuard'
 import { useAiText } from './i18n'
@@ -228,7 +228,7 @@ function Bubble({
                     style={{ background: 'transparent', fontSize: tokens.fontSize.xl }}
                   />
                 </div>
-              ) : <ChatAnswer content={msg.content} courseId={courseId} sourcesLabel={text('sources')} />
+              ) : <ChatAnswer content={msg.status === 'streaming' ? tutorAnswerPreview(msg.content) : msg.content} courseId={courseId} sourcesLabel={text('sources')} />
             ) : msg.status !== 'error' && msg.status !== 'aborted' ? <Spin size="small" /> : null}
             {(msg.status === 'error' || msg.status === 'aborted') &&
               <div role="status">{text(msg.status === 'aborted' ? 'aborted' : 'incomplete')}</div>}

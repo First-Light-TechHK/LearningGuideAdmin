@@ -7,8 +7,11 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ModuleRef } from '@nestjs/core';
 
 import { ApiKeyGuard } from '../../common/guards/api-key.guard';
+import { authorizeKnowledgeCourseRequest } from '../../prisma/course-access';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   checkHelpdeskIntegrationToken,
   helpdeskIntegrationToken,
@@ -46,7 +49,10 @@ export class BackofficeAccessGuard implements CanActivate {
   private readonly serviceGuard: ApiKeyGuard;
   private readonly enabledCapabilities: ReadonlySet<CapabilityId>;
 
-  constructor(private readonly config: ConfigService) {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly modules: ModuleRef,
+  ) {
     this.serviceGuard = new ApiKeyGuard(config);
     // 与 ModuleCapabilityGuard 同一个解析器：未知能力在启动期已 fail-fast
     this.enabledCapabilities = parseEnabledCapabilities(
@@ -178,8 +184,16 @@ export class BackofficeAccessGuard implements CanActivate {
           this.enabledCapabilities,
         ),
       )
-    )
+    ) {
+      await authorizeKnowledgeCourseRequest(
+        () => this.modules.get(PrismaService, { strict: false }),
+        request.method,
+        request.path,
+        request.body,
+        request.query?.courseId,
+      );
       return true;
+    }
     throw backofficeError(
       'NOT_AUTHORISED',
       access.action === 'VIEW'

@@ -1,65 +1,13 @@
-import type { Express, Request, Response } from 'express';
-import type { ServerResponse } from 'node:http';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { readFileSync, existsSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createAppModule } from './app.module';
 import { learnerApiOpenWarning, parseAppRoles } from './app-roles';
 import { configureApp } from './common/app-setup';
 import { accessLog } from './common/access-log';
-import {
-  readBuildVersion,
-  registerVersionRoute,
-  setNoStore,
-  withBuildMeta,
-} from './common/build-version';
-
-/**
- * 单服务发布：只要构建产物里带着 client/dist，就由本服务直接提供 BackOffice 前端，
- * 不再需要 S3 + CloudFront 的静态站点，也没有第二个“前端服务器”。
- */
-function serveBackOfficeUi(app: NestExpressApplication) {
-  const clientDir =
-    process.env.CLIENT_DIST_DIR?.trim() ||
-    resolve(__dirname, '../../client/dist');
-  const indexFile = join(clientDir, 'index.html');
-  if (!existsSync(indexFile)) {
-    Logger.warn(`未找到前端构建产物：${clientDir}，仅提供 API`, 'Bootstrap');
-    return;
-  }
-  // 带 hash 的静态资源可长期缓存；入口 HTML 必须每次回源，且不落任何缓存（浏览器与 CDN）。
-  app.useStaticAssets(clientDir, {
-    index: false,
-    maxAge: 31_536_000_000,
-    immutable: true,
-    setHeaders: (res: ServerResponse, filePath: string) => {
-      if (basename(filePath) === 'index.html') setNoStore(res);
-    },
-  });
-  const express: Express = app.getHttpAdapter().getInstance();
-  // 必须在 SPA 回退路由之前注册，否则 /version.json 会被前端回退先吃掉。
-  const buildVersion = readBuildVersion(clientDir);
-  const indexHtml = withBuildMeta(
-    readFileSync(indexFile, 'utf8'),
-    buildVersion,
-  );
-  registerVersionRoute(express, buildVersion);
-  express.get(
-    /^\/(?!api(?:\/|$)|health$).*/,
-    (_req: Request, res: Response) => {
-      setNoStore(res);
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(indexHtml);
-    },
-  );
-  Logger.log(
-    `前端由本服务提供：${clientDir}（构建 ${buildVersion ?? 'unknown'}）`,
-    'Bootstrap',
-  );
-}
+import { serveBackOfficeUi } from './common/serve-back-office-ui';
 
 async function bootstrap() {
   // 同一镜像按 APP_ROLES 只起需要的部分（admin / agent / ks），不设时全部启动
@@ -79,7 +27,12 @@ async function bootstrap() {
   app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1));
   // /api 全局前缀 + 输入校验（§5.1、§9.3），与 e2e 共用同一设置
   configureApp(app);
-  if (roles.includes('admin')) serveBackOfficeUi(app);
+  if (roles.includes('admin')) {
+    const clientDir =
+      process.env.CLIENT_DIST_DIR?.trim() ||
+      resolve(__dirname, '../../client/dist');
+    serveBackOfficeUi(app, clientDir);
+  }
   // PORT 经 ConfigService 读取，缺省 3000（开发文档 §7 Phase 2 第 6 项、§8）
   const configService = app.get(ConfigService);
   const port = Number(configService.get<string>('PORT') ?? 3000);

@@ -12,13 +12,27 @@ const LIVE_VERSION_ID = 'version-9';
 
 type Fake = {
   onlineCount: number;
+  missingVersion?: boolean;
+  archivedAt?: Date;
+  publishedCategoryId?: string | null;
   lastPublishDetail: unknown;
   liveStatus: 'ONLINE' | 'HIDDEN' | 'OFFLINE';
 };
 
 function buildService(fake: Fake): PublishingService {
+  const published = {
+    code: 'C001',
+    slug: 'published-course',
+    defaultContentLanguage: 'zh-CN',
+    localizations: [{ language: 'zh-CN', title: '已上线的课程' }],
+    lessons: [],
+    categoryId: fake.publishedCategoryId === undefined ? 'live-category' : fake.publishedCategoryId,
+  };
   const tx = {
-    $queryRaw: jest.fn().mockResolvedValue([{ id: COURSE_ID }]),
+    $queryRaw: jest.fn()
+      .mockResolvedValueOnce([{ id: COURSE_ID }]) // Target row lock.
+      .mockResolvedValueOnce([published])
+      .mockResolvedValue([]), // No competing online course.
     commerceCourse: {
       update: jest.fn(),
       findUnique: jest.fn((args: { select: Record<string, unknown> }) =>
@@ -28,6 +42,7 @@ function buildService(fake: Fake): PublishingService {
                 id: COURSE_ID,
                 liveVersionId: LIVE_VERSION_ID,
                 liveStatus: fake.liveStatus,
+                archivedAt: fake.archivedAt ?? null,
               }
             : {
                 code: 'C001',
@@ -40,6 +55,24 @@ function buildService(fake: Fake): PublishingService {
                 },
               },
         ),
+      ),
+    },
+    courseVersion: {
+      findFirst: jest.fn(({ where }: { where: { id: string; courseId: string } }) => {
+        if (fake.missingVersion || where.id !== LIVE_VERSION_ID || where.courseId !== COURSE_ID) return null;
+        return {
+          course: { categoryId: 'draft-category' },
+          snapshotData: {
+            course: published,
+          },
+        };
+      }),
+    },
+    courseCatalogueEntry: {
+      findUnique: jest.fn(({ where }: { where: { id: string } }) =>
+        where.id === 'live-category'
+          ? { name: 'Science', localized: { 'zh-CN': { name: '科学' } } }
+          : { name: 'Draft category', localized: {} },
       ),
     },
     courseAuthoringActivity: {
@@ -107,6 +140,13 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
       ...fake,
     }).changeStatus(COURSE_ID, { status: 'ONLINE', reason: 'Launch' }, null);
 
+  it('requires an archived course to be restored before it can go online', async () => {
+    await expect(goOnline({ archivedAt: new Date(0) })).rejects.toMatchObject({
+      response: { code: 'COURSE_ARCHIVED' },
+    });
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   it('sends the event once on the first ONLINE', async () => {
     await goOnline({});
     await flush();
@@ -125,6 +165,32 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
       'course_link',
       'course_title',
     ]);
+  });
+
+  it('links to the exact listed course and uses its published title, language and category despite a new draft', async () => {
+    await goOnline({});
+    await flush();
+    const [, init] = fetchStub.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { params: Record<string, string> };
+    expect(body.params).toEqual({
+      course_title: '已上线的课程',
+      category_name: '科学',
+      course_link: '/zh-CN/portal/courses/published-course?adminCourseId=course-1',
+    });
+  });
+
+  it('keeps a deliberately uncategorised snapshot separate from the draft category', async () => {
+    await goOnline({ publishedCategoryId: null });
+    await flush();
+    const [, init] = fetchStub.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { params: Record<string, string> };
+    expect(body.params.category_name).toBe('');
+  });
+
+  it('never sends draft content if the listed version is unavailable or belongs to another course', async () => {
+    await goOnline({ missingVersion: true });
+    await flush();
+    expect(fetchStub).not.toHaveBeenCalled();
   });
 
   it('sends the event even when notifyLearners was not ticked (PRD section 5)', async () => {

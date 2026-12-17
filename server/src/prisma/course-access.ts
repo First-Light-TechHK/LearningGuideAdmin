@@ -27,7 +27,7 @@ export function courseInactive(
 }
 
 export async function authorizeKnowledgeCourseRequest(
-  db: PrismaService,
+  source: PrismaService | (() => PrismaService),
   method: string,
   path: string,
   body: unknown,
@@ -45,6 +45,7 @@ export async function authorizeKnowledgeCourseRequest(
   }
   const [route, id, operation] = segments;
   if (!id) return;
+  const db = () => (typeof source === 'function' ? source() : source);
   const scope = route.toLowerCase();
   const subroute = id.toLowerCase();
   const child =
@@ -74,13 +75,13 @@ export async function authorizeKnowledgeCourseRequest(
     return undefined;
   };
   if (scope === 'releases' && (!readable || !child)) {
-    const release = await db.release.findUnique({
+    const release = await db().release.findUnique({
       where: { id },
       select: { course: { select: knowledgeCourseStateSelect } },
     });
     if (courseInactive(release?.course)) throw inactiveKnowledgeCourse();
   } else if (scope === 'pages') {
-    const page = await db.page.findUnique({
+    const page = await db().page.findUnique({
       where: { id },
       select: { course: { select: knowledgeCourseStateSelect } },
     });
@@ -88,7 +89,7 @@ export async function authorizeKnowledgeCourseRequest(
   } else {
     const target = courseId();
     if (!target) return;
-    const course = await db.course.findUnique({
+    const course = await db().course.findUnique({
       where: { id: target },
       select: knowledgeCourseStateSelect,
     });

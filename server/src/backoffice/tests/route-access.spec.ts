@@ -142,6 +142,8 @@ describe('route access classification', () => {
       ['GET', '/api/backoffice/courses/next-code', 'VIEW'],
       ['POST', '/api/backoffice/courses', 'CREATE'],
       ['DELETE', '/api/backoffice/courses/c1', 'DELETE'],
+      ['POST', '/api/backoffice/courses/c1/archive', 'DELETE'],
+      ['POST', '/api/backoffice/courses/c1/unarchive', 'DELETE'],
       ['PUT', '/api/backoffice/courses/c1', 'EDIT_EXISTING'],
       ['PUT', '/api/backoffice/courses/c1/information', 'EDIT_EXISTING'],
       [
@@ -154,6 +156,7 @@ describe('route access classification', () => {
       ['PUT', '/api/backoffice/courses/c1/lessons/l1', 'EDIT_EXISTING'],
       ['DELETE', '/api/backoffice/courses/c1/lessons/l1', 'EDIT_EXISTING'],
       ['PUT', '/api/backoffice/courses/c1/lessons/l1/video', 'EDIT_EXISTING'],
+      ['PUT', '/api/backoffice/courses/c1/lessons/l1/study', 'EDIT_EXISTING'],
       [
         'POST',
         '/api/backoffice/courses/c1/lessons/l1/exhibits',

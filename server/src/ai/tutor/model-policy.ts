@@ -27,8 +27,11 @@ export function tutorModelPolicy(model: string, mode: 'LECTURE' | 'SOCRATIC') {
   };
   const policy = policies[model] ?? { budgets: [4096, 2048] };
   return {
+    ...(model === 'anthropic/claude-haiku-5.5'
+      ? {}
+      : { temperature: socratic ? 0.55 : 0.35 }),
     maxOutputTokens: policy.budgets[socratic ? 1 : 0],
-    reasoningEffort: policy.effort,
-    reasoningEnabled: policy.enabled,
+    ...(policy.effort !== undefined && { reasoningEffort: policy.effort }),
+    ...(policy.enabled !== undefined && { reasoningEnabled: policy.enabled }),
   };
 }

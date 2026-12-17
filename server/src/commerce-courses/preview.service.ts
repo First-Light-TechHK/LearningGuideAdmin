@@ -1,3 +1,4 @@
+import { applicationQuestions } from './application-questions';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { computeCompleteness } from './completeness';
@@ -8,6 +9,7 @@ import {
   snapshotToCompletenessInput,
   type VersionSnapshot,
 } from './version-snapshot';
+import { lessonVideoDuration, readLessonVideoSegments } from './lesson-video-segments';
 import { TrialService } from './trial.service';
 import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
@@ -26,7 +28,7 @@ export class PreviewService {
     private readonly trial: TrialService,
   ) {}
 
-  async preview(courseId: string, versionId?: string) {
+  async preview(courseId: string, versionId?: string, requestedLanguage?: string) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       include: { category: true, cover: true },
@@ -83,14 +85,17 @@ export class PreviewService {
     );
     const trialByLesson = new Map(trial.rows.map((row) => [row.lessonId, row]));
     const defaultLanguage = content.defaultContentLanguage;
+    const contentLanguage = requestedLanguage && content.learningLanguages?.includes(requestedLanguage)
+      ? requestedLanguage
+      : defaultLanguage;
     const lessons = content.lessons
       .filter((lesson) => completenessByLesson.get(lesson.id)?.studyComplete)
       .map((lesson, index) => {
         const loc =
           lesson.localizations.find(
-            (entry) => entry.language === defaultLanguage,
-          ) ?? lesson.localizations[0];
-        const previewLanguage = loc?.language ?? defaultLanguage;
+            (entry) => entry.language === contentLanguage,
+          ) ?? (contentLanguage === defaultLanguage ? lesson.localizations[0] : undefined);
+        const previewLanguage = loc?.language ?? contentLanguage;
         const lessonComplete = completenessByLesson.get(lesson.id);
         const trialRow = trialByLesson.get(lesson.id);
         const exhibits = lesson.exhibits.map((exhibit) => {
@@ -139,7 +144,8 @@ export class PreviewService {
           title: loc?.title ?? lesson.code,
           description: loc?.description ?? null,
           videoAssetId: loc?.videoAssetId ?? null,
-          videoDurationSeconds: loc?.videoDurationSeconds ?? null,
+          videoDurationSeconds: lessonVideoDuration(lesson.id, loc?.language ?? defaultLanguage, loc),
+          videoSegments: readLessonVideoSegments(lesson.id, loc?.language ?? defaultLanguage, loc),
           textHtml: loc?.textHtml ?? null,
           learningPoints: lesson.learningPoints
             .filter((lp) => lp.language === previewLanguage)
@@ -148,6 +154,7 @@ export class PreviewService {
               title: lp.title,
               source: lp.source,
               timeSeconds: lp.timeSeconds,
+              videoSegmentId: lp.videoSegmentId ?? null,
             })),
           exhibits,
           readings: previewReadings.map((reading) => ({
@@ -166,14 +173,16 @@ export class PreviewService {
               }
             : { enabled: false, questions: [] },
           applicationTest:
-            lessonComplete?.understandingComplete && lesson.applicationTest
-              ? { scenario: lesson.applicationTest.scenario }
+            lessonComplete?.understandingComplete && lesson.applicationTest?.enabled
+              ? { scenario: lesson.applicationTest.scenario, questions: applicationQuestions(lesson.applicationTest).map(q => ({ id: q.id, question: q.question })) }
               : null,
           trial:
             trial.enabled && trialRow?.inTrial
               ? {
-                  videoCutoffSeconds: trialRow.videoCutoffSeconds,
-                  textCutoffLearningPointId: trialRow.textCutoffLearningPointId,
+                  videoCutoffSeconds: previewLanguage === defaultLanguage
+                    ? trialRow.videoCutoffSeconds : trialRow.videoCutoffByLanguage?.[previewLanguage] ?? null,
+                  textCutoffLearningPointId: previewLanguage === defaultLanguage
+                    ? trialRow.textCutoffLearningPointId : trialRow.textCutoffByLanguage?.[previewLanguage] ?? null,
                   status: trialRow.status,
                 }
               : null,
@@ -184,7 +193,8 @@ export class PreviewService {
       (sum, lesson) => sum + (lesson.videoDurationSeconds ?? 0),
       0,
     );
-    const defaultLoc =
+    const selectedLoc =
+      content.localizations.find((loc) => loc.language === contentLanguage) ??
       content.localizations.find((loc) => loc.language === defaultLanguage) ??
       content.localizations[0];
 
@@ -200,11 +210,12 @@ export class PreviewService {
       coverUrl: course.cover
         ? `/api/backoffice/courses/${courseId}/cover`
         : null,
-      title: defaultLoc?.title ?? content.slug,
-      shortDescription: defaultLoc?.shortDescription ?? null,
-      overview: defaultLoc?.overview ?? null,
-      whatYouLearn: defaultLoc?.whatYouLearn ?? [],
-      provides: defaultLoc?.provides ?? [],
+      title: selectedLoc?.title ?? content.slug,
+      licensor: content.localizations.find((loc) => loc.language === contentLanguage)?.licensor ?? null,
+      shortDescription: selectedLoc?.shortDescription ?? null,
+      overview: selectedLoc?.overview ?? null,
+      whatYouLearn: selectedLoc?.whatYouLearn ?? [],
+      provides: selectedLoc?.provides ?? [],
       localizations: content.localizations,
       lessonCount: lessons.length,
       totalDurationSeconds,

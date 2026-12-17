@@ -43,6 +43,44 @@ test('understanding drafts survive parent renders and reset on lesson/language c
   assert.equal(screen.queryByDisplayValue('Question one'), null)
 })
 
+test('application criteria are optional free text, isolated by language and saved or cleared with the test', async () => {
+  const server = installFakeServer()
+  const path = '/api/backoffice/courses/course/lessons/criteria/application-test'
+  server.on('PUT', path, { data: { enabled: true } })
+  const first = lesson('criteria')
+  const props = {
+    locale: 'zh-CN', courseId: 'course', lesson: first, language: 'zh-CN', busy: false, canEdit: true,
+    setBusy: () => {}, onSaved: () => Promise.resolve(), onNotice: () => {},
+  }
+  try {
+    const view = render(<UnderstandingPanel {...props} />)
+    const input = () => screen.getByRole('textbox', {name: '评估准则（选填）'}) as HTMLTextAreaElement
+    assert.equal(input().required, false)
+    assert.ok(screen.getByText(/建议每行填写一条评判标准/))
+    const text = '说明假设\n\n接受等价表达 $x^2$'
+    fireEvent.change(input(), {target: {value: text}})
+    view.rerender(<UnderstandingPanel {...props} language="en-GB" locale="en-GB" />)
+    assert.equal((screen.getByLabelText('Assessment criteria (optional)') as HTMLTextAreaElement).value, '')
+    view.rerender(<UnderstandingPanel {...props} />)
+    assert.equal(input().value, text)
+    const save = async () => act(async () => { fireEvent.click(screen.getByText('保存应用测试')) })
+    await save()
+    assert.deepEqual(server.callsTo('PUT', path)[0].body, {
+      language: 'zh-CN', enabled: true, scenario: 'Scenario criteria', referenceAnswer: 'Application criteria', assessmentCriteria: text,
+    })
+    const saved = {...first, applicationTest: {...first.applicationTest!, assessmentCriteria: text}}
+    view.rerender(<UnderstandingPanel {...props} lesson={saved} />)
+    assert.equal(input().value, text)
+    fireEvent.change(input(), {target: {value: ''}})
+    await save()
+    assert.equal((server.callsTo('PUT', path)[1].body as {assessmentCriteria: string}).assessmentCriteria, '')
+    view.rerender(<UnderstandingPanel {...props} />)
+    assert.equal(input().value, '')
+  } finally {
+    server.restore()
+  }
+})
+
 test('Markdown toolbar subscribes to the current editor and detaches the previous one', () => {
   const editor = {
     dom: document.createElement('div'),

@@ -107,12 +107,13 @@ export type ChatHistoryItem = {
   role: 'user' | 'assistant'
   content: string
   lectureTrace?: string
+  socraticTrace?: string
 }
 
 /** SSE 帧回调：delta 增量 / done 结束 / error 错误 */
 export type ChatStreamEvent =
   | { delta: string }
-  | { done: true; lectureTrace?: string }
+  | { done: true; lectureTrace?: string; socraticTrace?: string }
   | { error: string }
 
 /**
@@ -122,6 +123,7 @@ export type ChatStreamEvent =
 export async function chatStream(
   payload: {
     courseId: string
+    conversationId?: string
     locale?: 'zh-CN' | 'en-GB'
     expectedReleaseId?: string
     message: string
@@ -179,7 +181,9 @@ export async function chatStream(
       const runtime = 'runtime' in event ? event.runtime : undefined
       const lectureTrace = runtime && typeof runtime === 'object' && 'lectureTrace' in runtime &&
         typeof runtime.lectureTrace === 'string' ? runtime.lectureTrace : undefined
-      onEvent(lectureTrace ? { done: true, lectureTrace } : { done: true })
+      const socraticTrace = runtime && typeof runtime === 'object' && 'socraticTrace' in runtime &&
+        typeof runtime.socraticTrace === 'string' ? runtime.socraticTrace : undefined
+      onEvent({ done: true, ...(lectureTrace ? { lectureTrace } : {}), ...(socraticTrace ? { socraticTrace } : {}) })
     }
   }
   try {

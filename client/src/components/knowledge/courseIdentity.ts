@@ -22,12 +22,14 @@ export function knowledgeCourseOptions(courses: Course[], catalogue: ExternalCou
   const byId = new Map(courses.map(course => [course.id, course]))
   const shownIds = new Set<string>()
   const online: KnowledgeCourseOption[] = []
+  const offline: KnowledgeCourseOption[] = []
   for (const entry of catalogue) {
     const id = entry.localCourseId
     const local = id ? byId.get(id) : undefined
     if (id && (inactiveCourse(local) || shownIds.has(id))) continue
     if (id) shownIds.add(id)
-    online.push({
+    const group = entry.courseStatus === 'offline' ? offline : online
+    group.push({
       value: id ? knowledgeCourseKey(id) : entry.externalId,
       localCourseId: id,
       course: entry,
@@ -42,12 +44,12 @@ export function knowledgeCourseOptions(courses: Course[], catalogue: ExternalCou
       course: course.legacyTitle ? { ...course, displayTitle: course.legacyTitle } : course,
       aliases: [course.externalId, course.commerceCourseId, course.id],
     }))
-  return { online, legacy }
+  return { online, offline, legacy }
 }
 
 export function findKnowledgeCourseOption(groups: ReturnType<typeof knowledgeCourseOptions>, value: string | null | undefined) {
   if (!value) return undefined
-  const options = [...groups.online, ...groups.legacy]
+  const options = [...groups.online, ...groups.offline, ...groups.legacy]
   const exact = options.find(option => option.value === value)
   if (exact) return exact
   const matches = options.filter(option => option.aliases.includes(value))

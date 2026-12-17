@@ -86,6 +86,7 @@ export function compileMotherbaseDialogue(input: {
   model?: string;
   basePrompt: string;
   modePrompt: string;
+  socraticRules?: string;
   knowledgeMarkdown: string;
   mode: 'LECTURE' | 'SOCRATIC';
   history: ReadonlyArray<LlmMessage>;
@@ -115,7 +116,9 @@ export function compileMotherbaseDialogue(input: {
   );
   if (!question) throw new Error('Message is required.');
   const turnRules = [
-    input.mode === 'LECTURE' ? lectureOutputRules(input.exhibits) : '',
+    input.mode === 'LECTURE'
+      ? lectureOutputRules(input.exhibits)
+      : input.socraticRules,
     guard,
   ]
     .filter(Boolean)
@@ -159,24 +162,13 @@ export function compileMotherbaseDialogue(input: {
     role: 'system' as const,
     content: system,
   };
-  const socratic = input.mode === 'SOCRATIC';
-  const policy = tutorModelPolicy(input.model ?? '', input.mode);
   return {
     messages: [
       systemMessage,
       ...history.map((item) => ({ role: item.role, content: item.content })),
       { role: 'user', content: question },
     ],
-    ...(input.model === 'anthropic/claude-haiku-5.5'
-      ? {}
-      : { temperature: socratic ? 0.55 : 0.35 }),
-    maxOutputTokens: policy.maxOutputTokens,
+    ...tutorModelPolicy(input.model ?? '', input.mode),
     ...(compiled ? { field4Hash: compiled.fieldHashes['4'] } : {}),
-    ...(policy.reasoningEffort === undefined
-      ? {}
-      : { reasoningEffort: policy.reasoningEffort }),
-    ...(policy.reasoningEnabled === undefined
-      ? {}
-      : { reasoningEnabled: policy.reasoningEnabled }),
   };
 }

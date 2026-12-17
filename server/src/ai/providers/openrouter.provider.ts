@@ -3,6 +3,7 @@ import {
   LlmMessage,
   LlmProvider,
   LlmStreamEvent,
+  type LlmStreamFailureStage,
   LlmStreamOptions,
   LlmStructuredOptions,
   LlmStructuredResult,
@@ -13,9 +14,59 @@ export class OpenRouterHttpError extends HttpException {
   constructor(
     readonly upstreamStatus: number,
     readonly diagnostic: string,
+    readonly retryAfterMs?: number,
   ) {
     super(`LLM 上游返回 ${upstreamStatus}`, HttpStatus.BAD_GATEWAY);
   }
+}
+
+export class OpenRouterTransportError extends Error {
+  constructor(
+    readonly stage: LlmStreamFailureStage,
+    readonly codes: string[],
+  ) {
+    super('LLM 上游连接中断');
+    this.name = 'OpenRouterTransportError';
+  }
+}
+
+function transportError(
+  error: unknown,
+  stage: LlmStreamFailureStage,
+): OpenRouterTransportError | LlmTimeoutError | undefined {
+  // Undici uses these messages when a request or response body fails.
+  if (
+    !(error instanceof TypeError) ||
+    (error.message !== 'fetch failed' && error.message !== 'terminated')
+  ) {
+    return undefined;
+  }
+  const cause: unknown = error.cause;
+  const causes = [cause];
+  if (cause instanceof AggregateError) {
+    const nested: unknown[] = cause.errors;
+    causes.push(...nested.slice(0, 3));
+  }
+  const codes = new Set<string>();
+  for (const item of causes) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      'code' in item &&
+      typeof item.code === 'string' &&
+      /^[A-Z][A-Z0-9_]{1,47}$/.test(item.code)
+    ) {
+      codes.add(item.code);
+    }
+  }
+  const diagnosticCodes = [...codes];
+  return diagnosticCodes.some(
+    (code) =>
+      code === 'ETIMEDOUT' ||
+      /^UND_ERR_(CONNECT|HEADERS|BODY)_TIMEOUT$/.test(code),
+  )
+    ? new LlmTimeoutError(stage, diagnosticCodes)
+    : new OpenRouterTransportError(stage, diagnosticCodes);
 }
 
 function safeDiagnostic(value: unknown): string | undefined {
@@ -54,19 +105,42 @@ async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
   } catch {
     // 非 JSON 错误仍保留 HTTP 状态，供日志区分。
   }
-  return new OpenRouterHttpError(res.status, diagnostic);
+  const delay = res.headers?.get('retry-after')?.trim();
+  const ms = delay
+    ? /^\d+$/.test(delay)
+      ? Number(delay) * 1000
+      : Date.parse(delay) - Date.now()
+    : undefined;
+  return new OpenRouterHttpError(
+    res.status,
+    diagnostic,
+    ms && ms > 0 && Number.isFinite(ms) ? ms : undefined,
+  );
+}
+
+function generationSettings(opts: LlmStreamOptions) {
+  const { reasoningEffort: effort, reasoningEnabled: enabled } = opts;
+  return {
+    temperature: opts.temperature,
+    max_tokens: opts.maxOutputTokens,
+    reasoning:
+      effort === undefined && enabled === undefined
+        ? undefined
+        : { effort, enabled },
+  };
 }
 
 async function readWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   timeoutMs: number,
+  stage: LlmStreamFailureStage,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       reader.read(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new LlmTimeoutError()), timeoutMs);
+        timer = setTimeout(() => reject(new LlmTimeoutError(stage)), timeoutMs);
       }),
     ]);
   } finally {
@@ -96,7 +170,7 @@ export class OpenRouterProvider implements LlmProvider {
         model: opts.model,
         messages: opts.messages,
         stream: false,
-        max_tokens: opts.maxOutputTokens,
+        ...generationSettings(opts),
         provider: { require_parameters: true },
         response_format: {
           type: 'json_schema',
@@ -108,10 +182,24 @@ export class OpenRouterProvider implements LlmProvider {
         },
       }),
       signal: opts.signal,
+    }).catch((error: unknown) => {
+      opts.signal?.throwIfAborted();
+      throw transportError(error, 'response_headers') ?? error;
     });
     if (!response.ok) throw await openRouterError(response);
-    const payload = (await response.json()) as {
+    const payload = (await response.json().catch((error: unknown) => {
+      opts.signal?.throwIfAborted();
+      throw (
+        transportError(error, 'stream') ??
+        new OpenRouterHttpError(response.status, 'invalid_json_response')
+      );
+    })) as {
       error?: unknown;
+      usage?: {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        completion_tokens_details?: { reasoning_tokens?: unknown };
+      };
       choices?: Array<{
         error?: unknown;
         finish_reason?: unknown;
@@ -122,7 +210,21 @@ export class OpenRouterProvider implements LlmProvider {
     if (payload?.error || choice?.error) {
       throw new OpenRouterHttpError(response.status, 'completion_error');
     }
+    const count = (n: unknown) =>
+      typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+        ? n
+        : undefined;
+    const usage = payload?.usage;
     return {
+      ...(usage && {
+        usage: {
+          inputTokens: count(usage.prompt_tokens),
+          outputTokens: count(usage.completion_tokens),
+          reasoningTokens: count(
+            usage.completion_tokens_details?.reasoning_tokens,
+          ),
+        },
+      }),
       content:
         typeof choice?.message?.content === 'string'
           ? choice.message.content
@@ -180,25 +282,7 @@ export class OpenRouterProvider implements LlmProvider {
       messages: opts.messages satisfies LlmMessage[],
       stream: true,
       usage: { include: true },
-      ...(opts.temperature === undefined
-        ? {}
-        : { temperature: opts.temperature }),
-      ...(opts.maxOutputTokens === undefined
-        ? {}
-        : { max_tokens: opts.maxOutputTokens }),
-      ...(opts.reasoningEffort === undefined &&
-      opts.reasoningEnabled === undefined
-        ? {}
-        : {
-            reasoning: {
-              ...(opts.reasoningEffort === undefined
-                ? {}
-                : { effort: opts.reasoningEffort }),
-              ...(opts.reasoningEnabled === undefined
-                ? {}
-                : { enabled: opts.reasoningEnabled }),
-            },
-          }),
+      ...generationSettings(opts),
     };
     let res: Response;
     try {
@@ -212,12 +296,11 @@ export class OpenRouterProvider implements LlmProvider {
         ...(signal ? { signal } : {}),
       });
     } catch (error) {
-      if (
-        (timeoutSignal?.aborted || connectionController?.signal.aborted) &&
-        !opts.signal?.aborted
-      )
-        throw new LlmTimeoutError();
-      throw error;
+      opts.signal?.throwIfAborted();
+      if (timeoutSignal?.aborted || connectionController?.signal.aborted) {
+        throw new LlmTimeoutError('response_headers');
+      }
+      throw transportError(error, 'response_headers') ?? error;
     } finally {
       if (connectionTimer) clearTimeout(connectionTimer);
     }
@@ -239,6 +322,7 @@ export class OpenRouterProvider implements LlmProvider {
     try {
       while (true) {
         let read: ReadableStreamReadResult<Uint8Array>;
+        const stage = hasContent ? 'stream' : 'first_token';
         try {
           const readTimeout = hasContent
             ? opts.idleTimeoutMs
@@ -246,15 +330,12 @@ export class OpenRouterProvider implements LlmProvider {
               ? Math.max(1, firstTokenDeadline - Date.now())
               : undefined;
           read = readTimeout
-            ? await readWithTimeout(reader, readTimeout)
+            ? await readWithTimeout(reader, readTimeout, stage)
             : await reader.read();
         } catch (error) {
-          if (
-            error instanceof LlmTimeoutError ||
-            (timeoutSignal?.aborted && !opts.signal?.aborted)
-          )
-            throw new LlmTimeoutError();
-          throw error;
+          opts.signal?.throwIfAborted();
+          if (timeoutSignal?.aborted) throw new LlmTimeoutError(stage);
+          throw transportError(error, stage) ?? error;
         }
         const { done, value } = read;
         if (done) {
