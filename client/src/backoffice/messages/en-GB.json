@@ -376,6 +376,7 @@
     "noModulesEnabled": "No modules are enabled in this environment. Please contact an administrator.",
     "environment": {
       "sandbox": "Sandbox",
+      "sandboxBanner": "Sandbox Admin · go-live rehearsal — not production",
       "production": "Production",
       "unknown": "Unknown environment",
       "announce": "Environment: {name}"

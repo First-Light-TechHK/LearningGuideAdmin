@@ -376,6 +376,7 @@
     "noModulesEnabled": "当前环境未启用任何可用模块，请联系管理员。",
     "environment": {
       "sandbox": "沙盒",
+      "sandboxBanner": "沙盒管理后台 · 上线预演 — 非生产环境",
       "production": "生产",
       "unknown": "未知环境",
       "announce": "当前环境：{name}"

@@ -3,6 +3,9 @@
  * On the `sandbox` branch this flag is true so the strip shows on App Runner
  * default hosts too (hostname may not contain "sandbox").
  */
+import { t } from '../backoffice/lib/i18n/messages'
+import { usePathname } from '../backoffice/lib/navigation'
+
 export const SHOW_SANDBOX_CHROME = true
 
 export function isSandboxClientEnvironment() {
@@ -14,6 +17,8 @@ export function isSandboxClientEnvironment() {
 }
 
 export function SandboxEnvironmentBanner() {
+  const pathname = usePathname()
+  const locale = pathname.split('/')[1] === 'zh-CN' ? 'zh-CN' : 'en-GB'
   if (!isSandboxClientEnvironment()) return null
 
   return (
@@ -53,7 +58,7 @@ export function SandboxEnvironmentBanner() {
           boxShadow: '0 0 0 3px rgba(254, 243, 199, 0.35)',
         }}
       />
-      <span>Sandbox Admin · go-live rehearsal — not production</span>
+      <span>{t(locale, 'shell.environment.sandboxBanner')}</span>
       <span
         style={{
           marginLeft: '0.25rem',
@@ -64,7 +69,7 @@ export function SandboxEnvironmentBanner() {
           letterSpacing: '0.08em',
         }}
       >
-        SANDBOX
+        {t(locale, 'shell.environment.sandbox')}
       </span>
     </div>
   )
