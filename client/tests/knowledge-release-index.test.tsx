@@ -26,7 +26,7 @@ afterEach(() => {
 })
 
 test('previews the selected package before importing into an unpublished course', async () => {
-  useKnowledgeStore.setState({ courses: [{ id:'target',title:'Target',description:null,externalId:null,createdAt:'',updatedAt:'' }] })
+  useKnowledgeStore.setState({ courses: [{ id:'target',title:'Target',courseCode:'B',description:null,externalId:null,createdAt:'',updatedAt:'' }] })
   knowledgeApi.listReleases = async () => []
   const file = new File(['zip'], 'v1.lgknowledge.zip')
   const actions: string[] = []
@@ -34,7 +34,7 @@ test('previews the selected package before importing into an unpublished course'
     assert.equal(id,'target')
     assert.equal(selected,file)
     actions.push(action)
-    return {id:action==='apply'?'v1':null,versionTag:'V1',sourceCourse:'A',pages:1,cards:4,images:1,duplicate:false,conflicts:['F1'],types:[{type:'concept',count:4}]}
+    return {id:action==='apply'?'v1':null,versionTag:'V1',sourceCourse:'A',pages:1,cards:4,images:1,duplicate:false,draft:false,unlinkedCards:['Card 1'],conflicts:['F1'],types:[{type:'concept',count:4}]}
   }
   render(<MemoryRouter initialEntries={['/en-GB']}><Routes><Route path="/:locale" element={
     <ConfigProvider theme={{ token: { motion: false } }}><App>
@@ -43,9 +43,12 @@ test('previews the selected package before importing into an unpublished course'
   } /></Routes></MemoryRouter>)
   fireEvent.click(await screen.findByRole('button',{name:'Version history'}))
   const dialog=within(await screen.findByRole('dialog'))
+  assert.equal(dialog.getAllByRole('button', {name:'Choose file'}).length, 1)
   await act(async()=> fireEvent.change(dialog.getByLabelText('Upload version package'),{target:{files:[file]}}))
   assert.deepEqual(actions,['preview'])
   assert.ok(dialog.getByText(/4 teaching entries/))
+  assert.ok(dialog.getByText(/Import into B · Target/))
+  assert.ok(dialog.getByText(/Relink them after importing: Card 1/))
   assert.ok(dialog.getByText(/F1/))
   await act(async()=>fireEvent.click(dialog.getByRole('button',{name:'Add this version'})))
   assert.deepEqual(actions,['preview','apply'])
@@ -140,6 +143,24 @@ async function openDownloadHistory(role: 'ADMIN' | 'COURSE_CREATOR') {
   return within(await screen.findByRole('dialog', { name: 'Version history' }))
 }
 
+test('the same upload control recognises a draft and refreshes the editable workspace', async () => {
+  const history = await openDownloadHistory('ADMIN')
+  const actions: string[] = []
+  useKnowledgeStore.setState({ refreshDetail: async id => { actions.push('refresh:' + id) } })
+  knowledgeApi.importReleasePackage = async (id, file, action) => {
+    assert.equal(id, 'c1')
+    assert.equal(file.name, 'old.lgknowledge.zip')
+    actions.push(action)
+    return { id: null, versionTag: 'Draft', sourceCourse: 'Old', draft: true, unlinkedCards: [],
+      pages: 1, cards: 1, images: 0, duplicate: false, conflicts: [], types: [] }
+  }
+  const file = new File(['zip'], 'old.lgknowledge.zip')
+  await act(async () => fireEvent.change(history.getByLabelText('Upload version package'), { target: { files: [file] } }))
+  assert.equal(history.queryByRole('button', { name: 'Add this version' }), null)
+  await act(async () => fireEvent.click(history.getByRole('button', { name: 'Append to current draft' })))
+  assert.deepEqual(actions, ['preview', 'apply', 'refresh:c1'])
+})
+
 test('keeps preview controls outside the focusable page content', async (t) => {
   t.mock.method(knowledgeApi, 'getRelease', async (id: string) => {
     assert.equal(id, 'current')
@@ -192,7 +213,7 @@ test('offers only reading documents and a migration ZIP, then retries only the f
   const items = dialog.getAllByRole<HTMLInputElement>('checkbox')
   assert.equal(items.length, 2)
   assert.match(items[0].parentElement?.textContent ?? '', /Reading documents.*\.zip/)
-  assert.match(items[1].parentElement?.textContent ?? '', /Download migration ZIP.*\.lgknowledge\.zip/)
+  assert.match(items[1].parentElement?.textContent ?? '', /Download version package.*\.lgknowledge\.zip/)
   assert.equal(dialog.getByRole<HTMLButtonElement>('button', { name: 'Next' }).disabled, true)
   fireEvent.click(dialog.getByRole('button', { name: 'Select all' }))
   assert.ok(items.every(item => item.checked))
@@ -212,19 +233,24 @@ test('offers only reading documents and a migration ZIP, then retries only the f
   assert.equal(dialog.queryByRole('alert'), null)
 })
 
-test('allows view-only users to select just the reading archive for a legacy version', async () => {
+test('legacy packages are selectable individually and via select all, with a recovery warning', async () => {
   const history = await openDownloadHistory('COURSE_CREATOR')
   assert.equal(history.queryByLabelText('Upload version package'), null)
   assert.equal(history.queryByRole('button', { name: 'Switch to this version' }), null)
   assert.equal(history.queryByRole('button', { name: 'Delete version V1' }), null)
   fireEvent.click(history.getByRole('button', { name: 'Download files for V1' }))
   const dialog = within(await screen.findByRole('dialog', { name: 'Download version files' }))
+  assert.ok(dialog.getByText(/Teaching entries cannot be restored/))
+  const version = dialog.getAllByRole<HTMLInputElement>('checkbox')[1]
+  fireEvent.click(version)
+  assert.equal(version.checked, true)
+  fireEvent.click(version)
   fireEvent.click(dialog.getByRole('button', { name: 'Select all' }))
   assert.deepEqual(dialog.getAllByRole<HTMLInputElement>('checkbox').map(item => [item.checked, item.disabled]), [
-    [true, false], [false, true],
+    [true, false], [true, false],
   ])
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
-  assert.ok(dialog.getByRole('button', { name: 'Download files (1)' }))
+  assert.ok(dialog.getByRole('button', { name: 'Download files (2)' }))
   assert.ok(dialog.getByText('Reading documents'))
-  assert.equal(dialog.queryByText('Download migration ZIP'), null)
+  assert.ok(dialog.getByText('Download version package'))
 })
