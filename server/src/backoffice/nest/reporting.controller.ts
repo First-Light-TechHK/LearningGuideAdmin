@@ -23,17 +23,32 @@ export class BackofficeReportingController {
   private async read(
     report: Report,
     raw: unknown,
-    options: { currency?: unknown; coverage?: unknown },
+    options: {
+      currency?: unknown;
+      coverage?: unknown;
+      window?: unknown;
+      evidence?: unknown;
+    },
   ) {
     const params = new URLSearchParams({ period: reportingPeriod(raw) });
-    const { currency, coverage } = options;
+    const { currency, coverage, window } = options;
     if (coverage === 'observed') params.set('coverage', coverage);
+    if (window !== undefined) {
+      if (
+        window !== 'through-today' ||
+        (report !== 'orders' && coverage !== 'observed')
+      ) {
+        throw new BadRequestException('Invalid reporting window');
+      }
+      params.set('window', window);
+    }
     if (currency !== undefined) {
       if (typeof currency !== 'string' || !/^[a-zA-Z]{3}$/.test(currency)) {
         throw new BadRequestException('Invalid currency');
       }
       params.set('currency', currency.toUpperCase());
     }
+    if (options.evidence === 'verified') params.set('evidence', 'verified');
     try {
       return await readPortalReport(report, params);
     } catch (error) {
@@ -51,8 +66,9 @@ export class BackofficeReportingController {
   async students(
     @Query('period') raw?: unknown,
     @Query('coverage') coverage?: unknown,
+    @Query('window') window?: unknown,
   ) {
-    return this.read('students', raw, { coverage });
+    return this.read('students', raw, { coverage, window });
   }
 
   @Get('course-views')
@@ -60,8 +76,9 @@ export class BackofficeReportingController {
   async courseViews(
     @Query('period') raw?: unknown,
     @Query('coverage') coverage?: unknown,
+    @Query('window') window?: unknown,
   ) {
-    return this.read('course-views', raw, { coverage });
+    return this.read('course-views', raw, { coverage, window });
   }
 
   @Get('orders')
@@ -69,7 +86,12 @@ export class BackofficeReportingController {
   async orders(
     @Query('period') raw?: unknown,
     @Query('currency') currency?: unknown,
+    @Query('window') window?: unknown,
+    @Query('evidence') evidence?: unknown,
   ) {
-    return this.read('orders', raw, { currency });
+    if (evidence !== undefined && evidence !== 'verified') {
+      throw new BadRequestException('Invalid reporting evidence');
+    }
+    return this.read('orders', raw, { currency, window, evidence });
   }
 }
