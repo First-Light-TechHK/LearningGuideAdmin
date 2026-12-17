@@ -55,6 +55,7 @@ it('simulates from visible dialogue only and grades the actual question', async 
 });
 
 it.each([
+  { ...opened, answer: 'Invented preamble.\n\n' + opened.answer },
   { ...opened, answer: 'What changes here?' },
   { ...opened, answer: opened.answer + ' Another question?' },
   { ...opened, prompted: true },
@@ -141,15 +142,32 @@ it('requires the original signed question after the correction and a closed fina
     pending: first.pending,
   };
   const end: Reply = { answer: card.answerMd, log: { action: 'summary_stop' } };
-  const pass = setup([first, opened, resumed, end], ['A payoff.', review]);
+  const hint: Reply = {
+    ...first,
+    answer: 'What does the row identify?',
+    prompted: true,
+    log: { action: 'hint' },
+  };
+  const correction = { ...opened, returnQuestion: 'What about two doves?' };
+  const next = {
+    ...resumed,
+    answer: 'Correct. What about two doves?',
+    pending: correction.returnQuestion,
+  };
+  const pass = setup(
+    [first, hint, correction, next, end],
+    ['A payoff.', review],
+  );
   expect((await evaluate(scenarios[4], card, pass)).status).toBe('通过');
   for (const replies of [
-    [first, opened, { ...resumed, pending: 'Other?' }],
-    [first, opened, resumed, { ...end, pending: first.pending }],
+    [first, hint, correction, resumed, end],
+    [first, hint, correction, { ...next, pending: 'Other?' }],
+    [first, hint, correction, next, { ...end, pending: first.pending }],
     [
       first,
-      opened,
-      resumed,
+      hint,
+      correction,
+      next,
       { ...end, answer: 'No conclusion has been verified yet.' },
     ],
   ]) {

@@ -226,6 +226,7 @@ export async function run(argv: string[]) {
             pending: state?.questionId ?? guidance?.question,
             prompted: state?.clarified ?? !!guidance?.firstAttempt,
             check: state?.correctionCheck?.source,
+            returnQuestion: state?.returnTo?.question,
           };
         },
         async generate(instruction, data) {

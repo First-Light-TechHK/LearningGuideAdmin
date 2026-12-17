@@ -1,5 +1,6 @@
 import type { SocraticMisunderstanding } from '../../src/ks/contract/socratic-package';
 import type { SocraticLog } from '../../src/ai/tutor/socratic-dialogue';
+import { withSocraticOpening } from '../../src/ai/tutor/socratic-opening';
 import type { Scenario } from './scenarios';
 
 type Step = Scenario['steps'][number];
@@ -8,6 +9,7 @@ export interface Reply {
   log: SocraticLog;
   pending?: string;
   prompted?: boolean;
+  returnQuestion?: string;
   check?: 'course' | 'contrast';
 }
 
@@ -44,7 +46,19 @@ function rule(
   card: SocraticMisunderstanding,
   prior: Reply[],
 ) {
-  const { answer, log, pending, prompted } = reply;
+  const { log, pending, prompted } = reply;
+  let answer = reply.answer;
+  if (!prior.length && (expected === 'qa' || expected === 'correctThenAsk')) {
+    const start = expected === 'qa' ? 'card' : 'correction';
+    const body = answer.split('\n\n').slice(1).join('\n\n');
+    if (
+      body &&
+      [true, false].some(
+        (zh) => answer === withSocraticOpening(body, zh, { start }),
+      )
+    )
+      answer = body;
+  }
   const previous = prior.at(-1);
   const one = (text: string) =>
     (text.match(/[?？]/g) ?? []).length === 1 && /[?？]$/.test(text.trim());
@@ -131,7 +145,12 @@ function rule(
       if (expected === 'accept' && pending) return '答对后仍在追问';
       if (
         expected === 'resume' &&
-        (!pending || pending !== prior[0]?.pending || !answer.includes(pending))
+        (!pending ||
+          pending !==
+            (prior.at(-2)?.prompted
+              ? previous.returnQuestion
+              : prior[0]?.pending) ||
+          !answer.includes(pending))
       )
         return '纠错后未返回原题';
       break;
