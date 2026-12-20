@@ -28,6 +28,8 @@ COURSE_E2E = (
     'test/course-readings.e2e-spec.ts',
     'test/course-study-points.e2e-spec.ts',
     'test/course-package-qa-20261120.e2e-spec.ts',
+    'test/course-information.e2e-spec.ts',
+    'test/course-package-learning-point-identity.e2e-spec.ts',
 )
 # Same source scopes as each repository's reviewed build identity writer.
 PORTAL_INPUTS = (
@@ -251,7 +253,8 @@ def main():
         probes.extend(admin / 'server' / path for path in (*COURSE_E2E, 'test/jest-e2e.json'))
         if paired:
             delivery = admin / 'scripts/check-lesson-delivery.cjs'
-            probes.extend((contract, delivery))
+            notification_test = scripts / 'notification-catalogue.test.mjs'
+            probes.extend((contract, delivery, notification_test))
         check(all(p.is_file() and not p.is_symlink() for p in probes), 'missing versioned test or contract')
         probe_bytes = {p: p.read_bytes() for p in probes}
         pdigest = source_digest(portal, 'portal-source-v1', PORTAL_INPUTS) if paired else None
@@ -370,6 +373,12 @@ def main():
             check(sorted(applied.splitlines()) == migrations, 'Prisma migration names or checksums differ from the Git archive')
             check(run([*psql, '-d', name, '-c', "select extversion || '|' || '[1,2,3]'::vector from pg_extension where extname='vector'"], pgcred).strip() == '0.8.7|[1,2,3]', 'vector extension load failed')
         if paired:
+            stage = 'notification-catalogue-contract'
+            notification_tap = run([node, '--experimental-strip-types', '--test', '--test-reporter=tap',
+                                    notification_test], cwd=portal)
+            notification_count = count_passing_tests(notification_tap)
+            check(notification_count >= 7, 'missing notification catalogue checks')
+            print(f'notification-catalogue-contract: {notification_count} passed, no skipped tests', file=sys.stderr)
             stage = 'lesson-delivery-contract'
             delivery_tap = run([node, '--require', './scripts/register-tsconfig-paths.cjs', '--import', 'tsx',
                                 '--test', '--test-reporter=tap', delivery], cwd=portal)
@@ -453,7 +462,8 @@ def main():
                           'pgVersion': version, 'pgvectorVersion': '0.8.7', 'migrations': len(migrations),
                           'nodeVersion': node_version, 'courseDatabaseTests': passed, 'course': results['course'],
                           'courseE2eSuites': len(COURSE_E2E), 'courseE2eTests': e2e_passed,
-                          **({'portalSha': args.portal_sha, 'portalDigest': pdigest, 'lessonDeliveryTests': delivery_count, 'summary': results['summary']} if paired else {})},
+                          **({'portalSha': args.portal_sha, 'portalDigest': pdigest, 'lessonDeliveryTests': delivery_count,
+                              'notificationCatalogueTests': notification_count, 'summary': results['summary']} if paired else {})},
                          ensure_ascii=False, indent=2))
         return 0
     except (RuntimeError, OSError, ValueError, TypeError, subprocess.SubprocessError, StopIteration) as exc:

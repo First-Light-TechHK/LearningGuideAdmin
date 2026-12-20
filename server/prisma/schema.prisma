@@ -1139,6 +1139,7 @@ model CourseLocalization {
   whatYouLearn     Json?
   provides         Json?
   licensor         String?        @db.Text
+  professorName    String?        @db.Text
 
   @@unique([courseId, language])
 }

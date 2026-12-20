@@ -81,6 +81,99 @@
     "sandboxResetJobStatus": "Status: {status} · Stage: {stage} · {progress}%"
   },
   "notification": {
+    "hkt": "HKT",
+    "catalogue": {
+      "SUB_SUCCESS": {
+        "name": "Subscription successful",
+        "triggerText": "A new subscription to any plan is paid and activated, including an extra Course or Category. Not renewals or upgrades. Sent immediately.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per subscription order"
+      },
+      "SUB_RENEWAL_REMINDER_D30": {
+        "name": "Renewal reminder (D-30)",
+        "triggerText": "30 days before the subscription end date, daily job at 10:00 HKT. Skipped if auto-renewal is off.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per billing period · skipped if auto-renewal is off"
+      },
+      "SUB_RENEWAL_REMINDER": {
+        "name": "Renewal reminder (D-5)",
+        "triggerText": "5 days before the subscription end date, daily job at 10:00 HKT. Skipped if auto-renewal is off.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per billing period · skipped if auto-renewal is off"
+      },
+      "SUB_RENEWAL_FAILED": {
+        "name": "Renewal payment failed",
+        "triggerText": "Stripe confirms the renewal charge failed (first attempt only). Sent immediately.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per billing period · the retry does not send it again"
+      },
+      "SUB_RENEWAL_SUCCESS": {
+        "name": "Renewal successful",
+        "triggerText": "The renewal charge succeeds, including a Stripe retry or a manual Pay now during the grace period. Sent immediately.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per billing period"
+      },
+      "SUB_UPGRADE_SUCCESS": {
+        "name": "Upgrade successful",
+        "triggerText": "An upgrade payment succeeds and the new access is applied, including US$0 upgrades. Sent immediately.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per upgrade order"
+      },
+      "SUB_AUTORENEW_CANCELLED": {
+        "name": "Auto-renewal cancelled",
+        "triggerText": "The learner turns off auto-renewal in My Subscription. Sent immediately. Turning it back on sends nothing.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per cancel action"
+      },
+      "SUB_EXPIRED": {
+        "name": "Subscription expired",
+        "triggerText": "The period ends with auto-renewal off, or the grace period ends unpaid. Sent at expiry.",
+        "recipientText": "The subscriber",
+        "sendsText": "Once per subscription"
+      },
+      "HELPDESK_TICKET_REPLIED": {
+        "name": "Support ticket reply",
+        "triggerText": "A support agent posts a reply the learner can see. Internal notes don't count. Sent immediately.",
+        "recipientText": "The learner who raised the ticket",
+        "sendsText": "Once per reply; if an unread one for the same ticket exists, it is updated instead"
+      },
+      "COURSE_NEW_LAUNCH": {
+        "name": "New course published",
+        "triggerText": "A course is published for the first time. Republishing doesn't count. Sent immediately.",
+        "recipientText": "Learners with an active subscription",
+        "sendsText": "Once per course"
+      },
+      "LIVE_SESSION_BOOKED": {
+        "name": "Live Session booked",
+        "triggerText": "A learner books a Live Session. Sent immediately.",
+        "recipientText": "That learner",
+        "sendsText": "Once per learner per session; booking again after cancelling sends it again"
+      },
+      "LIVE_SESSION_REMINDER": {
+        "name": "Live Session reminder",
+        "triggerText": "10 minutes before the start time. Moves if rescheduled; dropped if cancelled; not sent to learners who book within the last 10 minutes.",
+        "recipientText": "Booked learners",
+        "sendsText": "Once per learner per session"
+      },
+      "LIVE_SESSION_CANCELLED": {
+        "name": "Live Session cancelled",
+        "triggerText": "The host cancels before the start time. Sent immediately.",
+        "recipientText": "Booked learners, not the host",
+        "sendsText": "Once per session"
+      },
+      "LIVE_SESSION_RESCHEDULED": {
+        "name": "Live Session rescheduled",
+        "triggerText": "The host changes the start time. Sent immediately.",
+        "recipientText": "Booked learners, not the host",
+        "sendsText": "Once per time change"
+      }
+    },
+    "failureReasons": {
+      "missing data": "Missing data",
+      "missing subscription data": "Missing subscription data",
+      "invalid template variable": "Invalid template variable",
+      "notification disabled": "Notification disabled"
+    },
     "title": "Notification Configuration",
     "subtitle": {
       "system": "System notifications are sent automatically when something happens. You can change the wording and turn some of them off; triggers and timing are set by the system.",
@@ -88,10 +181,21 @@
       "sendLog": "Only in-app subscription notifications are shown."
     },
     "preview": {
+      "sampleText": {
+        "old_scope_name": "History",
+        "ticket_subject": "Can't play the video in Lesson 3",
+        "course_title": "The Renaissance in Florence",
+        "category_name": "Art & Humanities",
+        "session_title": "Reading Plato's Republic",
+        "group_name": "Philosophy Circle",
+        "session_time": "7:00 PM (HKT)"
+      },
       "title": "Preview",
       "sampleData": "Sample data",
       "asLearnersSee": "As learners will see it",
-      "sampleValues": "Sample values; plan = Everything · 12 months, renewal date = 16 Nov 2026, amount = US$149.00",
+      "samplePlan": "Everything · 12 months",
+      "sampleScope": "Everything",
+      "sampleValues": "Sample values are shown in the preview. Each learner receives their own details.",
       "centerTitle": "Notifications",
       "justNow": "Just now",
       "titlePlaceholder": "Title",
@@ -106,8 +210,8 @@
       "sendLog": "Send log"
     },
     "system": {
-      "note": "Subscription notifications can't be turned off. If a Chinese version is missing, Chinese-language learners get the English version. Payment receipts and card-expiry emails are sent by Stripe and set up in the Stripe Dashboard, not here.",
-      "noCreateDelete": "System notifications are fixed at 13. They can't be created or deleted here."
+      "note": "Subscription in-app messages are always on. Renewal and upgrade success emails can be enabled separately. Missing Chinese copy falls back to English. Stripe sends receipts and card expiry reminders.",
+      "noCreateDelete": "System notifications are predefined. They cannot be created or deleted here."
     },
     "categories": {
       "subscription": "Subscription",
@@ -149,6 +253,12 @@
       "setBySystem": "Set by the system · read-only",
       "inAppMessage": "In-app message",
       "email": "Email",
+      "emailOn": "Email on",
+      "emailOff": "Email off",
+      "inboxLocked": "In-app always on",
+      "emailDelivery": "Send notification email",
+      "emailHint": "Applies to new events after saving. In-app messages stay on. Stripe receipts are unaffected.",
+      "emailNotSaved": "Could not confirm the email setting. Refresh to check its status.",
       "notSet": "Not set",
       "languageHint": "Learners see the language set in their profile. If Chinese is empty, they get English.",
       "title": "Title",
@@ -171,7 +281,7 @@
       "turnOff": "Turn off",
       "turnOn": "Turn on",
       "englishRequired": "English is required.",
-      "chineseAllOrNothing": "If any Chinese field is filled, all required Chinese fields must be filled.",
+      "chineseAllOrNothing": "Complete the required Chinese fields for this channel or leave them all blank.",
       "tooLong": "Use {max} characters or fewer.",
       "variableUnavailable": "{name} is not available for this notification.",
       "variableUseInstead": "{name} is not available for this notification. Use {suggestion} instead.",
@@ -241,6 +351,7 @@
       "footer": "Withdraw removes a sent broadcast from every learner's notification centre. It can't be undone. Read rate = learners who opened it ÷ learners it was sent to."
     },
     "sendLog": {
+      "languages": { "en": "English", "zh": "Chinese" },
       "searchPlaceholder": "Search by recipient email",
       "allNotifications": "All subscription notifications",
       "allStatuses": "All statuses",
@@ -884,6 +995,8 @@
       "courseInformationSingleSourceLearner": "Course information appears on learner cards and the course page. Complete the required fields in both languages.",
       "licensor": "Learning materials licensed from",
       "licensorOptional": "Learning materials licensed from (optional)",
+      "professor": "Professor",
+      "professorOptional": "Professor name (optional)",
       "complete": "Complete",
       "incomplete": "Incomplete",
       "category": "Category *",

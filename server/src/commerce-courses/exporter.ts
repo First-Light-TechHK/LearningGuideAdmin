@@ -1,3 +1,4 @@
+import { professorCredit } from './course-credits';
 import { snapshotAssetIds } from './content-hash';
 import { courseImage, imageSources, mapImageSources } from './inline-images';
 import { invalidPackageImage, packageImageDigest } from './package-images';
@@ -499,6 +500,7 @@ export async function buildCoursePackageFromSnapshot(
     courseLocalized[loc.language] = {
       title: loc.title,
       licensor: loc.licensor?.trim() || undefined,
+      ...professorCredit(loc.professorName),
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],

@@ -19,7 +19,9 @@ export type InfoDraft = {
   titleEn: string;
   titleZh: string;
   licensorEn: string;
+  professorNameEn: string;
   licensorZh: string;
+  professorNameZh: string;
   descEn: string;
   descZh: string;
   overviewEn: string;
@@ -72,7 +74,9 @@ export function infoDraftOf(course: CourseDetail): InfoDraft {
     titleEn: enLoc?.title ?? '',
     titleZh: zhLoc?.title ?? '',
     licensorEn: enLoc?.licensor ?? '',
+    professorNameEn: enLoc?.professorName ?? '',
     licensorZh: zhLoc?.licensor ?? '',
+    professorNameZh: zhLoc?.professorName ?? '',
     descEn: enLoc?.shortDescription ?? '',
     descZh: zhLoc?.shortDescription ?? '',
     overviewEn: enLoc?.overview ?? '',
@@ -104,7 +108,9 @@ export function mergeInfoDraft(current: InfoDraft, snapshot: InfoDraft, server: 
     titleEn: keepIfDirty(current.titleEn, snapshot.titleEn, server.titleEn),
     titleZh: keepIfDirty(current.titleZh, snapshot.titleZh, server.titleZh),
     licensorEn: keepIfDirty(current.licensorEn, snapshot.licensorEn, server.licensorEn),
+    professorNameEn: keepIfDirty(current.professorNameEn, snapshot.professorNameEn, server.professorNameEn),
     licensorZh: keepIfDirty(current.licensorZh, snapshot.licensorZh, server.licensorZh),
+    professorNameZh: keepIfDirty(current.professorNameZh, snapshot.professorNameZh, server.professorNameZh),
     descEn: keepIfDirty(current.descEn, snapshot.descEn, server.descEn),
     descZh: keepIfDirty(current.descZh, snapshot.descZh, server.descZh),
     overviewEn: keepIfDirty(current.overviewEn, snapshot.overviewEn, server.overviewEn),
@@ -149,7 +155,9 @@ export function parseInfoDraft(raw: unknown): InfoDraft | null {
   const strings = ['categoryId', 'titleEn', 'titleZh', 'descEn', 'descZh', 'overviewEn', 'overviewZh'] as const;
   if (!strings.every((key) => isString(raw[key]))) return null;
   if (raw.licensorEn !== undefined && !isString(raw.licensorEn)) return null;
+  if (raw.professorNameEn !== undefined && !isString(raw.professorNameEn)) return null;
   if (raw.licensorZh !== undefined && !isString(raw.licensorZh)) return null;
+  if (raw.professorNameZh !== undefined && !isString(raw.professorNameZh)) return null;
   const learnRows = parseLearnRows(raw.learnRows);
   const providesRows = parseProvidesRows(raw.providesRows);
   if (!learnRows || !providesRows) return null;
@@ -158,7 +166,9 @@ export function parseInfoDraft(raw: unknown): InfoDraft | null {
     titleEn: raw.titleEn as string,
     titleZh: raw.titleZh as string,
     licensorEn: raw.licensorEn ?? '',
+    professorNameEn: raw.professorNameEn ?? '',
     licensorZh: raw.licensorZh ?? '',
+    professorNameZh: raw.professorNameZh ?? '',
     descEn: raw.descEn as string,
     descZh: raw.descZh as string,
     overviewEn: raw.overviewEn as string,

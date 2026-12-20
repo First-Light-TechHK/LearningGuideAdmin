@@ -86,6 +86,158 @@ async function zipWithXlsx(xlsx: Buffer): Promise<Buffer> {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
+describe('course ZIP lesson references', () => {
+  async function convert(name: string, rows: unknown[][], language = 'English') {
+    const workbook = XLSX.read(newTemplateWorkbook('S001'), { type: 'buffer' });
+    workbook.Sheets.Checklist.B3 = { t: 's', v: language };
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), name);
+    const raw = await zipWithXlsx(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+    const result = await buildPackageFromRawZip(raw, { courseCode: 'TEMP001' });
+    const zip = await JSZip.loadAsync(result.bytes);
+    const manifest = JSON.parse(await zip.file('manifest.json')!.async('string')) as PackageManifest;
+    return manifest.course.lessons[0];
+  }
+
+  it('imports the customer Lesson-only layout and preserves all reading columns', async () => {
+    const lesson = await convert('Reading list', [
+      ['Reading list'],
+      ['Lesson', 'Type', 'Title', 'Author', 'Why we recommend it'],
+      ['Lesson 1', 'Book', 'A', 'B', 'C'],
+      ['Lesson 1', 'Paper', 'D', 'E', 'F'],
+    ]);
+    expect(lesson.recommendedReading?.['en-GB']).toEqual([
+      { type: 'BOOK', title: 'A', author: 'B', why: 'C' },
+      { type: 'PAPER', title: 'D', author: 'E', why: 'F' },
+    ]);
+  });
+
+  it('matches course and lesson independently, without shifting columns', async () => {
+    const lesson = await convert('Reading list', [
+      ['Course ID', 'Lesson ID', 'Lesson', 'Type', 'Title', 'Author', 'Why'],
+      [' s001 ', 'l001', 'Lesson 1', 'Paper', 'Paper A', 'Author', 'Why'],
+    ]);
+    expect(lesson.recommendedReading?.['en-GB']).toMatchObject([{ type: 'PAPER', title: 'Paper A' }]);
+  });
+
+  it.each([
+    ['E001', 'L001', 'Lesson 1', 'Valid', 'E001'],
+    ['S001', 'L999', 'Lesson 1', 'Valid', 'L999'],
+    ['S001', 'L001', 'Lesson 2', 'Valid', 'Lesson 2'],
+    ['S001', '', '', 'Valid', 'Lesson'],
+    ['S001', 'L001', 'Lesson 1', '', 'Title'],
+  ])('rejects an unsafe row (%s, %s, %s, %s) instead of losing it', async (course, id, label, title, problem) => {
+    await expect(convert('Reading list', [
+      ['Course ID', 'Lesson ID', 'Lesson', 'Type', 'Title', 'Author', 'Why'],
+      ['S001', 'L001', 'Lesson 1', 'Book', 'OK', 'Smith', 'Intro'],
+      [],
+      [course, id, label, 'Book', title, 'Jones', 'Intro'],
+    ])).rejects.toThrow(new RegExp('Reading list.*4.*' + problem));
+  });
+
+  it.each(['Order', 'Question order', '#', ''])(
+    'keeps the shipped questions and answers when the order heading is "%s"',
+    async (heading) => {
+      const workbook = XLSX.readFile(resolve(__dirname, '../../../docs/Course_Content_Template_modeling_life.xlsx'));
+      const sheet = workbook.Sheets['Knowledge test'];
+      sheet.C3 = { t: 's', v: heading };
+      const input = await zipWithXlsx(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+      const { course } = await readManifest((await buildPackageFromRawZip(input)).bytes);
+      const source = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
+      for (const lesson of course.lessons) {
+        const expected = source.filter(row => row[0] === lesson.code && row[3]).map(row => ({
+          question: row[3].trim(),
+          referenceAnswer: row[4].trim(),
+        }));
+        expect(expected.length).toBeGreaterThan(0);
+        expect(lesson.knowledgeTest?.questions).toMatchObject(expected);
+      }
+    },
+  );
+
+  it.each(['Knowledge test', 'Application test'])(
+    'matches reordered %s columns without an order column and pairs each language with its own answer',
+    async (name) => {
+      const lesson = await convert(name, [
+        ['Lesson', 'Reference answer (中文)', 'Question (中文)', 'Reference answer (EN)', 'Question (EN)'],
+        ['Lesson 1', '中文答案', '中文题', 'English answer', 'English question'],
+      ], 'Both');
+      const primary = name === 'Knowledge test' ? lesson.knowledgeTest : lesson.applicationTest;
+      expect(primary?.questions).toMatchObject([{ question: 'English question', referenceAnswer: 'English answer' }]);
+      if (name === 'Application test') {
+        expect(lesson.understandingByLanguage?.['zh-CN'].applicationTest?.questions)
+          .toMatchObject([{ question: '中文题', referenceAnswer: '中文答案' }]);
+      }
+    },
+  );
+
+  it.each(['', '#', 'Question order'])('keeps legacy headings and ignores prefilled rows with just "%s"', async (heading) => {
+    const lesson = await convert('Knowledge test', [
+      ['Lesson ID', heading, 'Question', 'Reference answer'],
+      ['L001', 1, 'What?', 'Why.'],
+      ['L001', 2, '', ''],
+    ]);
+    expect(lesson.knowledgeTest?.questions).toMatchObject([{ question: 'What?', referenceAnswer: 'Why.' }]);
+  });
+
+  it('uses the course language for unqualified application headings on a Chinese course', async () => {
+    const lesson = await convert('Application test', [
+      ['Lesson', 'Assessment criteria', 'Reference answer', 'Question'],
+      ['Lesson 1', '评估标准', '答案', '题目'],
+    ], 'Chinese');
+    expect(lesson.applicationTest).toMatchObject({
+      assessmentCriteria: '评估标准',
+      questions: [{ question: '题目', referenceAnswer: '答案' }],
+    });
+  });
+
+  it('refuses an unpaired answer on the original sheet row', async () => {
+    await expect(convert('Knowledge test', [
+      ['Lesson', 'Question (EN)', 'Reference answer (EN)', 'Question (中文)', 'Reference answer (中文)'],
+      ['Lesson 1', 'OK', 'Yes', '', ''],
+      [],
+      ['Lesson 1', 'Another', '', '', '孤立答案'],
+    ])).rejects.toThrow(/Knowledge test.*4.*Reference answer/);
+  });
+
+  it('refuses a heading that cannot be matched to either language', async () => {
+    await expect(convert('Application test', [
+      ['Lesson', 'Question (EN)', 'Reference answer (DE)'],
+      ['Lesson 1', 'English question', 'German answer'],
+    ])).rejects.toThrow(/Application test.*1.*Reference answer/);
+  });
+
+  it('never fills an empty English answer with the translated answer', async () => {
+    const lesson = await convert('Knowledge test', [
+      ['Lesson', 'Question (EN)', 'Reference answer (EN)', 'Question (中文)', 'Reference answer (中文)'],
+      ['Lesson 1', 'Question one', '', '中文题一', '中文答案一'],
+      ['Lesson 1', '', '', '中文题二', '中文答案二'],
+    ]);
+    expect(lesson.knowledgeTest?.questions).toEqual([
+      { code: 'K-1-1', question: 'Question one' },
+      { code: 'K-1-2', question: '中文题二', referenceAnswer: '中文答案二' },
+    ]);
+  });
+
+  it.each([
+    ['Knowledge test', 'Question (EN)', 'Question (English)'],
+    ['Application test', 'Reference answer', 'Reference answer (EN)'],
+    ['Application test', 'Question (中文)', 'Question (zh-CN)'],
+  ])('rejects ambiguous %s headers instead of shifting content', async (name, first, second) => {
+    await expect(convert(name, [
+      [name],
+      ['Lesson', first, second],
+      ['Lesson 1', 'Left', 'Right'],
+    ])).rejects.toThrow(new RegExp(name + '.*2.*重复'));
+  });
+
+  it.each(['Knowledge test', 'Application test'])('does not drop a wrong reference on %s', async (name) => {
+    await expect(convert(name, [
+      ['Lesson ID', 'Lesson', 'Question (EN)', 'Reference answer (EN)'],
+      ['L999', 'Lesson 1', 'Q', 'A'],
+    ])).rejects.toThrow(/2.*L999/);
+  });
+});
+
 describe('buildPackageFromRawZip (new bilingual template)', () => {
   it('uses the Course ID from the Excel Checklist over the TEMP fallback', async () => {
     const bytes = await zipWithXlsx(newTemplateWorkbook('SCI001'));
@@ -229,12 +381,13 @@ describe('lesson and exhibit identity in raw course packages', () => {
       ['Lesson', 'Lesson 1'], ['Lesson ID', 'L1'], ['Lesson title (EN)', 'First'],
       ['Lesson', 'Lesson 10'], ['Lesson ID', 'L10'], ['Lesson title (EN)', 'Tenth'],
     ]);
+    workbook.Sheets['Reading list'].A2 = { t: 's', v: 'L1' };
     workbook.Sheets.Exhibits = XLSX.utils.aoa_to_sheet([
       ['Lesson ID', 'Lesson', 'Exhibit ID', 'Media type', 'Title'],
       ...rows,
     ]);
     const zip = new JSZip();
-    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
     for (const n of [10, 1]) {
       zip.file(`lesson${n}-exhibit-2.mp4`, fakeMp4(13));
       zip.file(`Lesson ${n}视频课件.mp4`, fakeMp4(n * 100));
@@ -250,6 +403,7 @@ describe('lesson and exhibit identity in raw course packages', () => {
       ['L1', 'Lesson 1', 'E01', 'Image', 'First image'],
       ['C001-L10-E10', 'Lesson 10', 'E10', 'Image', 'Tenth image'],
     ]);
+    expect(manifest.course.lessons[0].recommendedReading?.['en-GB']).toHaveLength(1);
     for (const [i, n] of [1, 10].entries()) {
       const lesson = manifest.course.lessons[i];
       expect(lesson.localized['en-GB'].video?.durationSeconds).toBe(n * 100);
@@ -291,7 +445,7 @@ describe('legacy exhibit media ownership', () => {
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([]), name);
     }
     const zip = new JSZip();
-    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    zip.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
     for (const name of names) zip.file(name, name);
     const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
     return { manifest: await readManifest(built.bytes), archive: await JSZip.loadAsync(built.bytes) };

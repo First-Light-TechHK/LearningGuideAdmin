@@ -56,6 +56,7 @@ function makeTxMock(options?: {
     $executeRaw: jest.fn().mockResolvedValue(1),
     commerceCourse: {
       findUniqueOrThrow: jest.fn().mockResolvedValue({
+        code: 'C001',
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
         learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
       }),
@@ -95,6 +96,10 @@ function makeTxMock(options?: {
         createdExhibits.push(data);
         return Promise.resolve({ id: 'exhibit-1', ...data });
       }),
+    },
+    recommendedReading: {
+      groupBy: jest.fn().mockResolvedValue([]),
+      create: jest.fn(({ data }: { data: Record<string, unknown> }) => Promise.resolve(data)),
     },
     knowledgeQuestion: {
       count: jest.fn(() => Promise.resolve(createdKnowledge.length)),
@@ -157,6 +162,50 @@ function makeTxMock(options?: {
     createdExhibits,
   };
 }
+
+describe('CourseAuthoringService spreadsheet identity checks', () => {
+  it('rejects a reused Lesson ID from another course without touching draft metadata', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importReadings('course-1', {
+      originalname: 'readings.csv',
+      buffer: Buffer.from([
+        'Course ID,Lesson ID,Type,Title,Author,Why',
+        'C001,L001,Book,One,Ann,Intro',
+        '',
+        'W001,L001,Book,Two,Bob,Intro',
+      ].join('\n')),
+    });
+    expect(result).toEqual({
+      rowsRead: 2, added: 0, byLesson: [],
+      errors: [{ row: 4, message: 'Row 4 · Course ID W001 does not match C001' }],
+    });
+    expect(tx.recommendedReading.create).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+
+  it('accepts a Lesson-only import, retaining ordinary row errors and successful rows', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importReadings('course-1', {
+      originalname: 'readings.csv',
+      buffer: Buffer.from([
+        'Lesson,Type,Title,Author,Why',
+        'Lesson 2,Paper,One,Ann,Intro',
+        '',
+        'Lesson 1,Podcast,Two,Bob,Intro',
+      ].join('\n')),
+    });
+    expect(result).toEqual({
+      rowsRead: 2, added: 1, byLesson: [{ lessonCode: 'L002', added: 1 }],
+      errors: [{ row: 4, message: 'Row 4 · Type must be Book, Article, Paper or Other' }],
+    });
+    expect(tx.recommendedReading.create).toHaveBeenCalledTimes(1);
+    expect(tx.recommendedReading.create.mock.calls[0][0]).toMatchObject({
+      data: { lessonId: 'l2', type: 'PAPER', title: 'One' },
+    });
+  });
+});
 
 describe('CourseAuthoringService.saveApplicationTest', () => {
   const body = {
@@ -496,19 +545,19 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(createdKnowledge).toEqual([]);
   });
 
-  it('reports invalid Lesson IDs even during single-lesson import while skipping other valid lessons', async () => {
-    const { prisma } = makeTxMock();
-    const service = new CourseAuthoringService(
-      prisma as never,
-      {} as never,
-      config,
-    );
-
+  it.each([
+    ['C001,L999,Lesson 1', 'L999'],
+    ['E001,L001,Lesson 1', 'E001'],
+    ['C001,L001,Lesson 2', 'Lesson 2'],
+  ])('checks all identifiers before writing even for a selected lesson (%s)', async (identity, problem) => {
+    const { prisma, tx, createdKnowledge } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
     const csv = [
-      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+      'Course ID,Lesson ID,Lesson,Type,Question,Reference answer',
       'C001,L001,Lesson 1,Knowledge,Q1,A1',
       'C001,L002,Lesson 2,Knowledge,Q2,A2',
-      'C001,L999,Bad,Knowledge,Q3,A3',
+      '',
+      identity + ',Knowledge,Q3,A3',
     ].join('\n');
 
     const result = await service.importUnderstanding(
@@ -517,12 +566,28 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       { originalname: 'template.csv', buffer: Buffer.from(csv, 'utf8') },
       'l1',
     );
+    expect(result).toMatchObject({ added: 0, byLesson: {}, errors: [{ row: 5 }] });
+    expect(result.errors[0].message).toContain(problem);
+    expect(createdKnowledge).toEqual([]);
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
 
-    expect(result.added).toBe(1);
-    expect(result.byLesson).toEqual({ L001: 1 });
-    expect(result.errors).toEqual([
-      { row: 4, message: "Lesson ID L999 doesn't exist" },
-    ]);
+  it('selects a unique Lesson by position and still filters other valid lessons', async () => {
+    const { prisma, createdKnowledge } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const csv = [
+      'Lesson,Type,Question,Reference answer',
+      'Lesson 1,Knowledge,Q1,A1',
+      'Lesson 2,Knowledge,Q2,A2',
+    ].join('\n');
+    const result = await service.importUnderstanding(
+      'course-1',
+      'en-GB',
+      { originalname: 'template.csv', buffer: Buffer.from(csv) },
+      'l2',
+    );
+    expect(result).toEqual({ added: 1, byLesson: { L002: 1 }, errors: [] });
+    expect(createdKnowledge).toMatchObject([{ lessonId: 'l2', question: 'Q2' }]);
   });
 
   it('decodes GB18030/GBK CSV files saved by Chinese Windows Excel', () => {

@@ -19,7 +19,7 @@ before(async () => {
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   const executablePath = process.env.PW_CHROMIUM || undefined
-  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox'] } : {})
+  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox', '--mute-audio'] } : { args: ['--mute-audio'] })
 })
 
 after(async () => {
@@ -245,6 +245,73 @@ function morePages(locale) {
       ['[data-testid=sandbox-reset-unavailable] p', 'settings.sandboxResetUnavailable'],
     ]],
   ]
+}
+
+// A real template response can contain English rules even in a Chinese session.
+// Keep learner copy separate from the operator's locale throughout the edit flow.
+for (const locale of LOCALES) {
+  test('Notification rules, bilingual preview and history ' + locale, async () => {
+    const id = 'SUB_RENEWAL_SUCCESS'
+    const route = 'settings/notification-configuration'
+    const key = 'notification.catalogue.' + id
+    const template = {
+      id, category: 'subscription', locked: true, enabled: true, emailEnabled: false,
+      channels: ['in_app', 'email'], buttonLink: '/account', variables: ['plan_name'],
+      name: 'Old name', triggerText: 'Old trigger', recipientText: 'Old recipient', sendsText: 'Old frequency',
+      en: { title: 'Notice', message: 'Confirmed', subject: 'Renewed', emailBody: '{{plan_name}}' },
+      zh: { title: '通知', message: '已确认', subject: '已续费', emailBody: '{{plan_name}}' },
+    }
+    const entry = {
+      id: 'record', templateId: id, notificationName: template.name, recipientEmail: 'qa@example.test',
+      channel: 'in_app', category: 'subscription', status: 'delivered', occurredAt: '2026-12-18T02:00:00Z',
+    }
+    const { context, page } = await open(locale, {
+      '/api/backoffice/notifications/templates': () => ok({ templates: [template] }),
+      '/api/backoffice/notifications/broadcasts': () => ok({ broadcasts: [], total: 0 }),
+      '/api/backoffice/notifications/send-log': () => ok({ items: [entry], total: 1 }),
+    })
+    try {
+      await page.goto(base + '/' + locale + '/' + route)
+      await verify(page, locale, route, 'system list', [
+        ['.notificationName', key + '.name'],
+        ['.notificationTriggerClamp', key + '.triggerText', 'title'],
+        ['.notificationStatusCell [role=switch]', key + '.name', 'aria-label'],
+      ], { opposite: true })
+      await page.getByTestId('notification-edit-' + id).click()
+      await page.getByRole('tab', { name: expected(locale, 'notification.editor.email'), exact: true }).click()
+      for (const language of [locale, ...LOCALES.filter(other => other !== locale)]) {
+        if (language !== locale) await page.locator('.notificationLangButton[aria-pressed=false]').click()
+        await verify(page, locale, route, 'email ' + language, [
+          ['.notificationBreadcrumb span:last-child', key + '.name'],
+          ['.notificationEditorTitle', key + '.name'],
+          ['.notificationSystemField:nth-child(1) .notificationSystemValue', key + '.triggerText'],
+          ['.notificationSystemField:nth-child(2) .notificationSystemValue', key + '.recipientText'],
+          ['.notificationSystemField:nth-child(3) .notificationSystemValue', key + '.sendsText'],
+          ['.notificationPreviewHead > span:first-child', 'notification.preview.title'],
+          ['.notificationMailBody', 'copy language', 'lang', {}, language],
+          ['.notificationMailSubject', 'subject', 'text', {}, template[language.split('-')[0]].subject],
+          ['.notificationMailText', 'plan', 'text', {}, expected(language, 'notification.preview.samplePlan')],
+          ['.notificationMailFooter', 'footer', 'text', {}, expected(language, 'notification.preview.emailFooter')],
+        ])
+      }
+      await page.locator('.notificationCrumbLink').click()
+      await page.getByRole('button', { name: expected(locale, 'notification.tabs.sendLog'), exact: true }).click()
+      await verify(page, locale, route, 'send log', [
+        ['.notificationLogNotificationCell > div:first-child > span:first-child', key + '.name'],
+      ])
+      for (const width of [1450, 390]) {
+        await page.setViewportSize({ width, height: 900 })
+        const overlap = await page.locator('.notificationDateTime').evaluate(cell => {
+          const range = document.createRange()
+          range.selectNodeContents(cell)
+          return range.getBoundingClientRect().right > cell.nextElementSibling.getBoundingClientRect().left
+        })
+        assert.equal(overlap, false, locale + ' date overlaps recipient at ' + width)
+      }
+    } finally {
+      await context.close()
+    }
+  })
 }
 
 for (const locale of LOCALES) {

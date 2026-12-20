@@ -53,6 +53,7 @@ export type CourseLocalization = {
   language: string;
   title: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -304,6 +305,7 @@ export type PreviewCourse = {
   coverUrl: string | null;
   title: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -362,6 +364,7 @@ export type PortalPreviewDetail = {
   provides: unknown;
   detailByLanguage?: Record<string, {
     licensor?: string | null;
+    professorName?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;

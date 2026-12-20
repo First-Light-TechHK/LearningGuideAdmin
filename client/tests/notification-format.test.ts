@@ -19,6 +19,9 @@ import {
   groupTemplates,
   insertVariable,
   notificationErrorText,
+  notificationFailure,
+  notificationMetadata,
+  sendLogName,
   readRateLabel,
   renderSample,
   suggestVariable,
@@ -27,7 +30,7 @@ import {
   validateTemplateDraft,
   variableErrorMessage,
 } from '../src/backoffice/lib/notificationFormat'
-import { t } from '../src/backoffice/lib/i18n/messages'
+import { getMessages, t } from '../src/backoffice/lib/i18n/messages'
 
 test('an unknown error with no message falls back to the request-failed text in the current language (R2-04)', () => {
   const zh = (key: string) => t('zh-CN', key)
@@ -248,4 +251,22 @@ test('only enabled notification channels require the English default in the edit
   assert.deepEqual(validateTemplateDraft(inApp, inApp.en, {}, []).fields, [])
   assert.deepEqual(validateTemplateDraft(inApp, {}, {}, []).fields.map(issue => issue.field), ['en.title', 'en.message'])
   assert.deepEqual(validateTemplateDraft({ ...inApp, enabled: false }, {}, {}, []).fields, [])
+})
+
+test('system notifications resolve rules and log names from the same ID independently of saved copy', () => {
+  const { catalogue } = getMessages('en-GB').notification
+  for (const locale of ['zh-CN', 'en-GB'] as const) {
+    for (const id of Object.keys(catalogue)) {
+      const edited = template({ id, name: 'Previous name', en: { title: 'Custom text' } })
+      const labels = notificationMetadata(edited, locale)
+      assert.deepEqual(labels, getMessages(locale).notification.catalogue[id as keyof typeof catalogue])
+      assert.equal(sendLogName({ templateId: id, broadcastId: null, notificationName: 'Previous name' }, locale), labels.name)
+    }
+  }
+  assert.equal(notificationMetadata(template({ id: 'CUSTOM', name: 'Latest template' }), 'zh-CN').name, 'Latest template')
+  assert.equal(sendLogName({ templateId: null, broadcastId: 'post', notificationName: 'Original' }, 'zh-CN'), 'Original')
+  assert.equal(notificationFailure('invalid template variable', 'zh-CN'), '模板变量无效')
+  assert.equal(notificationFailure('Custom error', 'zh-CN'), 'Custom error')
+  assert.equal(formatHktDateTime('2026-11-01T16:10:00Z', true, 'zh-CN'), '2026年11月2日 00:10 香港时间')
+  assert.equal(renderSample('{{old_scope_name}} · {{category_name}} · {{session_time}}', 'zh-CN'), '历史 · 艺术与人文 · 香港时间 19:00')
 })

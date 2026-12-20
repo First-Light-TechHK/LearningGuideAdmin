@@ -268,7 +268,7 @@ describe('Recommended reading (e2e)', () => {
         LEGACY_HEADER,
         `${made.code},${lessons[0].code},,Book,Alpha,Ann,Because`,
         `${made.code},${lessons[0].code},,Podcast,Beta,Bob,Because`,
-        `${made.code},L010,,Book,Gamma,Cy,Because`,
+        `${made.code},${lessons[0].code},,OtherError,Gamma,Cy,Because`,
         `${made.code},${lessons[1].code},,Paper,Delta,Di,Because`,
         `${made.code},${lessons[0].code},,Article,Echo,Ed,Because`,
       ].join('\n');
@@ -287,7 +287,7 @@ describe('Recommended reading (e2e)', () => {
             row: 3,
             message: 'Row 3 · Type must be Book, Article, Paper or Other',
           },
-          { row: 4, message: "Row 4 · Lesson ID L010 doesn't exist" },
+          { row: 4, message: 'Row 4 · Type must be Book, Article, Paper or Other' },
         ],
       });
       expect((await stored(lessons[0].id)).map((row) => row.title)).toEqual([
@@ -297,6 +297,48 @@ describe('Recommended reading (e2e)', () => {
       expect((await stored(lessons[1].id)).map((row) => row.title)).toEqual([
         'Delta',
       ]);
+    });
+
+    it('resolves the Lesson-only sheet from the current course and keeps physical error rows', async () => {
+      const { course: made, lessons } = await course(2);
+      const result = await imported(made.id, [
+        'Lesson,Type,Title,Author,Why',
+        'Lesson 2,Book,Alpha,Ann,Because',
+        '',
+        'Lesson 1,Podcast,Beta,Bob,Because',
+      ].join('\n'));
+      expect(result).toMatchObject({
+        added: 1, rowsRead: 2, errors: [{ row: 4 }],
+        byLesson: [{ lessonCode: lessons[1].code, added: 1 }],
+      });
+      expect(await stored(lessons[0].id)).toHaveLength(0);
+      expect(await stored(lessons[1].id)).toMatchObject([{ title: 'Alpha' }]);
+    });
+
+    it('rejects cross-course, stale and conflicting identifiers before changing existing readings', async () => {
+      const { course: made, lessons } = await course(2);
+      const another = await course();
+      await saved(made.id, lessons[0].id, [book('Existing')]);
+      const before = await stored(lessons[0].id);
+      const result = await imported(made.id, [
+        'Course ID,Lesson ID,Lesson,Type,Title,Author,Why',
+        [made.code, lessons[0].code, 'Lesson 1,Book,Alpha,Ann,Because'].join(','),
+        '',
+        [another.course.code, lessons[0].code, 'Lesson 1,Book,Wrong,Ann,Because'].join(','),
+        [made.code, 'L010', 'Lesson 1,Book,Missing,Ann,Because'].join(','),
+        [made.code, lessons[1].code, 'Lesson 1,Book,Conflict,Ann,Because'].join(','),
+      ].join('\n'));
+      expect(result).toEqual({
+        rowsRead: 4, added: 0, byLesson: [],
+        errors: [
+          { row: 4, message: 'Row 4 · Course ID ' + another.course.code + ' does not match ' + made.code },
+          { row: 5, message: "Row 5 · Lesson ID L010 doesn't exist" },
+          { row: 6, message: 'Row 6 · Cannot uniquely match Lesson 1 with Lesson ID ' + lessons[1].code },
+        ],
+      });
+      expect(await stored(lessons[0].id)).toEqual(before);
+      expect(await stored(lessons[1].id)).toHaveLength(0);
+      expect(await stored(another.lessons[0].id)).toHaveLength(0);
     });
 
     it('adds after what the lesson already has', async () => {

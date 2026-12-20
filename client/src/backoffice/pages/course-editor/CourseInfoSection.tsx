@@ -78,7 +78,9 @@ export function CourseInfoSection({
   const [titleEn, setTitleEn] = useState('');
   const [titleZh, setTitleZh] = useState('');
   const [licensorEn, setLicensorEn] = useState('');
+  const [professorNameEn, setProfessorNameEn] = useState('');
   const [licensorZh, setLicensorZh] = useState('');
+  const [professorNameZh, setProfessorNameZh] = useState('');
   const [descEn, setDescEn] = useState('');
   const [descZh, setDescZh] = useState('');
   const [overviewEn, setOverviewEn] = useState('');
@@ -104,7 +106,9 @@ export function CourseInfoSection({
     setTitleEn(draft.titleEn);
     setTitleZh(draft.titleZh);
     setLicensorEn(draft.licensorEn);
+    setProfessorNameEn(draft.professorNameEn);
     setLicensorZh(draft.licensorZh);
+    setProfessorNameZh(draft.professorNameZh);
     setDescEn(draft.descEn);
     setDescZh(draft.descZh);
     setOverviewEn(draft.overviewEn);
@@ -118,7 +122,9 @@ export function CourseInfoSection({
     titleEn,
     titleZh,
     licensorEn,
+    professorNameEn,
     licensorZh,
+    professorNameZh,
     descEn,
     descZh,
     overviewEn,
@@ -613,6 +619,9 @@ export function CourseInfoSection({
                   <Field label={courseText(locale, 'course.info.licensorOptional')}>
                     <input data-testid="info-licensor-en" value={licensorEn} onChange={(event) => setLicensorEn(event.target.value)} style={inputStyle} />
                   </Field>
+                  <Field label={courseText(locale, 'course.info.professorOptional')}>
+                    <input data-testid="info-professor-en" value={professorNameEn} onChange={(event) => setProfessorNameEn(event.target.value)} style={inputStyle} />
+                  </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleEn.length} / 30`}>
                     <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-en" />
                     <IssueText>{titleEnIssue}</IssueText>
@@ -630,6 +639,9 @@ export function CourseInfoSection({
                   <label style={labelStyle}>{courseText(locale, 'course.info.chinese')}</label>
                   <Field label={courseText(locale, 'course.info.licensorOptional')}>
                     <input data-testid="info-licensor-zh" value={licensorZh} onChange={(event) => setLicensorZh(event.target.value)} style={inputStyle} />
+                  </Field>
+                  <Field label={courseText(locale, 'course.info.professorOptional')}>
+                    <input data-testid="info-professor-zh" value={professorNameZh} onChange={(event) => setProfessorNameZh(event.target.value)} style={inputStyle} />
                   </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleZh.length} / 14`}>
                     <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-zh" />
