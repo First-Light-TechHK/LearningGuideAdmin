@@ -125,3 +125,12 @@ it('reports malformed localized variants and invalid application question IDs', 
     expect(validateCourseContent(payload).errors.map(issue => issue.code)).toContain('UNDERSTANDING_INVALID');
   }
 });
+
+it('rejects a non-text professor in a course package while accepting legacy data', () => {
+  const fixture = course(80, 4);
+  expect(validateCourseContent(fixture).errors).not.toContainEqual(expect.objectContaining({ code: 'COURSE_PROFESSOR_INVALID' }));
+  Object.assign(fixture.localized['en-GB'], { professorName: ['bad'] });
+  expect(validateCourseContent(fixture).errors).toContainEqual(expect.objectContaining({
+    code: 'COURSE_PROFESSOR_INVALID', path: 'course.localized.en-GB.professorName',
+  }));
+});

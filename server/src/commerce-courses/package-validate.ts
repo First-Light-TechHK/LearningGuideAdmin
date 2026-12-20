@@ -36,6 +36,9 @@ export function validateCourseContent(
     if (copy?.licensor != null && typeof copy.licensor !== 'string') {
       err('COURSE_LICENSOR_INVALID', 'Licensor must be text.', `course.localized.${language}.licensor`);
     }
+    if (copy?.professorName != null && typeof copy.professorName !== 'string') {
+      err('COURSE_PROFESSOR_INVALID', 'Professor name must be text.', `course.localized.${language}.professorName`);
+    }
   }
   // 课程级
   if (!course.cover)
@@ -138,6 +141,7 @@ const IMPORT_BLOCKING_CODES = new Set(['LEARNING_POINT_TIME_BEYOND_VIDEO']);
 
 function isStructural(code: string): boolean {
   return (
+    code === 'COURSE_PROFESSOR_INVALID' ||
     code === 'UNDERSTANDING_INVALID' ||
     code === 'VIDEO_SEGMENT_NOT_IN_LESSON' ||
     code.includes('UNKNOWN') ||

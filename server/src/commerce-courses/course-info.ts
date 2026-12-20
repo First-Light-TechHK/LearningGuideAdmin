@@ -1,3 +1,4 @@
+import { localizedProfessorName } from './course-credits';
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -119,6 +120,7 @@ export function parseTitles(
 export interface LocalizationPatch {
   title?: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription?: string | null;
   overview?: string | null;
   whatYouLearn?: string[] | null;
@@ -141,6 +143,8 @@ export function parseLocalizationPatch(
   }
   const licensor = nullableText(value.licensor, `${field}.licensor`);
   if (licensor !== undefined) patch.licensor = licensor?.trim() || null;
+  const professorName = nullableText(value.professorName, `${field}.professorName`);
+  if (professorName !== undefined) patch.professorName = localizedProfessorName(professorName);
   const shortDescription = nullableText(
     value.shortDescription,
     `${field}.shortDescription`,
@@ -164,6 +168,7 @@ export function localizationData(patch: LocalizationPatch) {
     list === null ? Prisma.DbNull : (list as Prisma.InputJsonValue);
   return {
     ...(patch.licensor !== undefined ? { licensor: patch.licensor } : {}),
+    ...(patch.professorName !== undefined ? { professorName: patch.professorName } : {}),
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.shortDescription !== undefined
       ? { shortDescription: patch.shortDescription }

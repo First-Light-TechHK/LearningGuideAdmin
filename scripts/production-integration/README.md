@@ -30,6 +30,13 @@ independently to two empty databases. For each database the runner compares
 successful migration names and checksums against Git and exercises the vector
 extension with a live query.
 
+Paired mode checks every system notification against the pinned Portal templates.
+The Admin English name, trigger, recipient and frequency must match the seed.
+Chinese must be translated for all four fields. The result includes
+`notificationCatalogueTests`. To see the failing template and field locally,
+run `node --experimental-strip-types --test <admin>/scripts/production-integration/notification-catalogue.test.mjs`
+from the Portal checkout with Node 22.
+
 Paired mode runs `scripts/check-lesson-delivery.cjs` from the installed Portal
 directory. It compares the two delivery contracts and follows both languages
 from the publication check through the Portal reader, including legacy rows.
@@ -38,7 +45,7 @@ controlled in-memory transport, covering partial pages, recovery, withdrawal
 and legacy failure. At least ten tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
-Both modes run six Nest E2E suites in the dedicated test
+Both modes run eight Nest E2E suites in the dedicated test
 database with private media and package directories. These fixtures provision
 employees and must stay separate from the browser's first-login setup.
 The command in the archived server directory is
@@ -48,11 +55,12 @@ npm run test:e2e -- --runInBand --ci --runTestsByPath \
   test/commerce-courses-workflow.e2e-spec.ts test/course-write.e2e-spec.ts \
   test/publishing-lifecycle-races.e2e-spec.ts test/course-readings.e2e-spec.ts \
   test/course-study-points.e2e-spec.ts \
-  test/course-package-qa-20261120.e2e-spec.ts \
+  test/course-package-qa-20261120.e2e-spec.ts test/course-information.e2e-spec.ts \
+  test/course-package-learning-point-identity.e2e-spec.ts \
   --json --outputFile "$PRIVATE_REPORT"
 ```
 
-The runner requires a successful process, exactly these six report paths,
+The runner requires a successful process, exactly these eight report paths,
 nonempty passing assertions in every suite and matching Jest totals. Missing,
 duplicate, interrupted, failed, pending, skipped and todo results fail the run.
 The temporary report stays private. The summary includes only the additional

@@ -98,6 +98,7 @@ export interface PackageLesson {
 export interface PackageCourseLocalization {
   title: string;
   licensor?: string;
+  professorName?: string | null;
   shortDescription?: string;
   overview?: string;
   whatYouLearn?: string[];

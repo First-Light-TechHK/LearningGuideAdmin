@@ -81,6 +81,99 @@
     "sandboxResetJobStatus": "状态：{status} · 阶段：{stage} · {progress}%"
   },
   "notification": {
+    "hkt": "香港时间",
+    "catalogue": {
+      "SUB_SUCCESS": {
+        "name": "订阅成功",
+        "triggerText": "新购订阅方案付款且权益生效后立即发送，包括加购单门课程或课程分类。续费和升级除外。",
+        "recipientText": "订阅学员",
+        "sendsText": "每笔订阅订单一次"
+      },
+      "SUB_RENEWAL_REMINDER_D30": {
+        "name": "续费提醒（提前 30 天）",
+        "triggerText": "每天香港时间 10:00 检查，在订阅到期前 30 天发送。已关闭自动续费时跳过。",
+        "recipientText": "订阅学员",
+        "sendsText": "每个计费周期一次，已关闭自动续费时不发送"
+      },
+      "SUB_RENEWAL_REMINDER": {
+        "name": "续费提醒（提前 5 天）",
+        "triggerText": "每天香港时间 10:00 检查，在订阅到期前 5 天发送。已关闭自动续费时跳过。",
+        "recipientText": "订阅学员",
+        "sendsText": "每个计费周期一次，已关闭自动续费时不发送"
+      },
+      "SUB_RENEWAL_FAILED": {
+        "name": "续费扣款失败",
+        "triggerText": "Stripe 确认首次续费扣款失败时立即发送。",
+        "recipientText": "订阅学员",
+        "sendsText": "每个计费周期一次，重试时不重复发送"
+      },
+      "SUB_RENEWAL_SUCCESS": {
+        "name": "续费成功",
+        "triggerText": "续费扣款成功后立即发送，包括 Stripe 重试成功或学员在宽限期内手动付款成功。",
+        "recipientText": "订阅学员",
+        "sendsText": "每个计费周期一次"
+      },
+      "SUB_UPGRADE_SUCCESS": {
+        "name": "升级成功",
+        "triggerText": "升级付款成功且新权益生效后立即发送，包括零元升级。",
+        "recipientText": "订阅学员",
+        "sendsText": "每笔升级订单一次"
+      },
+      "SUB_AUTORENEW_CANCELLED": {
+        "name": "取消自动续费",
+        "triggerText": "学员在「我的订阅」中关闭自动续费时立即发送。重新开启时不发送。",
+        "recipientText": "订阅学员",
+        "sendsText": "每次关闭时一次"
+      },
+      "SUB_EXPIRED": {
+        "name": "订阅已到期",
+        "triggerText": "已关闭自动续费的订阅到期时，或宽限期结束仍未付款时发送。",
+        "recipientText": "订阅学员",
+        "sendsText": "每份订阅一次"
+      },
+      "HELPDESK_TICKET_REPLIED": {
+        "name": "服务台工单回复",
+        "triggerText": "客服发布学员可见的回复时立即发送。内部备注除外。",
+        "recipientText": "提交工单的学员",
+        "sendsText": "每条回复一次，同一工单已有未读通知时更新原通知"
+      },
+      "COURSE_NEW_LAUNCH": {
+        "name": "新课程上线",
+        "triggerText": "课程首次发布后立即发送。重新发布时不发送。",
+        "recipientText": "订阅有效的学员",
+        "sendsText": "每门课程一次"
+      },
+      "LIVE_SESSION_BOOKED": {
+        "name": "直播课报名成功",
+        "triggerText": "学员报名直播课后立即发送。",
+        "recipientText": "报名学员",
+        "sendsText": "每人每场一次，取消后重新报名会再次发送"
+      },
+      "LIVE_SESSION_REMINDER": {
+        "name": "直播课开始提醒",
+        "triggerText": "直播课开始前 10 分钟发送。改期后按新时间发送，取消后不发送。开课前 10 分钟内报名的学员不接收提醒。",
+        "recipientText": "已报名的学员",
+        "sendsText": "每人每场一次"
+      },
+      "LIVE_SESSION_CANCELLED": {
+        "name": "直播课取消",
+        "triggerText": "主持人在开始前取消直播课时立即发送。",
+        "recipientText": "已报名的学员（不含主持人）",
+        "sendsText": "每场一次"
+      },
+      "LIVE_SESSION_RESCHEDULED": {
+        "name": "直播课改期",
+        "triggerText": "主持人修改直播课开始时间后立即发送。",
+        "recipientText": "已报名的学员（不含主持人）",
+        "sendsText": "每次改期一次"
+      }
+    },
+    "failureReasons": {
+      "missing data": "缺少数据",
+      "missing subscription data": "缺少订阅数据",
+      "invalid template variable": "模板变量无效",
+      "notification disabled": "通知已关闭"
+    },
     "title": "通知配置",
     "subtitle": {
       "system": "系统通知会在事件发生时自动发送。你可以修改文案并关闭其中一部分；触发条件和时间由系统决定。",
@@ -88,10 +181,21 @@
       "sendLog": "仅显示订阅相关的站内信。"
     },
     "preview": {
+      "sampleText": {
+        "old_scope_name": "历史",
+        "ticket_subject": "第 3 课视频无法播放",
+        "course_title": "佛罗伦萨的文艺复兴",
+        "category_name": "艺术与人文",
+        "session_title": "共读柏拉图《理想国》",
+        "group_name": "哲学读书会",
+        "session_time": "香港时间 19:00"
+      },
       "title": "预览",
       "sampleData": "示例数据",
       "asLearnersSee": "用户看到的样子",
-      "sampleValues": "示例值：套餐 = 全部课程 · 12 个月，续费日期 = 2026 年 11 月 16 日，金额 = 149.00 美元",
+      "samplePlan": "全部课程 · 12 个月",
+      "sampleScope": "全部课程",
+      "sampleValues": "预览中的变量使用示例值。发送时会替换为学员的实际信息。",
       "centerTitle": "通知",
       "justNow": "刚刚",
       "titlePlaceholder": "标题",
@@ -106,8 +210,8 @@
       "sendLog": "发送日志"
     },
     "system": {
-      "note": "订阅类通知不能关闭。中文版本缺失时，中文用户会收到英文版本。付款收据和卡到期提醒由 Stripe 发送，在 Stripe 后台设置，不在这里。",
-      "noCreateDelete": "系统通知固定为 13 条，不能在这里新增或删除。"
+      "note": "订阅类站内消息始终开启。续费成功和升级成功的通知邮件可单独开启。缺少中文文案时使用英文。付款收据和银行卡到期提醒由 Stripe 发送。",
+      "noCreateDelete": "系统通知由系统预设，不能在这里新增或删除。"
     },
     "categories": {
       "subscription": "订阅",
@@ -149,6 +253,12 @@
       "setBySystem": "系统设定 · 只读",
       "inAppMessage": "站内消息",
       "email": "邮件",
+      "emailOn": "邮件已开启",
+      "emailOff": "邮件已关闭",
+      "inboxLocked": "站内信始终开启",
+      "emailDelivery": "向学员发送通知邮件",
+      "emailHint": "仅对保存后发生的新事件生效。站内信始终开启，Stripe 收据不受影响。",
+      "emailNotSaved": "未确认邮件开关是否已保存，请刷新后核对。",
       "notSet": "未设置",
       "languageHint": "用户会看到其个人设置中的语言。中文为空时使用英文。",
       "title": "标题",
@@ -171,7 +281,7 @@
       "turnOff": "关闭",
       "turnOn": "开启",
       "englishRequired": "英文为必填。",
-      "chineseAllOrNothing": "只要填写了任一中文内容，所有必填中文字段都必须填写。",
+      "chineseAllOrNothing": "同一渠道的中文必填字段需全部填写，或全部留空。",
       "tooLong": "最多 {max} 个字符。",
       "variableUnavailable": "这条通知不能使用 {name}。",
       "variableUseInstead": "这条通知不能使用 {name}，请改用 {suggestion}。",
@@ -241,6 +351,7 @@
       "footer": "撤回会把已发送的广播从每位用户的通知中心移除，且不可撤销。阅读率 = 打开人数 ÷ 发送人数。"
     },
     "sendLog": {
+      "languages": { "en": "英文", "zh": "中文" },
       "searchPlaceholder": "按接收人邮箱搜索",
       "allNotifications": "全部订阅通知",
       "allStatuses": "全部状态",
@@ -884,6 +995,8 @@
       "courseInformationSingleSourceLearner": "课程信息用于学员端课程卡片和详情页。请填写中英文必填项。",
       "licensor": "学习资料授权方",
       "licensorOptional": "学习资料授权方（选填）",
+      "professor": "教授",
+      "professorOptional": "教授姓名（选填）",
       "complete": "已完成",
       "incomplete": "未完成",
       "category": "分类 *",

@@ -1,3 +1,4 @@
+import { professorCredit, localizedProfessorName } from './course-credits';
 import { Injectable, Inject } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
@@ -574,6 +575,7 @@ export class PackageImporter {
             language,
             title: loc.title,
             licensor: loc.licensor?.trim() || null,
+            ...professorCredit(loc.professorName),
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],
@@ -918,6 +920,7 @@ export class PackageImporter {
             language,
             title: loc.title,
             licensor: loc.licensor?.trim() || null,
+            professorName: localizedProfessorName(loc.professorName),
             shortDescription: loc.shortDescription ?? null,
             overview: loc.overview ?? null,
             whatYouLearn: loc.whatYouLearn ?? [],

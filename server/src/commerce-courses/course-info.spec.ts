@@ -212,3 +212,14 @@ describe('optional localized licensor', () => {
     expect(() => parseLocalizationPatch({ licensor: true })).toThrow(BadRequestException);
   });
 });
+
+describe('optional localized professor', () => {
+  it('keeps each attribution independent and distinguishes omission from clearing', () => {
+    const fields = (raw: unknown) => localizationData(parseLocalizationPatch(raw));
+    expect(fields({ professorName: '  Dr. A & B ', licensor: 'Lab' })).toEqual({ professorName: 'Dr. A & B', licensor: 'Lab' });
+    expect(fields({ professorName: '  ' })).toEqual({ professorName: null });
+    expect(fields({ professorName: null })).toEqual({ professorName: null });
+    expect(fields({ title: 'Course' })).not.toHaveProperty('professorName');
+    expect(() => fields({ professorName: ['one'] })).toThrow(BadRequestException);
+  });
+});

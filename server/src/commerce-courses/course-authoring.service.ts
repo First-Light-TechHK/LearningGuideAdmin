@@ -42,6 +42,7 @@ import { exhibitInUseMessage, textUsages, videoUsages } from './exhibit-usage';
 import { optionalString, requireArray } from './input';
 import {
   checkReadingRows,
+  READING_CONTENT_FIELDS,
   missingReadingColumns,
   parseReadingList,
   readingTemplateWorkbook,
@@ -52,6 +53,11 @@ import {
   sheetCell,
   type SheetTable,
 } from './sheet-table';
+import {
+  ImportTargetError,
+  importRowNumber,
+  prepareImportRows,
+} from './lesson-import-target';
 import { probeVideoDurationSeconds } from './media-duration';
 import {
   MediaValidationError,
@@ -854,10 +860,13 @@ export class CourseAuthoringService {
       const lessons = await tx.lesson.findMany({
         where: { courseId, archivedAt: null },
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-        select: { id: true, code: true },
+        select: { id: true, code: true, sortOrder: true },
+      });
+      const course = await tx.commerceCourse.findUniqueOrThrow({
+        where: { id: courseId }, select: { code: true },
       });
       const check = checkReadingRows(
-        table.rows,
+        prepareImportRows(table, course.code, lessons, READING_CONTENT_FIELDS),
         lessons.map((lesson) => lesson.code),
       );
       const lessonByCode = new Map(
@@ -901,7 +910,13 @@ export class CourseAuthoringService {
           })),
         errors: check.errors,
       };
-    }, revision);
+    }, revision).catch((error: unknown) => {
+      if (!(error instanceof ImportTargetError)) throw error;
+      return {
+        rowsRead: error.rowsRead, added: 0, byLesson: [],
+        errors: error.errors.map(({ row, message }) => ({ row, message: 'Row ' + row + ' · ' + message })),
+      };
+    });
   }
 
   /** Both templates use the same ordered, active lesson IDs, independent of display language. */
@@ -938,7 +953,7 @@ export class CourseAuthoringService {
   ) {
     const table = this.readTable(file);
     const requiredColumns = [
-      ['Lesson ID', 'LessonID'],
+      ['Lesson ID', 'LessonID', 'Lesson'],
       ['Type'],
       ['Question'],
       ['Reference answer', 'Reference Answer'],
@@ -971,6 +986,12 @@ export class CourseAuthoringService {
           where: { courseId, archivedAt: null },
           include: { applicationTests: true },
         });
+        const course = await tx.commerceCourse.findUniqueOrThrow({
+          where: { id: courseId }, select: { code: true },
+        });
+        const rows = prepareImportRows(table, course.code, lessons, [
+          'Type', 'Question', 'Reference answer',
+        ]);
         const lessonByUpperCode = new Map(
           lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
         );
@@ -979,8 +1000,8 @@ export class CourseAuthoringService {
         const applicationSeen = new Map<string, { id: string; rows: Array<{ id: string; question: string; referenceAnswer: string; order: number }> }>();
         let added = 0;
 
-        for (const [index, row] of table.rows.entries()) {
-          const rowNo = index + 2;
+        for (const [index, row] of rows.entries()) {
+          const rowNo = importRowNumber(row, index);
           const typeRaw = this.cell(row, 'Type');
           const question = this.cell(row, 'Question');
           const referenceAnswer = this.cell(
@@ -988,9 +1009,6 @@ export class CourseAuthoringService {
             'Reference answer',
             'Reference Answer',
           );
-          // 模板预填了每个课时的占位行：Type / Question / Reference answer 都空的行直接跳过。
-          if (!typeRaw && !question && !referenceAnswer) continue;
-
           const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
           const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
           if (singleLessonId && lesson && lesson.id !== singleLessonId)
@@ -1076,7 +1094,10 @@ export class CourseAuthoringService {
         return { added, byLesson, errors };
       },
       revision,
-    );
+    ).catch((error: unknown) => {
+      if (!(error instanceof ImportTargetError)) throw error;
+      return { added: 0, byLesson: {}, errors: error.errors };
+    });
   }
 
   async downloadUnderstandingTemplate(courseId: string): Promise<string> {

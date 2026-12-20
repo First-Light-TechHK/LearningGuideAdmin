@@ -25,7 +25,7 @@ before(async () => {
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   const executablePath = process.env.PW_CHROMIUM || undefined
-  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox'] } : {})
+  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox', '--mute-audio'] } : { args: ['--mute-audio'] })
 })
 
 after(async () => {
@@ -419,11 +419,60 @@ test('the top course language selector is reachable on narrow screens and preser
   }
 })
 
+test('course information saves localized professor names separately and supports clearing just one', async () => {
+  const { context, page } = await open({ width: 1280, height: 800 })
+  try {
+    let course = structuredClone(DETAIL)
+    await page.route('**/api/backoffice/courses/c1', route => route.fulfill(ok(course)))
+    await page.route('**/api/backoffice/courses/c1/information', route => {
+      const { localizations } = route.request().postDataJSON()
+      course = {
+        ...course,
+        localizations: course.localizations.map(loc => ({ ...loc, ...localizations[loc.language] })),
+      }
+      return route.fulfill(ok(course))
+    })
+    const save = async () => {
+      const reload = page.waitForResponse(response => new URL(response.url()).pathname === '/api/backoffice/courses/c1')
+      await page.getByRole('button', { name: 'Save', exact: true }).click()
+      await reload
+    }
+    await page.goto(`${base}/en-GB/course/c1`)
+    await page.getByTestId('course-tab-info').click()
+    const en = page.getByTestId('info-professor-en')
+    const zh = page.getByTestId('info-professor-zh')
+    const licensor = page.getByTestId('info-licensor-en')
+    assert.equal(await en.inputValue(), '')
+    await licensor.fill('Institute')
+    await en.fill('A. Lee')
+    await zh.fill('李老师')
+    await save()
+    assert.equal(course.localizations[0].professorName, 'A. Lee')
+    assert.equal(course.localizations[1].professorName, '李老师')
+    await page.reload()
+    assert.equal(await en.inputValue(), 'A. Lee')
+    assert.equal(await zh.inputValue(), '李老师')
+    await zh.clear()
+    await save()
+    assert.equal(course.localizations[1].professorName, null)
+    await page.reload()
+    assert.equal(await licensor.inputValue(), 'Institute')
+    assert.equal(await en.inputValue(), 'A. Lee')
+    assert.equal(await zh.inputValue(), '')
+  } finally {
+    await context.close()
+  }
+})
+
 test('course preview reflows without obscuring lessons or metadata in either language', async () => {
   const slug = 'ocean-' + 'current'.repeat(8)
   const projection = {
     id: 'c1', code: 'CRS-1', slug, title: 'Oceans and climate',
     titlesByLanguage: { 'en-GB': 'Oceans and climate', 'zh-CN': '海洋与气候' },
+    detailByLanguage: {
+      'en-GB': { licensor: 'Institute', professorName: 'A. Lee', provides: ['One', 'Two', 'Three', 'Four', 'Five', 'Six'] },
+      'zh-CN': { professorName: '   ', provides: ['完整课程'] },
+    },
     description: 'How do currents affect the climate?', whatYouLearn: ['Compare the currents'],
     learningLanguages: ['en-GB', 'zh-CN'], defaultContentLanguage: 'en-GB',
     lessonCount: 1, totalDurationSeconds: 60, plans: [],
@@ -441,6 +490,18 @@ test('course preview reflows without obscuring lessons or metadata in either lan
       const preview = page.locator('[data-portal-preview]')
       await preview.getByRole('heading', {name: projection.titlesByLanguage[locale],exact:true}).waitFor()
       await preview.getByText(slug,{exact:true}).waitFor()
+      const credits = preview.locator('aside li')
+      if (locale === 'en-GB') {
+        const items = await credits.allTextContents()
+        assert.match(items[0], /Institute/)
+        assert.match(items[1], /Professor.*A\. Lee/)
+        assert.equal(items.length, 8)
+        assert.deepEqual(await credits.locator('span + span').allTextContents(), ['One', 'Two', 'Three', 'Four', 'Five', 'Six'])
+      } else {
+        assert.equal(await credits.count(), 1)
+        assert.match(await credits.first().textContent(), /完整课程/)
+        assert.doesNotMatch(await preview.innerText(), /A\. Lee|Professor|教授|Institute/)
+      }
       await page.evaluate(() => document.fonts.ready)
       for (const width of [1440, 880, 768, 390, 320]) {
         await page.setViewportSize({width,height:800})

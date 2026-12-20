@@ -17,6 +17,8 @@ import {
   channelLabel,
   defaultSendLogRange,
   formatHktDateTime,
+  notificationFailure,
+  notificationMetadata,
   notificationErrorText,
   sendLogName,
 } from '../../lib/notificationFormat'
@@ -142,7 +144,7 @@ export function SendLogTab({
           <option value="">{t(locale, 'notification.sendLog.allNotifications')}</option>
           {templates.filter((template) => template.category === 'subscription' && template.channels.includes('in_app')).map((template) => (
             <option key={template.id} value={`template:${template.id}`}>
-              {template.name ?? template.en.title ?? template.id}
+              {notificationMetadata(template, locale).name}
             </option>
           ))}
         </select>
@@ -213,7 +215,7 @@ export function SendLogTab({
           <tbody>
             {items.map((item) => (
               <tr key={item.id} data-testid={`send-log-row-${item.id}`}>
-                <td className="notificationNoWrap">{formatHktDateTime(item.occurredAt)}</td>
+                <td className="notificationDateTime">{formatHktDateTime(item.occurredAt, false, locale)}</td>
                 <td className="notificationRecipientCell">
                   <span>{item.recipientEmail ? <SoftBreak text={item.recipientEmail} /> : '—'}</span>
                   {item.recipientName ? <span className="notificationId">{item.recipientName}</span> : null}
@@ -229,7 +231,7 @@ export function SendLogTab({
                 <td>
                   <span className={statusClass(item.status)}>{statusText(locale, item.status)}</span>
                   {item.status === 'failed' && item.failureReason ? (
-                    <span className="notificationFailure">{item.failureReason}</span>
+                    <span className="notificationFailure">{notificationFailure(item.failureReason, locale)}</span>
                   ) : null}
                 </td>
                 <td>
@@ -272,7 +274,7 @@ function SendLogDrawer({
             <h2 className="smDrawerTitle">{t(locale, 'notification.sendLog.detailTitle')}</h2>
             <div className="smDrawerMeta">
               <span>{sendLogName(detail.entry, locale)}</span>
-              <span>{formatHktDateTime(detail.entry.occurredAt)}</span>
+              <span>{formatHktDateTime(detail.entry.occurredAt, false, locale)}</span>
               {detail.isTest ? <span className="smPill smPillWarn">{t(locale, 'notification.sendLog.test')}</span> : null}
             </div>
           </div>
@@ -294,13 +296,13 @@ function SendLogDrawer({
                 ) : null}
                 <div className="smDrawerMeta">
                   {[
-                    `${t(locale, 'notification.sendLog.language')}: ${t(locale, detail.message.language === 'zh' ? 'notification.chinese' : 'notification.english')}`,
+                    `${t(locale, 'notification.sendLog.language')}: ${t(locale, detail.message.language === 'zh' ? 'notification.sendLog.languages.zh' : 'notification.sendLog.languages.en')}`,
                     detail.message.category ? t(locale, `notification.categories.${detail.message.category}`) : null,
                     detail.message.readAt
-                      ? t(locale, 'notification.sendLog.readAt', { date: formatHktDateTime(detail.message.readAt) })
+                      ? t(locale, 'notification.sendLog.readAt', { date: formatHktDateTime(detail.message.readAt, false, locale) })
                       : null,
                     detail.message.withdrawnAt
-                      ? t(locale, 'notification.sendLog.withdrawnAt', { date: formatHktDateTime(detail.message.withdrawnAt) })
+                      ? t(locale, 'notification.sendLog.withdrawnAt', { date: formatHktDateTime(detail.message.withdrawnAt, false, locale) })
                       : null,
                   ]
                     .filter(Boolean)
@@ -317,8 +319,8 @@ function SendLogDrawer({
               {detail.timeline.map((event, index) => (
                 <li key={`${event.status}-${index}`}>
                   <span className={statusClass(event.status)}>{statusText(locale, event.status)}</span>
-                  <span>{formatHktDateTime(event.occurredAt)}</span>
-                  {event.failureReason ? <span className="notificationFailure">{event.failureReason}</span> : null}
+                  <span>{formatHktDateTime(event.occurredAt, false, locale)}</span>
+                  {event.failureReason ? <span className="notificationFailure">{notificationFailure(event.failureReason, locale)}</span> : null}
                 </li>
               ))}
             </ul>
@@ -338,7 +340,7 @@ function SendLogDrawer({
               {detail.entry.failureReason ? (
                 <>
                   <dt>{t(locale, 'notification.sendLog.failureReason')}</dt>
-                  <dd>{detail.entry.failureReason}</dd>
+                  <dd>{notificationFailure(detail.entry.failureReason, locale)}</dd>
                 </>
               ) : null}
               <dt>{t(locale, 'notification.sendLog.related')}</dt>

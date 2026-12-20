@@ -554,6 +554,25 @@ describe('notification service', () => {
     assert.ok(events[0].newValue?.includes('Renewals are coming'));
   });
 
+  it('forwards independent email switches without changing the subscription lock', async () => {
+    const { portal, calls } = fakePortal();
+    const { events, audit } = fakeAudit();
+    const service = createNotificationsService({ portal, audit });
+    for (const emailEnabled of [true, false]) {
+      await service.updateTemplate(employee, 'SUB_RENEWAL_SUCCESS', {
+        emailEnabled,
+        expectedUpdatedAt: null,
+        locked: false,
+      });
+      assert.deepEqual(calls.at(-1)?.body, {
+        emailEnabled,
+        expectedUpdatedAt: null,
+        operator: 'Jack',
+      });
+      assert.equal(events.at(-1)?.eventName, 'template_toggled');
+    }
+  });
+
   it('records a switch change as template_toggled even with expectedUpdatedAt', async () => {
     const unlocked = { ...template, locked: false };
     const { portal } = fakePortal({
@@ -613,18 +632,37 @@ describe('notification service', () => {
       operator: 'Jack',
     });
     assert.equal(events[0].eventName, 'test_sent');
-    await assert.rejects(service.testBroadcast(employee, { titleEn: 'x', bodyEn: 'y', language: 'fr' }), {
-      code: 'INVALID_INPUT',
-    });
+    await assert.rejects(
+      service.testBroadcast(employee, {
+        titleEn: 'x',
+        bodyEn: 'y',
+        language: 'fr',
+      }),
+      {
+        code: 'INVALID_INPUT',
+      },
+    );
   });
 
   it('records the created broadcast identity and audience in the audit', async () => {
     const { portal } = fakePortal();
     const { events, audit } = fakeAudit();
     const service = createNotificationsService({ portal, audit });
-    await service.createBroadcast(employee, { titleEn: 'Hello', bodyEn: 'Body', audience: 'paid' });
+    await service.createBroadcast(employee, {
+      titleEn: 'Hello',
+      bodyEn: 'Body',
+      audience: 'paid',
+    });
     assert.equal(events[0].eventName, 'broadcast_draft_saved');
-    assert.deepEqual(JSON.parse(events[0].newValue!), { request: { titleEn: 'Hello', bodyEn: 'Body', audience: 'paid', operator: 'Jack' }, broadcastId: 'b1' });
+    assert.deepEqual(JSON.parse(events[0].newValue!), {
+      request: {
+        titleEn: 'Hello',
+        bodyEn: 'Body',
+        audience: 'paid',
+        operator: 'Jack',
+      },
+      broadcastId: 'b1',
+    });
   });
 
   it('records broadcast_sent and injects the operator', async () => {
@@ -862,8 +900,14 @@ describe('notification events', () => {
 
 describe('notification broadcast timeouts', () => {
   it('allows the 20,000-recipient send more time without changing other requests', () => {
-    assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'send'}),120000);
-    assert.equal(notificationTimeoutMs('PATCH','/broadcasts/abc',{action:'update'}),8000);
-    assert.equal(notificationTimeoutMs('GET','/broadcasts',undefined),8000);
+    assert.equal(
+      notificationTimeoutMs('PATCH', '/broadcasts/abc', { action: 'send' }),
+      120000,
+    );
+    assert.equal(
+      notificationTimeoutMs('PATCH', '/broadcasts/abc', { action: 'update' }),
+      8000,
+    );
+    assert.equal(notificationTimeoutMs('GET', '/broadcasts', undefined), 8000);
   });
 });

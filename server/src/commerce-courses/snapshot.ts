@@ -1,3 +1,4 @@
+import { professorCredit } from './course-credits';
 import { applicationQuestions } from './application-questions';
 import type {
   PackageCourse,
@@ -83,6 +84,7 @@ export type CourseAggregate = CommerceCourse & {
     language: string;
     title: string;
     licensor?: string | null;
+    professorName?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;
@@ -334,6 +336,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
     courseLocalized[loc.language] = {
       title: loc.title,
       licensor: loc.licensor?.trim() || undefined,
+      ...professorCredit(loc.professorName),
       shortDescription: loc.shortDescription ?? undefined,
       overview: loc.overview ?? undefined,
       whatYouLearn: (loc.whatYouLearn as string[] | null) ?? [],

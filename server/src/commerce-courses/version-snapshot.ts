@@ -1,3 +1,4 @@
+import { professorCredit, localizedProfessorName } from './course-credits';
 import { applicationQuestions } from './application-questions';
 import { lessonProjection } from './lesson-projection';
 import { courseImage, imageSources } from './inline-images';
@@ -44,6 +45,7 @@ export interface VersionSnapshot {
       language: string;
       title: string;
       licensor?: string | null;
+      professorName?: string | null;
       shortDescription: string | null;
       overview: string | null;
       whatYouLearn: unknown;
@@ -198,6 +200,7 @@ export async function captureVersionSnapshot(
         language: loc.language,
         title: loc.title,
         ...(loc.licensor ? { licensor: loc.licensor } : {}),
+        ...professorCredit(loc.professorName),
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: loc.whatYouLearn,
@@ -447,6 +450,7 @@ export async function applyVersionSnapshotInTx(
         language: loc.language,
         title: loc.title,
         licensor: loc.licensor ?? null,
+        professorName: localizedProfessorName(loc.professorName),
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
@@ -455,6 +459,7 @@ export async function applyVersionSnapshotInTx(
       update: {
         title: loc.title,
         licensor: loc.licensor ?? null,
+        professorName: localizedProfessorName(loc.professorName),
         shortDescription: loc.shortDescription,
         overview: loc.overview,
         whatYouLearn: (loc.whatYouLearn ?? null) as Prisma.InputJsonValue,
