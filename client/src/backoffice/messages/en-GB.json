@@ -1348,6 +1348,8 @@
       "imported": "Imported",
       "stepProgress": "{completedSteps} of 3 steps complete",
       "goVersions": "Go to Versions →",
+      "savingBeforePublish": "Saving the lesson and checking the latest draft. Versions will be available when the check finishes.",
+      "reviewBeforePublish": "Check your lesson before publishing. Save your corrections or copy any unsaved text and select Reload to review the saved draft.",
       "live": "LIVE",
       "neverPublished": "Not published",
       "missingItemCount": "{count} missing",

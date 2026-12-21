@@ -1348,6 +1348,8 @@
       "imported": "从课程包导入",
       "stepProgress": "已完成 {completedSteps}/3 步",
       "goVersions": "前往版本 →",
+      "savingBeforePublish": "正在保存课时并核对最新草稿。核对完成后即可进入「版本与发布」。",
+      "reviewBeforePublish": "发布前请核对课时内容。可以修正后再保存，或先复制未保存的文字，点击「重新加载」查看已保存的草稿。",
       "live": "线上",
       "neverPublished": "从未发布",
       "missingItemCount": "缺 {count} 项",

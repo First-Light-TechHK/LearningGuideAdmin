@@ -34,6 +34,7 @@ import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
 import { buttonStyle, fmtDate, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
 
 type Tab = 'info' | 'content' | 'trial' | 'versions';
+type StudyWrite = { identity: string; requestId: string };
 
 export function CourseEditorPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
@@ -111,14 +112,39 @@ export function CourseEditorPage() {
   const latestLoad = useRef(0);
   const activeCourse = useRef(courseId);
   // The content tab may remount while an older PUT is still in flight.
-  const latestStudyRequest = useRef<string | null>(null);
+  const latestStudyRequest = useRef<StudyWrite | null>(null);
+  // Publication covers every lesson and language. Keep unresolved writes here
+  // even when their panel unmounts, and only release the matching operation.
+  const [studyWrites, setStudyWrites] = useState(() => new Map<StudyWrite, 'saving' | 'review'>());
+  const savingStudy = [...studyWrites.values()].includes('saving');
+  const publicationBlocked = busy || studyWrites.size > 0;
   useEffect(() => {
     activeCourse.current = courseId;
     latestStudyRequest.current = null;
   }, [courseId]);
-  const beginStudySave = (requestId: string) => {
-    latestStudyRequest.current = requestId;
-    return () => latestStudyRequest.current === requestId;
+  const beginStudySave = (identity: string, requestId: string) => {
+    // A remount can submit a second edit for the same lesson and language.
+    // Each outstanding call owns its lock, even when retrying the same ID.
+    const write = { identity, requestId };
+    latestStudyRequest.current = write;
+    setStudyWrites(previous => new Map(previous).set(write, 'saving'));
+    const isCurrent = () => latestStudyRequest.current === write;
+    const finish = (confirmed?: number) => {
+      const detail = latestView.current.course;
+      const verified = isCurrent() && confirmed !== undefined &&
+        detail?.id === courseId && detail.revision === confirmed;
+      setStudyWrites(previous => {
+        if (!previous.has(write)) return previous;
+        const next = new Map(previous);
+        next.delete(write);
+        for (const [other, state] of previous) {
+          if (state === 'review' && other.identity === identity) next.delete(other);
+        }
+        if (!verified) next.set(write, 'review');
+        return next;
+      });
+    };
+    return { isCurrent, finish };
   };
   const confirmStudy = (command: StudySave, result: StudyResult) => {
     const current = latestView.current;
@@ -141,7 +167,7 @@ export function CourseEditorPage() {
       boRequest<Array<{ id: string; name: string }>>(`/api/backoffice/courses/categories`),
     ]).then(([detail, trialResult, versionsResult, historyResult, categoriesResult]) => {
       if (loadId !== latestLoad.current || courseId !== activeCourse.current) return null;
-      if (recheck && recheck.requestId !== latestStudyRequest.current) return null;
+      if (recheck && recheck.requestId !== latestStudyRequest.current?.requestId) return null;
       setLoading(false);
       if (!detail.success) {
         const action = courseText(locale, 'course.editor.couldNotLoadCourse');
@@ -183,6 +209,7 @@ export function CourseEditorPage() {
     loadSource.historyPage !== historyPage ||
     loadSource.locale !== locale
   ) {
+    if (loadSource.courseId !== courseId) setStudyWrites(new Map());
     setLoadSource({ courseId, historyPage, locale });
     setLoading(true);
   }
@@ -197,6 +224,13 @@ export function CourseEditorPage() {
   const loadVoid = useCallback(async () => {
     await load();
   }, [load]);
+  const reloadForReview = async () => {
+    const detail = await load();
+    if (!detail || savingStudy || !studyWrites.size || !Number.isSafeInteger(detail.revision)) return;
+    // A background read, or a reload begun before another save, cannot
+    // acknowledge an uncertain write on behalf of the editor.
+    setStudyWrites(current => current === studyWrites ? new Map() : current);
+  };
 
   useEffect(() => {
     void fetchLoad();
@@ -358,7 +392,7 @@ export function CourseEditorPage() {
           </div>
         </div>
         <div className="course-ui-headActions">
-          <button type="button" style={buttonStyle} onClick={() => void load()}>{courseText(locale, 'course.editor.reload')}</button>
+          <button type="button" style={buttonStyle} onClick={() => void reloadForReview()}>{courseText(locale, 'course.editor.reload')}</button>
           <button type="button" style={buttonStyle} disabled={previewOpening} onClick={() => void openPreview()}>
             {previewOpening
               ? courseText(locale, 'course.editor.creatingPreviewLink')
@@ -385,7 +419,7 @@ export function CourseEditorPage() {
               <span>{courseText(locale, 'course.editor.stepProgress', { completedSteps: String(course.completeness.completedSteps) })}</span>
             </>
           )}
-          {tab !== 'versions' && <button type="button" className="course-ui-summaryLink" onClick={() => { setTab('versions'); window.setTimeout(runEchoMotion, 60); }}>{courseText(locale, 'course.editor.goVersions')}</button>}
+          {tab !== 'versions' && <button type="button" className="course-ui-summaryLink" disabled={publicationBlocked} onClick={() => { setTab('versions'); window.setTimeout(runEchoMotion, 60); }}>{courseText(locale, 'course.editor.goVersions')}</button>}
         </span>
         <span className="course-ui-summaryGroup course-ui-summaryLive" data-testid="course-summary-live">
           <span className="course-ui-summaryLabel">{courseText(locale, 'course.editor.live')}</span>
@@ -409,6 +443,7 @@ export function CourseEditorPage() {
             key={item.id}
             type="button"
             className="course-ui-tab"
+            disabled={item.id === 'versions' && publicationBlocked}
             aria-pressed={tab === item.id}
             data-testid={`course-tab-${item.id}`}
             data-complete={item.complete ? 'true' : 'false'}
@@ -453,12 +488,17 @@ export function CourseEditorPage() {
         )}
       </div>
 
+      {studyWrites.size > 0 && (
+        <p role="status" className="course-ui-alert" data-testid="course-publication-guard">
+          {courseText(locale, savingStudy ? 'course.editor.savingBeforePublish' : 'course.editor.reviewBeforePublish')}
+        </p>
+      )}
       {failure && (
         <div role="alert" data-testid="course-failure" data-stale={failure.stale ? 'true' : 'false'} className={`course-ui-alert ${failure.stale ? 'isStale' : 'isFailure'}`}>
           <span style={{ flex: 1, minWidth: 240 }}>{failure.text}</span>
           {failure.stale && (
             <>
-              <button type="button" data-testid="course-failure-reload" style={primaryBtn} onClick={() => void load()}>{t(locale as Locale, 'course.ui.staleReload')}</button>
+              <button type="button" data-testid="course-failure-reload" style={primaryBtn} onClick={() => void reloadForReview()}>{t(locale as Locale, 'course.ui.staleReload')}</button>
               <button type="button" style={buttonStyle} onClick={() => setFailure(null)}>{t(locale as Locale, 'course.ui.staleKeep')}</button>
             </>
           )}

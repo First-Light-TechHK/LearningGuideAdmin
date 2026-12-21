@@ -114,7 +114,7 @@ export function CourseContentSection({
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
   studyHead: StudyHead | null;
-  beginStudySave: (requestId: string) => () => boolean;
+  beginStudySave: (identity: string, requestId: string) => { isCurrent: () => boolean; finish: (revision?: number) => void };
   onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
@@ -400,25 +400,26 @@ export function CourseContentSection({
     const command = nextStudyCommand(candidate, retry.current.get(targetIdentity), retryRows);
     if (!command) return;
     const requestId = command.body.requestId;
-    const isCurrent = beginStudySave(requestId);
+    const { isCurrent, finish } = beginStudySave(targetIdentity, requestId);
     retry.current.set(targetIdentity,command);
     setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
     setSavingRevision(revision);
     setRowErrorIdentity(targetIdentity);
     setSaveStatus({ kind: 'saving', text: courseText(locale, 'course.content.saving'), identity: targetIdentity });
     setRowErrors({ points: {}, triggers: {}, readings: {} });
-    const result = await submitStudy(command);
-    const live = liveDraftRef.current;
-    const active = live.identity === targetIdentity;
-    const local = asLocale(locale);
-    if (!isCurrent()) {
-      if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
-      return;
-    }
-    const outcome = studyOutcome(command, live.revision, result);
-    if (outcome.kind !== 'unconfirmed' || !outcome.awaitRows) setAwaitingReceipt(null);
-    if (outcome.kind !== 'unconfirmed') retry.current.delete(targetIdentity);
+    let confirmed: number | undefined;
     try {
+      const result = await submitStudy(command);
+      const live = liveDraftRef.current;
+      const active = live.identity === targetIdentity;
+      const local = asLocale(locale);
+      if (!isCurrent()) {
+        if (retry.current.get(targetIdentity)?.body.requestId === requestId) retry.current.delete(targetIdentity);
+        return;
+      }
+      const outcome = studyOutcome(command, live.revision, result);
+      if (outcome.kind !== 'unconfirmed' || !outcome.awaitRows) setAwaitingReceipt(null);
+      if (outcome.kind !== 'unconfirmed') retry.current.delete(targetIdentity);
       switch (outcome.kind) {
         case 'ignore':
           setSaveStatus(null);
@@ -452,6 +453,7 @@ export function CourseContentSection({
         }
         case 'confirm':
           onStudySaved(command, outcome.receipt);
+          confirmed = outcome.receipt.revision;
           setSaveStatus(null);
           return;
       }
@@ -469,12 +471,14 @@ export function CourseContentSection({
       }
       const reloaded = await onReload();
       if (!isCurrent()) return;
+      if (reloaded?.id === command.courseId && reloaded.revision === receipt.revision) confirmed = receipt.revision;
       setSaveStatus({
         kind: 'saved', identity: targetIdentity,
         text: savedStudyText(locale, targetLanguage, lessonId, reloaded, new Date()),
       });
       if (reloaded !== null) onNotice(courseText(locale, 'course.content.studyExplorationSaved'));
     } finally {
+      finish(confirmed);
       if (isCurrent()) setSavingRevision(null);
     }
   }
