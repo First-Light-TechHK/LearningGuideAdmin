@@ -34,7 +34,7 @@ import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
 import { buttonStyle, fmtDate, languageLabel, learningModeLabel, liveStatusLabel, primaryBtn } from './course-editor/shared-utils';
 
 type Tab = 'info' | 'content' | 'trial' | 'versions';
-type StudyWrite = { identity: string; requestId: string };
+type ContentWrite = { identity: string; requestId?: string };
 
 export function CourseEditorPage() {
   const { courseId = '', locale = 'en-GB' } = useParams();
@@ -112,37 +112,40 @@ export function CourseEditorPage() {
   const latestLoad = useRef(0);
   const activeCourse = useRef(courseId);
   // The content tab may remount while an older PUT is still in flight.
-  const latestStudyRequest = useRef<StudyWrite | null>(null);
-  const confirmedStudyRevision = useRef(0);
+  const latestStudyRequest = useRef<ContentWrite | null>(null);
+  const confirmedContentRevision = useRef(0);
   // Publication covers every lesson and language. Keep unresolved writes here
   // even when their panel unmounts, and only release the matching operation.
-  const [studyWrites, setStudyWrites] = useState(() => new Map<StudyWrite, 'saving' | 'review'>());
-  const savingStudy = [...studyWrites.values()].includes('saving');
-  const publicationBlocked = busy || studyWrites.size > 0;
+  const [contentWrites, setContentWrites] = useState(() => new Map<ContentWrite, 'saving' | 'review'>());
+  const savingContent = [...contentWrites.values()].includes('saving');
+  const [reloading, setReloading] = useState(false);
+  const publicationBlocked = busy || reloading || contentWrites.size > 0;
   useEffect(() => {
     activeCourse.current = courseId;
     latestStudyRequest.current = null;
-    confirmedStudyRevision.current = 0;
+    confirmedContentRevision.current = 0;
   }, [courseId]);
-  const beginStudySave = (identity: string, requestId: string) => {
+  const beginContentWrite = (identity: string, requestId?: string) => {
     // A remount can submit a second edit for the same lesson and language.
     // Each outstanding call owns its lock, even when retrying the same ID.
     const write = { identity, requestId };
-    latestStudyRequest.current = write;
-    setStudyWrites(previous => new Map(previous).set(write, 'saving'));
-    const isCurrent = () => latestStudyRequest.current === write;
+    if (requestId) latestStudyRequest.current = write;
+    setContentWrites(previous => new Map(previous).set(write, 'saving'));
+    const isCurrent = () => activeCourse.current === courseId && (!requestId || latestStudyRequest.current === write);
+    let expected: number | undefined;
     // A superseded save cannot replace the user's newer text. Its validated
     // receipt still proves that any read below this revision is out of date.
     const acknowledge = (revision: number) => {
       if (activeCourse.current === courseId) {
-        confirmedStudyRevision.current = Math.max(confirmedStudyRevision.current, revision);
+        expected = revision;
+        confirmedContentRevision.current = Math.max(confirmedContentRevision.current, revision);
       }
     };
-    const finish = (confirmed?: number) => {
+    const finish = (refreshed: boolean) => {
       const detail = latestView.current.course;
-      const verified = isCurrent() && confirmed !== undefined &&
-        detail?.id === courseId && detail.revision === confirmed;
-      setStudyWrites(previous => {
+      const verified = isCurrent() && refreshed && detail?.id === courseId &&
+        (expected === undefined || detail.revision === expected);
+      setContentWrites(previous => {
         if (!previous.has(write)) return previous;
         const next = new Map(previous);
         next.delete(write);
@@ -163,6 +166,7 @@ export function CourseEditorPage() {
   const fetchLoad = useCallback((recheck?: RevisionRecheck): Promise<CourseDetail | null | undefined> => {
     if (courseId !== activeCourse.current) return Promise.resolve(null);
     const loadId = ++latestLoad.current;
+    setReloading(true);
     // A detail response can arrive long before the rest of the view. Do
     // not lend its validator to a form that still displays the old fields.
     let acceptRevision: (() => void) | undefined;
@@ -185,7 +189,7 @@ export function CourseEditorPage() {
         return null;
       }
       if (detail.data.id !== courseId) return null;
-      if ((detail.data.revision ?? 0) < confirmedStudyRevision.current) return undefined;
+      if ((detail.data.revision ?? 0) < confirmedContentRevision.current) return undefined;
       const next = acceptCourseDetail(latestView.current, detail.data, recheck);
       // An outdated but successful read has no detail to apply. Reserve null
       // for a failure or cancelled load whose notice must not be replaced.
@@ -210,6 +214,8 @@ export function CourseEditorPage() {
       if (historyResult.success) setHistory(historyResult.data);
       if (categoriesResult.success) setCategories(categoriesResult.data);
       return detail.data;
+    }).finally(() => {
+      if (loadId === latestLoad.current && courseId === activeCourse.current) setReloading(false);
     });
   }, [courseId, historyPage, locale, reportFailure, commitView]);
 
@@ -219,7 +225,7 @@ export function CourseEditorPage() {
     loadSource.historyPage !== historyPage ||
     loadSource.locale !== locale
   ) {
-    if (loadSource.courseId !== courseId) setStudyWrites(new Map());
+    if (loadSource.courseId !== courseId) setContentWrites(new Map());
     setLoadSource({ courseId, historyPage, locale });
     setLoading(true);
   }
@@ -236,10 +242,10 @@ export function CourseEditorPage() {
   }, [load]);
   const reloadForReview = async () => {
     const detail = await load();
-    if (!detail || savingStudy || !studyWrites.size || !Number.isSafeInteger(detail.revision)) return;
+    if (!detail || savingContent || !contentWrites.size || !Number.isSafeInteger(detail.revision)) return;
     // A background read, or a reload begun before another save, cannot
     // acknowledge an uncertain write on behalf of the editor.
-    setStudyWrites(current => current === studyWrites ? new Map() : current);
+    setContentWrites(current => current === contentWrites ? new Map() : current);
   };
 
   useEffect(() => {
@@ -498,9 +504,9 @@ export function CourseEditorPage() {
         )}
       </div>
 
-      {studyWrites.size > 0 && (
+      {contentWrites.size > 0 && (
         <p role="status" className="course-ui-alert" data-testid="course-publication-guard">
-          {courseText(locale, savingStudy ? 'course.editor.savingBeforePublish' : 'course.editor.reviewBeforePublish')}
+          {courseText(locale, savingContent ? 'course.editor.savingBeforePublish' : 'course.editor.reviewBeforePublish')}
         </p>
       )}
       {failure && (
@@ -523,10 +529,10 @@ export function CourseEditorPage() {
       )}
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
-          {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
-          {tab === 'content' && <CourseContentSection beginStudySave={beginStudySave} studyHead={studyHead} onStudySaved={confirmStudy} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
-          {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
-          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={busy} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
+          {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={publicationBlocked} setBusy={setBusy} onReload={load} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
+          {tab === 'content' && <CourseContentSection beginContentWrite={beginContentWrite} studyHead={studyHead} onStudySaved={confirmStudy} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={publicationBlocked} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
+          {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={publicationBlocked} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>
       </div>
       {toast && (

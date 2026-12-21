@@ -4,7 +4,7 @@ import { ImportTemplateHelp } from './ImportTemplateHelp';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
-import { boRequest } from '../../lib/api';
+import { boRequest, type ApiResult } from '../../lib/api';
 import { courseErrorText, courseFailureNotice, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
@@ -98,7 +98,7 @@ export function CourseContentSection({
   issueFocus,
   onIssueFocused,
   studyHead,
-  beginStudySave,
+  beginContentWrite,
   onStudySaved,
   busy: pageBusy,
   setBusy,
@@ -114,10 +114,10 @@ export function CourseContentSection({
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
   studyHead: StudyHead | null;
-  beginStudySave: (identity: string, requestId: string) => {
+  beginContentWrite: (identity: string, requestId?: string) => {
     isCurrent: () => boolean;
     acknowledge: (revision: number) => void;
-    finish: (revision?: number) => void;
+    finish: (refreshed: boolean) => void;
   };
   onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
@@ -404,7 +404,7 @@ export function CourseContentSection({
     const command = nextStudyCommand(candidate, retry.current.get(targetIdentity), retryRows);
     if (!command) return;
     const requestId = command.body.requestId;
-    const { isCurrent, acknowledge, finish } = beginStudySave(targetIdentity, requestId);
+    const { isCurrent, acknowledge, finish } = beginContentWrite(targetIdentity, requestId);
     retry.current.set(targetIdentity,command);
     setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
     setSavingRevision(revision);
@@ -483,7 +483,7 @@ export function CourseContentSection({
       });
       if (reloaded !== null) onNotice(courseText(locale, 'course.content.studyExplorationSaved'));
     } finally {
-      finish(confirmed);
+      finish(confirmed !== undefined);
       if (isCurrent()) setSavingRevision(null);
     }
   }
@@ -563,15 +563,46 @@ export function CourseContentSection({
     }
   }
 
+  // Dialogs and tabs can close before the request finishes. Keep the
+  // revision check with the editor until the new draft is visible.
+  async function changeContent<T>(
+    action: string,
+    request: () => Promise<ApiResult<T>>,
+    changed: (data: T) => boolean = () => true,
+  ) {
+    const write = beginContentWrite(action);
+    setBusy(true);
+    let verified = false;
+    try {
+      const result = await request();
+      if (result.success) {
+        if (changed(result.data)) {
+          // A successful mutation (including a nonempty import) advances
+          // the draft once. Some endpoints only return row counts.
+          if (course.revision != null) write.acknowledge(course.revision + 1);
+          verified = Boolean(await onReload());
+        } else {
+          verified = true;
+        }
+      } else {
+        // A validation error did not commit. An interrupted request may have.
+        verified = !!result.status && result.status >= 400 && result.status < 500 &&
+          result.status !== 408 && result.status !== 409;
+      }
+      return result;
+    } finally {
+      write.finish(verified);
+      setBusy(false);
+    }
+  }
+
   async function deleteLesson() {
     if (!activeLesson) return;
     if (!window.confirm(courseText(locale, 'course.content.removeLessonDisappearsFromWebsite'))) return;
-    setBusy(true);
-    const result = await boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}`, { method: 'DELETE' });
-    setBusy(false);
+    const result = await changeContent('delete:' + activeLesson.id, () =>
+      boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}`, { method: 'DELETE' }));
     if (result.success) {
       setActiveLessonId(result.data.lessons[0]?.id ?? '');
-      await onReload();
     } else {
       reportFailure(courseText(locale, 'course.content.deleteFailed'), result);
     }
@@ -582,15 +613,12 @@ export function CourseContentSection({
     // 顺序接口要的是全部课时的新顺序（缺一个就整批拒绝），所以发完整列表。
     const ordered = movedIds(sortedLessons.map((lesson) => lesson.id), activeLesson.id, direction);
     if (!ordered) return;
-    setBusy(true);
-    const result = await boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/reorder`, {
+    const result = await changeContent('lesson-order', () => boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/reorder`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(lessonOrderBody(ordered)),
-    });
-    setBusy(false);
-    if (result.success) await onReload();
-    else reportFailure(courseText(locale, 'course.content.reorderFailed'), result);
+    }));
+    if (!result.success) reportFailure(courseText(locale, 'course.content.reorderFailed'), result);
   }
 
   /** 展品排序：把这个展品和相邻的换位置，发本课时全部展品的新顺序。 */
@@ -598,28 +626,24 @@ export function CourseContentSection({
     if (!activeLesson) return;
     const ordered = movedIds(exhibits.map((exhibit) => exhibit.id), exhibitId, direction);
     if (!ordered) return;
-    setBusy(true);
-    const result = await boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits/order`, {
+    const result = await changeContent('exhibit-order:' + activeLesson.id, () => boRequest(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}/exhibits/order`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(exhibitOrderBody(ordered)),
-    });
-    setBusy(false);
-    if (result.success) await onReload();
-    else reportFailure(courseText(locale, 'course.content.exhibitReorderFailed'), result);
+    }));
+    if (!result.success) reportFailure(courseText(locale, 'course.content.exhibitReorderFailed'), result);
   }
 
   async function runAllUnderstandingImport() {
     if (!allImportFile) return;
     setImportBusy(true);
-    const result = await boRequest<{ added: number; byLesson: Record<string, number>; errors: Array<{ row: number; message: string }> }>(
+    const result = await changeContent('import-questions:' + allImportLanguage, () => boRequest<{ added: number; byLesson: Record<string, number>; errors: Array<{ row: number; message: string }> }>(
       `/api/backoffice/courses/${course.id}/understanding/import`,
       { method: 'POST', body: understandingImportForm(allImportFile, allImportLanguage) },
-    );
+    ), data => data.added > 0);
     setImportBusy(false);
     if (result.success) {
       setAllImportResult({ added: result.data.added, byLesson: result.data.byLesson, errors: result.data.errors ?? [] });
-      if (result.data.added > 0) await onReload();
     } else {
       setAllImportResult({ added: 0, errors: [{ row: 0, message: courseErrorText(locale, result) }] });
     }
@@ -630,11 +654,10 @@ export function CourseContentSection({
     setImportBusy(true);
     const form = new FormData();
     form.append('file', readingImportFile);
-    const result = await boRequest<{ rowsRead?: number; added: number; byLesson?: Array<{ lessonCode: string; added: number }>; errors?: Array<{ row: number; message: string }> }>(`/api/backoffice/courses/${course.id}/readings/import`, { method: 'POST', body: form });
+    const result = await changeContent('import-readings', () => boRequest<{ rowsRead?: number; added: number; byLesson?: Array<{ lessonCode: string; added: number }>; errors?: Array<{ row: number; message: string }> }>(`/api/backoffice/courses/${course.id}/readings/import`, { method: 'POST', body: form }), data => data.added > 0);
     setImportBusy(false);
     if (result.success) {
       setReadingImportResult({ rowsRead: result.data.rowsRead ?? null, added: result.data.added, byLesson: result.data.byLesson ?? [], errors: result.data.errors ?? [] });
-      if (result.data.added > 0) await onReload();
     } else {
       // 文件列不对（READING_COLUMNS_INVALID，details.missing 列出缺的列）等：按错误码写，不用服务器的英文句子。
       setReadingImportResult({ rowsRead: null, added: 0, byLesson: [], errors: [], failure: courseErrorText(locale, result) });
@@ -1004,6 +1027,7 @@ export function CourseContentSection({
                     <IssueText>{lessonLine('video', contentLanguage) ?? lessonLine('video.duration', contentLanguage)}</IssueText>
                     <LessonVideoList key={videoListKey} courseId={course.id} lessonId={activeLesson.id} lessonCode={activeLesson.code}
                       language={contentLanguage} locale={locale} disabled={busy || !canEdit}
+                      beginWrite={() => beginContentWrite('video:' + videoListKey)} courseRevision={course.revision}
                       maxBytes={mediaLimits?.videoBytes} onReload={async () => Boolean(await onReload())}
                       onChange={(segments) => setVideoList({ key: videoListKey, segments })} />
                     {currentVideoLoc?.video && visibleSegments.length === 0 && <p data-testid="video-legacy-fallback" style={{ fontSize: 12, color: '#5A6577' }}>{currentVideoLoc.video.originalName ?? currentVideoLoc.video.id}</p>}
@@ -1245,7 +1269,7 @@ export function CourseContentSection({
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setAllImportFile(event.target.files?.[0] ?? null); setAllImportResult(null); }} />
           </Field>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <button type="button" style={primaryBtn} disabled={!allImportFile || importBusy} onClick={() => void runAllUnderstandingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
+            <button type="button" style={primaryBtn} disabled={!allImportFile || importBusy || busy} onClick={() => void runAllUnderstandingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
             <button type="button" style={buttonStyle} onClick={() => window.open(`/api/backoffice/courses/${course.id}/understanding/template`, '_blank')}>{courseText(locale, 'course.content.downloadTemplate')}</button>
             <ImportTemplateHelp locale={locale} kind="questions" />
           </div>
@@ -1275,7 +1299,7 @@ export function CourseContentSection({
             <input type="file" accept=".xlsx,.csv" onChange={(event) => { setReadingImportFile(event.target.files?.[0] ?? null); setReadingImportResult(null); }} />
           </Field>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <button type="button" style={primaryBtn} disabled={!readingImportFile || importBusy} onClick={() => void runReadingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
+            <button type="button" style={primaryBtn} disabled={!readingImportFile || importBusy || busy} onClick={() => void runReadingImport()}>{importBusy ? courseText(locale, 'course.content.importing') : courseText(locale, 'course.content.import')}</button>
             <a data-testid="readings-modal-template" href={`/api/backoffice/courses/${course.id}/readings/template`} style={{ ...buttonStyle, textDecoration: 'none', display: 'inline-block' }}>{t(asLocale(locale), 'course.ui.readingsTemplate')}</a>
             <ImportTemplateHelp locale={locale} kind="readings" />
           </div>

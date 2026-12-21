@@ -21,7 +21,9 @@ type Upload = {
   replaceId?: string;
 };
 
-export function LessonVideoList({ courseId, lessonId, lessonCode, language, locale, disabled, maxBytes, onChange, onReload }: {
+type VideoWrite = { acknowledge: (revision: number) => void; finish: (refreshed: boolean) => void };
+
+export function LessonVideoList({ courseId, lessonId, lessonCode, language, locale, disabled, maxBytes, onChange, onReload, beginWrite, courseRevision }: {
   courseId: string;
   lessonId: string;
   lessonCode: string;
@@ -31,6 +33,8 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   maxBytes?: number;
   onChange: (segments: LessonVideoSegment[]) => void;
   onReload: () => Promise<boolean>;
+  beginWrite?: () => VideoWrite;
+  courseRevision?: number;
 }) {
   const endpoint = `/api/backoffice/courses/${courseId}/lessons/${lessonId}/video-segments`;
   const target = { lesson: lessonCode, language: languageLabel(locale, language) };
@@ -40,6 +44,8 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [refreshFailed, setRefreshFailed] = useState(false);
+  // A successful page-level Reload also clears the local readback error.
+  useEffect(() => { setRefreshFailed(false); }, [courseRevision]);
   const [working, setWorking] = useState(false);
   const list = useRef<LessonVideoListState | null>(null);
   const jobs = useRef<Upload[]>([]);
@@ -68,6 +74,13 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   async function refreshCourse() {
     const refreshed = await onReload().catch(() => false);
     if (mounted.current) setRefreshFailed(!refreshed);
+    return refreshed;
+  }
+
+  async function retryRefresh() {
+    const write = beginWrite?.();
+    const refreshed = await refreshCourse();
+    write?.finish(refreshed);
   }
 
   useEffect(() => {
@@ -92,10 +105,10 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
     setJobs(jobs.current.map((row) => row.id === id ? { ...row, ...changes } : row));
   }
 
-  async function persist(segments: Array<{ id?: string; assetId: string }>, jobId?: string) {
+  async function persist(segments: Array<{ id?: string; assetId: string }>, write?: VideoWrite, jobId?: string) {
     const current = list.current;
     if (!current) throw new Error(courseText(locale, 'course.lessonVideo.videoListHasNotLoaded'));
-    const result = await boRequest<LessonVideoListState>(endpoint, {
+    const result = await boRequest<LessonVideoListState & { courseId: string; revision: number }>(endpoint, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ language, expectedVideoRevision: current.videoRevision, segments }),
@@ -104,6 +117,12 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
       if (result.code === 'COURSE_STALE' && jobId) mark(jobId, { refreshBeforeRetry: true });
       else if (result.status === 409) await load();
       throw new Error(lessonVideoFailure(locale, 'bind', target, result));
+    }
+    if (write) {
+      if (result.data.courseId !== courseId || !Number.isSafeInteger(result.data.revision)) {
+        throw new Error(courseText(locale, 'course.lessonVideo.listChanged'));
+      }
+      write.acknowledge(result.data.revision);
     }
     if (mounted.current) update(result.data);
     return result.data;
@@ -114,6 +133,10 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
     handling.current = true;
     setWorking(true);
     let saved = false;
+    // Uploading bytes alone cannot change a lesson. Hold the editor guard
+    // from the first binding attempt through the final course readback.
+    let write: VideoWrite | undefined;
+    let refreshed = false;
     try {
       for (const id of targets) {
         if (!mounted.current) break;
@@ -125,6 +148,7 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
           }
           let assetId = row.assetId;
           if (assetId) {
+            write ??= beginWrite?.();
             // A prior PUT may have committed before its response was lost.
             // Reconcile the same lesson and language before any second write.
             mark(id, { phase: 'saving' });
@@ -170,7 +194,8 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
           }
           const beforeId = jobs.current.slice(jobs.current.findIndex((entry) => entry.id === id) + 1)
             .find((entry) => entry.phase === 'done' && !entry.replaceId && entry.segmentId)?.segmentId;
-          const updated = await persist(attachLessonVideo(prior, assetId, { beforeId, replaceId: row.replaceId }), id);
+          write ??= beginWrite?.();
+          const updated = await persist(attachLessonVideo(prior, assetId, { beforeId, replaceId: row.replaceId }), write, id);
           const previousIds = new Set(prior.map((segment) => segment.id));
           const segmentId = row.replaceId ?? updated.segments.find((segment) => !previousIds.has(segment.id))?.id;
           mark(id, { phase: 'done', segmentId });
@@ -179,8 +204,9 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
           mark(id, { phase: 'failed', error: failure instanceof Error ? failure.message : String(failure) });
         }
       }
-      if (saved && mounted.current) await refreshCourse();
+      if (saved && mounted.current) refreshed = await refreshCourse();
     } finally {
+      write?.finish(refreshed && !jobs.current.some(row => row.assetId && row.phase === 'failed'));
       handling.current = false;
       if (mounted.current) setWorking(false);
     }
@@ -199,12 +225,15 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
     handling.current = true;
     setWorking(true);
     setError('');
+    const write = beginWrite?.();
+    let refreshed = false;
     try {
-      await persist(segments.map(({ id, assetId }) => ({ id, assetId })));
-      if (mounted.current) await refreshCourse();
+      await persist(segments.map(({ id, assetId }) => ({ id, assetId })), write);
+      if (mounted.current) refreshed = await refreshCourse();
     } catch (failure) {
       if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
+      write?.finish(refreshed);
       handling.current = false;
       if (mounted.current) setWorking(false);
     }
@@ -238,7 +267,7 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
       </div>
       {refreshFailed && <p role="alert">
         {courseText(locale, 'course.lessonVideo.refreshFailed', { lesson: lessonCode, language: target.language })}{' '}
-        <button type="button" style={buttonStyle} disabled={working} onClick={() => void refreshCourse()}>{courseText(locale, 'course.lessonVideo.refreshCourse')}</button>
+        <button type="button" style={buttonStyle} disabled={working} onClick={() => void retryRefresh()}>{courseText(locale, 'course.lessonVideo.refreshCourse')}</button>
       </p>}
       {error && <p role="alert">{error} <button type="button" style={buttonStyle} disabled={working} onClick={() => void load()}>{courseText(locale, 'course.lessonVideo.refreshList')}</button></p>}
       {state && !segments.length && <p>{courseText(locale, 'course.lessonVideo.noVideosYet')}</p>}
