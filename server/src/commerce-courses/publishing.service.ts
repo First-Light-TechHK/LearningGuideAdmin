@@ -512,6 +512,7 @@ export class PublishingService {
           tx,
           courseId,
           live.snapshotData as unknown as VersionSnapshot,
+          'version',
         );
         await tx.commerceCourse.update({
           where: { id: courseId },
@@ -574,6 +575,7 @@ export class PublishingService {
           tx,
           courseId,
           version.snapshotData as unknown as VersionSnapshot,
+          'version',
         );
         await tx.courseAuthoringActivity.create({
           data: {

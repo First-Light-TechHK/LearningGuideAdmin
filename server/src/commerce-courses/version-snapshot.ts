@@ -3,7 +3,8 @@ import { applicationQuestions } from './application-questions';
 import { lessonProjection } from './lesson-projection';
 import { courseImage, imageSources } from './inline-images';
 import { deliveryIssue, rewriteInlineImages } from './lesson-delivery';
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import { exhibitCards } from './text-structure';
 import type { Prisma } from '@prisma/client';
 import type { LessonVideoSegment } from './lesson-video-segments';
 import { PrismaService } from '../prisma/prisma.service';
@@ -92,6 +93,8 @@ export interface SnapshotLesson {
     textLearningPoints: unknown;
   }>;
   exhibits: Array<{
+    /** Internal row identity for restore only. Packages and older versions omit it. */
+    id?: string;
     code: string;
     /** 课时内的显示顺序；展品有顺序之前拍的旧快照没有这一项，按数组顺序当作顺序。 */
     sortOrder?: number;
@@ -229,6 +232,7 @@ export async function captureVersionSnapshot(
             textLearningPoints: loc.textLearningPoints,
           })),
           exhibits: lesson.exhibits.map((exhibit) => ({
+            id: exhibit.id,
             code: exhibit.code,
             sortOrder: exhibit.sortOrder,
             type: exhibit.type,
@@ -330,11 +334,79 @@ export async function applyVersionSnapshot(
   );
 }
 
+function invalidExhibitIdentity(): never {
+  throw new ConflictException({
+    code: 'EXHIBIT_NOT_IN_LESSON',
+    message: 'The version contains conflicting exhibit references.',
+  });
+}
+
+/**
+ * Only a stored version belonging to this course can reclaim row identities.
+ * Check all owners before deleting anything. The text itself participates in
+ * existing version hashes, so keep it byte-for-byte intact, including the IDs.
+ */
+async function versionExhibitIds(
+  tx: Prisma.TransactionClient,
+  courseId: string,
+  lessons: SnapshotLesson[],
+  lessonIds: Map<string, string>,
+) {
+  const claimed = new Map<string, { lessonId: string; code: string }>();
+  const result = new Map<string, Map<string, string>>();
+  for (const lesson of lessons) {
+    if (lessonIds.get(lesson.code) !== lesson.id) invalidExhibitIdentity();
+    const ids = new Map<string, string>();
+    result.set(lesson.id, ids);
+    const codes = new Set(lesson.exhibits.map((entry) => entry.code));
+    const claim = (id: string, code: string) => {
+      const previous = claimed.get(id);
+      if (
+        !codes.has(code) ||
+        (ids.has(code) && ids.get(code) !== id) ||
+        (previous && (previous.lessonId !== lesson.id || previous.code !== code))
+      ) invalidExhibitIdentity();
+      claimed.set(id, { lessonId: lesson.id, code });
+      ids.set(code, id);
+    };
+    for (const exhibit of lesson.exhibits) {
+      if (exhibit.id) claim(exhibit.id, exhibit.code);
+    }
+    // Older snapshots predate exhibit.id. A linked card retained both the
+    // original UUID and the stable code even if the draft since deleted it.
+    for (const loc of lesson.localizations) {
+      for (const card of exhibitCards(loc.textHtml)) {
+        if (card.id && card.code) claim(card.id, card.code);
+      }
+    }
+  }
+  if (!lessons.some((lesson) => lesson.exhibits.length)) return result;
+  const existing = await tx.exhibit.findMany({
+    where: { OR: [{ courseId }, { id: { in: [...claimed.keys()] } }] },
+    select: { id: true, courseId: true, lessonId: true, code: true },
+  });
+  for (const row of existing) {
+    const expected = claimed.get(row.id);
+    if (expected && (row.courseId !== courseId || row.lessonId !== expected.lessonId || row.code !== expected.code))
+      invalidExhibitIdentity();
+    claimed.delete(row.id);
+    const ids = result.get(row.lessonId);
+    if (row.courseId === courseId && ids && !ids.has(row.code))
+      ids.set(row.code, row.id);
+  }
+  for (const id of claimed.keys()) {
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id))
+      invalidExhibitIdentity();
+  }
+  return result;
+}
+
 /** 在调用方已开启（并已锁住课程行）的事务里写入快照。 */
 export async function applyVersionSnapshotInTx(
   tx: Prisma.TransactionClient,
   courseId: string,
   snapshot: VersionSnapshot,
+  source: 'package' | 'version' = 'package',
 ): Promise<void> {
   const course = await tx.commerceCourse.findUnique({
     where: { id: courseId },
@@ -422,6 +494,9 @@ export async function applyVersionSnapshotInTx(
   const idByCode = new Map(
     existingLessons.map((lesson) => [lesson.code, lesson.id]),
   );
+  const retainedExhibits = source === 'version'
+    ? await versionExhibitIds(tx, courseId, snapshot.course.lessons, idByCode)
+    : undefined;
   const snapshotCodes = new Set(
     snapshot.course.lessons.map((lesson) => lesson.code),
   );
@@ -531,6 +606,7 @@ export async function applyVersionSnapshotInTx(
     for (const [index, exhibit] of exhibitsInOrder.entries()) {
       const created = await tx.exhibit.create({
         data: {
+          id: retainedExhibits?.get(lessonId)?.get(exhibit.code),
           lessonId,
           courseId,
           sortOrder: index + 1,
