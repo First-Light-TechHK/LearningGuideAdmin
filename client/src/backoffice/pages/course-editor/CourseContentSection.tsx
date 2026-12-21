@@ -114,7 +114,11 @@ export function CourseContentSection({
   issueFocus?: CourseIssue | null;
   onIssueFocused?: () => void;
   studyHead: StudyHead | null;
-  beginStudySave: (identity: string, requestId: string) => { isCurrent: () => boolean; finish: (revision?: number) => void };
+  beginStudySave: (identity: string, requestId: string) => {
+    isCurrent: () => boolean;
+    acknowledge: (revision: number) => void;
+    finish: (revision?: number) => void;
+  };
   onStudySaved: (command: StudySave, result: StudyResult) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
@@ -400,7 +404,7 @@ export function CourseContentSection({
     const command = nextStudyCommand(candidate, retry.current.get(targetIdentity), retryRows);
     if (!command) return;
     const requestId = command.body.requestId;
-    const { isCurrent, finish } = beginStudySave(targetIdentity, requestId);
+    const { isCurrent, acknowledge, finish } = beginStudySave(targetIdentity, requestId);
     retry.current.set(targetIdentity,command);
     setAwaitingReceipt({ course: studyCourse, identity: targetIdentity, command });
     setSavingRevision(revision);
@@ -410,6 +414,7 @@ export function CourseContentSection({
     let confirmed: number | undefined;
     try {
       const result = await submitStudy(command);
+      if (result.success) acknowledge(result.data.revision);
       const live = liveDraftRef.current;
       const active = live.identity === targetIdentity;
       const local = asLocale(locale);

@@ -135,6 +135,7 @@ test('C016: even a matching early Reload cannot unlock publication while the stu
 
 test('C016: a rejected second save cannot hide a pending write for the same lesson and language', async t => {
   const { server, base, data, study, save, reply, response, writes, publishByHand } = await editor(t)
+  const obsolete = response(data)
   const reload = async () => {
     await act(async () => { fireEvent.click(screen.getByText('Reload', { selector: 'button' })) })
   }
@@ -160,8 +161,16 @@ test('C016: a rejected second save cannot hide a pending write for the same less
   assert.equal(data.revision, 7)
   assert.equal(title(), 'Second title')
   assertPublicationLocked('an older receipt cannot acknowledge the failed correction')
+  // The superseded PUT still proves that r7 exists. A stale r6 replica read
+  // must not release the guard or replace the unsaved second title.
+  server.on('GET', base, () => obsolete)
   await reload()
   assert.equal(server.callsTo('GET', base).length, 3)
+  assertPublicationLocked('review predates the superseded r7 receipt')
+  assert.equal(title(), 'Second title')
+  server.on('GET', base, () => response(data))
+  await reload()
+  assert.equal(server.callsTo('GET', base).length, 4)
   assert.equal(title(), 'Second title')
   assert.equal(writes().length, 2)
   await publishByHand()

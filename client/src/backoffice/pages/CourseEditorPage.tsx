@@ -113,6 +113,7 @@ export function CourseEditorPage() {
   const activeCourse = useRef(courseId);
   // The content tab may remount while an older PUT is still in flight.
   const latestStudyRequest = useRef<StudyWrite | null>(null);
+  const confirmedStudyRevision = useRef(0);
   // Publication covers every lesson and language. Keep unresolved writes here
   // even when their panel unmounts, and only release the matching operation.
   const [studyWrites, setStudyWrites] = useState(() => new Map<StudyWrite, 'saving' | 'review'>());
@@ -121,6 +122,7 @@ export function CourseEditorPage() {
   useEffect(() => {
     activeCourse.current = courseId;
     latestStudyRequest.current = null;
+    confirmedStudyRevision.current = 0;
   }, [courseId]);
   const beginStudySave = (identity: string, requestId: string) => {
     // A remount can submit a second edit for the same lesson and language.
@@ -129,6 +131,13 @@ export function CourseEditorPage() {
     latestStudyRequest.current = write;
     setStudyWrites(previous => new Map(previous).set(write, 'saving'));
     const isCurrent = () => latestStudyRequest.current === write;
+    // A superseded save cannot replace the user's newer text. Its validated
+    // receipt still proves that any read below this revision is out of date.
+    const acknowledge = (revision: number) => {
+      if (activeCourse.current === courseId) {
+        confirmedStudyRevision.current = Math.max(confirmedStudyRevision.current, revision);
+      }
+    };
     const finish = (confirmed?: number) => {
       const detail = latestView.current.course;
       const verified = isCurrent() && confirmed !== undefined &&
@@ -144,7 +153,7 @@ export function CourseEditorPage() {
         return next;
       });
     };
-    return { isCurrent, finish };
+    return { isCurrent, acknowledge, finish };
   };
   const confirmStudy = (command: StudySave, result: StudyResult) => {
     const current = latestView.current;
@@ -176,6 +185,7 @@ export function CourseEditorPage() {
         return null;
       }
       if (detail.data.id !== courseId) return null;
+      if ((detail.data.revision ?? 0) < confirmedStudyRevision.current) return undefined;
       const next = acceptCourseDetail(latestView.current, detail.data, recheck);
       // An outdated but successful read has no detail to apply. Reserve null
       // for a failure or cancelled load whose notice must not be replaced.
