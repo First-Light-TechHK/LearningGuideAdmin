@@ -246,15 +246,29 @@ describe('BackofficeAccessGuard: account feature grants', () => {
       .expect(403);
     expect(portalFetch).toHaveBeenCalledTimes(2);
     await request(server())
-      .post('/api/orders/order-test/confirm-refund')
+      .post('/api/orders/order-test/refund-preview')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(403);
+    await request(server())
+      .post('/api/orders/order-test/refund-preview')
       .set('Cookie', as('ADMIN'))
       .send({ operatorId: 'forged' })
+      .expect(200);
+    expect(portalFetch).toHaveBeenLastCalledWith(
+      'http://portal.example.test/api/integration/orders/order-test/refund-preview',
+      expect.objectContaining({ body: '{"operatorId":"emp-ADMIN"}' }),
+    );
+    const revision = 'a'.repeat(64);
+    await request(server())
+      .post('/api/orders/order-test/confirm-refund')
+      .set('Cookie', as('ADMIN'))
+      .send({ operatorId: 'forged', revision })
       .expect(200);
     expect(portalFetch).toHaveBeenLastCalledWith(
       'http://portal.example.test/api/integration/orders/order-test/confirm-refund',
       expect.objectContaining({
         method: 'POST',
-        body: '{"operatorId":"emp-ADMIN"}',
+        body: JSON.stringify({ operatorId: 'emp-ADMIN', revision }),
       }),
     );
   });

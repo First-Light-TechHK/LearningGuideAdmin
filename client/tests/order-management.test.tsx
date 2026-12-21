@@ -20,10 +20,10 @@ const order: OrderRow = {
 }
 const everything: OrderRow = { ...order, id: 'all', purchaseScope: { kind: 'everything' } }
 
-function renderOrders(locale: 'zh-CN' | 'en-GB') {
+function renderOrders(locale: 'zh-CN' | 'en-GB', role: 'ADMIN' | 'COURSE_CREATOR' = 'COURSE_CREATOR') {
   render(
     <MemoryRouter initialEntries={[`/${locale}/order`]}>
-      <EmployeeContext.Provider value={employee('COURSE_CREATOR')}>
+      <EmployeeContext.Provider value={employee(role)}>
         <Routes><Route path="/:locale/order" element={<OrderManagementPage />} /></Routes>
       </EmployeeContext.Provider>
     </MemoryRouter>,
@@ -88,6 +88,49 @@ test('the English list and Everything filter remain available when the catalogue
   } finally {
     cleanup()
     server.restore()
+  }
+})
+
+test('refund verification is on demand, displays actual refunds and requires a fresh preview after failure', async () => {
+  const server = installFakeServer()
+  const path = '/api/orders/' + order.id
+  const dialog = window.HTMLDialogElement.prototype
+  const needsShim = typeof dialog.showModal !== 'function'
+  if (needsShim) {
+    dialog.showModal = function () { this.open = true }
+    dialog.close = function () { this.open = false }
+  }
+  try {
+    server.on('GET', '/api/orders', { data: { items: [order], categories, total: 1, page: 1, pageSize: 10 } })
+    server.on('GET', path, { data: order })
+    server.on('POST', path + '/refund-preview', { data: { amountMinor: 3900, refundedMinor: 1200, result: 'partial' } })
+    renderOrders('en-GB', 'ADMIN')
+    fireEvent.click(await screen.findByRole('button', { name: 'View order order-science' }))
+    const start = await screen.findByRole('button', { name: 'Confirm Refund & Revoke Access' })
+    assert.equal(server.callsTo('POST', path + '/refund-preview').length, 0)
+    fireEvent.click(start)
+    const modal = within(await screen.findByRole('dialog', { name: 'Confirm Refund & Revoke Access' }))
+    assert.ok(await modal.findByText(/12\.00/))
+    assert.equal(modal.queryByRole('button', { name: 'Confirm & Revoke Access' }), null)
+    const revision = 'a'.repeat(64)
+    server.on('POST', path + '/refund-preview', { data: { amountMinor: 3900, refundedMinor: 3900, result: 'full', impact: 'historical', revision } })
+    server.on('POST', path + '/confirm-refund', { error: 'ORDER_REFUND_CHANGED', status: 409 })
+    fireEvent.click(modal.getByText('Check again'))
+    fireEvent.click(await modal.findByText('Confirm refund'))
+    assert.ok(await modal.findByRole('alert'))
+    assert.deepEqual(server.callsTo('POST', path + '/confirm-refund')[0].body, { revision })
+    assert.equal(modal.queryByText('Confirm refund'), null)
+    server.on('POST', path + '/confirm-refund', { data: { order: { ...order, status: 'refunded' }, impact: 'historical', duplicate: false } })
+    fireEvent.click(modal.getByText('Check again'))
+    fireEvent.click(await modal.findByText('Confirm refund'))
+    assert.ok(await screen.findByText('Refund verified and recorded.'))
+  } finally {
+    cleanup()
+    server.restore()
+    if (needsShim) {
+      Reflect.deleteProperty(dialog, 'showModal')
+      Reflect.deleteProperty(dialog, 'close')
+    }
   }
 })
 
