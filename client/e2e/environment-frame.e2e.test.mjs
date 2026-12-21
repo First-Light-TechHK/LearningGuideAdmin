@@ -235,10 +235,13 @@ test('Order Management filters orders and confirms a refund through the detail d
   let attempts = 0
   await page.route(url => url.pathname === '/api/orders' || url.pathname.startsWith('/api/orders/'), route => {
     const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/refund-preview')) {
+      return route.fulfill(ok({ amountMinor: 7800, refundedMinor: 7800, result: 'full', impact: 'cancel', revision: 'a'.repeat(64) }))
+    }
     if (url.pathname.endsWith('/confirm-refund')) {
       if (++attempts === 1) return route.fulfill(fail(503, 'ORDERS_UNAVAILABLE', 'Unavailable'))
       order.status = 'refunded'
-      return route.fulfill(ok({ order, duplicate: false }))
+      return route.fulfill(ok({ order, duplicate: false, impact: 'cancel' }))
     }
     if (url.pathname === '/api/orders/' + order.id) return route.fulfill(ok(order))
     const search = url.searchParams.get('search')
@@ -263,6 +266,7 @@ test('Order Management filters orders and confirms a refund through the detail d
     await start.click()
     assert.equal(await page.locator('dialog[open]').count(), 2)
     assert.equal(await confirm.getByText('Learning Guide will not issue a refund from this screen.').isVisible(), true)
+    await confirm.getByText('Full refund verified by Stripe.').waitFor()
     await shot(page, 'order-management-confirmation')
     await page.keyboard.press('Escape')
     await confirm.waitFor({ state: 'hidden' })
@@ -272,6 +276,7 @@ test('Order Management filters orders and confirms a refund through the detail d
     await submit.click()
     await confirm.getByRole('alert').waitFor()
     assert.equal(order.status, 'paid')
+    await confirm.getByRole('button', { name: 'Check again' }).click()
     await submit.click()
     await detail.getByRole('status').getByText('Refund recorded and course access revoked.').waitFor()
     assert.equal(await start.count(), 0)
