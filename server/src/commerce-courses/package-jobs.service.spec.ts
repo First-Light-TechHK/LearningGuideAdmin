@@ -219,6 +219,38 @@ describe('PackageJobsService — 课程包分块会话（> 200 MB）', () => {
 
 describe('PackageJobsService.getJob — 课程编号冲突', () => {
   it.each([
+    [null, 'original'],
+    [{ id: 'draft', code: 'SCI001', liveVersionId: null, archivedAt: null }, null],
+  ] as const)('refuses to overwrite a historical or ambiguous ID during confirmation (%j)', async (existing, owner) => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      coursePackageJob: {
+        findUnique: jest.fn().mockResolvedValue({ status: 'AWAITING_CONFIRM', courseId: null }),
+        updateMany,
+      },
+      commerceCourse: { findFirst: jest.fn().mockResolvedValue(existing) },
+      courseCodeReservation: { findUnique: jest.fn().mockResolvedValue({ courseId: owner }) },
+    };
+    const storage = {
+      stagingKey: () => 'manifest',
+      getStaging: jest.fn().mockResolvedValue(Buffer.from('{"course":{"code":"SCI001","lessons":[]}}')),
+    };
+    const importer = { importPackage: jest.fn(), importIntoExistingCourse: jest.fn() };
+    const service = new PackageJobsService(
+      prisma as never, storage as never, {} as never, importer as never,
+      {} as never, {} as never, {} as never,
+    );
+    await expect(service.confirmImport('job', { overwriteDraft: true }, null)).rejects.toMatchObject({
+      code: 'PACKAGE_CONFLICT', httpStatus: 409, message: expect.stringContaining('SCI001'),
+    });
+    expect(importer.importPackage).not.toHaveBeenCalled();
+    expect(importer.importIntoExistingCourse).not.toHaveBeenCalled();
+    expect(updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: { status: 'AWAITING_CONFIRM', progress: 100 },
+    }));
+  });
+
+  it.each([
     [new Date(), 'v1', true, true],
     [new Date(), null, true, false],
     [null, 'v1', false, true],
@@ -344,10 +376,10 @@ describe('PackageJobsService — 分块拼包后直接校验（不做 Excel 转�
 });
 
 describe('PackageJobsService.startExport — 只导出当前线上版本（PRD §16.2）', () => {
-  function make(exportable = { versionId: 'v-live', versionLabel: '2.1' }) {
+  function make(exportable = { versionId: 'v-live', versionLabel: '2.1', courseCode: 'C001' }) {
     const prisma = {
       commerceCourse: {
-        findUnique: jest.fn().mockResolvedValue({ code: 'C001' }),
+        findUnique: jest.fn().mockResolvedValue({ code: 'DRAFT-2026' }),
       },
       coursePackageJob: {
         create: jest.fn().mockResolvedValue({}),
@@ -372,7 +404,7 @@ describe('PackageJobsService.startExport — 只导出当前线上版本（PRD �
     return { svc, prisma, publishing };
   }
 
-  it('defaults to the live version returned by assertExportable', async () => {
+  it('names the export after the live version, even when its draft has a different ID', async () => {
     const { svc, prisma, publishing } = make();
     const result = await svc.startExport('course-1', null);
     expect(publishing.assertExportable).toHaveBeenCalledWith('course-1');

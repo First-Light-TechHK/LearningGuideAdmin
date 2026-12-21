@@ -99,7 +99,7 @@ export class PreviewService {
         const previewLanguage = loc?.language ?? contentLanguage;
         const lessonComplete = completenessByLesson.get(lesson.id);
         const trialRow = trialByLesson.get(lesson.id);
-        const exhibits = lesson.exhibits.map((exhibit) => {
+        const exhibits = lesson.exhibits.map((exhibit, position) => {
           const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
           return {
             code: exhibit.code,
@@ -110,7 +110,7 @@ export class PreviewService {
               localized,
               'title',
               previewLanguage,
-              exhibit.code,
+              String(position + 1),
             ),
             description:
               pickLocalized(localized, 'description', previewLanguage, '') ||

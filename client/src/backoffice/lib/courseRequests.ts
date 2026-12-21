@@ -52,7 +52,8 @@ export function informationBody(draft: InfoDraft, addLearningLanguages: string[]
     licensor: (language === 'en' ? draft.licensorEn : draft.licensorZh)?.trim() || null,
     ...professorField(language === 'en' ? draft.professorNameEn : draft.professorNameZh),
     shortDescription: (language === 'en' ? draft.descEn : draft.descZh).trim(),
-    overview: (language === 'en' ? draft.overviewEn : draft.overviewZh).trim(),
+    // Preserve the exact counted text, including imported legacy overviews.
+    overview: language === 'en' ? draft.overviewEn : draft.overviewZh,
     whatYouLearn: draft.learnRows.map((row) => row[language].trim()),
     provides: draft.providesRows.map((row) => row[language].trim()),
   });

@@ -10,7 +10,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import type { CourseDetail } from '../src/backoffice/contracts/course'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
 import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
-import { absent, employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
+import { absent, deferred, employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
 // 保存反馈：成功/失败必须出现在"保存"按钮旁（页面底部），
 // 未完成的步骤要能说明缺什么（页签 title + 缺项数），不能只在页面顶部提示。
@@ -45,6 +45,46 @@ function renderEditor(data: CourseDetail, locale = 'en-GB', setup?: (server: Fak
   return server
 }
 
+test('Course ID edits keep the slug, preserve input on duplicate and save under the original UUID', async () => {
+  const course = { ...structuredClone(detail), code: 'S001', slug: 's001', revision: 0 }
+  const server = renderEditor(course)
+  const path = base + '/information'
+  server.on('PUT', path, call => {
+    const { code } = call.body as { code?: string }
+    if (code === 'S002') return { status: 409, error: 'COURSE_CODE_DUPLICATE', details: { field: 'code' } }
+    if (code) course.code = code
+    course.revision++
+    return { data: course }
+  })
+  try {
+    const input = await screen.findByTestId('info-course-id') as HTMLInputElement
+    const save = screen.getByRole('button', { name: 'Save' })
+    assert.equal(input.readOnly, false)
+    assert.equal((screen.getByTestId('info-slug') as HTMLInputElement).readOnly, true)
+    fireEvent.change(input, { target: { value: '  ' } })
+    fireEvent.click(save)
+    assert.equal(input.getAttribute('aria-invalid'), 'true')
+    assert.equal(server.callsTo('PUT', path).length, 0)
+    fireEvent.change(input, { target: { value: ' s002 ' } })
+    fireEvent.click(save)
+    assert.match((await screen.findByTestId('course-failure')).textContent ?? '', /COURSE_CODE_DUPLICATE/)
+    assert.equal(input.value.trim().toUpperCase(), 'S002')
+    assert.equal(course.code, 'S001')
+    fireEvent.change(input, { target: { value: ' e-008 ' } })
+    fireEvent.click(save)
+    await waitFor(() => assert.equal(input.value, 'E-008'))
+    assert.equal(course.code, 'E-008')
+    assert.equal((screen.getByTestId('info-slug') as HTMLInputElement).value, 's001')
+    assert.equal(server.callsTo('PUT', path).length, 2)
+    for (const { body } of server.callsTo('PUT', path)) assert.ok(!('slug' in (body as object)))
+    fireEvent.click(save)
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 3))
+    assert.ok(!('code' in (server.callsTo('PUT', path)[2].body as object)))
+  } finally {
+    server.restore()
+  }
+})
+
 async function openContent(): Promise<void> {
   fireEvent.click(await screen.findByTestId('course-tab-content'))
   await screen.findByRole('button', { name: 'Save' })
@@ -53,6 +93,80 @@ async function openContent(): Promise<void> {
 function allowSaves(server: FakeServer, data: CourseDetail): void {
   server.on('PUT', `${base}/lessons/${lesson.id}/study`, call => acceptStudy(data,call))
 }
+
+test('C016: after Save & next, Add uses the returned revision even if response headers disappear', async () => {
+  const data = {...structuredClone(detail), code:'C016', lessons:[], revision:0, learningLanguages:['en-GB']}
+  const prior = window.prompt
+  window.prompt = () => 'Introduction'
+  const server = renderEditor(data, 'en-GB', fake => {
+    fake.on('GET', base, () => Response.json({success:true, data}, data.revision ? {} : {headers:{etag:'"r0"'}}))
+    fake.on('PUT', base + '/information', () => {
+      data.revision = 1
+      return {data}
+    })
+    fake.on('POST', base + '/lessons', call => call.ifMatch === '"r1"'
+      ? {data:{...data, lessons:[lesson]}}
+      : {status:409, error:'COURSE_STALE', details:{revision:1, updatedBy:'emp-1', updatedByName:'Agent Smith'}})
+  })
+  try {
+    fireEvent.click(await screen.findByRole('button',{name:'Save & next'}))
+    fireEvent.click(await screen.findByTestId('add-lesson'))
+    await waitFor(() => assert.equal(server.callsTo('POST', base + '/lessons').length, 1))
+    assert.equal(server.callsTo('POST', base + '/lessons')[0].ifMatch, '"r1"')
+    assert.ok(!screen.queryByTestId('course-failure'))
+  } finally {
+    window.prompt = prior
+    server.restore()
+  }
+})
+
+test('C016: Save & next stays on the form if the detail refresh fails', async () => {
+  const server = renderEditor({...structuredClone(detail), lessons:[]})
+  try {
+    const button = await screen.findByRole('button', {name:'Save & next'})
+    server.on('PUT', base + '/information', {data:detail})
+    server.on('GET', base, {status:503, error:'INTERNAL_ERROR'})
+    fireEvent.click(button)
+    const failure = await screen.findByTestId('course-failure')
+    assert.match(failure.textContent ?? '', /HTTP 503/)
+    assert.ok(!screen.queryByTestId('add-lesson'))
+    assert.ok(!button.hasAttribute('disabled'))
+    assert.equal(server.callsTo('PUT', base + '/information').length, 1)
+  } finally {
+    server.restore()
+  }
+})
+
+test('C016: a second Add cannot race the first and a real conflict preserves the title without retrying', async () => {
+  const server = renderEditor({...structuredClone(detail), lessons:[]})
+  const hold = deferred<{status:number,error:string,details:Record<string,unknown>}>()
+  const prior = window.prompt
+  const defaults: (string | undefined)[] = []
+  window.prompt = (_message, value) => {
+    defaults.push(value)
+    return defaults.length === 1 ? 'Introduction' : null
+  }
+  server.on('POST', base + '/lessons', () => hold.promise)
+  try {
+    fireEvent.click(await screen.findByTestId('course-tab-content'))
+    const add = await screen.findByTestId('add-lesson')
+    fireEvent.click(add)
+    fireEvent.click(add)
+    assert.equal(defaults.length, 1)
+    hold.resolve({status:409, error:'COURSE_STALE', details:{revision:2,updatedBy:'emp-1',updatedByName:'Agent Smith'}})
+    const alert = await screen.findByTestId('course-failure')
+    assert.match(alert.textContent ?? '', /your account/i)
+    assert.match(alert.textContent ?? '', /COURSE_STALE/)
+    fireEvent.click(screen.getByTestId('course-failure-reload'))
+    await waitFor(() => assert.ok(!screen.queryByTestId('course-failure')))
+    fireEvent.click(screen.getByTestId('add-lesson'))
+    assert.equal(defaults[1], 'Introduction')
+    assert.equal(server.callsTo('POST', base + '/lessons').length, 1)
+  } finally {
+    window.prompt = prior
+    server.restore()
+  }
+})
 
 test('保存成功后，结果出现在保存按钮旁并弹出 toast', async () => {
   const server = renderEditor(detail)
@@ -67,6 +181,29 @@ test('保存成功后，结果出现在保存按钮旁并弹出 toast', async ()
     const toast = await screen.findByTestId('course-toast')
     assert.equal(toast.getAttribute('role'), 'status')
     assert.match(toast.textContent ?? '', /Study & Exploration saved/)
+  } finally {
+    server.restore()
+  }
+})
+
+test('a lost study acknowledgement shows the actual cause and keeps the same command for recovery', async () => {
+  const server = renderEditor(detail)
+  const path = `${base}/lessons/${lesson.id}/study`
+  try {
+    allowSaves(server, structuredClone(detail))
+    server.on('PUT', path, { status: 503, error: 'SANDBOX_MAINTENANCE_UNAVAILABLE' })
+    await openContent()
+    fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'Unconfirmed title' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const text = screen.getByTestId('content-save-status').textContent ?? ''
+      assert.match(text, /confirm this save/i)
+      assert.match(text, /maintenance.*SANDBOX_MAINTENANCE_UNAVAILABLE.*HTTP 503/i)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 2))
+    const calls = server.callsTo('PUT', path)
+    assert.deepEqual(calls[1].body, calls[0].body)
   } finally {
     server.restore()
   }

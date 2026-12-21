@@ -1,7 +1,8 @@
 import { professorCredit, localizedProfessorName } from './course-credits';
+import { overviewProblem } from './course-overview';
 import { Injectable, Inject } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
   PackageManifest,
@@ -18,6 +19,7 @@ import { invalidPackageImage, packageImageDigest } from './package-images';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import {
+  courseCodeReservation,
   formatApplicationCode,
   formatKnowledgeCode,
   lessonNumber,
@@ -34,6 +36,24 @@ export interface ImportOptions {
   actorEmployeeId: string | null;
   /** 上传的原始文件名（PRD §16.3 History 显示）。 */
   sourceFileName?: string | null;
+}
+
+function requireCurrentCourseCode(packageCode: string, currentCode: string) {
+  if (packageCode !== currentCode) {
+    throw new ImportError(
+      'PACKAGE_COURSE_ID_MISMATCH',
+      422,
+      `Package Course ID ${packageCode} does not match the current Course ID ${currentCode}. Use a package with the current ID or restore the original ID before importing.`,
+    );
+  }
+}
+
+function reservedCourseCode(code: string) {
+  return new ImportError(
+    'PACKAGE_CONFLICT',
+    409,
+    `Course ID ${code} is in use or reserved by a previous course version. Choose an unused ID or import into the original course using its current ID.`,
+  );
 }
 
 export class ImportError extends Error {
@@ -237,6 +257,14 @@ function importedVideoFields(loc: PackageLessonLocalization, media: ReadonlyMap<
 }
 
 
+/** Staged packages can be confirmed after a deployment changed the limit. */
+function assertOverviewLimits(manifest: PackageManifest) {
+  for (const [language, copy] of Object.entries(manifest.course.localized)) {
+    const problem = overviewProblem(copy?.overview, language);
+    if (problem) throw new ImportError(problem.code, 422, problem.message);
+  }
+}
+
 export interface PackageImportResult {
   courseId: string;
   /** 导入报告里追加的 warning（例如视频时长探测失败）。 */
@@ -260,6 +288,7 @@ export class PackageImporter {
     files: Map<string, Buffer>,
     options: ImportOptions,
   ): Promise<PackageImportResult> {
+    assertOverviewLimits(manifest);
     const { course } = manifest;
 
     // 冲突检测：Course ID（课程身份）与 slug（URL 标识）要分开判断。
@@ -289,6 +318,8 @@ export class PackageImporter {
         `onConflict=${options.onConflict} is not implemented yet.`,
       );
     }
+    const reserved = await courseCodeReservation(this.prisma, targetCode);
+    if (reserved) throw reservedCourseCode(targetCode);
     const slugOwner = await this.prisma.commerceCourse.findFirst({
       where: { slug: targetSlug },
       select: { id: true },
@@ -331,6 +362,11 @@ export class PackageImporter {
       });
     } catch (error) {
       await this.rollbackMedia(courseId, mediaKeyMap);
+      if (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002' && Array.isArray(error.meta?.target) &&
+          error.meta.target.length === 1 && error.meta.target[0] === 'code') {
+        throw reservedCourseCode(targetCode);
+      }
       throw error;
     }
 
@@ -349,19 +385,14 @@ export class PackageImporter {
     sourceFileName?: string | null,
     recoverInvalidLive = false,
   ): Promise<PackageImportResult> {
+    assertOverviewLimits(manifest);
     const existing = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { id: true, code: true, archivedAt: true },
     });
     if (!existing || existing.archivedAt)
       throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
-    if (existing.code !== manifest.course.code) {
-      throw new ImportError(
-        'PACKAGE_COURSE_ID_MISMATCH',
-        422,
-        'The Course ID in the package must match this course, or the import is refused.',
-      );
-    }
+    requireCurrentCourseCode(manifest.course.code, existing.code);
 
     // Rewriting package image references must not affect a retry of the same input.
     manifest = structuredClone(manifest);
@@ -385,12 +416,13 @@ export class PackageImporter {
       await this.prisma.$transaction(
         async (tx) => {
           const lockedCourse = await tx.$queryRaw<
-            Array<{ archivedAt: Date | null }>
+            Array<{ archivedAt: Date | null; code: string }>
           >`
-          SELECT "archivedAt" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+          SELECT "archivedAt", code FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
         `;
           if (!lockedCourse[0] || lockedCourse[0].archivedAt)
             throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
+          requireCurrentCourseCode(manifest.course.code, lockedCourse[0].code);
           if (recoverInvalidLive)
             await assertRecoverableLivePointer(tx, courseId);
           const categoryId = await this.resolveCategory(

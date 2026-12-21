@@ -2,38 +2,44 @@ import { courseText } from '../../lib/i18n/courseText';
 import { useEffect, useRef, useState } from 'react';
 import { UploadProgress } from '../../components/UploadProgress';
 import { boRequest } from '../../lib/api';
-import { courseErrorText } from '../../lib/courseErrors';
+import { lessonVideoFailure } from './lessonVideoFailure';
 import { attachLessonVideo, type LessonVideoListState, type LessonVideoSegment } from '../../lib/lessonVideoList';
 import { formatBytes, uploadMediaInChunks } from '../../lib/upload';
-import { buttonStyle, dangerBtn, fmtDuration } from './shared-utils';
+import { buttonStyle, dangerBtn, fmtDuration, languageLabel } from './shared-utils';
 
 type Upload = {
   id: string;
   file: File;
-  phase: 'queued' | 'uploading' | 'saving' | 'failed' | 'cancelled' | 'done';
+  phase: 'queued' | 'uploading' | 'processing' | 'saving' | 'failed' | 'cancelled' | 'done';
   pct: number;
   error?: string;
+  resumeSessionId?: string;
   assetId?: string;
+  originalAssetId?: string;
+  refreshBeforeRetry?: boolean;
   segmentId?: string;
   replaceId?: string;
 };
 
-export function LessonVideoList({ courseId, lessonId, language, locale, disabled, maxBytes, onChange, onReload }: {
+export function LessonVideoList({ courseId, lessonId, lessonCode, language, locale, disabled, maxBytes, onChange, onReload }: {
   courseId: string;
   lessonId: string;
+  lessonCode: string;
   language: string;
   locale: string;
   disabled: boolean;
   maxBytes?: number;
   onChange: (segments: LessonVideoSegment[]) => void;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<boolean>;
 }) {
   const endpoint = `/api/backoffice/courses/${courseId}/lessons/${lessonId}/video-segments`;
+  const target = { lesson: lessonCode, language: languageLabel(locale, language) };
   const accept = 'video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm';
   const [state, setState] = useState<LessonVideoListState | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [working, setWorking] = useState(false);
   const list = useRef<LessonVideoListState | null>(null);
   const jobs = useRef<Upload[]>([]);
@@ -53,7 +59,15 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
     if (result.success) {
       update(result.data);
       setError('');
-    } else setError(courseErrorText(locale, result));
+      return result.data;
+    }
+    setError(lessonVideoFailure(locale, 'load', target, result));
+  }
+
+  // A committed video must never be resubmitted because a later detail read failed.
+  async function refreshCourse() {
+    const refreshed = await onReload().catch(() => false);
+    if (mounted.current) setRefreshFailed(!refreshed);
   }
 
   useEffect(() => {
@@ -78,7 +92,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
     setJobs(jobs.current.map((row) => row.id === id ? { ...row, ...changes } : row));
   }
 
-  async function persist(segments: Array<{ id?: string; assetId: string }>) {
+  async function persist(segments: Array<{ id?: string; assetId: string }>, jobId?: string) {
     const current = list.current;
     if (!current) throw new Error(courseText(locale, 'course.lessonVideo.videoListHasNotLoaded'));
     const result = await boRequest<LessonVideoListState>(endpoint, {
@@ -87,8 +101,9 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
       body: JSON.stringify({ language, expectedVideoRevision: current.videoRevision, segments }),
     });
     if (!result.success) {
-      if (result.status === 409) await load();
-      throw new Error(courseErrorText(locale, result));
+      if (result.code === 'COURSE_STALE' && jobId) mark(jobId, { refreshBeforeRetry: true });
+      else if (result.status === 409) await load();
+      throw new Error(lessonVideoFailure(locale, 'bind', target, result));
     }
     if (mounted.current) update(result.data);
     return result.data;
@@ -109,31 +124,53 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
             throw new Error(courseText(locale, 'course.lessonVideo.videoFileTooLarge', { fileLimit: String(formatBytes(maxBytes)) }));
           }
           let assetId = row.assetId;
-          if (!assetId) {
+          if (assetId) {
+            // A prior PUT may have committed before its response was lost.
+            // Reconcile the same lesson and language before any second write.
+            mark(id, { phase: 'saving' });
+            if (row.refreshBeforeRetry) {
+              const fresh = await onReload().catch(() => false);
+              if (!mounted.current) break;
+              if (!fresh) throw new Error(courseText(locale, 'course.lessonVideo.listChanged'));
+            }
+            const latest = await load();
+            if (!mounted.current) break;
+            if (!latest) throw new Error(courseText(locale, 'course.lessonVideo.videoListHasNotLoaded'));
+            const linked = latest.segments.find((part) => part.assetId === assetId && (!row.replaceId || part.id === row.replaceId));
+            if (linked) {
+              mark(id, { phase: 'done', segmentId: linked.id });
+              saved = true;
+              continue;
+            }
+          } else {
             mark(id, { phase: 'uploading' });
             const controller = new AbortController();
             active.current = controller;
             const response = await uploadMediaInChunks<{ id: string }>({
-              courseId, file: row.file,
+              courseId, file: row.file, resumeSessionId: row.resumeSessionId,
               callbacks: {
                 signal: controller.signal,
                 onProgress: ({ pct }) => mark(id, { pct }),
-                onProcessing: () => mark(id, { pct: 100 }),
+                onProcessing: () => mark(id, { phase: 'processing' }),
               },
             });
             active.current = null;
             if (!mounted.current) break;
             if (!response.success) {
               if (response.cancelled) { mark(id, { phase: 'cancelled' }); continue; }
-              throw new Error(response.errorMessage || response.error);
+              mark(id, { resumeSessionId: response.resumeSessionId });
+              throw new Error(lessonVideoFailure(locale, response.stage, target, response.failure));
             }
             assetId = response.data.id;
           }
-          mark(id, { phase: 'saving', assetId, pct: 100 });
+          mark(id, { phase: 'saving', assetId, resumeSessionId: undefined });
           const prior = list.current?.segments ?? [];
+          if (row.replaceId && prior.find((part) => part.id === row.replaceId)?.assetId !== row.originalAssetId) {
+            throw new Error(courseText(locale, 'course.lessonVideo.listChanged'));
+          }
           const beforeId = jobs.current.slice(jobs.current.findIndex((entry) => entry.id === id) + 1)
             .find((entry) => entry.phase === 'done' && !entry.replaceId && entry.segmentId)?.segmentId;
-          const updated = await persist(attachLessonVideo(prior, assetId, { beforeId, replaceId: row.replaceId }));
+          const updated = await persist(attachLessonVideo(prior, assetId, { beforeId, replaceId: row.replaceId }), id);
           const previousIds = new Set(prior.map((segment) => segment.id));
           const segmentId = row.replaceId ?? updated.segments.find((segment) => !previousIds.has(segment.id))?.id;
           mark(id, { phase: 'done', segmentId });
@@ -142,7 +179,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
           mark(id, { phase: 'failed', error: failure instanceof Error ? failure.message : String(failure) });
         }
       }
-      if (saved && mounted.current) await onReload();
+      if (saved && mounted.current) await refreshCourse();
     } finally {
       handling.current = false;
       if (mounted.current) setWorking(false);
@@ -151,7 +188,8 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
 
   function add(files: FileList | null, replaceId?: string) {
     if (!files?.length || handling.current) return;
-    const items: Upload[] = Array.from(files, (file) => ({ id: crypto.randomUUID(), file, phase: 'queued', pct: 0, replaceId }));
+    const originalAssetId = list.current?.segments.find((part) => part.id === replaceId)?.assetId;
+    const items: Upload[] = Array.from(files, (file) => ({ id: crypto.randomUUID(), file, phase: 'queued', pct: 0, replaceId, originalAssetId }));
     setJobs([...jobs.current, ...items]);
     void run(items.map(({ id }) => id));
   }
@@ -163,7 +201,7 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
     setError('');
     try {
       await persist(segments.map(({ id, assetId }) => ({ id, assetId })));
-      await onReload();
+      if (mounted.current) await refreshCourse();
     } catch (failure) {
       if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -198,7 +236,11 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
           <input data-testid="add-lesson-videos" aria-label={courseText(locale, 'course.lessonVideo.addVideos')} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} type="file" accept={accept} multiple disabled={locked} onChange={(event) => { add(event.currentTarget.files); event.currentTarget.value = ''; }} />
         </label>
       </div>
-      {error && <p role="alert">{error} <button type="button" style={buttonStyle} onClick={() => void load()}>{courseText(locale, 'course.lessonVideo.refreshList')}</button></p>}
+      {refreshFailed && <p role="alert">
+        {courseText(locale, 'course.lessonVideo.refreshFailed', { lesson: lessonCode, language: target.language })}{' '}
+        <button type="button" style={buttonStyle} disabled={working} onClick={() => void refreshCourse()}>{courseText(locale, 'course.lessonVideo.refreshCourse')}</button>
+      </p>}
+      {error && <p role="alert">{error} <button type="button" style={buttonStyle} disabled={working} onClick={() => void load()}>{courseText(locale, 'course.lessonVideo.refreshList')}</button></p>}
       {state && !segments.length && <p>{courseText(locale, 'course.lessonVideo.noVideosYet')}</p>}
       <ol style={{ margin: '8px 0', padding: 0, listStyle: 'none' }}>
         {segments.map((segment, index) => <li key={segment.id} data-testid="lesson-video-row" style={{ border: '1px solid #d9e0ea', borderRadius: 8, padding: 10, marginTop: 8 }}>
@@ -221,10 +263,15 @@ export function LessonVideoList({ courseId, lessonId, language, locale, disabled
       </p>
       {uploads.filter((row) => row.phase !== 'done').map((row) => <div key={row.id} data-testid="lesson-video-upload">
         <UploadProgress tone={row.phase === 'failed' ? 'error' : row.phase === 'cancelled' ? 'muted' : 'active'}
-          title={row.file.name} pct={row.pct} detail={row.error ?? (row.phase === 'saving' ? courseText(locale, 'course.lessonVideo.savingLesson') : row.phase === 'cancelled' ? courseText(locale, 'course.lessonVideo.cancelled') : undefined)}
+          title={row.file.name} pct={row.phase === 'uploading' ? row.pct : undefined}
+          detail={row.error ?? (row.phase === 'processing' ? courseText(locale, 'course.lessonVideo.processing')
+            : row.phase === 'saving' ? courseText(locale, 'course.lessonVideo.savingLesson')
+            : row.phase === 'cancelled' ? courseText(locale, 'course.lessonVideo.cancelled') : undefined)}
           onCancel={row.phase === 'uploading' ? () => active.current?.abort() : row.phase === 'queued' ? () => mark(row.id, { phase: 'cancelled' }) : undefined}
           cancelLabel={courseText(locale, 'course.lessonVideo.cancelUpload')} />
-        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined }); void run([row.id]); }}>{courseText(locale, 'course.lessonVideo.retry')}</button>}
+        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined }); void run([row.id]); }}>
+          {courseText(locale, row.assetId ? 'course.lessonVideo.retryLink' : row.resumeSessionId ? 'course.lessonVideo.retryConfirm' : 'course.lessonVideo.retry')}
+        </button>}
       </div>)}
     </section>
   );

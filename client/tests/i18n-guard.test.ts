@@ -178,6 +178,8 @@ test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('旧知识库课程映射不唯一', 'en-GB'), 'More than one knowledge course matches this legacy course reference.')
   assert.equal(serverText('不支持的 LLM 模型：gpt-x', 'en-GB'), 'Unsupported LLM model: gpt-x')
   assert.equal(serverText('The course does not exist.', 'zh-CN'), '课程不存在')
+  assert.match(serverText('en-GB course overview has 1001 characters. Maximum 1000. Remove 1.', 'zh-CN'), /英文.*1001.*1000.*1/)
+  assert.match(serverText('zh-CN course overview must be text.', 'zh-CN'), /中文.*文本/)
   assert.equal(serverText('DOCX 公式导入不完整（2/3），请检查原文', 'en-GB'), 'The DOCX import read 2/3 equations. Check the source document.')
   assert.equal(serverText('Plain English problem', 'en-GB'), 'Plain English problem')
   assert.equal(serverText('Plain English problem', 'zh-CN'), '操作失败，请重试。')

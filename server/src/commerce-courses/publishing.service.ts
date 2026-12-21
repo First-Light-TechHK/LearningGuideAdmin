@@ -124,6 +124,7 @@ export const HISTORY_ACTIONS = {
   UNARCHIVE: 'UNARCHIVE',
   OPERATIONS_PUBLISH: 'OPERATIONS_PUBLISH',
   CREATE_COURSE: 'CREATE_COURSE',
+  CHANGE_COURSE_CODE: 'CHANGE_COURSE_CODE',
   ADD_LEARNING_LANGUAGE: 'ADD_LEARNING_LANGUAGE',
 } as const;
 
@@ -493,7 +494,7 @@ export class PublishingService {
           });
         }
         const live = await tx.courseVersion.findUnique({
-          where: { id: course.liveVersionId },
+          where: { id: course.liveVersionId, courseId },
           select: {
             id: true,
             versionNo: true,
@@ -785,7 +786,11 @@ export class PublishingService {
         ],
       });
     }
-    return { versionId: live.id, versionLabel: live.versionLabel };
+    return {
+      versionId: live.id,
+      versionLabel: live.versionLabel,
+      courseCode: (live.snapshotData as unknown as VersionSnapshot).course.code ?? course.code,
+    };
   }
 
   async markExported(versionId: string, actorEmployeeId: string | null) {

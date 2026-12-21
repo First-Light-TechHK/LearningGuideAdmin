@@ -1,4 +1,5 @@
 import { exhibitWindowIssues } from './exhibit-windows';
+import { overviewProblem } from './course-overview';
 /**
  * 课程完成度（PRD §10 / §15 / §20）。
  *
@@ -149,6 +150,8 @@ export interface CompletenessIssue {
   language?: string;
   field: string;
   rowKey?: string;
+  /** Display order within this lesson. Never use for linking or import. */
+  exhibitPosition?: number;
   message: string;
 }
 
@@ -297,7 +300,10 @@ function courseInformationIssues(
     if (!text(loc?.title)) add('REQUIRED', 'title', REQUIRED, language);
     if (!text(loc?.shortDescription))
       add('REQUIRED', 'shortDescription', REQUIRED, language);
-    if (!text(loc?.overview)) add('REQUIRED', 'overview', REQUIRED, language);
+    const problem = overviewProblem(loc?.overview, language);
+    if (problem) add(problem.code, 'overview', problem.message, language);
+    else if (!text(loc?.overview))
+      add('REQUIRED', 'overview', REQUIRED, language);
   }
 
   // 两种语言的列表按位置一一对应：每一行两边都要填；某种语言的行数少了，缺的行在这种语言里标红。
@@ -343,7 +349,7 @@ function lessonIssues(
     code: string,
     field: string,
     message: string,
-    extra: { language?: string; rowKey?: string } = {},
+    extra: { language?: string; rowKey?: string; exhibitPosition?: number } = {},
   ) =>
     issues.push({
       code,
@@ -361,7 +367,7 @@ function lessonIssues(
     field: LessonCopyField,
     value: unknown,
     path: string,
-    extra: { language?: string; rowKey?: string },
+    extra: { language?: string; rowKey?: string; exhibitPosition?: number },
   ) => {
     const code = lessonCopyIssue(field, value);
     if (!code) return;
@@ -542,34 +548,31 @@ function lessonIssues(
   }
 
   // Exhibits：类型、文件、缩略图，以及每种学习语言的标题和说明
-  for (const exhibit of lesson.exhibits ?? []) {
+  for (const [index, exhibit] of (lesson.exhibits ?? []).entries()) {
     const key = exhibit.code;
+    const location = { rowKey: key, exhibitPosition: index + 1 };
     const base = `exhibits[${key}]`;
-    checkCopy('source', exhibit.sourceText, `${base}.sourceText`, {
-      rowKey: key,
-    });
+    checkCopy('source', exhibit.sourceText, `${base}.sourceText`, location);
     if (!text(exhibit.type))
-      add('STUDY', 'REQUIRED', `${base}.type`, REQUIRED, { rowKey: key });
+      add('STUDY', 'REQUIRED', `${base}.type`, REQUIRED, location);
     for (const [field, assetId] of [
       ['media', exhibit.mediaAssetId],
       ['thumbnail', exhibit.thumbnailAssetId],
     ] as const) {
       if (!assetId) {
-        add('STUDY', 'REQUIRED', `${base}.${field}`, REQUIRED, { rowKey: key });
+        add('STUDY', 'REQUIRED', `${base}.${field}`, REQUIRED, location);
       } else if (input.brokenAssetIds?.has(assetId)) {
-        add('STUDY', 'FILE_BROKEN', `${base}.${field}`, FILE_BROKEN, {
-          rowKey: key,
-        });
+        add('STUDY', 'FILE_BROKEN', `${base}.${field}`, FILE_BROKEN, location);
       }
     }
     for (const language of input.learningLanguages) {
       for (const field of ['title', 'description'] as const) {
         const value = localizedText(exhibit.localized, language, field);
-        checkCopy(field, value, `${base}.${field}`, { language, rowKey: key });
+        checkCopy(field, value, `${base}.${field}`, { language, ...location });
         if (!value.trim())
           add('STUDY', 'REQUIRED', `${base}.${field}`, REQUIRED, {
             language,
-            rowKey: key,
+            ...location,
           });
       }
     }

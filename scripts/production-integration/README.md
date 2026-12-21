@@ -45,7 +45,7 @@ controlled in-memory transport, covering partial pages, recovery, withdrawal
 and legacy failure. At least ten tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
-Both modes run eight Nest E2E suites in the dedicated test
+Both modes run eleven Nest E2E suites in the dedicated test
 database with private media and package directories. These fixtures provision
 employees and must stay separate from the browser's first-login setup.
 The command in the archived server directory is
@@ -56,11 +56,16 @@ npm run test:e2e -- --runInBand --ci --runTestsByPath \
   test/publishing-lifecycle-races.e2e-spec.ts test/course-readings.e2e-spec.ts \
   test/course-study-points.e2e-spec.ts \
   test/course-package-qa-20261120.e2e-spec.ts test/course-information.e2e-spec.ts \
+  test/course-editor-persistence.e2e-spec.ts \
+  test/course-exhibits.e2e-spec.ts \
+  test/course-code-upgrade.e2e-spec.ts \
   test/course-package-learning-point-identity.e2e-spec.ts \
   --json --outputFile "$PRIVATE_REPORT"
 ```
 
-The runner requires a successful process, exactly these eight report paths,
+The editor persistence suite checks bilingual overview limits, atomic rejection,
+chunk recovery, repeated completion and lesson video readback against PostgreSQL.
+The runner requires a successful process, exactly these eleven report paths,
 nonempty passing assertions in every suite and matching Jest totals. Missing,
 duplicate, interrupted, failed, pending, skipped and todo results fail the run.
 The temporary report stays private. The summary includes only the additional

@@ -5,6 +5,7 @@ import {
   resolvePackageTrialCutoffs,
 } from './package-importer';
 import type { PackageManifest } from './contracts/manifest';
+import { Prisma } from '@prisma/client';
 
 /** 构造一个不含媒体的最小课程包清单（lessons 为空，便于聚焦冲突/slug 逻辑）。 */
 function manifestWith(code: string, slug: string): PackageManifest {
@@ -51,6 +52,7 @@ function fakePrisma(occupiedSlugs: Set<string>) {
   };
   const prisma = {
     commerceCourse: { findFirst },
+    courseCodeReservation: { findUnique: jest.fn().mockResolvedValue(null) },
     $transaction: (cb: (tx: unknown) => Promise<unknown>) =>
       cb({
         commerceCourse: {
@@ -78,6 +80,19 @@ const options = {
 };
 
 describe('PackageImporter.importPackage — Course ID vs slug 冲突', () => {
+  it('rechecks manifests staged before the overview limit changed on both write routes', async () => {
+    const manifest = manifestWith('SCI001', 'modeling-life');
+    manifest.course.localized['en-GB'].overview = 'x'.repeat(1001);
+    const target = importer(fakePrisma(new Set()));
+    const error = { status: 422, code: 'COURSE_OVERVIEW_TOO_LONG' };
+    await expect(
+      target.importPackage(manifest, new Map(), options),
+    ).rejects.toMatchObject(error);
+    await expect(
+      target.importIntoExistingCourse('c', manifest, new Map(), null),
+    ).rejects.toMatchObject(error);
+  });
+
   it('keeps the Course ID and uniquifies a collided slug instead of refusing the import', async () => {
     const prisma = fakePrisma(new Set(['modeling-life']));
     await importer(prisma).importPackage(
@@ -167,6 +182,48 @@ describe('probeVideoDurationSeconds（导入时按真实文件探测）', () => 
 });
 
 describe('PackageImporter — 竞态下的冲突策略错误码', () => {
+  it('does not recreate a previously used ID or silently overwrite its owner', async () => {
+    const prisma = fakePrisma(new Set());
+    prisma.courseCodeReservation.findUnique.mockResolvedValue({ courseId: 'original' });
+    await expect(importer(prisma).importPackage(
+      manifestWith(' s001 ', 'unrelated'), new Map(), options,
+    )).rejects.toMatchObject({ code: 'PACKAGE_CONFLICT', status: 409 });
+    expect(prisma.courseCodeReservation.findUnique).toHaveBeenCalledWith({
+      where: { code: 'S001' }, select: { courseId: true },
+    });
+    expect(prisma._createdCourses).toHaveLength(0);
+  });
+
+  it('reports a competing claim made after inspection as a package conflict', async () => {
+    const prisma = fakePrisma(new Set());
+    prisma.$transaction = jest.fn().mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('duplicate', {
+        code: 'P2002', meta: { target: ['code'] }, clientVersion: '6.19.3',
+      }),
+    );
+    await expect(importer(prisma).importPackage(
+      manifestWith('S001', 'new'), new Map(), options,
+    )).rejects.toMatchObject({ code: 'PACKAGE_CONFLICT', status: 409 });
+  });
+
+  it('rechecks the target under lock after media transfer and before touching the draft', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ archivedAt: null, code: 'BIO-2026' }]),
+      commerceCourse: { update: jest.fn() },
+    };
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({ id: 'course', code: 'C016' }) },
+      $transaction: (run: (db: typeof tx) => Promise<unknown>) => run(tx),
+    };
+    await expect(importer(prisma).importIntoExistingCourse(
+      'course', manifestWith('C016', 'original'), new Map(), null,
+    )).rejects.toMatchObject({
+      code: 'PACKAGE_COURSE_ID_MISMATCH', status: 422,
+      message: expect.stringMatching(/C016.*BIO-2026/),
+    });
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+
   it('确认后课程 ID 才出现时，CREATE_NEW_COURSE 返回 422 STRATEGY_UNSUPPORTED', async () => {
     const prisma = {
       commerceCourse: {

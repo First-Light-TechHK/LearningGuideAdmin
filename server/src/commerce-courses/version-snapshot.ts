@@ -12,7 +12,7 @@ import {
   formatKnowledgeCode,
   lessonNumber,
 } from './code-allocator';
-import { parseLearningLanguages } from './course-info';
+import { changeCourseCode, parseLearningLanguages } from './course-info';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
 import type {
   CompletenessInput,
@@ -349,6 +349,13 @@ export async function applyVersionSnapshotInTx(
     },
   });
   if (!course) throw new Error(`Course ${courseId} not found`);
+
+  // The Course ID participates in the content hash. Restoring the snapshot
+  // must also restore that ID, while retaining the stable UUID and URL.
+  const snapshotCode = snapshot.course.code;
+  if (typeof snapshotCode === 'string' && snapshotCode.trim() && snapshotCode !== course.code) {
+    await changeCourseCode(tx, courseId, snapshotCode);
+  }
 
   const currentLanguages = (course.learningLanguages as string[]) ?? [];
   const snapshotLanguages = snapshot.course.learningLanguages ?? [];

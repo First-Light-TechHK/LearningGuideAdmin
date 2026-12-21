@@ -1118,6 +1118,7 @@ model CommerceCourse {
   trialRows     TrialSetting[]
   authors       CommerceCourseAuthor[]
   plans         CoursePlan[]
+  codeReservations CourseCodeReservation[]
   ksCourse      Course?
   exhibits      Exhibit[]
   knowledgeQuestions KnowledgeQuestion[]
@@ -1126,6 +1127,16 @@ model CommerceCourse {
   @@index([lifecycleStatus, updatedAt])
   @@index([liveStatus])
   @@index([categoryId])
+}
+
+/// Course IDs remain owned by their original course after an edit, including while archived.
+/// A null owner marks a pre-migration ID with conflicting historical owners.
+model CourseCodeReservation {
+  code     String          @id
+  courseId String?
+  course   CommerceCourse? @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@index([courseId])
 }
 
 model CourseLocalization {

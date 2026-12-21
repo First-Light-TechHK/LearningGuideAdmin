@@ -310,3 +310,39 @@ for (const locale of ['zh-CN', 'en-GB'] as const) {
     assert.equal(server.callsTo('PUT', `/api/backoffice/courses/${baseDetail.id}/plans`).length, 0)
   })
 }
+
+for (const locale of ['en-GB', 'zh-CN']) {
+  test(`batch exhibit rows and issue labels use positions while references retain their IDs (${locale})`, async () => {
+    const detail: CourseDetail = structuredClone(baseDetail)
+    const lesson = detail.lessons[0]
+    lesson.exhibits = ['E0101', 'E0102', 'E103', 'E104'].map((code, index) => ({
+      id: 'record-' + index, code, sortOrder: [1,2,5,9][index], type: 'IMAGE', media: null,
+      thumbnail: null, localized: {},
+    }))
+    detail.completeness.issues = [{
+      step: 'COURSE_CONTENT', part: 'STUDY', lessonId: lesson.id, lessonCode: lesson.code,
+      field: 'exhibits[E103].title', rowKey: 'E103', code: 'REQUIRED', message: 'Required',
+    }]
+    const server = renderEditorWithTrial(detail, {
+      enabled: false, learningLanguages: detail.learningLanguages, learningMode: detail.learningMode,
+      defaultContentLanguage: detail.defaultContentLanguage, rows: [],
+    }, locale)
+    try {
+      fireEvent.click(await screen.findByTestId('course-tab-content'))
+      const rows = await screen.findAllByTestId('exhibit-row')
+      assert.deepEqual(rows.map(row => row.querySelector('[data-testid="exhibit-position"]')?.textContent), ['1', '2', '3', '4'])
+      const row = rows[2]
+      assert.equal(row.getAttribute('data-exhibit-code'), 'E103')
+      assert.doesNotMatch(row.textContent ?? '', /E103/)
+      const issue = formatCourseIssue(locale, detail.completeness.issues[0], { course: detail })
+      assert.match(issue, /(?:Exhibit|展品) 3/)
+      assert.match(row.textContent ?? '', locale === 'en-GB' ? /Exhibit 3.*[Tt]itle/ : /展品 3.*标题/)
+      fireEvent.click(row.querySelector('[data-testid="exhibit-action"]')!)
+      assert.equal((await screen.findByTestId('exhibit-current-position')).textContent, '3')
+      // Only this explicitly labelled field exposes the stable package/HTML reference.
+      assert.ok(screen.getByDisplayValue('E103'))
+    } finally {
+      server.restore()
+    }
+  })
+}

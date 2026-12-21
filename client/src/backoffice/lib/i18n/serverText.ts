@@ -208,6 +208,14 @@ export function serverText(raw: string | null | undefined, locale: Locale = curr
 }
 
 function translate(text: string, locale: Locale): string | null {
+  // Historical import jobs persist a plain message, without API error.details.
+  const overview = /^(en-GB|zh-CN) course overview (?:must be text|has (\d+) characters\. Maximum (\d+)\. Remove (\d+))\.$/.exec(text);
+  if (overview) {
+    const language = t(locale, overview[1] === 'en-GB' ? 'course.ui.languageEnglish' : 'course.ui.languageChinese');
+    return overview[2]
+      ? t(locale, 'course.info.importOverviewExcess', { language, actual: overview[2], limit: overview[3], excess: overview[4] })
+      : t(locale, 'course.info.importOverviewInvalid', { language });
+  }
   if (Object.hasOwn(TEACHING_ERRORS, text))
     return TEACHING_ERRORS[text][locale === 'zh-CN' ? 0 : 1];
   const isZh = HAN.test(text);

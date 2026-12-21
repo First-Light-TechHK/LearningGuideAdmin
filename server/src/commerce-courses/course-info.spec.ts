@@ -130,6 +130,21 @@ describe('Course Information patch', () => {
 });
 
 describe('PUT information body', () => {
+  it('normalizes an explicitly edited course ID without imposing the automatic prefix', () => {
+    expect(parseInformation({})).not.toHaveProperty('code');
+    expect(parseInformation({ code: ' s001 ' })).toHaveProperty('code', 'S001');
+    expect(parseInformation({ code: 'Sci_2026-A' })).toHaveProperty('code', 'SCI_2026-A');
+    expect(parseInformation({ code: 'C016' })).toHaveProperty('code', 'C016');
+    expect(parseInformation({ code: '9'.repeat(64) })).toHaveProperty('code', '9'.repeat(64));
+  });
+
+  it.each([null, 12, {}, '', '  ', 'C 001', '../C001', 'C\n001', 'ß', '-C', 'X'.repeat(65)])(
+    'refuses an invalid course ID %p',
+    (code) => {
+      expect(codeOf(() => parseInformation({ code }))).toBe('COURSE_CODE_INVALID');
+    },
+  );
+
   it('reads category, languages and per-language patches', () => {
     expect(
       parseInformation({

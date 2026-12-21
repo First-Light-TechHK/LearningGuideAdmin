@@ -48,6 +48,9 @@ class RunnerTest(unittest.TestCase):
             'test/course-study-points.e2e-spec.ts',
             'test/course-package-qa-20261120.e2e-spec.ts',
             'test/course-information.e2e-spec.ts',
+            'test/course-editor-persistence.e2e-spec.ts',
+            'test/course-exhibits.e2e-spec.ts',
+            'test/course-code-upgrade.e2e-spec.ts',
             'test/course-package-learning-point-identity.e2e-spec.ts',
         ]
         self.assertEqual(list(run.COURSE_E2E), suites)

@@ -43,6 +43,36 @@ function course(
   };
 }
 
+it('blocks oversized imported overviews in either locale, even outside the learning languages', () => {
+  const data = course(100, 90);
+  data.localized['en-GB'].overview = 'a'.repeat(999) + '🌏';
+  data.localized['zh-CN'] = { title: '标题', overview: '中'.repeat(1001) };
+  const { errors } = validateCourseContent(data);
+  expect(errors).toMatchObject([
+    {
+      code: 'COURSE_OVERVIEW_TOO_LONG',
+      path: 'course.localized.zh-CN.overview',
+    },
+  ]);
+  expect(errors[0].message).toContain('1001');
+  expect(validateCourseContent(data, { forAction: 'export' }).errors).toEqual(
+    [],
+  );
+  data.localized['zh-CN'].overview = '中'.repeat(1000);
+  expect(validateCourseContent(data).errors).toEqual([]);
+});
+
+it('rejects a non-text imported overview as a field error, not a trim exception', () => {
+  const data = course(100, 90);
+  data.localized['en-GB'].overview = 7 as never;
+  expect(validateCourseContent(data).errors).toContainEqual(
+    expect.objectContaining({
+      code: 'COURSE_OVERVIEW_INVALID',
+      path: 'course.localized.en-GB.overview',
+    }),
+  );
+});
+
 describe('validateCourseContent — 学习点时间与视频时长（Design §17.4 #14）', () => {
   it('Import 阶段就把「超过视频时长」定为阻断错误', () => {
     const report = validateCourseContent(course(100, 120));

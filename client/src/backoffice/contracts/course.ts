@@ -10,6 +10,7 @@ export type CourseIssue = {
   lessonId?: string;
   lessonCode?: string;
   lessonPosition?: number;
+  exhibitPosition?: number;
   language?: string;
   /** 稳定的字段路径，如 `title`、`learn[3]`、`videoLearningPoints[V3].timeSeconds`、`readings[0].title`。 */
   field: string;

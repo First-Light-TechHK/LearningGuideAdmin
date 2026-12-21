@@ -319,10 +319,17 @@ export function TextEditor({
     return !exhibits.some(item => id ? item.id === id && (!code || item.code === code) : item.code === code);
   });
 
-  const filtered = exhibits.filter((exhibit) => {
-    const title = exhibit.localized?.[language]?.title ?? exhibit.localized?.['en-GB']?.title ?? exhibit.code;
-    return title.toLowerCase().includes(search.toLowerCase());
+  // Compute positions before filtering. Linking always writes the original ID and code.
+  const choices = exhibits.map((exhibit, index) => {
+    const title = exhibit.localized?.[language]?.title || exhibit.localized?.['en-GB']?.title;
+    const label = [index + 1, title].filter(Boolean).join(' · ');
+    return { exhibit, label };
   });
+  const query = search.trim().toLowerCase();
+  const filtered = choices.filter(({ label, exhibit }) =>
+    label.toLowerCase().includes(query) || exhibit.code.toLowerCase().includes(query),
+  );
+  const viewingLabel = choices.find(({ exhibit }) => exhibit.id === viewing?.id)?.label;
 
   return (
     <div data-testid="text-editor-wrap">
@@ -492,21 +499,20 @@ export function TextEditor({
         style={{ minHeight: 280, border: '1px solid #E8EDF5', borderTop: 0, borderRadius: '0 0 10px 10px', padding: 16, background: '#fff', fontSize: 14, lineHeight: 1.55, outline: 'none' }}
       />
 
-      {viewing && <Modal title={viewing.localized?.[language]?.title ?? viewing.code} onClose={() => setViewing(null)}>
+      {viewing && <Modal title={viewingLabel ?? viewing.code} onClose={() => setViewing(null)}>
         {viewing.type === 'IMAGE' && viewing.media?.id && <img alt="" src={`/api/backoffice/courses/${courseId}/media/${viewing.media.id}`} style={{ maxWidth: '100%', height: 'auto' }} />}
         {viewing.type === 'VIDEO' && viewing.media?.id && <video controls src={`/api/backoffice/courses/${courseId}/media/${viewing.media.id}`} style={{ maxWidth: '100%' }} />}
-        {viewing.type === 'MODEL3D' && <p>{viewing.media?.originalName ?? viewing.code}</p>}
+        {viewing.type === 'MODEL3D' && <p>{viewing.media?.originalName ?? viewingLabel}</p>}
         <p>{viewing.localized?.[language]?.description}</p>
       </Modal>}
       {pickerOpen && (
         <Modal title={courseText(locale, 'course.textEditor.linkExhibit')} onClose={() => setPickerOpen(false)}>
           <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={courseText(locale, 'course.textEditor.searchLessonsExhibits')} style={inputStyle} />
           <div style={{ marginTop: 10, maxHeight: 360, overflow: 'auto' }}>
-            {filtered.map((exhibit) => {
-              const title = exhibit.localized?.[language]?.title ?? exhibit.localized?.['en-GB']?.title ?? exhibit.code;
+            {filtered.map(({ exhibit, label }) => {
               return (
                 <button key={exhibit.id} type="button" onClick={() => linkExhibit(exhibit)} style={{ display: 'flex', justifyContent: 'space-between', width: '100%', padding: 10, border: '1px solid #E8EDF5', borderRadius: 8, background: '#fff', marginBottom: 8, cursor: 'pointer', textAlign: 'left' }}>
-                  <span>{title}<div style={{ fontSize: 11, color: '#5A6577' }}>{exhibit.code}</div></span>
+                  <span>{label}</span>
                   <span style={{ fontSize: 12, color: '#5A6577' }}>{exhibitTypeLabel(locale, exhibit.type)}</span>
                 </button>
               );

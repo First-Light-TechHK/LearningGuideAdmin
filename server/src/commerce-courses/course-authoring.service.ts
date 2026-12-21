@@ -86,6 +86,9 @@ export type ApplicationTestBody = {
 /** 推荐阅读只有一份英文列表（PRD L411）。 */
 const READING_LANGUAGE = 'en-GB';
 const EXHIBIT_TYPES = new Set(['IMAGE', 'VIDEO', 'MODEL3D']);
+const spreadsheetImport = {
+  hasChanges: ({ added }: { added: number }) => added > 0,
+};
 
 function required(value: unknown, message: string): string {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -111,11 +114,41 @@ export class CourseAuthoringService {
     return listCourseCategories(this.prisma);
   }
 
+  // A completed chunk session can be acknowledged by another instance even
+  // when the original response was lost. Never search by file name or size.
+  async findMediaUploadReceipt(
+    courseId: string,
+    id: string,
+    owner: string,
+    since: Date,
+  ) {
+    return this.prisma.courseMediaAsset.findFirst({
+      where: {
+        id,
+        courseId,
+        createdBy: owner,
+        createdAt: { gte: since },
+        course: { archivedAt: null },
+        brokenAt: null,
+      },
+      select: {
+        id: true,
+        kind: true,
+        originalName: true,
+        mimeType: true,
+        extension: true,
+        size: true,
+        durationSeconds: true,
+      },
+    });
+  }
+
   async uploadMedia(
     courseId: string,
     file:
       { originalname: string; mimetype?: string; buffer: Buffer } | undefined,
     expected?: 'COVER' | 'VIDEO' | 'IMAGE',
+    receipt?: { id: string; owner: string },
   ) {
     if (!file?.buffer) {
       throw new BadRequestException({
@@ -145,7 +178,7 @@ export class CourseAuthoringService {
     }
     this.assertExpectedKind(validated.kind, expected);
 
-    const assetId = randomUUID();
+    const assetId = receipt?.id ?? randomUUID();
     const storageKey = this.storage.mediaKey(
       courseId,
       assetId,
@@ -159,6 +192,7 @@ export class CourseAuthoringService {
       const asset = await this.prisma.courseMediaAsset.create({
         data: {
           id: assetId,
+          ...(receipt && { createdBy: receipt.owner }),
           courseId,
           kind: validated.kind as never,
           originalName: validated.originalName,
@@ -337,9 +371,19 @@ export class CourseAuthoringService {
           data: { videoSegmentId: legacySegmentId },
         });
       }
-      return segments;
+      // Read under the same course lock. Another editor may advance the
+      // revision before filenames are resolved after commit.
+      const head = await tx.commerceCourse.findUniqueOrThrow({
+        where: { id: courseId },
+        select: { revision: true },
+      });
+      return { segments, revision: head.revision };
     }, revision);
-    return this.lessonVideoList(courseId, saved);
+    return {
+      courseId,
+      revision: saved.revision,
+      ...(await this.lessonVideoList(courseId, saved.segments)),
+    };
   }
 
   private async measureVideoAsset(asset: {
@@ -448,7 +492,7 @@ export class CourseAuthoringService {
     revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      await this.requireLesson(courseId, lessonId, tx);
+      const lesson = await this.requireLesson(courseId, lessonId, tx);
       const type = upper(body.type);
       if (!EXHIBIT_TYPES.has(type)) {
         throw new BadRequestException({
@@ -462,6 +506,8 @@ export class CourseAuthoringService {
       if (body.thumbnailAssetId) {
         await this.requireAsset(courseId, body.thumbnailAssetId, tx);
       }
+      // Historical imports can contain ties and gaps. Append after the actual last row.
+      await this.saveExhibitOrder(tx, courseId, lessonId, lesson.exhibits);
       const code = await this.allocateExhibitCode(courseId, tx);
       // 图片展品未单独传缩略图时默认使用原图（与 ExhibitDrawer 说明一致）。
       const thumbnailAssetId =
@@ -471,7 +517,7 @@ export class CourseAuthoringService {
         data: {
           lessonId,
           courseId,
-          sortOrder: await this.nextExhibitOrder(lessonId, tx),
+          sortOrder: lesson.exhibits.length + 1,
           code,
           type: type as never,
           mediaAssetId: body.mediaAssetId ?? null,
@@ -497,10 +543,8 @@ export class CourseAuthoringService {
     revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      await this.requireLesson(courseId, lessonId, tx);
-      const exhibit = await tx.exhibit.findFirst({
-        where: { id: exhibitId, lessonId },
-      });
+      const lesson = await this.requireLesson(courseId, lessonId, tx);
+      const exhibit = lesson.exhibits.find((row) => row.id === exhibitId);
       if (!exhibit)
         throw new NotFoundException({
           code: 'EXHIBIT_NOT_FOUND',
@@ -519,6 +563,7 @@ export class CourseAuthoringService {
           message: 'Media type must be Image, Video or 3D.',
         });
       }
+      await this.saveExhibitOrder(tx, courseId, lessonId, lesson.exhibits);
       return tx.exhibit.update({
         where: { id: exhibitId },
         data: {
@@ -567,7 +612,13 @@ export class CourseAuthoringService {
           details: { usages },
         });
       }
-      await tx.exhibit.delete({ where: { id: exhibitId } });
+      await tx.exhibit.delete({ where: { id: exhibitId, courseId, lessonId } });
+      await this.saveExhibitOrder(
+        tx,
+        courseId,
+        lessonId,
+        lesson.exhibits.filter((row) => row.id !== exhibitId),
+      );
       return { deleted: true };
     }, revision);
   }
@@ -607,19 +658,12 @@ export class CourseAuthoringService {
           details: { expected: byId.size, received: order.length },
         });
       }
-      for (const [index, id] of order.entries()) {
-        const row = byId.get(id);
-        if (row && row.sortOrder !== index + 1) {
-          await tx.exhibit.update({
-            where: { id },
-            data: { sortOrder: index + 1 },
-          });
-        }
-      }
+      const exhibits = order.map((id) => byId.get(id)!);
+      await this.saveExhibitOrder(tx, courseId, lessonId, exhibits);
       return {
-        exhibits: order.map((id, index) => ({
+        exhibits: exhibits.map(({ id, code }, index) => ({
           id,
-          code: byId.get(id)?.code ?? '',
+          code,
           sortOrder: index + 1,
         })),
       };
@@ -856,7 +900,7 @@ export class CourseAuthoringService {
         details: { missing },
       });
     }
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
+    const importRows = async (tx: CourseTx) => {
       const lessons = await tx.lesson.findMany({
         where: { courseId, archivedAt: null },
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -869,6 +913,14 @@ export class CourseAuthoringService {
         prepareImportRows(table, course.code, lessons, READING_CONTENT_FIELDS),
         lessons.map((lesson) => lesson.code),
       );
+      if (check.valid.length === 0) {
+        return {
+          rowsRead: check.rowsRead,
+          added: 0,
+          byLesson: [],
+          errors: check.errors,
+        };
+      }
       const lessonByCode = new Map(
         lessons.map((lesson) => [lesson.code, lesson]),
       );
@@ -910,7 +962,14 @@ export class CourseAuthoringService {
           })),
         errors: check.errors,
       };
-    }, revision).catch((error: unknown) => {
+    };
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      importRows,
+      revision,
+      spreadsheetImport,
+    ).catch((error: unknown) => {
       if (!(error instanceof ImportTargetError)) throw error;
       return {
         rowsRead: error.rowsRead, added: 0, byLesson: [],
@@ -1094,6 +1153,7 @@ export class CourseAuthoringService {
         return { added, byLesson, errors };
       },
       revision,
+      spreadsheetImport,
     ).catch((error: unknown) => {
       if (!(error instanceof ImportTargetError)) throw error;
       return { added: 0, byLesson: {}, errors: error.errors };
@@ -1196,7 +1256,8 @@ export class CourseAuthoringService {
       include: {
         localizations: { include: { videoSegments: { orderBy: { sortOrder: 'asc' } } } },
         learningPoints: true,
-        exhibits: true,
+        // Same deterministic tie-breaker as course detail and version snapshots.
+        exhibits: { orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }] },
         triggers: true,
       },
     });
@@ -1224,16 +1285,28 @@ export class CourseAuthoringService {
     return asset;
   }
 
-  private async nextExhibitOrder(
+  /** Called under the course write lock. Only positions move, never IDs, codes or media. */
+  private async saveExhibitOrder(
+    tx: CourseTx,
+    courseId: string,
     lessonId: string,
-    db: Db = this.prisma,
-  ): Promise<number> {
-    const last = await db.exhibit.findFirst({
-      where: { lessonId },
-      orderBy: { sortOrder: 'desc' },
-      select: { sortOrder: true },
-    });
-    return (last?.sortOrder ?? 0) + 1;
+    rows: readonly { id: string; courseId: string; sortOrder: number }[],
+  ) {
+    if (rows.some((row) => row.courseId !== courseId))
+      throw new NotFoundException({
+        code: 'EXHIBIT_NOT_FOUND',
+        message: 'Exhibit not found.',
+      });
+    if (rows.every((row, index) => row.sortOrder === index + 1)) return;
+    // One statement for the changed suffix, including large batches. Repeated
+    // uploads into an already compact list do not write existing exhibits.
+    const ids = rows.map((row) => row.id);
+    await tx.$executeRaw`
+      UPDATE "Exhibit" AS e
+      SET "sortOrder" = p.ordinal::int, "updatedAt" = NOW()
+      FROM unnest(${ids}::text[]) WITH ORDINALITY AS p(id, ordinal)
+      WHERE e."courseId" = ${courseId} AND e."lessonId" = ${lessonId}
+        AND e.id = p.id AND e."sortOrder" <> p.ordinal`;
   }
 
   /** 下一个展品编号：计数器只增不减；包导入带来的、已被占用的编号跳过。 */

@@ -487,6 +487,8 @@ export class SandboxResetService {
         // 课程级联删除：localizations/lessons/exhibits/learning points/triggers/
         // readings/questions/application tests/trial/media rows/versions/authors。
         result.courses = (await tx.commerceCourse.deleteMany({})).count;
+        // Owned IDs cascade. Legacy IDs with conflicting owners have no FK.
+        await tx.courseCodeReservation.deleteMany({ where: { courseId: null } });
       }
       if (scope.resetCodeCounters) {
         // 编号计数器清空后，下一轮从 C001 / 1.1 重新开始（全量重发语义）。

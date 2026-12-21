@@ -1,4 +1,5 @@
 import { CourseAuthoringService } from './course-authoring.service';
+import { draftRevision } from './draft-revision';
 import { readSheetTable } from './sheet-table';
 import type { CommerceCourseConfig } from './commerce.config';
 
@@ -162,6 +163,187 @@ function makeTxMock(options?: {
     createdExhibits,
   };
 }
+
+describe('spreadsheet import draft revisions', () => {
+  const csv = (text: string) => ({
+    originalname: 'import.csv',
+    buffer: Buffer.from(text),
+  });
+  const readingHeader = 'Lesson ID,Type,Title,Author,Why\n';
+  const questionHeader = 'Lesson ID,Type,Question,Reference answer\n';
+
+  it.each(['', 'L001,,,,'])(
+    'keeps the current revision on a zero-lesson course for template row "%s"',
+    async (row) => {
+      const { prisma, tx } = makeTxMock({
+        lessons: [],
+        learningLanguages: ['en-GB'],
+      });
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const confirmed = jest.fn();
+      const revision = draftRevision('editor', 1, confirmed);
+      await expect(
+        service.importReadings('course-1', csv(readingHeader + row), revision),
+      ).resolves.toEqual({ rowsRead: 0, added: 0, byLesson: [], errors: [] });
+      await expect(
+        service.importUnderstanding(
+          'course-1',
+          'en-GB',
+          csv(questionHeader + row),
+          undefined,
+          revision,
+        ),
+      ).resolves.toEqual({ added: 0, byLesson: {}, errors: [] });
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+      expect(confirmed.mock.calls).toEqual([[1], [1]]);
+    },
+  );
+
+  it('returns row errors and filters other lessons without marking a draft', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const readings = await service.importReadings(
+      'course-1',
+      csv(readingHeader + 'L001,Podcast,A,B,C'),
+    );
+    expect(readings).toMatchObject({
+      rowsRead: 1,
+      added: 0,
+      errors: [{ row: 2 }],
+    });
+    const questions = await service.importUnderstanding(
+      'course-1',
+      'en-GB',
+      csv(questionHeader + 'L001,Knowledge,Q,\nL002,Knowledge,Q,A'),
+      'l1',
+    );
+    expect(questions).toMatchObject({
+      added: 0,
+      errors: [{ row: 2, message: 'Reference answer is empty' }],
+    });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(tx.knowledgeQuestion.create).not.toHaveBeenCalled();
+    expect(tx.recommendedReading.create).not.toHaveBeenCalled();
+  });
+
+  it('checks stale revisions, missing courses and disabled languages even on empty templates', async () => {
+    const { prisma, tx } = makeTxMock({ learningLanguages: ['en-GB'] });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const confirmed = jest.fn();
+    await expect(
+      service.importReadings(
+        'course-1',
+        csv(readingHeader),
+        draftRevision('editor', 0, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'COURSE_STALE' },
+    });
+    await expect(
+      service.importUnderstanding(
+        'course-1',
+        'zh-CN',
+        csv(questionHeader),
+        undefined,
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' },
+    });
+    tx.$queryRaw.mockResolvedValueOnce([]);
+    await expect(
+      service.importUnderstanding(
+        'missing',
+        'en-GB',
+        csv(questionHeader),
+        undefined,
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'COURSE_NOT_FOUND' },
+    });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(confirmed).not.toHaveBeenCalled();
+  });
+
+  it.each(['readings', 'questions'])(
+    'advances once for a mixed %s import with multiple accepted rows',
+    async (kind) => {
+      const { prisma, tx } = makeTxMock();
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const confirmed = jest.fn();
+      const revision = draftRevision('editor', 1, confirmed);
+      const result =
+        kind === 'readings'
+          ? await service.importReadings(
+              'course-1',
+              csv(
+                readingHeader +
+                  'L001,Book,A,B,C\nL002,Other,D,E,F\nL002,Podcast,G,H,I',
+              ),
+              revision,
+            )
+          : await service.importUnderstanding(
+              'course-1',
+              'en-GB',
+              csv(
+                questionHeader +
+                  'L001,Knowledge,Q,A\nL002,Knowledge,Q,A\nL002,Knowledge,Q,',
+              ),
+              undefined,
+              revision,
+            );
+      expect(result).toMatchObject({ added: 2, errors: [{ row: 4 }] });
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(tx.commerceCourse.update).toHaveBeenCalledTimes(1);
+      expect(confirmed.mock.calls).toEqual([[2]]);
+    },
+  );
+
+  it('does not confirm a revision when an insert fails', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const confirmed = jest.fn();
+    tx.recommendedReading.create.mockRejectedValueOnce(
+      new Error('insert failed'),
+    );
+    await expect(
+      service.importReadings(
+        'course-1',
+        csv(readingHeader + 'L001,Book,A,B,C'),
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toThrow('insert failed');
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(confirmed).not.toHaveBeenCalled();
+  });
+});
 
 describe('CourseAuthoringService spreadsheet identity checks', () => {
   it('rejects a reused Lesson ID from another course without touching draft metadata', async () => {

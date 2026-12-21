@@ -35,7 +35,7 @@ export function issueText(locale: string, issue: Pick<CourseIssue, 'code' | 'mes
 
 export type IssueFormatCourse = Pick<CourseDetail, 'lessons'>;
 
-export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' | 'part' | 'field' | 'rowKey'>): string {
+export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' | 'part' | 'field' | 'rowKey' | 'exhibitPosition'>): string {
   const { field, step } = issue;
   switch (field) {
     case 'category': return courseText(locale, 'course.issueLabels.category');
@@ -100,7 +100,7 @@ export function issueFieldLabel(locale: string, issue: Pick<CourseIssue, 'step' 
   }
   const exhibitMatch = field.match(/^exhibits\[([^\]]+)\]\.(type|media|thumbnail|title|description|sourceText)$/);
   if (exhibitMatch) {
-    const code = exhibitMatch[1];
+    const code = issue.exhibitPosition ?? exhibitMatch[1];
     switch (exhibitMatch[2]) {
       case 'type': return courseText(locale, 'course.issueLabels.exhibitItemcodeMediaType', { itemCode: String(code) });
       case 'media': return courseText(locale, 'course.issueLabels.exhibitItemcodeFile', { itemCode: String(code) });
@@ -193,7 +193,17 @@ export function formatCourseIssue(
         : issue.lessonCode
       : stepLabel;
   const language = issue.language ? languageName(locale, issue.language) : null;
-  const field = issueFieldLabel(locale, issue);
+  // Location keys must continue to match the stored exhibit ID, including legacy imports.
+  // A live editor uses the current lesson order. Preview may have only a completeness issue.
+  let exhibitPosition = issue.exhibitPosition;
+  if (options?.course && issue.field.startsWith('exhibits[')) {
+    const key = issue.rowKey ?? issue.field.match(/^exhibits\[([^\]]+)\]/)?.[1];
+    const lesson = options.course.lessons.find(item =>
+      issue.lessonId ? item.id === issue.lessonId : item.code === issue.lessonCode);
+    const index = lesson?.exhibits.findIndex(item => item.code === key) ?? -1;
+    if (index >= 0) exhibitPosition = index + 1;
+  }
+  const field = issueFieldLabel(locale, { ...issue, exhibitPosition });
   const reason = issueReasonText(locale, issue, options?.course);
   const prefix = [lessonOrStep, language, field].filter(Boolean).join(' · ');
   return prefix ? `${prefix}${courseText(locale, 'course.issueLabels.fieldReasonSeparator')}${reason}` : reason;

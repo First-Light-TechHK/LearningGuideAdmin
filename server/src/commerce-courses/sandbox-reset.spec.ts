@@ -45,6 +45,7 @@ function makePrisma(): AnyPrisma {
     courseCodeCounter: {
       deleteMany: jest.fn().mockResolvedValue({ count: 5 }),
     },
+    courseCodeReservation: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
     $transaction: jest.fn(),
     $queryRaw: jest.fn().mockResolvedValue([
       {
@@ -320,6 +321,9 @@ describe('SandboxResetService.execute', () => {
     expect(prisma.coursePlan.deleteMany).toHaveBeenCalled();
     expect(prisma.commerceCourse.deleteMany).toHaveBeenCalled();
     expect(prisma.courseCodeCounter.deleteMany).toHaveBeenCalled();
+    expect(prisma.courseCodeReservation.deleteMany).toHaveBeenCalledWith({
+      where: { courseId: null },
+    });
     expect(prisma.sandboxResetJob.update).toHaveBeenLastCalledWith(
       expect.objectContaining({
         where: { id: 'job-1' },

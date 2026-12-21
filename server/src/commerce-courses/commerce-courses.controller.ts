@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  UnauthorizedException,
   HttpCode,
   Headers,
   Param,
@@ -56,6 +57,12 @@ import type { BackofficeRequest } from '../backoffice/nest/request-context';
 
 function actor(request: BackofficeRequest): string | null {
   return request.employee?.employeeId ?? null;
+}
+
+function uploadOwner(request: BackofficeRequest): string {
+  const owner = actor(request);
+  if (!owner) throw new UnauthorizedException();
+  return owner;
 }
 
 function wrap<T>(fn: () => Promise<T>): Promise<T> {
@@ -411,24 +418,31 @@ export class CommerceCoursesController {
   @Post(':id/media/session')
   @HttpCode(200)
   createMediaUploadSession(
+    @Req() request: BackofficeRequest,
     @Param('id') id: string,
     @Body() body: { fileName?: string; bytesTotal?: number },
   ) {
-    return this.mediaUploads.createSession(id, body ?? {});
+    return this.mediaUploads.createSession(
+      id,
+      body ?? {},
+      uploadOwner(request),
+    );
   }
 
   @Get(':id/media/sessions/:sessionId')
   mediaUploadSession(
+    @Req() request: BackofficeRequest,
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
-    return this.mediaUploads.status(id, sessionId);
+    return this.mediaUploads.status(id, sessionId, uploadOwner(request));
   }
 
   @Put(':id/media/sessions/:sessionId/chunk')
   @HttpCode(200)
   @UseInterceptors(FileInterceptor('chunk'))
   uploadMediaChunk(
+    @Req() request: BackofficeRequest,
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
     @Query('index') index: string | undefined,
@@ -439,25 +453,28 @@ export class CommerceCoursesController {
       sessionId,
       Number(index),
       file?.buffer,
+      uploadOwner(request),
     );
   }
 
   @Post(':id/media/sessions/:sessionId/complete')
   @HttpCode(200)
   completeMediaUpload(
+    @Req() request: BackofficeRequest,
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
-    return this.mediaUploads.complete(id, sessionId);
+    return this.mediaUploads.complete(id, sessionId, uploadOwner(request));
   }
 
   @Delete(':id/media/sessions/:sessionId')
   @HttpCode(200)
   cancelMediaUpload(
+    @Req() request: BackofficeRequest,
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
-    return this.mediaUploads.cancel(id, sessionId);
+    return this.mediaUploads.cancel(id, sessionId, uploadOwner(request));
   }
 
   @Post(':id/cover')
