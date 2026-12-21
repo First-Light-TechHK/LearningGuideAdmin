@@ -77,10 +77,10 @@ async function rendered(page) {
   })
 }
 
-async function expectOneLanguage(page, locale, label) {
+async function expectOneLanguage(page, locale, label, fixtureData = []) {
   const texts = await rendered(page)
   assert.deepEqual(texts.filter(value => /\{\w+\}/u.test(value)), [], label + ' unresolved interpolation')
-  const found = foreign(texts, locale, DATA)
+  const found = foreign(texts, locale, [...DATA, ...fixtureData])
   assert.deepEqual(found, [], `${label} (${locale}) 出现了另一种语言的文字`)
 }
 
@@ -119,6 +119,9 @@ async function open(locale, overrides = {}) {
     if (path === '/api/backoffice/courses/categories') return route.fulfill(ok([{ id: 'cat', name: 'Science' }]))
     if (path === '/api/backoffice/courses') return route.fulfill(ok({ courses: [SUMMARY], total: 1, page: 1, pages: 1, counts: { total: 1, draft: 0, published: 1, online: 1, hidden: 0, offline: 0, notPublished: 0 } }))
     if (path === '/api/backoffice/courses/c1') return route.fulfill(ok(DETAIL))
+    if (path === '/api/backoffice/courses/c1/lessons/l1/video-segments') {
+      return route.fulfill(ok({ videoRevision: '1', segments: [{ id: 'segment-1', assetId: 'a1', durationSeconds: 60, originalName: 'x.mp4' }] }))
+    }
     if (path === '/api/backoffice/courses/c1/trial') return route.fulfill(ok(TRIAL))
     if (path === '/api/backoffice/courses/c1/versions') return route.fulfill(ok(VERSIONS))
     if (path === '/api/backoffice/courses/c1/history') return route.fulfill(ok(HISTORY))
@@ -367,6 +370,7 @@ for (const locale of LOCALES) {
         if (await tab.count()) {
           await tab.click()
           if (name === '课程内容' || name === 'Course Content') {
+            await page.getByTestId('lesson-video-list').getByText('x.mp4').first().waitFor()
             const help = page.locator('details').filter({ hasText: 'Modeling Life' }).first()
             await help.locator('summary').click()
             await help.getByText(locale === 'zh-CN' ? '介绍状态空间的入门读物。' : 'An introduction to state spaces.').waitFor()
@@ -452,11 +456,12 @@ for (const [locale, message, expected] of [
     const { context, page } = await open(locale, { '/api/backoffice/courses/c1': () => fail(404, 'COURSE_NOT_FOUND', message) })
     try {
       await page.goto(`${base}/${locale}/course/c1`)
+      const diagnostic = '(COURSE_NOT_FOUND · HTTP 404)'
       await page.getByText(expected).first().waitFor()
       await verify(page, locale, 'course/:courseId', 'not-found', [
-        ['main p[role=alert]', 'legacy.course.loadFailure', 'text', {}, expected],
+        ['main p[role=alert]', 'legacy.course.loadFailure', 'text', {}, expected + ' ' + diagnostic],
       ], { path: 'course/c1', opposite: true })
-      await expectOneLanguage(page, locale, '课程加载失败')
+      await expectOneLanguage(page, locale, '课程加载失败', [diagnostic])
     } finally {
       await context.close()
     }
