@@ -1,4 +1,5 @@
 import { PortalProjectionService } from './portal-projection.service';
+import { lessonProjection } from './lesson-projection';
 
 const snapshot = { course: {
   slug: 'course', code: 'C001', defaultContentLanguage: 'en-GB', learningLanguages: ['en-GB', 'zh-CN'],
@@ -101,4 +102,18 @@ it('does not synthesize a zero-time trigger for an unconfigured legacy exhibit',
   expect(zero).toMatchObject({ sections: [{ lessons: [{ mediaByLanguage: {
     'en-GB': { contents: [{ nodes: [{ triggerTime: 0, triggerEndTime: 5 }] }] },
   } }] }] });
+});
+
+
+it('always projects English readings for every media language and ignores translated reading lists', () => {
+  const lesson = structuredClone(snapshot.course.lessons[0]) as any;
+  lesson.readings = [
+    { language: 'en-GB', type: 'BOOK', title: 'English book', author: null, whyRecommended: null, sortOrder: 0 },
+    { language: 'zh-CN', type: 'BOOK', title: '中文书', author: null, whyRecommended: null, sortOrder: 0 },
+  ];
+  expect(lessonProjection.resources(lesson, 'zh-CN', 'course').readings.map(item => item.title)).toEqual(['English book']);
+  lesson.readings = [
+    { language: 'zh-CN', type: 'BOOK', title: '中文书', author: null, whyRecommended: null, sortOrder: 0 },
+  ];
+  expect(lessonProjection.resources(lesson, 'zh-CN', 'course').readings).toEqual([]);
 });

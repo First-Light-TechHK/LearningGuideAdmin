@@ -209,8 +209,14 @@ export interface CourseCompleteness {
 const MODE_HAS_VIDEO = (mode: string) => mode !== 'TEXT_ONLY';
 const MODE_HAS_TEXT = (mode: string) => mode !== 'VIDEO_ONLY';
 
-/** Course Information 和 Lesson 的标题、描述始终中英文并列必填（PRD L301、L333、§20 #1 #6 #7）。 */
-const BILINGUAL_LANGUAGES = ['en-GB', 'zh-CN'] as const;
+/** Only the course's default content language is structurally required. */
+function primaryLanguage(input: Pick<CompletenessInput, 'defaultContentLanguage' | 'learningLanguages'>): string {
+  return input.defaultContentLanguage || input.learningLanguages[0] || 'en-GB';
+}
+
+function studyLanguages(input: CompletenessInput): string[] {
+  return [...new Set([primaryLanguage(input), ...input.learningLanguages])];
+}
 
 const PARTS: IssuePart[] = ['LESSON_INFO', 'STUDY', 'UNDERSTANDING'];
 
@@ -300,37 +306,42 @@ function courseInformationIssues(
   if (input.learningLanguages.length === 0)
     add('REQUIRED', 'learningLanguages', REQUIRED);
 
-  for (const language of BILINGUAL_LANGUAGES) {
-    const loc = input.localizations.find((row) => row.language === language);
-    if (!text(loc?.title)) add('REQUIRED', 'title', REQUIRED, language);
-    if (!text(loc?.shortDescription))
-      add('REQUIRED', 'shortDescription', REQUIRED, language);
-    const problem = overviewProblem(loc?.overview, language);
-    if (problem) add(problem.code, 'overview', problem.message, language);
-    else if (!text(loc?.overview))
-      add('REQUIRED', 'overview', REQUIRED, language);
-  }
+  const primary = primaryLanguage(input);
+  const primaryLoc = input.localizations.find((row) => row.language === primary);
+  if (!text(primaryLoc?.title)) add('REQUIRED', 'title', REQUIRED, primary);
+  if (!text(primaryLoc?.shortDescription))
+    add('REQUIRED', 'shortDescription', REQUIRED, primary);
+  const problem = overviewProblem(primaryLoc?.overview, primary);
+  if (problem) add(problem.code, 'overview', problem.message, primary);
+  else if (!text(primaryLoc?.overview))
+    add('REQUIRED', 'overview', REQUIRED, primary);
 
-  // 两种语言的列表按位置一一对应：每一行两边都要填；某种语言的行数少了，缺的行在这种语言里标红。
   const lists = [
     { field: 'learn', pick: (loc?: ContentLocalization) => loc?.whatYouLearn },
     { field: 'provides', pick: (loc?: ContentLocalization) => loc?.provides },
   ];
   for (const { field, pick } of lists) {
-    const byLanguage = BILINGUAL_LANGUAGES.map((language) => ({
-      language,
-      items: listOf(
-        pick(input.localizations.find((row) => row.language === language)),
-      ),
-    }));
-    const rows = Math.max(...byLanguage.map((entry) => entry.items.length));
-    for (const { language, items } of byLanguage) {
-      if (items.length < 4) add('MIN_ITEMS', field, AT_LEAST_4, language);
-      if (field === 'provides' && items.length > 6)
-        add('MAX_ITEMS', field, AT_MOST_6, language);
-      for (let index = 0; index < rows; index += 1) {
-        if (!itemText(items[index]))
-          add('REQUIRED', `${field}[${index}]`, REQUIRED, language);
+    const items = listOf(pick(primaryLoc));
+    if (items.length < 4) add('MIN_ITEMS', field, AT_LEAST_4, primary);
+    if (field === 'provides' && items.length > 6)
+      add('MAX_ITEMS', field, AT_MOST_6, primary);
+    for (const [index, item] of items.entries()) {
+      if (!itemText(item))
+        add('REQUIRED', `${field}[${index}]`, REQUIRED, primary);
+    }
+  }
+
+  // Optional translations never require completion, but copy that was filled in
+  // still has to satisfy the same format rules (e.g. overview limits).
+  for (const loc of input.localizations) {
+    if (!loc || loc.language === primary) continue;
+    const translationProblem = overviewProblem(loc.overview, loc.language);
+    if (translationProblem) {
+      add(translationProblem.code, 'overview', translationProblem.message, loc.language);
+    }
+    for (const { field, pick } of lists) {
+      if (field === 'provides' && listOf(pick(loc)).length > 6) {
+        add('MAX_ITEMS', field, AT_MOST_6, loc.language);
       }
     }
   }
@@ -387,25 +398,35 @@ function lessonIssues(
     );
   };
 
-  // Lesson info：标题、描述，中英文并列
-  for (const language of BILINGUAL_LANGUAGES) {
-    const loc = lesson.localizations.find((row) => row.language === language);
-    if (!text(loc?.title))
-      add('LESSON_INFO', 'REQUIRED', 'title', REQUIRED, { language });
-    if (!text(loc?.description))
-      add('LESSON_INFO', 'REQUIRED', 'description', REQUIRED, { language });
+  const primary = primaryLanguage(input);
+  const primaryLoc = lesson.localizations.find((row) => row.language === primary);
+  if (!text(primaryLoc?.title))
+    add('LESSON_INFO', 'REQUIRED', 'title', REQUIRED, { language: primary });
+  if (!text(primaryLoc?.description))
+    add('LESSON_INFO', 'REQUIRED', 'description', REQUIRED, { language: primary });
+  for (const loc of lesson.localizations) {
+    if (!loc) continue;
+    checkCopy('title', loc.title, 'title', { language: loc.language });
+    if (loc.language !== primary) {
+      checkCopy('description', loc.description, 'description', { language: loc.language });
+    }
   }
 
-  // Study & Exploration：按学习语言
+  // Study & Exploration：default language plus any optional translations that were authored
   const points = lesson.learningPoints ?? [];
   const triggers = lesson.triggers ?? [];
-  for (const language of input.learningLanguages) {
+  for (const language of studyLanguages(input)) {
+    const isPrimary = language === primary;
     const found = lesson.localizations.find((row) => row.language === language);
     const loc: ContentLessonLocalization = found ?? { language };
-    checkCopy('title', loc.title, 'title', { language });
     const videoPoints = points.filter(
       (lp) => lp.language === language && lp.source === 'VIDEO',
     );
+    const languageTriggers = triggers.filter(
+      (trigger) => trigger.language === language,
+    );
+    const hasAuthoredVideo = Boolean(videoId(loc)) || (loc.videoSegments?.length ?? 0) > 0 ||
+      videoPoints.length > 0 || languageTriggers.length > 0 || loc.videoDurationSeconds != null;
     // A snapshot may retain video points when a course switches mode.
     for (const [index, lp] of videoPoints.entries()) {
       const rowKey = lp.code || `#${index + 1}`;
@@ -415,7 +436,7 @@ function lessonIssues(
       });
     }
 
-    if (MODE_HAS_VIDEO(input.learningMode)) {
+    if (MODE_HAS_VIDEO(input.learningMode) && (isPrimary || hasAuthoredVideo)) {
       const segments = readLessonVideoSegments(lesson.id, language, {
         ...loc,
         videoAssetId: videoId(loc),
@@ -477,9 +498,6 @@ function lessonIssues(
         timeIssue(`${base}.timeSeconds`, lp.timeSeconds, key, lp.videoSegmentId);
       }
 
-      const languageTriggers = triggers.filter(
-        (trigger) => trigger.language === language,
-      );
       const windows = languageTriggers.map(trigger => {
         const clip = trigger.videoSegmentId ? byId.get(trigger.videoSegmentId) : segments[0];
         return {
@@ -518,7 +536,9 @@ function lessonIssues(
         { language },
       );
     }
-    if (MODE_HAS_TEXT(input.learningMode)) {
+    const textPoints = points.filter((lp) => lp.language === language && lp.source === 'TEXT');
+    const hasAuthoredText = Boolean(loc.textHtml?.trim()) || textPoints.length > 0;
+    if (MODE_HAS_TEXT(input.learningMode) && (isPrimary || hasAuthoredText)) {
       const html = loc.textHtml ?? '';
       const headings = parseTextStructure(html);
       if (headings.length === 0 && !stripHtml(html)) {
@@ -570,11 +590,11 @@ function lessonIssues(
         add('STUDY', 'FILE_BROKEN', `${base}.${field}`, FILE_BROKEN, location);
       }
     }
-    for (const language of input.learningLanguages) {
+    for (const language of studyLanguages(input)) {
       for (const field of ['title', 'description'] as const) {
         const value = localizedText(exhibit.localized, language, field);
         checkCopy(field, value, `${base}.${field}`, { language, ...location });
-        if (!value.trim())
+        if (language === primary && !value.trim())
           add('STUDY', 'REQUIRED', `${base}.${field}`, REQUIRED, {
             language,
             ...location,
@@ -709,8 +729,11 @@ function trialIssues(
       'Trial lessons must start from Lesson 1 and be consecutive.',
     );
   }
-  const defaultLanguage = input.defaultContentLanguage ?? input.learningLanguages[0] ?? 'en-GB';
-  const languages = input.learningLanguages.length ? input.learningLanguages : [defaultLanguage];
+  const defaultLanguage = primaryLanguage(input);
+  const languages = [...new Set([
+    defaultLanguage,
+    ...(input.learningLanguages.length ? input.learningLanguages : [defaultLanguage]),
+  ])];
   for (const row of trialRows) {
     const at = ordered.find(({ lesson }) => lesson.id === row.lessonId);
     if (row.status === 'LOCKED')
@@ -728,9 +751,18 @@ function trialIssues(
         at,
       );
     for (const language of languages) {
-      const videoCutoff = trialCutoffFor(row.videoCutoffByLanguage, language, defaultLanguage, row.videoCutoffSeconds);
-      const localization = at?.lesson.localizations.find((loc) => loc.language === language);
-      const videoDuration = lessonVideoDuration(row.lessonId, language, localization);
+      const ownVideo = row.videoCutoffByLanguage &&
+        Object.prototype.hasOwnProperty.call(row.videoCutoffByLanguage, language)
+        ? row.videoCutoffByLanguage[language] : undefined;
+      const videoSourceLanguage = language !== defaultLanguage && ownVideo == null
+        ? defaultLanguage : language;
+      const videoCutoff = language === defaultLanguage
+        ? trialCutoffFor(row.videoCutoffByLanguage, language, defaultLanguage, row.videoCutoffSeconds)
+        : ownVideo != null
+          ? ownVideo
+          : trialCutoffFor(row.videoCutoffByLanguage, defaultLanguage, defaultLanguage, row.videoCutoffSeconds);
+      const localization = at?.lesson.localizations.find((loc) => loc.language === videoSourceLanguage);
+      const videoDuration = lessonVideoDuration(row.lessonId, videoSourceLanguage, localization);
       if (
         MODE_HAS_VIDEO(input.learningMode) &&
         (videoCutoff === null || !Number.isInteger(videoCutoff) || videoCutoff <= 0 ||
@@ -738,11 +770,20 @@ function trialIssues(
       ) {
         add('TRIAL_VIDEO_CUTOFF', 'trial.cutoff.video', 'Video trial cut-off must be within the video duration.', at, language);
       }
-      const textCutoff = trialCutoffFor(row.textCutoffByLanguage, language, defaultLanguage, row.textCutoffLearningPointId);
+      const ownText = row.textCutoffByLanguage &&
+        Object.prototype.hasOwnProperty.call(row.textCutoffByLanguage, language)
+        ? row.textCutoffByLanguage[language] : undefined;
+      const textSourceLanguage = language !== defaultLanguage && ownText == null
+        ? defaultLanguage : language;
+      const textCutoff = language === defaultLanguage
+        ? trialCutoffFor(row.textCutoffByLanguage, language, defaultLanguage, row.textCutoffLearningPointId)
+        : ownText != null
+          ? ownText
+          : trialCutoffFor(row.textCutoffByLanguage, defaultLanguage, defaultLanguage, row.textCutoffLearningPointId);
       if (
         MODE_HAS_TEXT(input.learningMode) &&
         (!textCutoff || (row.learningPoints &&
-          !row.learningPoints.some((lp) => lp.language === language && lp.id === textCutoff)))
+          !row.learningPoints.some((lp) => lp.language === textSourceLanguage && lp.id === textCutoff)))
       ) {
         add('TRIAL_TEXT_CUTOFF', 'trial.cutoff.text', 'Text trial cut-off is required.', at, language);
       }

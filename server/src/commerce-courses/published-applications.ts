@@ -4,7 +4,7 @@ import {
   type VersionSnapshot,
   snapshotToCompletenessInput,
   isVersionSnapshot,
-  snapshotUnderstanding,
+  snapshotUnderstandingCandidates,
 } from './version-snapshot';
 
 export function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
@@ -81,25 +81,28 @@ export function publishedApplications(snapshot: unknown) {
   ];
   return lessons.flatMap((lesson) => {
     return languages.flatMap((language) => {
-      const test = snapshotUnderstanding(
-        lesson,
-        language,
-        defaultContentLanguage,
-      ).applicationTest;
-      if (
-        !test?.enabled ||
-        !applicationQuestions(test).length ||
-        !applicationQuestions(test).every(q => q.question.trim() && q.referenceAnswer.trim())
-      )
-        return [];
-      return [
-        {
+      // Requested -> default -> en-GB -> every other listed language. The
+      // first enabled, well-formed application definition wins.
+      const languagesToTry = [
+        ...new Set([language, defaultContentLanguage, 'en-GB', ...languages]),
+      ];
+      for (const candidateLanguage of languagesToTry) {
+        const test = snapshotUnderstandingCandidates(
+          lesson,
+          candidateLanguage,
+          defaultContentLanguage,
+        )[0].understanding.applicationTest;
+        if (!test?.enabled) continue;
+        const rows = applicationQuestions(test);
+        if (!rows.length || !rows.every(q => q.question.trim() && q.referenceAnswer.trim())) continue;
+        return [{
           lessonId: lesson.id,
           code: lesson.code,
           language,
           test: { ...test, referenceAnswer: test.referenceAnswer ?? '' },
-        },
-      ];
+        }];
+      }
+      return [];
     });
   });
 }
