@@ -55,6 +55,21 @@ describe('AiChatLogger（§4.4.2 第 7 步）', () => {
     mockedAppend.mockReset().mockResolvedValue(undefined);
   });
 
+  it('records elapsed stages on interrupted learner requests', async () => {
+    const timingMs = { release: 8, teaching: 89_992, retrieval: 32 };
+    await new AiChatLogger().write({
+      ...entry,
+      status: 'error',
+      channel: 'learner',
+      timingMs,
+      deadlineExceeded: true,
+    });
+    expect(JSON.parse(mockedAppend.mock.calls[0][1] as string)).toMatchObject({
+      timingMs,
+      deadlineExceeded: true,
+    });
+  });
+
   it('按自然日追加一行 JSON，只保留预览与字符数', async () => {
     await new AiChatLogger().write(entry);
 
