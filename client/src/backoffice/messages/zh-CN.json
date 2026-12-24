@@ -1305,7 +1305,13 @@
       "viewExhibit": "查看展品",
       "unlinkExhibit": "解除展品关联",
       "missingExhibitLink": "有展品关联已失效，请选中后更换或解除关联。",
-      "modelLearnerPreview": "请在学员预览中查看模型。"
+      "modelLearnerPreview": "请在学员预览中查看模型。",
+      "font": "字体",
+      "fontButtonTitle": "为选中的文字或段落设置字体",
+      "defaultFont": "默认字体",
+      "fontGroupRational": "理性",
+      "fontGroupLiterary": "文艺",
+      "fontAllCaps": "全大写"
     },
     "labels": {
       "chinese": "中文",

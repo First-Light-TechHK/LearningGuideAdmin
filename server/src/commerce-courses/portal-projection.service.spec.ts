@@ -1,6 +1,7 @@
 import { PortalProjectionService } from './portal-projection.service';
 import { computeCompleteness } from './completeness';
-import { snapshotToCompletenessInput, type VersionSnapshot } from './version-snapshot';
+import { captureVersionSnapshot, snapshotToCompletenessInput, type VersionSnapshot } from './version-snapshot';
+import { parseTextStructure } from './text-structure';
 
 function buildSnapshot(
   overrides?: Partial<VersionSnapshot['course']>,
@@ -604,5 +605,77 @@ describe('published Study & Exploration visibility', () => {
     const publish = computeCompleteness(snapshotToCompletenessInput(snapshot, { trialEnabled: false, trialRows: [] }));
     expect(publish.canPublish).toBe(false);
     expect(publish.issues.filter(issue => issue.code === 'DELIVERY_TEXT_INVALID')).toHaveLength(3);
+  });
+});
+
+describe('course fonts through published projection and snapshots', () => {
+  const html =
+    '<h1 data-lp="T1"><span data-font="albert-sans">Intro</span></h1>' +
+    '<p data-font="jost">Public <strong>body</strong></p>' +
+    '<h1 data-lp="T2">Outro</h1>' +
+    '<p><span data-font="default">Paid</span></p>';
+
+  it('projects contents.html and the trial preview slice with data-font intact', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].localizations[0].textHtml = html;
+    snapshot.course.lessons[0].learningPoints.push(
+      { language: 'en-GB', code: 'T1', title: 'Intro', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 2 },
+      { language: 'en-GB', code: 'T2', title: 'Outro', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 3 },
+    );
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'C012', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        localizations: snapshot.course.localizations, trialEnabled: true,
+        lessons: [{ id: 'lesson-1', learningPoints: [
+          { id: 'lp-t1', language: 'en-GB', code: 'T1' },
+          { id: 'lp-t2', language: 'en-GB', code: 'T2' },
+        ] }],
+        trialRows: [{ lessonId: 'lesson-1', status: 'READY', videoCutoffSeconds: 4,
+          textCutoffLearningPointId: 'lp-t1', confirmedTextCutoffCode: 'T1',
+          videoCutoffByLanguage: { 'en-GB': 4 }, textCutoffByLanguage: { 'en-GB': 'lp-t1' } }],
+        plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lesson = detail!.sections[0].lessons[0] as any;
+    const text = lesson.mediaByLanguage['en-GB'].contents.find((item: { type: string }) => item.type === 'text');
+    expect(text.html).toBe(html);
+    expect(text.previewHtml).toBe(
+      '<h1 data-lp="T1"><span data-font="albert-sans">Intro</span></h1>' +
+        '<p data-font="jost">Public <strong>body</strong></p>',
+    );
+    expect(lesson.mediaByLanguage['en-GB'].textCutoffCode).toBe('T1');
+    expect(parseTextStructure(html).map(({ code, title }) => ({ code, title }))).toEqual([
+      { code: 'T1', title: 'Intro' },
+      { code: 'T2', title: 'Outro' },
+    ]);
+  });
+
+  it('captures data-font text verbatim in version snapshots', async () => {
+    const captured = await captureVersionSnapshot({
+      commerceCourse: {
+        findUnique: async () => ({
+          code: 'C012', slug: 'workplace-communication', categoryId: 'cat-1', coverAssetId: null,
+          learningMode: 'TEXT_ONLY', defaultContentLanguage: 'en-GB', learningLanguages: ['en-GB'],
+          localizations: [],
+          lessons: [{
+            id: 'lesson-1', code: 'L001', sortOrder: 1,
+            localizations: [{
+              language: 'en-GB', title: 'Lesson 1', description: null,
+              videoAssetId: null, videoDurationSeconds: null, textHtml: html,
+              textLearningPoints: null, videoSegments: [],
+            }],
+            exhibits: [], learningPoints: [], triggers: [], readings: [], questions: [], applicationTests: [],
+          }],
+        }),
+      },
+    } as never, 'course-uuid-1');
+    expect(captured.course.lessons[0].localizations[0].textHtml).toBe(html);
   });
 });

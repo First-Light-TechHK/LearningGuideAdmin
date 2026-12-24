@@ -35,7 +35,71 @@ const NUMBERED_HEADING = /^\s*(\d+(?:\.\d+)*)[.、]?\s+(\S[\s\S]*)$/;
 const EMPTY_PARAGRAPH = /<p>\s*<\/p>/gi;
 const SINGLE_CELL_TABLE =
   /<table>\s*<tr>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>\s*<\/table>/gi;
-const BOLD_ONLY_PARAGRAPH = /<p>\s*<strong>([\s\S]*?)<\/strong>\s*<\/p>/gi;
+const BOLD_ONLY_PARAGRAPH =
+  /<p>\s*(?:<span data-font="([^"]+)">\s*)?<strong>([\s\S]*?)<\/strong>\s*(?:<\/span>\s*)?<\/p>/gi;
+
+/**
+ * Word 字体名 → 课程正文字体 id（与 Portal/Admin 的 data-font 白名单一致）。
+ * 不支持的字体不写 data-font，阅读时自然回落默认字体。
+ */
+const COURSE_FONT_BY_NAME = new Map<string, string>([
+  ['albert sans', 'albert-sans'],
+  ['jost', 'jost'],
+  ['castoro titling', 'castoro-titling'],
+  ['libre baskerville', 'libre-baskerville'],
+]);
+
+const COURSE_FONT_IDS = new Set(COURSE_FONT_BY_NAME.values());
+
+/** mammoth 1.13 的 html path 支持 span[data-font='…']，把合成样式名映射成 span。 */
+const COURSE_FONT_STYLE_MAP = [
+  "r[style-name='course-font:albert-sans'] => span[data-font='albert-sans']",
+  "r[style-name='course-font:jost'] => span[data-font='jost']",
+  "r[style-name='course-font:castoro-titling'] => span[data-font='castoro-titling']",
+  "r[style-name='course-font:libre-baskerville'] => span[data-font='libre-baskerville']",
+];
+
+function courseFontId(font: string): string | null {
+  const key = font.trim().replace(/\s+/g, ' ').toLowerCase();
+  return COURSE_FONT_BY_NAME.get(key) ?? null;
+}
+
+type MammothNode = {
+  type?: string;
+  children?: unknown[];
+  font?: string | null;
+  styleName?: string | null;
+  isBold?: boolean;
+};
+
+/**
+ * mammoth 的 run.font 只读 w:rFonts/@w:ascii（hAnsi / eastAsia 不读取）。
+ * 命中文名单的 run 设一个合成 styleName，交给 styleMap 输出 span[data-font]；
+ * 已有其他字符样式（Strong 除外）的 run 保持原样，避免改变现有 Word 样式行为。
+ */
+function transformCourseFonts(element: unknown): unknown {
+  if (!element || typeof element !== 'object') return element;
+  const node = element as MammothNode;
+  let next = node;
+  if (Array.isArray(node.children)) {
+    const source = node.children;
+    const children = source.map(transformCourseFonts);
+    if (children.some((child, index) => child !== source[index])) {
+      next = { ...next, children };
+    }
+  }
+  if (next.type === 'run' && typeof next.font === 'string') {
+    const id = courseFontId(next.font);
+    if (id && (!next.styleName || next.styleName === 'Strong')) {
+      next = {
+        ...next,
+        styleName: `course-font:${id}`,
+        ...(next.styleName === 'Strong' ? { isBold: true } : {}),
+      };
+    }
+  }
+  return next;
+}
 
 function stripTags(html: string): string {
   return html
@@ -82,7 +146,7 @@ export function normalizeDocxHtml(
 
   if (options.promoteBoldNumbered) {
     const seenNumbers = new Set<string>();
-    out = out.replace(BOLD_ONLY_PARAGRAPH, (full, inner: string) => {
+    out = out.replace(BOLD_ONLY_PARAGRAPH, (full, fontId: string | undefined, inner: string) => {
       const text = stripTags(inner);
       const match = NUMBERED_HEADING.exec(text);
       if (!match) return full;
@@ -91,7 +155,10 @@ export function normalizeDocxHtml(
       seenNumbers.add(code);
       const title = match[2].trim();
       if (!title) return full;
-      return `<h1>${escapeHtml(title)}</h1>`;
+      const escaped = escapeHtml(title);
+      return fontId && COURSE_FONT_IDS.has(fontId)
+        ? `<h1><span data-font="${fontId}">${escaped}</span></h1>`
+        : `<h1>${escaped}</h1>`;
     });
   }
 
@@ -132,7 +199,14 @@ export async function convertDocxToHtml(
         throw error;
       }
     });
-    const result = await mammoth.convertToHtml({ buffer: bytes }, convertImage ? { convertImage } : {});
+    const result = await mammoth.convertToHtml(
+      { buffer: bytes },
+      {
+        styleMap: COURSE_FONT_STYLE_MAP,
+        transformDocument: transformCourseFonts,
+        ...(convertImage ? { convertImage } : {}),
+      },
+    );
     // Mammoth reports callback errors in messages and can still return partial HTML.
     if (imageFailed || result.messages.some(message => message.type === 'error')) {
       throw new Error('Word document conversion failed.');

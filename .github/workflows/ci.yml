@@ -155,6 +155,8 @@ jobs:
       - run: npm run test:e2e:course-layout
       - name: Verify text and image exhibit linking in Chromium
         run: npm run test:e2e:inline-exhibit
+      - name: Verify course text fonts in Chromium
+        run: npm run test:e2e:text-fonts
       - name: Verify application question editing and recovery in Chromium
         run: npm run test:e2e:application-multi
       - name: Check navigation, publishing and bilingual course exports

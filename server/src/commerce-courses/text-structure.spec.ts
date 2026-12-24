@@ -5,6 +5,7 @@ import {
   stampLearningPoints,
   previewTextThroughPoint,
 } from './text-structure';
+import { writeLessonFields } from './study-write';
 
 describe('parseTextStructure', () => {
   it('reads the learning point code the server stamped on a heading', () => {
@@ -289,5 +290,70 @@ describe('previewTextThroughPoint', () => {
     expect(previewTextThroughPoint(opening + ending, 'missing', [])).toBe('');
     expect(previewTextThroughPoint(opening + opening + ending, 'T1', [])).toBe('');
     expect(previewTextThroughPoint(opening + ending, null, [])).toBe('');
+  });
+});
+
+describe('course fonts in saved text and preview slices', () => {
+  it('reads a learning point title from an H1 that contains font spans', () => {
+    const points = parseTextStructure(
+      '<h1 data-lp="T3"><span data-font="albert-sans">Why it matters</span></h1>' +
+        '<p><span data-font="jost">Because.</span></p>',
+    );
+    expect(points).toEqual([
+      { code: 'T3', title: 'Why it matters', hasBody: true, index: 0 },
+    ]);
+  });
+
+  it('stamps the H1 without disturbing nested font spans', () => {
+    const html =
+      '<h1><span data-font="jost">Opening</span></h1>' +
+      '<p data-font="libre-baskerville">Body <span data-font="default">reset</span></p>';
+    expect(stampLearningPoints(html, ['T1'])).toBe(
+      '<h1 data-lp="T1"><span data-font="jost">Opening</span></h1>' +
+        '<p data-font="libre-baskerville">Body <span data-font="default">reset</span></p>',
+    );
+  });
+
+  it('keeps font attributes in a trial preview slice whose cutoff heading has inline fonts', () => {
+    const opening =
+      '<h1 data-lp="T1"><span data-font="albert-sans">Opening</span></h1>' +
+      '<p data-font="jost">Public <span data-font="default">body</span></p>';
+    const ending = '<h1 data-lp="T2">Ending</h1><p>Private</p>';
+    expect(previewTextThroughPoint(opening + ending, 'T1', [])).toBe(opening);
+  });
+
+  it('saves font attributes verbatim while stamping the H1 and keeping its title text', async () => {
+    const html =
+      '<h1><span data-font="albert-sans">Opening</span></h1>' +
+      '<p data-font="jost">Body <span data-font="default">reset</span></p>';
+    const stamped =
+      '<h1 data-lp="T1"><span data-font="albert-sans">Opening</span></h1>' +
+      '<p data-font="jost">Body <span data-font="default">reset</span></p>';
+    const upsert = jest.fn().mockResolvedValue({});
+    const update = jest.fn().mockResolvedValue({});
+    const create = jest.fn().mockResolvedValue({});
+    const deleteMany = jest.fn().mockResolvedValue({ count: 0 });
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 'lp-1', code: 'T1', title: 'Opening', source: 'TEXT', anchorHeading: 'Opening', sortOrder: 0 },
+    ]);
+    const tx = {
+      lessonLocalization: { upsert, update },
+      learningPoint: { findMany, create, deleteMany },
+      $queryRaw: jest.fn().mockResolvedValue([{ n: 1 }]),
+    };
+    await writeLessonFields(tx as never, 'lesson-1', 'en-GB', { textHtml: html });
+    expect(upsert).toHaveBeenCalledWith({
+      where: { lessonId_language: { lessonId: 'lesson-1', language: 'en-GB' } },
+      create: { lessonId: 'lesson-1', language: 'en-GB', title: '', description: null, textHtml: html },
+      update: { textHtml: html },
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith({
+      where: { lessonId_language: { lessonId: 'lesson-1', language: 'en-GB' } },
+      data: {
+        textHtml: stamped,
+        textLearningPoints: [{ code: 'T1', heading: 'Opening', level: 1 }],
+      },
+    });
   });
 });

@@ -1,8 +1,20 @@
 import { courseText } from '../../lib/i18n/courseText';
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 type Asset = { id: string };
+import {
+  COURSE_DEFAULT_FONT_STACK,
+  COURSE_FONTS,
+  DEFAULT_FONT_COMMAND,
+  applyFontToCollapsedCaret,
+  courseFontById,
+  courseFontStack,
+  fontValueAtSelection,
+  normalizeEditorFonts,
+  removeEmptyFontSpans,
+  type CourseFontValue,
+} from '../../lib/courseFonts';
 import { uploadFileWithProgress } from '../../lib/upload';
 import { Modal } from './shared';
 import { buttonStyle, exhibitTypeLabel, inputStyle } from './shared-utils';
@@ -17,6 +29,129 @@ function escapeHtml(value: string) {
       default: return '&#39;';
     }
   });
+}
+
+type SelectionPoint = { path: number[]; offset: number };
+type SelectionEnds = { start: SelectionPoint | null; end: SelectionPoint | null };
+type EditorSnapshot = SelectionEnds & { html: string };
+type EditorHistory = {
+  undo: EditorSnapshot[];
+  redo: EditorSnapshot[];
+  current: EditorSnapshot;
+  lastKey: string | null;
+  lastAt: number;
+  pendingSelection: SelectionEnds | null;
+};
+
+const MAX_HISTORY = 200;
+const TYPING_COALESCE_MS = 700;
+
+function selectionPoint(editor: HTMLElement, node: Node, offset: number): SelectionPoint | null {
+  if (node !== editor && !editor.contains(node)) return null;
+  const path: number[] = [];
+  let current: Node | null = node;
+  while (current && current !== editor) {
+    const parent: Node | null = current.parentNode;
+    if (!parent) return null;
+    const index = Array.prototype.indexOf.call(parent.childNodes, current);
+    if (index < 0) return null;
+    path.unshift(index);
+    current = parent;
+  }
+  return current === editor ? { path, offset } : null;
+}
+
+function nodeAtPoint(editor: HTMLElement, point: SelectionPoint): Node | null {
+  let node: Node = editor;
+  for (const index of point.path) {
+    const next = node.childNodes[index];
+    if (!next) return null;
+    node = next;
+  }
+  return node;
+}
+
+function selectionPoints(editor: HTMLElement): SelectionEnds {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection || selection.rangeCount === 0) return { start: null, end: null };
+  const range = selection.getRangeAt(0);
+  if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return { start: null, end: null };
+  return {
+    start: selectionPoint(editor, range.startContainer, range.startOffset),
+    end: selectionPoint(editor, range.endContainer, range.endOffset),
+  };
+}
+
+function captureSnapshot(editor: HTMLElement): EditorSnapshot {
+  return { html: editor.innerHTML, ...selectionPoints(editor) };
+}
+
+function samePoint(a: SelectionPoint | null, b: SelectionPoint | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.offset !== b.offset || a.path.length !== b.path.length) return false;
+  return a.path.every((value, index) => value === b.path[index]);
+}
+
+function sameSelection(a: SelectionEnds, b: SelectionEnds): boolean {
+  return samePoint(a.start, b.start) && samePoint(a.end, b.end);
+}
+
+function restoreSnapshot(editor: HTMLElement, snapshot: EditorSnapshot) {
+  if (editor.innerHTML !== snapshot.html) editor.innerHTML = snapshot.html;
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection || !snapshot.start || !snapshot.end) return;
+  const startNode = nodeAtPoint(editor, snapshot.start);
+  const endNode = nodeAtPoint(editor, snapshot.end);
+  if (!startNode || !endNode) return;
+  const clampOffset = (node: Node, offset: number) => {
+    const max = node.nodeType === 3 ? node.textContent?.length ?? 0 : node.childNodes.length;
+    return Math.max(0, Math.min(offset, max));
+  };
+  try {
+    const range = editor.ownerDocument.createRange();
+    range.setStart(startNode, clampOffset(startNode, snapshot.start.offset));
+    range.setEnd(endNode, clampOffset(endNode, snapshot.end.offset));
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } catch {
+    // The restored content is authoritative; ignore a stale selection path.
+  }
+}
+
+function typingCoalesceKey(inputType: string): string | null {
+  if (
+    inputType === 'insertText' || inputType === 'insertCompositionText' ||
+    inputType === 'deleteContentBackward' ||
+    inputType === 'deleteContentForward'
+  ) {
+    return inputType;
+  }
+  return null;
+}
+
+function recordHistoryEdit(
+  history: EditorHistory,
+  before: EditorSnapshot,
+  editor: HTMLElement,
+  coalesceKey: string | null = null,
+) {
+  const after = captureSnapshot(editor);
+  if (after.html !== before.html) {
+    const merged =
+      coalesceKey !== null &&
+      history.lastKey === coalesceKey &&
+      Date.now() - history.lastAt < TYPING_COALESCE_MS &&
+      history.undo.length > 0;
+    if (!merged) {
+      history.undo.push(before);
+      if (history.undo.length > MAX_HISTORY) history.undo.shift();
+    }
+    history.redo = [];
+  }
+  history.current = after;
+  history.lastKey = coalesceKey;
+  history.lastAt = Date.now();
+  history.pendingSelection = null;
 }
 
 export function TextEditor({
@@ -42,11 +177,19 @@ export function TextEditor({
   const rangeRef = useRef<Range | null>(null);
   const crossedEditor = useRef(false);
   const interactionRevision = useRef(0);
+  const historyRef = useRef<EditorHistory | null>(null);
+  const suppressInputRef = useRef(false);
+  const previousLanguageRef = useRef<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [busyDocx, setBusyDocx] = useState(false);
   const [busyImage, setBusyImage] = useState(false);
   const [viewing, setViewing] = useState<Exhibit | null>(null);
+  const [fontMenuOpen, setFontMenuOpen] = useState(false);
+  const [currentFont, setCurrentFont] = useState<CourseFontValue>('default');
+  const [hoveredFont, setHoveredFont] = useState<CourseFontValue | null>(null);
+  const fontMenuRef = useRef<HTMLDivElement | null>(null);
+  const fontMenuId = useId();
   const imageTarget = useRef<HTMLImageElement | null>(null);
   const imageSelection = useRef<Range | null>(null);
   const linkTarget = useRef<HTMLElement | null>(null);
@@ -83,6 +226,212 @@ export function TextEditor({
       doc.removeEventListener('pointerup', finish, true);
     };
   }, []);
+
+  useEffect(() => {
+    const doc = editorRef.current?.ownerDocument ?? document;
+    const sync = () => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      const selection = doc.defaultView?.getSelection() ?? null;
+      if (!selection || selection.rangeCount === 0 || !selection.anchorNode || !editor.contains(selection.anchorNode)) return;
+      const next = fontValueAtSelection(editor, selection);
+      setCurrentFont((previous) => (previous === next ? previous : next));
+      const history = historyRef.current;
+      if (history && !suppressInputRef.current && !history.pendingSelection) {
+        const points = selectionPoints(editor);
+        if (!sameSelection(points, history.current)) {
+          history.lastKey = null;
+          history.lastAt = 0;
+          history.current = { ...history.current, ...points };
+        }
+      }
+    };
+    doc.addEventListener('selectionchange', sync);
+    return () => doc.removeEventListener('selectionchange', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!fontMenuOpen) return;
+    const doc = editorRef.current?.ownerDocument ?? document;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFontMenuOpen(false);
+    };
+    const onMouseDown = (event: Event) => {
+      const wrapper = fontMenuRef.current;
+      const target = event.target;
+      if (wrapper && target instanceof Node && !wrapper.contains(target)) setFontMenuOpen(false);
+    };
+    doc.addEventListener('keydown', onKeyDown);
+    doc.addEventListener('mousedown', onMouseDown, true);
+    return () => {
+      doc.removeEventListener('keydown', onKeyDown);
+      doc.removeEventListener('mousedown', onMouseDown, true);
+    };
+  }, [fontMenuOpen]);
+
+  function syncCurrentFont() {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || !selection.anchorNode || !editor.contains(selection.anchorNode)) return;
+    const next = fontValueAtSelection(editor, selection);
+    setCurrentFont((previous) => (previous === next ? previous : next));
+  }
+
+  function normalizeEditor(editor: HTMLElement, existing?: ReadonlySet<Element>) {
+    normalizeEditorFonts(editor, existing);
+    removeEmptyFontSpans(editor);
+  }
+
+  function rememberSelection() {
+    const selection = window.getSelection();
+    if (selection && selection.rangeCount > 0) rangeRef.current = selection.getRangeAt(0).cloneRange();
+  }
+
+  function resetHistory(editor: HTMLElement) {
+    historyRef.current = {
+      undo: [],
+      redo: [],
+      current: captureSnapshot(editor),
+      lastKey: null,
+      lastAt: 0,
+      pendingSelection: null,
+    };
+  }
+
+  function ensureHistory(editor: HTMLElement): EditorHistory {
+    if (!historyRef.current) resetHistory(editor);
+    return historyRef.current!;
+  }
+
+  function recordEdit(before: EditorSnapshot, editor: HTMLElement, coalesceKey: string | null = null) {
+    recordHistoryEdit(ensureHistory(editor), before, editor, coalesceKey);
+  }
+
+  function applyHistoryStep(direction: 'undo' | 'redo') {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const history = ensureHistory(editor);
+    const snapshot = direction === 'undo' ? history.undo.pop() : history.redo.pop();
+    if (!snapshot) return;
+    const current = captureSnapshot(editor);
+    if (direction === 'undo') history.redo.push(current);
+    else history.undo.push(current);
+    editor.focus();
+    restoreSnapshot(editor, snapshot);
+    history.current = captureSnapshot(editor);
+    history.lastKey = null;
+    history.lastAt = 0;
+    history.pendingSelection = null;
+    imageTarget.current = null;
+    linkTarget.current = null;
+    setSelectionKind('none');
+    setCurrentFont(fontValueAtSelection(editor, editor.ownerDocument.getSelection()));
+    rememberSelection();
+    onChange(editor.innerHTML);
+  }
+
+  function handleEditorInput(editor: HTMLElement, nativeEvent: Event) {
+    if (suppressInputRef.current) return;
+    const inputType = 'inputType' in nativeEvent ? (nativeEvent as InputEvent).inputType ?? '' : '';
+    normalizeEditor(editor);
+    const history = ensureHistory(editor);
+    const before: EditorSnapshot = {
+      html: history.current.html,
+      start: history.pendingSelection?.start ?? history.current.start,
+      end: history.pendingSelection?.end ?? history.current.end,
+    };
+    recordEdit(before, editor, typingCoalesceKey(inputType));
+    setCurrentFont(fontValueAtSelection(editor, window.getSelection()));
+    onChange(editor.innerHTML);
+  }
+
+  function handleBeforeInput(event: InputEvent) {
+    const editor = editorRef.current;
+    if (!editor) return;
+    if (event.inputType === 'historyUndo') {
+      event.preventDefault();
+      applyHistoryStep('undo');
+      return;
+    }
+    if (event.inputType === 'historyRedo') {
+      event.preventDefault();
+      applyHistoryStep('redo');
+      return;
+    }
+    if (suppressInputRef.current) return;
+    ensureHistory(editor).pendingSelection = selectionPoints(editor);
+  }
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const onBeforeInput = (event: Event) => handleBeforeInput(event as InputEvent);
+    editor.addEventListener('beforeinput', onBeforeInput);
+    return () => editor.removeEventListener('beforeinput', onBeforeInput);
+  });
+
+  function applyFont(value: CourseFontValue) {
+    setFontMenuOpen(false);
+    setHoveredFont(null);
+    const editor = editorRef.current;
+    if (!editor) return;
+    const selection = window.getSelection();
+    if (!selection) return;
+    const current = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    let range = current && editor.contains(current.commonAncestorContainer) ? current.cloneRange() : null;
+    if (!range && rangeRef.current && editor.contains(rangeRef.current.commonAncestorContainer)) {
+      range = rangeRef.current.cloneRange();
+    }
+    if (!range) return;
+    editor.focus();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const active = selection.getRangeAt(0);
+    const before = captureSnapshot(editor);
+    suppressInputRef.current = true;
+    try {
+      if (active.collapsed) {
+        if (!applyFontToCollapsedCaret(editor, selection, value)) {
+          rememberSelection();
+          return;
+        }
+      } else {
+        const existing = new Set<Element>(Array.from(editor.querySelectorAll('font[face], span[style*="font-family"]')));
+        document.execCommand('styleWithCSS', false, 'false');
+        document.execCommand(
+          'fontName',
+          false,
+          value === 'default' ? DEFAULT_FONT_COMMAND : courseFontById(value)?.family ?? '',
+        );
+        const afterCommand = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+        const startBoundary = afterCommand ? { node: afterCommand.startContainer, offset: afterCommand.startOffset } : null;
+        const endBoundary = afterCommand ? { node: afterCommand.endContainer, offset: afterCommand.endOffset } : null;
+        normalizeEditor(editor, existing);
+        // Moving child nodes into the normalized span can collapse Chromium's
+        // live range; restore the selected text boundaries recorded right after
+        // the command.
+        if (startBoundary && endBoundary && editor.contains(startBoundary.node) && editor.contains(endBoundary.node)) {
+          try {
+            const restored = editor.ownerDocument.createRange();
+            restored.setStart(startBoundary.node, startBoundary.offset);
+            restored.setEnd(endBoundary.node, endBoundary.offset);
+            selection.removeAllRanges();
+            selection.addRange(restored);
+          } catch {
+            // Keep the browser's selection if the recorded boundary became invalid.
+          }
+        }
+      }
+      removeEmptyFontSpans(editor);
+    } finally {
+      suppressInputRef.current = false;
+    }
+    recordEdit(before, editor);
+    setCurrentFont(value);
+    rememberSelection();
+    onChange(editor.innerHTML);
+  }
 
   function updateSelectionKind() {
     const image = imageTarget.current;
@@ -161,8 +510,10 @@ export function TextEditor({
   }
 
   function unlink() {
+    const editor = editorRef.current;
     const target = linkTarget.current || imageTarget.current;
-    if (!target || !editorRef.current?.contains(target)) return;
+    if (!editor || !target || !editor.contains(target)) return;
+    const before = captureSnapshot(editor);
     target.removeAttribute('data-exhibit-id');
     target.removeAttribute('data-exhibit-code');
     if (target.tagName === 'SPAN') target.replaceWith(...Array.from(target.childNodes));
@@ -172,7 +523,9 @@ export function TextEditor({
     }
     linkTarget.current = null;
     updateSelectionKind();
-    onChange(editorRef.current.innerHTML);
+    normalizeEditor(editor);
+    recordEdit(before, editor);
+    onChange(editor.innerHTML);
   }
 
   async function uploadImage(file: File, replace: boolean) {
@@ -196,14 +549,24 @@ export function TextEditor({
         return;
       }
       const src = `/api/backoffice/courses/${courseId}/media/${result.data.id}`;
+      let before: EditorSnapshot | null = null;
       if (replace && target && editor.contains(target)) {
+        before = captureSnapshot(editor);
         target.src = src;
         target.alt = file.name;
       } else if (!replace) {
         rangeRef.current = insertionRange;
         restoreSelection();
-        document.execCommand('insertHTML', false, `<img src="${escapeHtml(src)}" alt="${escapeHtml(file.name)}">`);
+        before = captureSnapshot(editor);
+        suppressInputRef.current = true;
+        try {
+          document.execCommand('insertHTML', false, `<img src="${escapeHtml(src)}" alt="${escapeHtml(file.name)}">`);
+        } finally {
+          suppressInputRef.current = false;
+        }
       } else return;
+      normalizeEditor(editor);
+      if (before) recordEdit(before, editor);
       onChange(editor.innerHTML);
     } finally { setBusyImage(false); }
   }
@@ -213,7 +576,12 @@ export function TextEditor({
   useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
-    if (editor.innerHTML !== value) editor.innerHTML = value;
+    const contentChanged = editor.innerHTML !== value;
+    if (contentChanged) editor.innerHTML = value;
+    if (contentChanged || previousLanguageRef.current !== language || !historyRef.current) {
+      resetHistory(editor);
+    }
+    previousLanguageRef.current = language;
   }, [value, language]);
 
   function keepEditorSelection(event: MouseEvent<HTMLButtonElement>) {
@@ -239,14 +607,17 @@ export function TextEditor({
       selection.removeAllRanges();
       selection.addRange(rangeRef.current);
     }
-    document.execCommand(name, false, argument);
+    const before = captureSnapshot(editor);
+    suppressInputRef.current = true;
+    try {
+      document.execCommand(name, false, argument);
+      normalizeEditor(editor);
+    } finally {
+      suppressInputRef.current = false;
+    }
+    recordEdit(before, editor);
     rememberSelection();
     onChange(editor.innerHTML);
-  }
-
-  function rememberSelection() {
-    const selection = window.getSelection();
-    if (selection && selection.rangeCount > 0) rangeRef.current = selection.getRangeAt(0).cloneRange();
   }
 
   function linkExhibit(exhibit: Exhibit) {
@@ -264,10 +635,13 @@ export function TextEditor({
     }
     const target = linkTarget.current || imageTarget.current;
     if (target && editor.contains(target)) {
+      const before = captureSnapshot(editor);
       target.setAttribute('data-exhibit-id', exhibit.id);
       target.setAttribute('data-exhibit-code', exhibit.code);
       linkTarget.current = target;
       updateSelectionKind();
+      normalizeEditor(editor);
+      recordEdit(before, editor);
     } else {
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed || !selection.rangeCount || !editor.contains(selection.getRangeAt(0).commonAncestorContainer)) {
@@ -275,6 +649,7 @@ export function TextEditor({
         return;
       }
       const range = selection.getRangeAt(0);
+      const before = captureSnapshot(editor);
       const span = document.createElement('span');
       span.dataset.exhibitId = exhibit.id;
       span.dataset.exhibitCode = exhibit.code;
@@ -285,6 +660,8 @@ export function TextEditor({
       selection.addRange(range);
       linkTarget.current = span;
       updateSelectionKind();
+      normalizeEditor(editor);
+      recordEdit(before, editor);
     }
     onChange(editor.innerHTML);
   }
@@ -303,8 +680,13 @@ export function TextEditor({
         onNotice(courseText(locale, 'course.textEditor.wordImportDraftChanged'));
         return;
       }
+      const before = captureSnapshot(target);
       target.innerHTML = result.html;
-      onChange(result.html);
+      normalizeEditor(target);
+      recordEdit(before, target);
+      setCurrentFont('default');
+      setFontMenuOpen(false);
+      onChange(target.innerHTML);
       onNotice(result.hasWarnings
         ? courseText(locale, 'course.textEditor.wordImportWarnings')
         : courseText(locale, 'course.textEditor.wordDocumentLoadedIntoEditor'));
@@ -330,6 +712,67 @@ export function TextEditor({
     label.toLowerCase().includes(query) || exhibit.code.toLowerCase().includes(query),
   );
   const viewingLabel = choices.find(({ exhibit }) => exhibit.id === viewing?.id)?.label;
+  const currentFontLabel = currentFont === 'default'
+    ? courseText(locale, 'course.textEditor.defaultFont')
+    : courseFontById(currentFont)?.displayName ?? currentFont;
+  const rationalFonts = COURSE_FONTS.filter((font) => font.group === 'rational');
+  const literaryFonts = COURSE_FONTS.filter((font) => font.group === 'literary');
+
+  function renderFontOption(id: CourseFontValue, label: string, allCaps = false) {
+    const active = currentFont === id;
+    const hovered = hoveredFont === id;
+    return (
+      <button
+        key={id}
+        type="button"
+        data-testid={`text-editor-font-option-${id}`}
+        role="menuitemradio"
+        aria-checked={active}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          width: '100%',
+          padding: '7px 8px',
+          border: `1px solid ${active ? '#C5D5F5' : 'transparent'}`,
+          borderRadius: 6,
+          background: active ? '#EEF3FF' : hovered ? '#F5F8FF' : '#fff',
+          cursor: 'pointer',
+          textAlign: 'left',
+          fontSize: 14,
+          color: '#25314C',
+          fontFamily: courseFontStack(id),
+        }}
+        onMouseDown={(event) => event.preventDefault()}
+        onMouseEnter={() => setHoveredFont(id)}
+        onMouseLeave={() => setHoveredFont((previous) => (previous === id ? null : previous))}
+        onClick={() => applyFont(id)}
+      >
+        <span
+          aria-hidden="true"
+          style={{ width: 14, flex: '0 0 14px', color: '#2B58C8', fontFamily: COURSE_DEFAULT_FONT_STACK }}
+        >
+          {active ? '✓' : ''}
+        </span>
+        <span style={{ flex: '1 1 auto', whiteSpace: 'nowrap', fontFamily: courseFontStack(id) }}>{label}</span>
+        {allCaps && (
+          <span
+            style={{
+              flex: '0 0 auto',
+              fontSize: 11,
+              color: '#5A6577',
+              border: '1px solid #E8EDF5',
+              borderRadius: 999,
+              padding: '1px 6px',
+              fontFamily: COURSE_DEFAULT_FONT_STACK,
+            }}
+          >
+            {courseText(locale, 'course.textEditor.fontAllCaps')}
+          </span>
+        )}
+      </button>
+    );
+  }
 
   return (
     <div data-testid="text-editor-wrap">
@@ -426,6 +869,90 @@ export function TextEditor({
         >
           {courseText(locale, 'course.textEditor.value1List')}
         </button>
+        <div ref={fontMenuRef} style={{ position: 'relative', display: 'inline-flex' }}>
+          <button
+            type="button"
+            data-testid="text-editor-font-button"
+            title={courseText(locale, 'course.textEditor.fontButtonTitle')}
+            aria-haspopup="menu"
+            aria-expanded={fontMenuOpen}
+            aria-controls={fontMenuId}
+            style={{
+              ...buttonStyle,
+              padding: '5px 9px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              whiteSpace: 'nowrap',
+              fontFamily: courseFontStack(currentFont),
+            }}
+            onMouseDown={keepEditorSelection}
+            onClick={() => {
+              syncCurrentFont();
+              setFontMenuOpen((open) => !open);
+            }}
+          >
+            <span>{currentFontLabel}</span>
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              viewBox="0 0 12 8"
+              width={11}
+              height={7}
+              fill="none"
+              style={{ display: 'block', flex: '0 0 auto', color: '#5A6577' }}
+            >
+              <path
+                d="M1.75 2.25 6 6.5l4.25-4.25"
+                stroke="currentColor"
+                strokeWidth={1.6}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          {fontMenuOpen && (
+            <div
+              id={fontMenuId}
+              role="menu"
+              aria-label={courseText(locale, 'course.textEditor.font')}
+              data-testid="text-editor-font-menu"
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 4px)',
+                left: 0,
+                zIndex: 50,
+                minWidth: 248,
+                padding: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+                background: '#fff',
+                border: '1px solid #E8EDF5',
+                borderRadius: 10,
+                boxShadow: '0 6px 18px rgba(15, 23, 42, 0.10)',
+                fontFamily: COURSE_DEFAULT_FONT_STACK,
+              }}
+            >
+              {renderFontOption('default', courseText(locale, 'course.textEditor.defaultFont'))}
+              <div style={{ height: 1, background: '#EEF2F7', margin: '4px 2px' }} />
+              <div
+                data-testid="text-editor-font-group-rational"
+                style={{ fontSize: 11, fontWeight: 700, color: '#7A8699', padding: '6px 8px 2px', fontFamily: COURSE_DEFAULT_FONT_STACK }}
+              >
+                {courseText(locale, 'course.textEditor.fontGroupRational')}
+              </div>
+              {rationalFonts.map((font) => renderFontOption(font.id, font.displayName, font.allCaps))}
+              <div
+                data-testid="text-editor-font-group-literary"
+                style={{ fontSize: 11, fontWeight: 700, color: '#7A8699', padding: '6px 8px 2px', fontFamily: COURSE_DEFAULT_FONT_STACK }}
+              >
+                {courseText(locale, 'course.textEditor.fontGroupLiterary')}
+              </div>
+              {literaryFonts.map((font) => renderFontOption(font.id, font.displayName, font.allCaps))}
+            </div>
+          )}
+        </div>
         <button
           type="button"
           style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }}
@@ -449,8 +976,15 @@ export function TextEditor({
           <input type="file" accept="image/*" disabled={busyImage} hidden onChange={event => { const file = event.target.files?.[0]; if (file) void uploadImage(file, true); event.currentTarget.value = ''; }} />
         </label>}
         {(selectionKind === 'image' || selectionKind === 'linked-image') && <button type="button" style={buttonStyle} onMouseDown={keepEditorSelection} onClick={() => {
+          const editor = editorRef.current;
           const target = imageTarget.current;
-          if (target && editorRef.current?.contains(target)) { target.remove(); onChange(editorRef.current.innerHTML); }
+          if (editor && target && editor.contains(target)) {
+            const before = captureSnapshot(editor);
+            target.remove();
+            normalizeEditor(editor);
+            recordEdit(before, editor);
+            onChange(editor.innerHTML);
+          }
           imageTarget.current = null; linkTarget.current = null; updateSelectionKind();
         }}>{courseText(locale, 'course.textEditor.deleteImage')}</button>}
         {(selectionKind === 'linked-image' || selectionKind === 'linked-text') && <button type="button" style={buttonStyle} onMouseDown={keepEditorSelection} onClick={() => {
@@ -478,8 +1012,28 @@ export function TextEditor({
         tabIndex={0}
         contentEditable
         suppressContentEditableWarning
-        onInput={(event) => onChange(event.currentTarget.innerHTML)}
-        onBlur={() => onChange(editorRef.current?.innerHTML ?? '')}
+        onKeyDown={(event) => {
+          if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+          const key = event.key.toLowerCase();
+          const undo = key === 'z' && !event.shiftKey;
+          const redo = (key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey);
+          if (!undo && !redo) return;
+          event.preventDefault();
+          applyHistoryStep(undo ? 'undo' : 'redo');
+        }}
+        onInput={(event) => handleEditorInput(event.currentTarget, event.nativeEvent)}
+        onBlur={() => {
+          const editor = editorRef.current;
+          if (!editor) return;
+          const history = historyRef.current;
+          const beforeHtml = history?.current.html ?? editor.innerHTML;
+          normalizeEditor(editor);
+          if (history && editor.innerHTML !== beforeHtml) {
+            recordEdit({ ...history.current, html: beforeHtml }, editor);
+            setCurrentFont(fontValueAtSelection(editor, window.getSelection()));
+          }
+          onChange(editor.innerHTML);
+        }}
         onClick={event => {
           interactionRevision.current += 1;
           const target = event.target;
@@ -488,13 +1042,15 @@ export function TextEditor({
           imageSelection.current = imageTarget.current && selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
           linkTarget.current = target instanceof Element ? target.closest<HTMLElement>('[data-exhibit-id], [data-exhibit-code]') : null;
           updateSelectionKind();
+          syncCurrentFont();
         }}
-        onKeyUp={() => { interactionRevision.current += 1; crossedEditor.current = false; imageTarget.current = null; updateSelection(); }}
+        onKeyUp={() => { interactionRevision.current += 1; crossedEditor.current = false; imageTarget.current = null; updateSelection(); syncCurrentFont(); }}
         onMouseUp={() => {
           if (window.getSelection()?.isCollapsed === false) {
             imageTarget.current = null;
             updateSelection();
           } else rememberSelection();
+          syncCurrentFont();
         }}
         style={{ minHeight: 280, border: '1px solid #E8EDF5', borderTop: 0, borderRadius: '0 0 10px 10px', padding: 16, background: '#fff', fontSize: 14, lineHeight: 1.55, outline: 'none' }}
       />
