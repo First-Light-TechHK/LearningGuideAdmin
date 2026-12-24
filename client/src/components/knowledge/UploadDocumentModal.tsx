@@ -10,6 +10,7 @@ import {
 import { useKnowledgeStore } from '../../stores/knowledgeStore'
 import { tokens } from '../../theme/tokens'
 import { useKText } from './i18n'
+import { uncertainWrite, useFileTransfer } from './FileTransfer'
 import { KnowledgeMarkdown } from './KnowledgeMarkdown'
 
 /**
@@ -40,6 +41,7 @@ export function UploadDocumentModal({
   const requestId = useRef<string | null>(null)
   /** 代际号：关闭弹窗后丢弃 in-flight 转换结果（防陈旧预览/竞态） */
   const genRef = useRef(0)
+  const transfer = useFileTransfer(target?.courseId)
 
   const close = () => {
     genRef.current += 1
@@ -77,14 +79,16 @@ export function UploadDocumentModal({
     const gen = genRef.current
     convertingRef.current = true
     setConverting(true)
+    const job = transfer.begin(file.name, 'uploading')
     try {
-      const doc = await knowledgeApi.convertFile(file, target.courseId)
-      if (gen !== genRef.current) return // 弹窗已关闭/重开，丢弃陈旧结果
+      const doc = await knowledgeApi.convertFile(file, target.courseId, job.upload('converting'))
+      if (!job.current() || gen !== genRef.current) return // 弹窗已关闭/重开，丢弃陈旧结果
       setConverted(doc)
       setStep(2)
     } catch (e) {
-      if (gen === genRef.current) message.error((e as Error).message)
+      if (job.current() && gen === genRef.current) message.error((e as Error).message)
     } finally {
+      job.finish()
       if (gen === genRef.current) {
         convertingRef.current = false
         setConverting(false)
@@ -97,17 +101,34 @@ export function UploadDocumentModal({
     importingRef.current = true
     requestId.current ??= crypto.randomUUID()
     setImporting(true)
+    const job = transfer.begin(file.name, 'writing')
     try {
       await importDocument(target.courseId, {
         title: converted.title,
         contentMd: converted.markdown,
         requestId: requestId.current,
       })
+      if (!job.current()) return
       message.success(text('upload.imported', { title: converted.title }))
       close()
     } catch (e) {
-      message.error((e as Error).message)
+      if (job.current() && uncertainWrite(e)) {
+        job.update('checking')
+        await useKnowledgeStore.getState().refreshDetail(target.courseId, true).catch(() => undefined)
+        const store = useKnowledgeStore.getState()
+        const page = store.details[target.courseId]?.pages.find(item => item.id === requestId.current)
+        if (job.current() && page && page.title === converted.title && page.contentMd === converted.markdown) {
+          await store.selectPage(target.courseId, page.id).catch(() => undefined)
+          if (job.current()) {
+            message.success(text('upload.imported', { title: page.title }))
+            close()
+          }
+          return
+        }
+      }
+      if (job.current()) message.error(uncertainWrite(e) ? text('transfer.uncertain') : (e as Error).message)
     } finally {
+      job.finish()
       importingRef.current = false
       setImporting(false)
     }
@@ -138,6 +159,7 @@ export function UploadDocumentModal({
         </div>
       }
     >
+      {transfer.progress}
       {target && (
         <div
           style={{

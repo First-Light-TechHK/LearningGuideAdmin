@@ -77,8 +77,9 @@ export function TeachingTransferFile({ label, accept, multiple, busy, files, for
   </div>
 }
 
-export function TeachingTransferStep({ children, back, backLabel, close, closeLabel, busy, action, label, disabled, scrollBody = true }: {
+export function TeachingTransferStep({ children, progress, back, backLabel, close, closeLabel, busy, action, label, disabled, scrollBody = true }: {
   children: ReactNode
+  progress?: ReactNode
   back?: () => void
   backLabel?: string
   close: () => void
@@ -92,6 +93,7 @@ export function TeachingTransferStep({ children, back, backLabel, close, closeLa
   const { text } = useKText()
   return <>
     <div className={scrollBody ? 'teaching-transfer-scroll' : undefined}>{children}</div>
+    {progress}
     <div className="teaching-transfer-footer">
       {back && <Button disabled={busy} onClick={back}>{backLabel ?? text('batchTeaching.stepBack')}</Button>}
       <Space wrap>

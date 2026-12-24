@@ -53,6 +53,51 @@ describe('teaching card deletion', () => {
       data: { deletedAt: expect.any(Date) as Date, revision: { increment: 1 } },
     });
   });
+  it('R04 lists all four consumers of a table before an edit without changing them', async () => {
+    const { tx, service } = setup();
+    const link = '[Hawks](refobj:table-1)';
+    const source = (type: string, label: string) => ({
+      ...item(type),
+      draft: {
+        type,
+        bilingual: { conceptLabel: { en: label, zh: '' } },
+        approvedPayload: {
+          ...(type === 'professor_qa' && { question: label }),
+          ...(type === 'concept' && { definitionName: label }),
+          ...(type === 'misunderstanding' && { misunderstandingName: label }),
+          answerMd: link,
+        },
+      },
+    });
+    tx.tutorTeachingCard.findMany.mockResolvedValue([
+      {
+        ...item('table-1'),
+        draft: {
+          type: 'ref_obj',
+          approvedPayload: {
+            refObjects: [{ kind: 'table', id: 'table-1' }],
+          },
+        },
+      },
+      source('concept', 'Population'),
+      source('professor_qa', 'How many?'),
+      source('misunderstanding', 'Wrong count'),
+    ]);
+    tx.page.findMany.mockResolvedValue([{ title: 'Lesson', contentMd: link }]);
+    const { blockers } = await service.deleteSelection(
+      'course',
+      [item('table-1')],
+      true,
+    );
+    expect(blockers).toEqual([
+      { id: 'table-1', source: 'Population', kind: 'draft' },
+      { id: 'table-1', source: 'How many?', kind: 'draft' },
+      { id: 'table-1', source: 'Wrong count', kind: 'draft' },
+      { id: 'table-1', source: 'Lesson', kind: 'wiki' },
+    ]);
+    expect(tx.tutorTeachingCard.updateMany).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+  });
   it('rechecks Wiki and baseline references after preview', async () => {
     const { tx, service } = setup();
     const selection = [item('a'), item('b')];

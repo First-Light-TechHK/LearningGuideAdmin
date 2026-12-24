@@ -157,7 +157,7 @@ export function outcomeSummary(
             : ' · ' + numbers.join(', ')
           : zh
             ? ' · ' + numbers.length + ' 项学习目标'
-            : ' · ' + numbers.length + ' learning goals'),
+            : ` · ${numbers.length} learning goal${numbers.length === 1 ? '' : 's'}`),
     )
     .join('\n');
 }

@@ -87,7 +87,12 @@ export interface PackageLesson {
   understandingByLanguage?: Record<string, Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'>>;
   knowledgeTest?: { enabled: boolean; questions: PackageKnowledgeQuestion[] };
   applicationTest?: {
-    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+    questions?: Array<{
+      id: string;
+      question: string;
+      referenceAnswer: string;
+      assessmentCriteria?: string;
+    }>;
     enabled: boolean;
     scenario: string;
     referenceAnswer?: string;

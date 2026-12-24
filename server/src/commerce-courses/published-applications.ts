@@ -58,6 +58,20 @@ export function learnerSnapshot(snapshot: VersionSnapshot): VersionSnapshot {
   };
 }
 
+// Old snapshots contain one unnamed test per lesson and language.
+export function selectApplication<T extends { assessmentId?: string }>(
+  tests: T[],
+  assessmentId?: string,
+) {
+  const matches =
+    assessmentId === undefined
+      ? tests
+      : tests.filter(
+          (test) => (test.assessmentId ?? 'default') === assessmentId,
+        );
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function publishedApplications(snapshot: unknown) {
   if (!isVersionSnapshot(snapshot)) return [];
   const { lessons, defaultContentLanguage, learningLanguages } =

@@ -190,6 +190,56 @@ describe('course ZIP lesson references', () => {
     });
   });
 
+  it('binds question overrides to the resolved lesson, locale and ID in a reordered application sheet', async () => {
+    const lesson = await convert(
+      'Application test',
+      [
+        ['Application questions'],
+        [
+          'Question criteria (中文)',
+          'Lesson',
+          'Question ID',
+          'Question (EN)',
+          'Question (中文)',
+          'Use default (EN)',
+          'Question order',
+          'Reference answer (EN)',
+          'Reference answer (中文)',
+          'Use default (中文)',
+        ],
+        [
+          '标准乙',
+          'Lesson 1',
+          'b',
+          'B',
+          '乙',
+          'Yes',
+          2,
+          'B answer',
+          '答案乙',
+          '否',
+        ],
+        ['', 'Lesson 1', 'a', 'A', '甲', 'Yes', 1, 'A answer', '答案甲', '是'],
+      ],
+      'Both',
+    );
+    expect(lesson.applicationTest?.questions).toEqual([
+      { id: 'a', question: 'A', referenceAnswer: 'A answer' },
+      { id: 'b', question: 'B', referenceAnswer: 'B answer' },
+    ]);
+    expect(
+      lesson.understandingByLanguage?.['zh-CN'].applicationTest?.questions,
+    ).toEqual([
+      { id: 'a', question: '甲', referenceAnswer: '答案甲' },
+      {
+        id: 'b',
+        question: '乙',
+        referenceAnswer: '答案乙',
+        assessmentCriteria: '标准乙',
+      },
+    ]);
+  });
+
   it('refuses an unpaired answer on the original sheet row', async () => {
     await expect(convert('Knowledge test', [
       ['Lesson', 'Question (EN)', 'Reference answer (EN)', 'Question (中文)', 'Reference answer (中文)'],
@@ -239,6 +289,51 @@ describe('course ZIP lesson references', () => {
 });
 
 describe('buildPackageFromRawZip (new bilingual template)', () => {
+  it('preserves question IDs, order and overrides and flags conflicting legacy criteria', async () => {
+    const workbook = XLSX.read(newTemplateWorkbook('SCI001'), {
+      type: 'buffer',
+    });
+    const rows = [
+      [
+        'Lesson ID',
+        '',
+        'Question',
+        'Answer',
+        '',
+        '',
+        'Assessment criteria',
+        '',
+        'Question ID',
+        'Question order',
+        'Question criteria (EN)',
+      ],
+      ['L001', '', 'Same', '30%', '', '', 'Shared', '', 'b', '2', 'Three'],
+      ['L001', '', 'Same', '70%', '', '', 'Shared', '', 'a', '1', 'Seven'],
+    ];
+    XLSX.utils.book_append_sheet(
+      workbook,
+      XLSX.utils.aoa_to_sheet(rows),
+      'Application test',
+    );
+    const build = async () =>
+      buildPackageFromRawZip(
+        await zipWithXlsx(
+          XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+        ),
+      );
+    const { course } = await readManifest((await build()).bytes);
+    expect(course.lessons[0].applicationTest).toMatchObject({
+      assessmentCriteria: 'Shared',
+      questions: [
+        { id: 'a', referenceAnswer: '70%', assessmentCriteria: 'Seven' },
+        { id: 'b', referenceAnswer: '30%', assessmentCriteria: 'Three' },
+      ],
+    });
+    rows[2][6] = 'Conflicting';
+    workbook.Sheets['Application test'] = XLSX.utils.aoa_to_sheet(rows);
+    await expect(build()).rejects.toThrow('row 3');
+  });
+
   it('uses the Course ID from the Excel Checklist over the TEMP fallback', async () => {
     const bytes = await zipWithXlsx(newTemplateWorkbook('SCI001'));
     const built = await buildPackageFromRawZip(bytes, {

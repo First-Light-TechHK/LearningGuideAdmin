@@ -1,14 +1,14 @@
 import { http } from './client'
-import { DownloadResponseError, fetchFileDownload } from './fileDownload'
+import { DownloadResponseError, fetchFileDownload, type DownloadOptions } from './fileDownload'
 import { isRetryableUploadError, uploadFileWithProgress } from '../backoffice/lib/upload'
 
 export type TeachingText = { en: string; zh: string }
 export type TeachingList = { en: string[]; zh: string[] }
-export type TeachingRef = { id: string; kind: 'image' | 'latex' | 'book'; label: string; value: string; requires: string[]; code?: string; title?: string; author?: string; sourceUrl?: string }
+export type TeachingRef = { id: string; kind: 'image' | 'latex' | 'book' | 'table'; label: string; value: string; requires: string[]; code?: string; title?: string; author?: string; sourceUrl?: string }
 export const followUpDepths = ['low', 'medium', 'high'] as const
 export type FollowUp = { cardId: string; depth: typeof followUpDepths[number] | '' }
 type ReferenceContent = { name?: string; explanation?: string; kind?: TeachingRef['kind']; value?: string; author?: string; sourceUrl?: string }
-export type ApplicationLink = { courseId: string; lessonId: string; language: string; questionHash: string }
+export type ApplicationLink = { courseId: string; lessonId: string; language: string; questionHash: string; assessmentId?: string }
 export type CourseApplication = ApplicationLink & { code: string; title: string }
 export type TeachingDraft = {
   type: string
@@ -61,9 +61,9 @@ export type ReferenceDraft = {
 
 export type DeleteBlocker = { id: string; source: string; kind: 'draft' | 'approved' | 'changed' | 'wiki' | 'base' }
 type DeleteItem = Pick<TeachingEntry, 'id' | 'revision'>
-export const teachingSheetNames = { concept: 'Definitions', misunderstanding: 'Misunderstandings', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References', book: 'Reading List' } as const
+export const teachingSheetNames = { concept: 'Definitions', misunderstanding: 'Misunderstandings', professor_qa: 'Professor Q&A', image: 'Image References', latex: 'Formula References', book: 'Reading List', table: 'Table References' } as const
 export type TeachingSheetKind = keyof typeof teachingSheetNames
-export type TeachingImportKind = Exclude<TeachingSheetKind, 'book' | 'misunderstanding'>
+export type TeachingImportKind = Exclude<TeachingSheetKind, 'book' | 'table' | 'misunderstanding'>
 export type TeachingTransferKind = 'workbook' | 'image' | 'latex'
 export type TeachingSheetSelection = { kind: TeachingSheetKind; ids: string[] }
 export type TeachingImportIssue = {
@@ -98,11 +98,15 @@ export type TeachingSheetReview = {
     choices?: { key: string; label: string; selected?: string; options: { id: string; title: string }[] }[]
     fixed?: boolean
     warning?: boolean
+    choosePurpose?: boolean
+    checkAssessment?: boolean
     removed?: number
     socraticOnly?: boolean
   }[]
 }
-export type TeachingWorkbookReview = { stamp: string; sheets: TeachingSheetReview[]; skippedSheets: string[] }
+type FormulaSource = { row: number; code: string; original: string; locked: boolean; digest: string }
+export type FormulaCorrection = Pick<FormulaSource, 'row' | 'code' | 'digest'> & { kind: 'latex'; value: string }
+export type TeachingWorkbookReview = { version?: number; formulas?: FormulaSource[]; stamp: string; sheets: TeachingSheetReview[]; skippedSheets: string[] }
 export type SheetPick = { kind: TeachingSheetKind; row: number; id?: string; revision?: number; binding?: string }
 
 export type ReferenceDocumentRow = {
@@ -121,7 +125,7 @@ export type WordMathSelection = { token: string; index: number }
 const base = (courseId: string) => `/courses/${encodeURIComponent(courseId)}/teaching-cards`
 const transfer = (courseId: string, id?: string) => base(courseId) + '/transfer' + (id ? '/' + encodeURIComponent(id) : '')
 
-type WorkbookUploadProgress = { phase: 'uploading' | 'reading'; percent?: number }
+type WorkbookUploadProgress = { phase: 'uploading' | 'reading'; percent?: number; loaded?: number }
 type WorkbookUpload = { id: string; chunkSize: number; next: number }
 type WorkbookUploadOptions = { signal: AbortSignal; progress: (value: WorkbookUploadProgress) => void; session: (value: WorkbookUpload) => void; resume?: WorkbookUpload }
 
@@ -138,9 +142,13 @@ async function uploadTeachingWorkbook(courseId: string, file: File, kinds: Teach
   for (let index = upload.next; index < count; index++) {
     const start = index * upload.chunkSize
     const chunk = file.slice(start, start + upload.chunkSize)
+    // Multipart overhead and retransmitted bytes are not additional workbook data.
+    let highWater = start
     for (let attempt = 0; ; attempt++) {
-      const result = await uploadFileWithProgress('/api' + url + '/chunks/' + index, chunk, (_, loaded) => {
-        progress({ phase: 'uploading', percent: Math.min(99, Math.floor((start + loaded) / file.size * 100)) })
+      const result = await uploadFileWithProgress('/api' + url + '/chunks/' + index, chunk, (_, loaded, total) => {
+        if (!total || signal.aborted) return
+        highWater = Math.max(highWater, start + Math.floor(chunk.size * Math.min(1, loaded / total)))
+        progress({ phase: 'uploading', loaded: highWater, percent: Math.min(99, Math.floor(highWater / file.size * 100)) })
       }, { method: 'PUT', field: 'chunk', signal, timeoutMs: 90000 })
       if (result.success) break
       if (signal.aborted) throw signal.reason
@@ -172,10 +180,10 @@ export const teachingCardsApi = {
     http.post<{ groups: { kind: TeachingSheetKind; manual: number; count: number }[]; digest: string }>(
       base(courseId) + '/export/workbook', { sheets, includeRelated: true, previewOnly: true },
     ).then(({ data }) => data),
-  downloadWorkbook: (courseId: string, sheets: TeachingSheetSelection[], digest?: string) =>
+  downloadWorkbook: (courseId: string, sheets: TeachingSheetSelection[], digest?: string, options?: DownloadOptions) =>
     fetchFileDownload('/api' + base(courseId) + '/export/workbook', 'Teaching Entries.xlsx', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sheets, ...(digest && { includeRelated: true, digest }) }),
-    }),
+    }, options),
   download: async (courseId: string, kind: TeachingImportKind, ids: string[], locale: string) => {
     const extension = kind === 'image' || kind === 'latex' ? 'docx' : 'xlsx'
     try {
@@ -203,13 +211,15 @@ export const teachingCardsApi = {
   workbookTemplate: (courseId: string, kind: 'workbook' | 'example', kinds: TeachingSheetKind[]) =>
     '/api' + base(courseId) + '/templates/' + kind + '?kinds=' + encodeURIComponent(kinds.join(',')),
   previewWorkbook: uploadTeachingWorkbook,
-  reviewWorkbook: (courseId: string, id: string, targets: Record<string, string>) =>
-    http.patch<TeachingWorkbookReview>(transfer(courseId, id) + '/review', { targets }, { timeout: 45000 }).then(({ data }) => data),
+  reviewWorkbook: (courseId: string, id: string, targets: Record<string, string>, version?: number, correction?: FormulaCorrection) =>
+    http.patch<TeachingWorkbookReview>(transfer(courseId, id) + '/review', { targets, version, correction }, { timeout: 45000 }).then(({ data }) => data),
+  workbookStatus: (courseId: string, id: string) =>
+    http.get<{ state: string; saved?: number }>(transfer(courseId, id)).then(({ data }) => data),
   cancelWorkbook: (courseId: string, id: string) => http.post(transfer(courseId, id) + '/cancel'),
   workbookImage: (courseId: string, id: string, row: number) => '/api' + transfer(courseId, id) + '/images/' + row,
-  applyWorkbook: (courseId: string, sessionId: string, picks: SheetPick[]) => {
+  applyWorkbook: (courseId: string, sessionId: string, picks: SheetPick[], version?: number) => {
     const method = picks.every(pick => pick.id) ? 'patch' : 'post'
-    return http[method]<{ saved: number }>(transfer(courseId, sessionId) + '/apply', { selection: picks },
+    return http[method]<{ saved: number }>(transfer(courseId, sessionId) + '/apply', { selection: picks, version },
       { timeout: 110000 }).then(({ data }) => data)
   },
   list: (courseId: string, onStamp?: (stamp: string) => void) =>

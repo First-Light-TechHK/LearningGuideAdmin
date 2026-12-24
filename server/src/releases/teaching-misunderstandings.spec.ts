@@ -263,6 +263,73 @@ it('reports length errors at the physical cells of a reordered workbook', () => 
   );
 });
 
+it('retains a linked and an unlinked card in reversed order without inferring an assessment', () => {
+  const link = {
+    courseId: 'course',
+    lessonId: 'l1',
+    language: 'en',
+    questionHash: 'x',
+  };
+  const connected = saved('linked', 'Linked');
+  Object.assign(connected.draft.approvedPayload, { applicationLinks: [link] });
+  const savedEntries = [...entries, connected, saved('plain', 'Unlinked')];
+  const selection = exportSelection('c', savedEntries, new Map(), false);
+  const inputs = savedEntries
+    .slice(-2)
+    .reverse()
+    .map((entry, i) => ({
+      ...row(i + 2, i ? 'Linked' : 'Unlinked', '', '', 'Which state?'),
+      origin: selection.origin(entry),
+    }));
+  const mapped = prepare(inputs, savedEntries).candidates;
+  expect(mapped[0].draft).toHaveProperty('approvedPayload');
+  expect(mapped[0].draft).not.toHaveProperty(
+    'approvedPayload.applicationLinks',
+  );
+  expect(mapped[1].draft).toMatchObject({
+    approvedPayload: { applicationLinks: [link] },
+  });
+  const foreign = inputs.map((input) => ({
+    ...input,
+    origin: input.origin.replace('"course":"c"', '"course":"other"'),
+  }));
+  expect(
+    prepare(foreign)
+      .review('misunderstanding')
+      .rows.map((r) => r.checkAssessment),
+  ).toEqual([false, true]);
+});
+it('preserves purpose by stable identity and detects hidden column conflicts', () => {
+  const origin = exportSelection('c', entries, new Map(), false).origin(
+    question,
+  );
+  const entry = {
+    row: 9,
+    values: ['Which state?', '', 'Changed'],
+    errors: [],
+    origin,
+  };
+  const qa: WorkbookSheet = {
+    kind: 'professor_qa',
+    name: 'Professor Q&A',
+    rows: [entry],
+  };
+  expect(prepare([], entries, {}, [qa]).candidates[0].dedicated).toBe(true);
+  qa.rows = [{ ...entry, socraticOnly: false, purposeCell: 'D9' }];
+  expect(prepare([], entries, {}, [qa]).candidates[0].issues).toContainEqual(
+    expect.objectContaining({ cell: 'D9', code: 'purposeConflict' }),
+  );
+  qa.rows = [entry, { ...entry, row: 2 }];
+  expect(
+    prepare([], entries, {}, [qa]).candidates.map((c) => c.status),
+  ).toEqual(['duplicate', 'duplicate']);
+  qa.rows = [{ ...entry, origin: undefined }];
+  expect(prepare([], [], {}, [qa]).candidates[0].dedicated).toBe(false);
+  expect(
+    prepare([], [], { 'purpose:9': 'dedicated' }, [qa]).candidates[0].dedicated,
+  ).toBe(true);
+});
+
 it('keeps a dedicated question out of Lecture and rejects conflicting uses', () => {
   const qa: WorkbookSheet = {
     kind: 'professor_qa',

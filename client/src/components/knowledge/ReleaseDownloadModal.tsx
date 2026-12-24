@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useActionLock } from '../../lib/useActionLock'
 import { Button, Modal, Space } from '../ui'
 import { knowledgeApi, type ReleaseSummary } from '../../api/knowledge'
-import { saveFileDownload } from '../../api/fileDownload'
+import { useFileTransfer } from './FileTransfer'
 import { formatDateTime } from '../../backoffice/lib/i18n/format'
 import { useKText } from './i18n'
 import { TeachingTransferProgress, TeachingTransferSection, TeachingTransferStep } from './TeachingTransferStep'
@@ -22,6 +22,7 @@ export function ReleaseDownloadModal({ release, close }: { release: ReleaseSumma
   const [confirming, setConfirming] = useState(false)
   const [selected, setSelected] = useState<FileId[]>([])
   const [busy, setBusy] = useState(false)
+  const transfer = useFileTransfer(release.id)
   const actions = useActionLock()
   const [results, setResults] = useState<Partial<Record<FileId, Result>>>({})
   const chosen = files.filter(file => selected.includes(file.id))
@@ -35,10 +36,14 @@ export function ReleaseDownloadModal({ release, close }: { release: ReleaseSumma
     setBusy(true)
     try {
       // Start each file separately and keep only its result so large ZIPs do not accumulate in memory.
-      for (const { id } of items) {
+      for (const file of items) {
+        const { id } = file
         let result: Result
         try {
-          saveFileDownload(await knowledgeApi.exportRelease(release.id, id))
+          const ordinal = chosen.length > 1 ? (chosen.indexOf(file) + 1) + '/' + chosen.length + ' · ' : undefined
+          const sent = await transfer.download(release.versionTag + ' · ' + text(file.label) + file.format,
+            options => knowledgeApi.exportRelease(release.id, id, options), ordinal)
+          if (!sent) break
           result = { status: 'requested' }
         } catch (cause) {
           result = { status: 'failed', error: cause instanceof Error && cause.message ? cause.message : text('publish.downloadFailed') }
@@ -56,7 +61,7 @@ export function ReleaseDownloadModal({ release, close }: { release: ReleaseSumma
     keyboard={!busy} closable={!busy} maskClosable={false} onCancel={() => { if (!busy) close() }}>
     <TeachingTransferProgress labels={[text('publish.chooseVersionFiles'), text('batchTeaching.stepDownloadConfirm')]} step={confirming ? 1 : 0} />
     <p className="teaching-transfer-course"><strong>{release.versionTag}</strong> {formatDateTime(locale, release.createdAt)}</p>
-    {confirming ? <TeachingTransferStep back={() => setConfirming(false)} close={close} busy={busy}
+    {confirming ? <TeachingTransferStep progress={transfer.progress} back={() => setConfirming(false)} close={close} busy={busy}
       closeLabel={attempted ? text('common.close') : undefined}
       action={remaining.length ? () => void download(remaining) : undefined}
       label={text(attempted ? 'publish.downloadRemaining' : 'publish.downloadFileCount', { count: remaining.length })}>

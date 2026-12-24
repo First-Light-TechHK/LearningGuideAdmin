@@ -138,7 +138,12 @@ export interface SnapshotLesson {
     enabled: boolean;
   }>;
   applicationTest: {
-    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+    questions?: Array<{
+      id: string;
+      question: string;
+      referenceAnswer: string;
+      assessmentCriteria?: string;
+    }>;
     scenario: string;
     referenceAnswer: string | null;
     assessmentCriteria?: string | null;

@@ -8,6 +8,7 @@ import { App } from '../src/components/ui'
 import { useKnowledgeStore } from '../src/stores/knowledgeStore'
 import { buildAccess, WorkspaceAccessContext } from '../src/backoffice/lib/workspaceAccessState'
 import { TeachingCardsPanel } from '../src/components/knowledge/TeachingCardsPanel'
+import { TeachingTransferModal } from '../src/components/knowledge/TeachingTransferModal'
 import { knowledgeApi } from '../src/api/knowledge'
 import { teachingCardsApi, type TeachingEntry } from '../src/api/teachingCards'
 
@@ -115,7 +116,7 @@ test('edits a book in Reading List and requires the three authoring fields', asy
   assert.equal(saved[0].approvedPayload.explanation, reason)
 })
 
-test('previews and imports selected Excel rows in a single three-step dialog', async () => {
+test('previews and imports selected Excel rows in a single three-step dialog', async (t) => {
   const course = { id: 'lesson', title: 'Lesson 3', description: null, externalId: null, createdAt: '', updatedAt: '' }
   useKnowledgeStore.setState({ courses: [course] })
   knowledgeApi.getCourse = async () => ({ ...course, pages: [] })
@@ -170,8 +171,19 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.equal(within(dialog.getByRole('list', { name: 'Transfer progress' })).getByText('Upload file').getAttribute('aria-current'), 'step')
   assert.ok(dialog.getByRole('heading', { name: 'Template and format' }))
   assert.ok(dialog.getByRole('heading', { name: 'Upload file' }))
-  assert.match(dialog.getByRole('link', { name: 'Download template' }).getAttribute('href') ?? '', /templates\/workbook/)
-  assert.ok(new URL(dialog.getByRole<HTMLAnchorElement>('link', { name: 'Download template' }).href).searchParams.get('kinds')?.includes('book'))
+  const urls: URL[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    urls.push(new URL(url, document.baseURI))
+    return new Response('example')
+  })
+  t.mock.method(URL, 'createObjectURL', () => 'blob:template')
+  const clicks = t.mock.method(HTMLAnchorElement.prototype, 'click', () => undefined)
+  for (const name of ['Download template', 'Download example']) {
+    await act(async () => fireEvent.click(dialog.getByRole('button', { name })))
+  }
+  assert.equal(clicks.mock.callCount(), 2)
+  assert.deepEqual(urls.map(url => url.pathname.split('/').at(-1)), ['workbook', 'example'])
+  assert.ok(urls.every(url => url.searchParams.get('kinds')?.includes('book')))
   await act(async () => fireEvent.change(dialog.getByLabelText('Excel file'), { target: { files: [file] } }))
   assert.equal(previews, 0)
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Preview file' })))
@@ -195,6 +207,42 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.deepEqual(screen.getAllByRole('dialog'), [modal])
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Import 3 entries' })))
   assert.deepEqual(writes, [['lesson', 'stage-1', [{ kind: 'concept', row: 2 }, { kind: 'professor_qa', row: 2 }, { kind: 'book', row: 2 }]]])
+})
+
+test('uncertain workbook writes recheck the same session until saved without another POST', async () => {
+  let writes = 0
+  let completed = 0
+  const checks: string[] = []
+  teachingCardsApi.previewWorkbook = async () => ({
+    sessionId: 'import-session', stamp: 'test', skippedSheets: [],
+    sheets: [{ kind: 'concept', name: 'Definitions', targets: [], rows: [
+      { row: 2, values: ['Term', '', 'Body'], status: 'new', targetId: null, issues: [] },
+    ] }],
+  })
+  teachingCardsApi.applyWorkbook = async () => {
+    writes++
+    throw Object.assign(new Error('Lost response'), { uncertain: true })
+  }
+  teachingCardsApi.workbookStatus = async (_, id) => {
+    checks.push(id)
+    return checks.length === 1 ? { state: 'saving' } : { state: 'saved', saved: 1 }
+  }
+  render(<ConfigProvider theme={{ token: { motion: false } }}><App>
+    <TeachingTransferModal mode="import" courseId="test" courseTitle="Test" canCreate legacyCount={0}
+      entriesFor={() => []} close={() => {}} saved={() => { completed++ }} />
+  </App></ConfigProvider>)
+  const dialog = within(await screen.findByRole('dialog'))
+  fireEvent.click(dialog.getByRole('checkbox', { name: /^Definitions/ }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
+  fireEvent.change(dialog.getByLabelText('Excel file'), { target: { files: [new File(['file'], 'test.xlsx')] } })
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Preview file' })))
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: /^Import 1/ })))
+  assert.equal(completed, 0)
+  assert.equal(dialog.queryByRole('progressbar'), null)
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Check save status' })))
+  assert.equal(writes, 1)
+  assert.equal(completed, 1)
+  assert.deepEqual(checks, ['import-session', 'import-session'])
 })
 
 test('downloads a misunderstanding with its reviewed dependencies and excludes legacy misreadings', async (t) => {
@@ -237,7 +285,8 @@ test('downloads a misunderstanding with its reviewed dependencies and excludes l
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Next' })))
   assert.ok(dialog.getByText('Definitions · 0 selected · 1 related'))
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Download 2 entries' })))
-  assert.deepEqual(calls, [['unit', sheets, 'reviewed']])
+  assert.equal(typeof calls[0][3].progress, 'function')
+  assert.deepEqual(calls.map(args => args.slice(0, 3)), [['unit', sheets, 'reviewed']])
 })
 
 test('downloads the selected sheets and keeps selections across search, tabs, and pages', async (t) => {
@@ -317,7 +366,9 @@ test('downloads the selected sheets and keeps selections across search, tabs, an
   assert.equal(dialog.getByRole<HTMLInputElement>('checkbox', { name: 'Vector field' }).checked, true)
   fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Download 4 entries' })))
-  assert.deepEqual(calls, [['lesson', [{ kind: 'concept', ids: ['card-0', 'card-101'] }, { kind: 'professor_qa', ids: ['question'] }, { kind: 'book', ids: ['book'] }]]])
+  assert.ok(calls[0][3].signal instanceof AbortSignal)
+  assert.equal(calls[0][2], undefined)
+  assert.deepEqual(calls.map(args => args.slice(0, 2)), [['lesson', [{ kind: 'concept', ids: ['card-0', 'card-101'] }, { kind: 'professor_qa', ids: ['question'] }, { kind: 'book', ids: ['book'] }]]])
 })
 
 test('saves a course-scoped teaching entry ready for release in one action', async () => {

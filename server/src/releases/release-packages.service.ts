@@ -7,8 +7,8 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { publishedApplications } from '../commerce-courses/published-applications';
-import { applicationQuestionHash } from '../ks/contract/application-link';
+import { publishedAssessmentLinks } from '../ks/published-assessments';
+import { applicationLinks } from '../ks/contract/application-link';
 import {
   courseInactive,
   inactiveKnowledgeCourse,
@@ -654,13 +654,8 @@ export class ReleasePackagesService {
         : null;
     const applications =
       commerce && version
-        ? publishedApplications(version.snapshotData).map(
-            ({ lessonId, language, test }) => ({
-              courseId: commerce.id,
-              lessonId,
-              language,
-              questionHash: applicationQuestionHash(test.scenario),
-            }),
+        ? applicationLinks(
+            publishedAssessmentLinks(commerce.id, version.snapshotData),
           )
         : [];
     const unlinkedCards = bindPackageContent(

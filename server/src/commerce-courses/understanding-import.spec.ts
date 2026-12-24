@@ -449,6 +449,34 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
     ] });
   });
 
+  it('distinguishes an older editor from an explicit return to inheritance', async () => {
+    const { prisma, tx, updatedApps } = makeTxMock();
+    const row = { id: 'stable', question: 'Q', referenceAnswer: 'A' };
+    tx.applicationTest.findUnique.mockResolvedValue({
+      id: 'test',
+      questions: [{ ...row, assessmentCriteria: 'Original' }],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const save = (assessmentCriteria?: string | null) =>
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        questions: [{ ...row, assessmentCriteria }],
+      });
+    await save();
+    await save(null);
+    await expect(save('  ')).rejects.toMatchObject({ status: 400 });
+    expect(updatedApps[0].data).toMatchObject({
+      questions: [{ ...row, assessmentCriteria: 'Original' }],
+    });
+    expect((updatedApps[1].data as { questions: unknown[] }).questions).toEqual(
+      [row],
+    );
+  });
+
   it('rejects invalid question IDs even when disabling the test', async () => {
     const { prisma, createdApps } = makeTxMock();
     const service = new CourseAuthoringService(prisma as never, {} as never, config);
@@ -478,7 +506,7 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
 });
 
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
-  it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
+  it('downloads a UTF-8 BOM CSV with the assessment columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
     const service = new CourseAuthoringService(
       prisma as never,
@@ -490,10 +518,10 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
     expect(lines[0]).toBe(
-      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria,Question ID,Question order,Question criteria,Use default',
     );
-    expect(lines[1]).toBe('C001,L001,,,,');
-    expect(lines[2]).toBe('C001,L002,,,,');
+    expect(lines[1]).toBe('C001,L001,,,,,,,,');
+    expect(lines[2]).toBe('C001,L002,,,,,,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
@@ -503,8 +531,111 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       'Question',
       'Reference answer',
       'Assessment criteria',
+      'Question ID',
+      'Question order',
+      'Question criteria',
+      'Use default',
     ]);
     expect(table.rows).toHaveLength(2);
+  });
+
+  it('round-trips saved question IDs, order and multiline criteria only in the original language', async () => {
+    const test = {
+      id: 'test',
+      code: 'A001',
+      language: 'en-GB',
+      enabled: true,
+      assessmentCriteria: 'Shared',
+      questions: [
+        {
+          id: 'b',
+          question: 'Same',
+          referenceAnswer: '30%',
+          assessmentCriteria: 'Count three\nDivide by ten',
+        },
+        { id: 'a', question: 'Same', referenceAnswer: '70%' },
+      ],
+    };
+    const lesson = {
+      id: 'l1',
+      code: 'L001',
+      course: { code: 'C001' },
+      sortOrder: 1,
+      applicationTests: [test],
+    };
+    const { prisma, updatedApps, createdApps } = makeTxMock({
+      lessons: [lesson],
+    });
+    Object.assign(prisma.lesson, {
+      findFirstOrThrow: jest.fn().mockResolvedValue(lesson),
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const file = {
+      originalname: 'saved.xlsx',
+      buffer: await service.downloadApplicationQuestions(
+        'course-1',
+        'l1',
+        'en-GB',
+      ),
+    };
+    expect(
+      (await service.importUnderstanding('course-1', 'zh-CN', file)).errors,
+    ).toHaveLength(2);
+    expect(createdApps).toHaveLength(0);
+    expect(
+      (await service.importUnderstanding('course-1', 'en-GB', file)).errors,
+    ).toEqual([]);
+    expect(updatedApps).toEqual([
+      {
+        where: { id: 'test' },
+        data: {
+          scenario: 'Same',
+          referenceAnswer: '30%',
+          enabled: true,
+          assessmentCriteria: 'Shared',
+          questions: test.questions,
+        },
+      },
+    ]);
+  });
+
+  it('validates criteria for every row before writing any part of a multi-question test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const header = (
+      await service.downloadUnderstandingTemplate('course-1')
+    ).split('\r\n')[0];
+    const upload = (shared: string) =>
+      service.importUnderstanding('course-1', 'en-GB', {
+        originalname: 'questions.csv',
+        buffer: Buffer.from(
+          [
+            header,
+            'C001,L001,Application,Same,30%,Common,b,2,Three,No',
+            'C001,L001,Application,Same,70%,' + shared + ',a,1,,Yes',
+          ].join('\n'),
+        ),
+      });
+    expect((await upload('Other')).errors).toMatchObject([{ row: 3 }]);
+    expect(createdApps).toHaveLength(0);
+    expect((await upload('Common')).added).toBe(2);
+    expect(createdApps[0].questions).toEqual([
+      { id: 'a', question: 'Same', referenceAnswer: '70%' },
+      {
+        id: 'b',
+        question: 'Same',
+        referenceAnswer: '30%',
+        assessmentCriteria: 'Three',
+      },
+    ]);
   });
 
   it('round-trips the downloaded identifiers, 15 knowledge questions and one application without shifting fields', async () => {
@@ -516,7 +647,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     );
     const template = await service.downloadUnderstandingTemplate('course-1');
     const [header, row, untouched] = template.trimEnd().split('\r\n');
-    const ids = row.replace(/,,,,$/, '');
+    const ids = row.replace(/,+$/, '');
     const questions = Array.from(
       { length: 15 },
       (_, i) =>

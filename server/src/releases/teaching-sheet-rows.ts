@@ -25,6 +25,7 @@ export type SheetRow = {
   reservedId?: string;
   origin?: string;
   socraticOnly?: boolean;
+  purposeCell?: string;
   wordMath?: string;
   nativeSourceMatches?: true;
   issues?: { column: number; code: string; cell?: string; detail?: string }[];

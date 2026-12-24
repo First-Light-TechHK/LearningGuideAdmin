@@ -39,7 +39,17 @@ type State =
   | 'cancelled';
 type Review = Awaited<
   ReturnType<TeachingCardsService['previewTeachingWorkbook']>
-> & { skippedSheets: string[] };
+> & {
+  skippedSheets: string[];
+  version: number;
+  formulas: {
+    row: number;
+    code: string;
+    digest: string;
+    original: string;
+    locked: boolean;
+  }[];
+};
 type Upload = {
   id: string;
   courseId: string;
@@ -52,11 +62,26 @@ type Upload = {
   writes: Set<number>;
   sheets?: WorkbookSheet[];
   review?: Review;
+  originalFormulas?: WorkbookSheet;
   overrides?: Record<string, string>;
   issues?: TeachingImportIssue[];
   saved?: number;
   signature?: string;
 };
+
+function formulaSources(sheets: WorkbookSheet[], original?: WorkbookSheet) {
+  const sheet = sheets.find((s) => s.kind === 'latex');
+  return (sheet?.rows ?? []).map((row, index) => ({
+    row: row.row,
+    code: row.values[0],
+    digest: transferHash(row.values[3]),
+    original: original?.rows[index].values[3] ?? row.values[3],
+    locked:
+      !!sheet?.issues?.length ||
+      row.errors.includes(3) ||
+      !!row.issues?.some((issue) => issue.column === 3),
+  }));
+}
 
 @Injectable()
 export class TeachingWorkbookUploadService implements OnModuleDestroy {
@@ -239,7 +264,10 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         }
       if (session.state !== 'reading') return;
       session.sheets = sheets;
+      session.originalFormulas = sheets.find((sheet) => sheet.kind === 'latex');
       session.review = {
+        version: 0,
+        formulas: formulaSources(sheets),
         ...(await this.cards.previewTeachingWorkbook(session.courseId, sheets)),
         skippedSheets,
       };
@@ -301,6 +329,8 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     employeeId: string,
     id: string,
     targets: unknown,
+    version?: unknown,
+    correction?: unknown,
   ) {
     const session = this.session(courseId, employeeId, id);
     if (session.state !== 'ready' || !session.sheets || !session.review)
@@ -311,19 +341,77 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       Array.isArray(targets) ||
       Object.entries(targets).some(
         ([key, value]) =>
-          !/^(concept|professor_qa|misunderstanding):\d+(?::\d+:\d+)?$/.test(
+          (!/^(concept|professor_qa|misunderstanding):\d+(?::\d+:\d+)?$/.test(
             key,
-          ) ||
+          ) &&
+            !(
+              /^purpose:\d+$/.test(key) &&
+              (value === 'dedicated' || value === 'general')
+            )) ||
           typeof value !== 'string' ||
           value.length > 100,
       )
     )
       throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
     const previous = session.review;
+    if ((version ?? 0) !== previous.version)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    let sheets = session.sheets;
+    if (correction !== undefined) {
+      if (
+        !correction ||
+        typeof correction !== 'object' ||
+        Array.isArray(correction) ||
+        version === undefined
+      )
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+      const { kind, row, code, digest, value } = correction as Record<
+        string,
+        unknown
+      >;
+      const source = previous.formulas.find((entry) => entry.row === row);
+      if (
+        kind !== 'latex' ||
+        !source ||
+        source.locked ||
+        source.digest !== digest ||
+        source.code !== code
+      )
+        throw new ConflictException('TEACHING_SHEET_CHANGED');
+      if (
+        typeof value !== 'string' ||
+        value.length > 2000 ||
+        value.includes('\0')
+      )
+        throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+      // Review a copy so a failed or racing preview cannot mutate the accepted rows.
+      sheets = sheets.map((sheet) =>
+        sheet.kind !== 'latex'
+          ? sheet
+          : {
+              ...sheet,
+              rows: sheet.rows.map((entry, index) => {
+                if (entry.row !== row) return { ...entry };
+                const original = session.originalFormulas!.rows[index];
+                return {
+                  ...original,
+                  reservedId: entry.reservedId,
+                  values: [...entry.values.slice(0, 3), value],
+                  wordMath:
+                    value === source.original ? original.wordMath : undefined,
+                  nativeSourceMatches:
+                    value === source.original
+                      ? original.nativeSourceMatches
+                      : undefined,
+                };
+              }),
+            },
+      );
+    }
     const overrides = targets as Record<string, string>;
     const review = await this.cards.previewTeachingWorkbook(
       courseId,
-      session.sheets,
+      sheets,
       overrides,
     );
     if (
@@ -333,7 +421,13 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     )
       throw new ConflictException('TEACHING_SHEET_CHANGED');
     session.overrides = overrides;
-    session.review = { ...review, skippedSheets: previous.skippedSheets };
+    session.sheets = sheets;
+    session.review = {
+      ...review,
+      skippedSheets: previous.skippedSheets,
+      version: version === undefined ? 0 : previous.version + 1,
+      formulas: formulaSources(sheets, session.originalFormulas),
+    };
     return session.review;
   }
 
@@ -343,6 +437,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     id: string,
     selection: unknown,
     updatesOnly: boolean,
+    version?: unknown,
   ) {
     const session = this.session(courseId, employeeId, id);
     if (
@@ -351,10 +446,14 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       selection.length > TEACHING_WORKBOOK_ROW_LIMIT
     )
       throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
-    const signature = transferHash(JSON.stringify([updatesOnly, selection]));
+    const signature = transferHash(
+      JSON.stringify([updatesOnly, selection, version ?? 0]),
+    );
     if (session.state === 'saved' && signature === session.signature)
       return { saved: session.saved };
     if (session.state !== 'ready' || !session.sheets || !session.review)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    if ((version ?? 0) !== session.review.version)
       throw new ConflictException('TEACHING_SHEET_CHANGED');
     const reviewed = new Map(
       session.review.sheets.flatMap((sheet) =>
@@ -457,6 +556,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       session.signature = signature;
       session.state = 'saved';
       session.sheets = undefined;
+      session.originalFormulas = undefined;
       session.review = undefined;
       for (const asset of assets)
         if (!usedAssets.includes(asset))

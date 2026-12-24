@@ -1,4 +1,5 @@
-import { needsHelp, isTechnicalFeedback } from './question-cycle';
+import { isLearnerClaim } from './question-cycle';
+export { isLearnerClaim };
 import { retrievalTerms } from '../../common/retrieval-terms';
 import {
   SOCRATIC_DEPTHS,
@@ -19,14 +20,21 @@ export function rankCards(
         parts.flatMap((s) => (s ? retrievalTerms(s.slice(0, 3000)) : [])),
       ),
     ].filter((term) => /\p{L}/u.test(term));
-  const current = words(learner);
+  // The Chinese segmenter can split a short term into single characters that retrievalTerms drops.
+  const pairs = learner.flatMap((s) =>
+    Array.from(
+      (s ?? '').slice(0, 300).matchAll(/(?=(\p{Script=Han}{2}))/gu),
+      (match) => match[1],
+    ).slice(0, 32),
+  );
+  const current = [...new Set([...words(learner), ...pairs])];
   const topic = words(context);
   return cards
     .map((card) => {
       const text = [
         card.name,
         card.description,
-        ...card.definitions.map((d) => d.name),
+        ...card.definitions.flatMap((d) => [d.name, d.answerMd?.slice(0, 300)]),
         includeCorrections || !card.questions.length
           ? card.answerMd.slice(0, 600)
           : '',
@@ -36,9 +44,15 @@ export function rankCards(
         .toLowerCase();
       const count = (terms: string[]) =>
         terms.filter((t) => text.includes(t)).length;
-      return { card, score: 2 * count(current) + count(topic) };
+      const hits = count(current);
+      return { card, hits, score: 2 * hits + count(topic) };
     })
-    .sort((a, b) => b.score - a.score || a.card.id.localeCompare(b.card.id));
+    .sort(
+      (a, b) =>
+        b.hits - a.hits ||
+        b.score - a.score ||
+        a.card.id.localeCompare(b.card.id),
+    );
 }
 
 export function learnerEvidence(
@@ -50,28 +64,6 @@ export function learnerEvidence(
   return messages.some((s) => s?.includes(quote))
     ? quote.slice(0, 400)
     : undefined;
-}
-
-export function isLearnerClaim(message: string) {
-  const text = message.trim();
-  if (
-    !text ||
-    needsHelp(text) ||
-    isTechnicalFeedback(text) ||
-    /^(?:我不同意|我不认为|并不是|并非|i disagree\b|i (?:do not|don['’]t) (?:think|believe|agree)\b)|(?:这个说法是错的|这种说法不成立|\bis (?:false|not true))\s*[.!。！]*$/iu.test(
-      text,
-    ) ||
-    /^(?:我?(?:不知道|不确定|不清楚|不会(?:[。.!！\s]|$))|(?:请)?(?:给我|给个|提示|直接告诉)|有人说|听说|同学说|老师说|[“「『"]|(?:i (?:do not|don['’]t) know|i['’]m not sure|someone (?:said|says)|hint|tell me|give me)\b)/iu.test(
-      text,
-    )
-  )
-    return false;
-  return (
-    !/[?？]$/u.test(text) ||
-    /^(?:我认为|我觉得|我的答案|我选|i (?:think|believe)|my answer)/iu.test(
-      text,
-    )
-  );
 }
 
 function normalizeStatement(value: string) {
