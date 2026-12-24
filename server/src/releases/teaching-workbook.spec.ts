@@ -11,6 +11,7 @@ import { ReleasePackagesService } from './release-packages.service';
 import { ReleasesController } from './releases.controller';
 import { ReleasesService } from './releases.service';
 import { TeachingCardsService } from './teaching-cards.service';
+import { questionMetadata } from './teaching-misunderstandings';
 import { prepareSheetRow, sheetReferences } from './teaching-sheet-rows';
 import {
   readTeachingWorkbook,
@@ -600,6 +601,7 @@ it('reports unreadable and oversized workbooks with a file-level reason', async 
 it('writes selections in a single transaction and rolls back the first sheet if the second fails', async () => {
   const stamp = new Date('2026-11-28T02:00:00Z');
   const committed: string[] = [];
+  const created: unknown[] = [];
   const transaction = jest.fn(
     async (work: (tx: unknown) => Promise<unknown>) => {
       const staged: string[] = [];
@@ -613,8 +615,10 @@ it('writes selections in a single transaction and rolls back the first sheet if 
         page: { findMany: jest.fn().mockResolvedValue([]) },
         tutorTeachingCard: {
           findMany: jest.fn().mockResolvedValue([]),
-          create: ({ data }: { data: { draft: { type: string } } }) =>
-            Promise.resolve(staged.push(data.draft.type)),
+          create: ({ data }: { data: { draft: { type: string } } }) => {
+            created.push(data.draft);
+            return Promise.resolve(staged.push(data.draft.type));
+          },
         },
       };
       const result = await work(tx);
@@ -661,8 +665,12 @@ it('writes selections in a single transaction and rolls back the first sheet if 
       headers: { 'x-workspace-stamp': review.stamp },
     },
   );
-  const definition = { kind: 'concept', row: 2 };
-  const question = { kind: 'professor_qa', row: 2 };
+  if (!('sheets' in review)) throw new Error('Expected workbook preview');
+  const [definition, question] = review.sheets.map(({ kind, rows }) => {
+    const row = rows[0];
+    if (!('binding' in row) || !row.binding) throw new Error('Missing binding');
+    return { kind, row: row.row, binding: row.binding };
+  });
   await expect(
     controller.applyTeachingSheet(
       'course',
@@ -685,6 +693,55 @@ it('writes selections in a single transaction and rolls back the first sheet if 
   ).resolves.toEqual({ saved: 2 });
   expect(transaction).toHaveBeenCalledTimes(2);
   expect(committed).toEqual(['concept', 'professor_qa']);
+
+  const questions = [
+    ['Why?', '', 'Because.'],
+    ['How?', '', 'By comparison.'],
+  ];
+  const metadata = questionMetadata(
+    'source',
+    questions.map(([question, , answerMd], i) => ({
+      id: 'q' + i,
+      revision: 1,
+      draft: {
+        type: 'professor_qa',
+        approvedPayload: { question, answerMd, socraticOnly: i === 0 },
+      },
+    })),
+  );
+  const upload = (rows: string[][]) => ({
+    ...file,
+    buffer: teachingWorkbook('professor_qa', rows, false, undefined, metadata),
+  });
+  const single = upload(questions);
+  const preview = await controller.previewTeachingSheet(
+    'course',
+    'professor_qa',
+    single,
+  );
+  if (!('rows' in preview)) throw new Error('Expected single sheet preview');
+  const row = preview.rows[0];
+  if (!('binding' in row) || !row.binding) throw new Error('Missing binding');
+  const apply = (binding: string, input = single) =>
+    controller.applyTeachingSheet(
+      'course',
+      'professor_qa',
+      JSON.stringify([{ row: row.row, binding }]),
+      request,
+      input,
+    );
+  await expect(apply(row.binding + 'x')).rejects.toThrow(
+    'TEACHING_SHEET_CHANGED',
+  );
+  await expect(
+    apply(row.binding, upload([...questions].reverse())),
+  ).rejects.toThrow('TEACHING_SHEET_CHANGED');
+  expect(committed).toEqual(['concept', 'professor_qa']);
+  await expect(apply(row.binding)).resolves.toEqual({ saved: 1 });
+  expect(created.at(-1)).toMatchObject({
+    approvedPayload: { socraticOnly: true },
+  });
+  expect(committed).toEqual(['concept', 'professor_qa', 'professor_qa']);
 
   const fullWorkbook = {
     ...file,
@@ -725,7 +782,7 @@ it('writes selections in a single transaction and rolls back the first sheet if 
       fullWorkbook,
     ),
   ).resolves.toEqual({ saved: 1000 });
-  expect(committed).toHaveLength(1002);
+  expect(committed).toHaveLength(1003);
 
   const tooMany = await readTeachingWorkbookSheets(
     teachingWorkbookSheets([

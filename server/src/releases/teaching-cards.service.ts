@@ -82,6 +82,8 @@ import {
   misunderstandingValues,
   planLinkedRows,
   selectedLinkedRows,
+  sheetBinding,
+  sheetQuestionPurpose,
   type Overrides,
 } from './teaching-misunderstandings';
 
@@ -1047,9 +1049,12 @@ export class TeachingCardsService {
     kind: SheetKind,
     rows: SheetRow[],
   ) {
-    const result = await this.previewTeachingWorkbook(courseId, [
-      { kind, name: kind, rows },
-    ]);
+    const result = await this.previewTeachingWorkbook(
+      courseId,
+      [{ kind, name: kind, rows }],
+      {},
+      'sheets',
+    );
     const [{ rows: reviewed, targets, issues }] = result.sheets;
     return {
       stamp: result.stamp,
@@ -1063,6 +1068,7 @@ export class TeachingCardsService {
     courseId: string,
     sheets: readonly WorkbookSheet[],
     overrides: Overrides = {},
+    mode: 'transfer' | 'sheets' = 'transfer',
   ) {
     return this.prisma.$transaction(
       async (tx) => {
@@ -1089,7 +1095,7 @@ export class TeachingCardsService {
               ...(invalid
                 ? { rows: [], targets: [] }
                 : linked && !isReferenceSheet(kind)
-                  ? linked.review(kind)
+                  ? linked.review(kind, mode)
                   : isTextSheet(kind)
                     ? await this.reviewTeachingSheet(
                         tx,
@@ -1789,11 +1795,25 @@ export class TeachingCardsService {
         match?.entry.draft,
         fingerprints,
       );
+      const metadata = {
+        values,
+        origin: typeof item.origin === 'string' ? item.origin : undefined,
+        socraticOnly:
+          typeof item.socraticOnly === 'boolean'
+            ? item.socraticOnly
+            : undefined,
+      };
       if (
         prepared.issues.length ||
-        (item.binding !== undefined && prepared.binding !== item.binding)
+        (item.binding !== undefined &&
+          sheetBinding(prepared.binding, metadata) !== item.binding)
       )
         throw new ConflictException('TEACHING_SHEET_CHANGED');
+      if (
+        kind === 'professor_qa' &&
+        sheetQuestionPurpose(courseId, metadata, match?.entry)
+      )
+        Object.assign(prepared.draft.approvedPayload, { socraticOnly: true });
       if (
         match?.values.every((value, column) => value === prepared.cells[column])
       )

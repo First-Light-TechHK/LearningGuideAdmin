@@ -216,6 +216,50 @@ function parseOrigin(value: string | undefined): Origin | undefined {
     return;
   }
 }
+// The sheets endpoint reads the workbook again on apply. Only transfer sessions
+// retain the reserved row IDs used in the full dependency binding.
+export function sheetBinding(
+  binding: string,
+  row: Pick<SheetRow, 'origin' | 'socraticOnly' | 'values'>,
+) {
+  return row.origin || row.socraticOnly !== undefined
+    ? transferHash(
+        JSON.stringify([binding, row.origin, row.socraticOnly, row.values]),
+      )
+    : binding;
+}
+
+function purposeConflict(
+  purpose: boolean | undefined,
+  origin?: Origin,
+  previous?: Payload,
+) {
+  return (
+    (origin?.dedicated !== undefined && origin.dedicated !== purpose) ||
+    (purpose !== undefined && previous && !!previous.socraticOnly !== purpose)
+  );
+}
+
+export function sheetQuestionPurpose(
+  course: string,
+  row: Pick<SheetRow, 'origin' | 'socraticOnly'>,
+  target?: Entry,
+) {
+  const origin = parseOrigin(row.origin);
+  const purpose = row.socraticOnly ?? origin?.dedicated;
+  if (
+    (row.origin && !origin) ||
+    (origin?.course === course &&
+      (!target ||
+        target.id !== origin.id ||
+        target.revision !== origin.version ||
+        title(target) !== origin.name)) ||
+    purposeConflict(purpose, origin, target && card(target).approvedPayload)
+  )
+    throw new ConflictException('TEACHING_SHEET_CHANGED');
+  return purpose;
+}
+
 type Issue = NonNullable<SheetRow['issues']>[number];
 type Choice = {
   key: string;
@@ -238,6 +282,7 @@ type Candidate = {
   choices: Choice[];
   references: LectureReference[];
   binding: string;
+  sheetBinding?: string;
   values: string[];
   draft?: unknown;
   links?: Links;
@@ -463,6 +508,7 @@ export function planLinkedRows(
       const prepared = prepareSheetRow(kind, row, refs, target?.draft, hashes);
       c.references = prepared.references;
       c.binding = prepared.binding;
+      c.sheetBinding = sheetBinding(prepared.binding, row);
       c.issues = prepared.issues.map((e) => ({
         ...e,
         ...(kind === 'professor_qa' && e.column === 3
@@ -476,12 +522,7 @@ export function planLinkedRows(
         c.dedicated = previous
           ? !!previous.socraticOnly
           : (purpose ?? overrides['purpose:' + row.row] === 'dedicated');
-        if (
-          (purpose !== undefined &&
-            previous &&
-            !!previous.socraticOnly !== purpose) ||
-          (c.origin?.dedicated !== undefined && c.origin.dedicated !== purpose)
-        )
+        if (purposeConflict(purpose, c.origin, previous))
           issue(c, 3, 'purposeConflict');
         if (c.dedicated)
           Object.assign(prepared.draft.approvedPayload, { socraticOnly: true });
@@ -648,7 +689,7 @@ export function planLinkedRows(
       ]),
     );
   }
-  function review(kind: TextKind) {
+  function review(kind: TextKind, mode: 'transfer' | 'sheets' = 'transfer') {
     const targets = entries
       .filter((e) => card(e).type === kind)
       .map((e) => ({
@@ -667,7 +708,7 @@ export function planLinkedRows(
         values: c.values,
         status: c.status,
         targetId: c.target?.id ?? null,
-        binding: c.binding,
+        binding: mode === 'sheets' ? (c.sheetBinding ?? '') : c.binding,
         issues: c.issues,
         references: c.references,
         requires: c.requires,
