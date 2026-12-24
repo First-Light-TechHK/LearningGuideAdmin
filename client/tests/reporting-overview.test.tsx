@@ -81,12 +81,17 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
     fireEvent.click(screen.getByRole('button', { name: '订单' }))
     const amount = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
     await screen.findByText(amount.format(138))
+    // Orders keep completed days through yesterday: no today option, no refresh control and no window parameter.
+    assert.ok(screen.getByRole('option', { name: '昨天' }))
+    assert.equal(screen.queryByRole('option', { name: '今天' }), null)
+    assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
     const amountLabel = screen.getByText('已付款订单总额 · USD')
     assert.equal(amountLabel.nextElementSibling?.textContent, amount.format(138))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '1' } })
     await screen.findByText(amount.format(0))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '30' } })
     await waitFor(() => assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, '—'))
+    assert.ok(server.callsTo('GET', '/api/reporting/orders').every(call => !call.query.has('window') && !call.query.has('asOf')))
   } finally { server.restore() }
 })
 
@@ -224,7 +229,7 @@ test('only a strict legacy report with complete consecutive verified dates can s
   } finally { server.restore() }
 })
 
-test('today’s registrations are separate from completed Hong Kong days in both locales', async () => {
+test('older servers that only return completed days keep today separate and do not double count', async () => {
   for (const copy of [
     { locale: 'en-GB', label: 'New registrations today', hint: 'Hong Kong time, as of this query', registrations: 'Registrations', average: 'Average per day', unavailable: 'Data unavailable' },
     { locale: 'zh-CN', label: '今日新增注册', hint: '香港时间，截至本次查询', registrations: '注册', average: '每日平均', unavailable: '数据暂不可用' },
@@ -264,6 +269,50 @@ test('today’s registrations are separate from completed Hong Kong days in both
         assert.equal(screen.queryByRole('button', { name: /^2026-12-11/ }), null)
         view.unmount()
       }
+    } finally { server.restore() }
+  }
+})
+
+test('live registration totals, the last chart point and refresh all include today, even at zero', async () => {
+  for (const [locale, registrations, refresh, today] of [
+    ['zh-CN', '注册', '刷新报表', '今天'], ['en-GB', 'Registrations', 'Refresh report', 'Today'],
+  ]) {
+    const server = installFakeServer()
+    let count = 2
+    const calls: string[] = []
+    server.on('GET', '/api/reporting/students', call => {
+      calls.push(call.query.toString())
+      const days = Number(call.query.get('period'))
+      const daily = Array.from({length: days}, (_, i) => ({
+        date: '2026-12-' + (18 - days + i), visitors: 1, paying: null,
+        registrations: i === days - 1 ? count : 1,
+      }))
+      return { data: {
+        window: 'through-today', asOf: '2026-12-17T04:12:30Z', todayDate: '2026-12-17', todayRegistrations: count,
+        timeZone: 'Asia/Hong_Kong', startDate: daily[0].date, endDate: '2026-12-17',
+        uniqueVisitors: 1, newRegistrations: days - 1 + count, newPayingStudents: null,
+        totalRegisteredStudents: 50 + count, daily,
+      } }
+    })
+    try {
+      const view = render(<MemoryRouter initialEntries={[`/${locale}/reporting`]}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      fireEvent.click(await screen.findByRole('button', { name: registrations }))
+      assert.ok(screen.getByRole('option', { name: today }))
+      assert.match(document.querySelector('.reportPeriod')!.textContent, /2026-12-11 – 2026-12-17.*12:12/)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '8')
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 7)
+      assert.ok(screen.getByRole('button', { name: '2026-12-17 · ' + registrations + ' 2' }))
+      count = 3
+      fireEvent.click(screen.getByRole('button', { name: refresh }))
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 3' })
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '9')
+      count = 0
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: '1' } })
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 0' })
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 1)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '0')
+      assert.deepEqual(calls, [7, 7, 1].map(period => `period=${period}&coverage=observed&window=through-today`))
+      view.unmount()
     } finally { server.restore() }
   }
 })

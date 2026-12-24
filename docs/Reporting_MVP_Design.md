@@ -10,11 +10,27 @@
 
 ## 时间与状态
 
-首屏打开访客与学员、最近 7 天。昨天、最近 7 天和最近 30 天均取截至昨天的香港完整自然日，按当地时间边界换算为 UTC 半开区间。切换报表保留周期。请求与当前选择匹配才呈现，来源失败可重试。未接入的指标显示不可用；确有完整数据且无事件时显示 0。浏览统计仅按所选期间和采集范围的交集计算。已核实且无事件的日期才补零，未覆盖或未核实且无事件的日期留空。覆盖不完整时标注已采集范围，图表不跨空档连线，不以不完整的浏览数据计算全期日均或峰值。注册统计独立计算。
+默认打开访客与学员，选择最近 7 天。访客与学员和课程浏览可以选择今天、最近 7 天或最近 30 天；按香港时间计算，最近 N 天包含今天和此前 N−1 天，今天截至服务端查询时刻，点「刷新报表」重新取数。订单报表保持截至昨天的完整自然日，仅提供昨天、最近 7 天和最近 30 天，没有今天选项，也不显示刷新按钮。
+
+访客与学员采用含今天的窗口时，注册曲线的最后一点等于今日新增，期间新增已包含今天。今天没有注册时仍显示 0 点。访客与注册来源独立，浏览采集开始较晚不应截断注册历史。
+
+课程浏览采用含今天的窗口时，开始日取所选起始日与采集起始日中较晚的一天。12 月 8 日开始采集，12 月 17 日查询最近 30 天，应显示 12 月 8 日至 17 日的 10 个日期。中途缺一天保留空白，不把缺口填成零或跨过缺口连线。已观测的浏览可以展示，已核实且没有事件的日期才显示 0。全期独立访客按浏览器标识去重，不累加每日去重人数。覆盖不完整时不计算全期浏览日均或峰值。切换报表保留周期。请求与当前选择匹配才呈现，来源失败可重试。未接入的指标显示不可用；确有完整数据且无事件时显示 0。
 
 ## 接口和采集
 
-浏览器根据报表类型调用 /api/reporting/students 或 /api/reporting/course-views，传入 period 和 coverage=observed。未声明支持部分覆盖的旧客户端沿用完整周期校验。Portal 通过 ordersAvailable 声明订单数据是否可用。支持时，打开订单页请求 /api/reporting/orders，沿用同一周期。后台检查员工 Reporting 查看权限，再以服务凭证从 Portal 读取汇总。接口约定返回 startDate、endDate、timeZone、daily 数据及该报表的 KPI；部分指标可为 null，浏览覆盖状态 coverageStatus 区分 complete、partial、unverified 和 unavailable。查询失败且无可用来源时响应 503。
+浏览器按报表类型调用 /api/reporting/students 或 /api/reporting/course-views，传入 period、coverage=observed 和 window=through-today。旧客户端省略 window 时继续查到昨天；旧服务未回传新窗口时按历史口径标注。未声明支持部分覆盖的旧客户端沿用完整周期校验。Portal 通过 ordersAvailable 声明订单数据是否可用。支持时，打开订单页请求 /api/reporting/orders，沿用同一周期并保持截至昨天的完整自然日，不传 window。后台检查员工 Reporting 查看权限，再以服务凭证从 Portal 读取汇总。含今天的访客与学员和课程浏览响应返回 startDate、endDate、timeZone、daily 数据、window、asOf 及该报表的 KPI；订单响应不返回 window 和 asOf，只返回 startDate、endDate、timeZone、daily 数据及订单 KPI。部分指标可为 null，浏览覆盖状态 coverageStatus 区分 complete、partial、unverified 和 unavailable。查询失败且无可用来源时响应 503。
+
+HTTP 200 可以同时有可用指标和局部提示。排查时记录统计周期、页面日期范围、查询时刻（含今天的窗口显示 asOf）、状态码和页面诊断码，无需复制账号或请求头。
+
+| 现象或诊断码 | 核对方法 |
+| --- | --- |
+| `ANALYTICS_DISABLED`、`ANALYTICS_START_INVALID` | 检查采集是否启用和起始日期是否合法。 |
+| `ANALYTICS_OUTSIDE_WINDOW` | 采集起始日在统计截止日之后。核对环境和日期。 |
+| `ANALYTICS_NO_VERIFIED_DATA` | 未查到浏览且覆盖不足。按同一环境检查是否同意分析、事件是否入库、日期是否已核实。导入课程、建立学习进度均不会生成历史浏览。 |
+| `REGISTRATION_SOURCE_FAILED`、`REGISTRATION_INVALID_DATA` | 分别检查账号来源能否读取和注册时间能否解析。保留访客指标。 |
+| `COURSE_NAMES_TIMEOUT`、`COURSE_NAMES_UNAVAILABLE` | 展示课程标识和有效的浏览数，检查课程名称来源的响应时间和可用性。 |
+| `ANALYTICS_QUERY_FAILED`、`ANALYTICS_INVALID_RESULT` | 分别检查统计查询执行和结果校验。不要以零代替错误。 |
+| `REPORTING_TIMEOUT`、`REPORTING_UNREACHABLE`、`REPORTING_ACCESS_DENIED` | 分别核对上游耗时、服务连通性、后台到学员端的服务鉴权。 |
 
 使用第一方访问采集可复用现有站点和同意设置，避免额外托管服务、跨站传输和第三方脚本访问依赖。部署启用需确认区域可用性、合法同意范围、数据保留期限、员工/测试访问排除、可用数据库及运行成本。采集事件只需要伪名访客标识、事件键、时间和页面归属。同次打开重试使用同一键；真正再次打开可计为新浏览。课时浏览按上级课程归集，课程改名沿用同一 ID；无法确定父课程时记录数据质量异常。历史空窗与访客不同意采集会限制统计范围。
 

@@ -18,6 +18,7 @@
 .reportPeriod { margin: 12px 0 6px; font-size: .9rem; line-height: 1.55; }
 .reportPage > .reportHint { margin: 6px 0; }
 .reportNotice { color: #70480a; background: #fff6e3; border-left: 3px solid #d59424; padding: 9px 12px; line-height: 1.55; font-size: .86rem; }
+.reportNotice code { display: block; font-size: .8rem; overflow-wrap: anywhere; user-select: all; }
 .reportScope summary, .reportNote summary { cursor: pointer; }
 .reportScope p, .reportNote p { margin: 6px 0; }
 .reportStats { display: flex; flex-wrap: wrap; gap: 10px 24px; color: #56687b; font-size: .88rem; margin: 12px 0; }

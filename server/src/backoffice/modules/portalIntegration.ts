@@ -33,10 +33,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export type TransportOptions = { fetchImpl?: typeof fetch; timeoutMs?: number };
 
 type ErrorPolicy = {
-  disconnected(): Error;
+  disconnected(reason: 'configuration' | 'rejected'): Error;
   unavailable(status?: number): Error;
-  problem(code: string, detail?: string): Error;
+  responseFailure?(reason: 'timeout' | 'malformed'): Error;
+  problem(code: string, detail: string | undefined, status: number): Error;
 };
+
+function timedOut(signal: AbortSignal, error: unknown) {
+  const name = isRecord(error) ? error.name : undefined;
+  return signal.aborted || name === 'TimeoutError' || name === 'AbortError';
+}
 
 export function portalTransport(
   errors: ErrorPolicy,
@@ -53,24 +59,24 @@ export function portalTransport(
     body?: unknown,
   ): Promise<Record<string, unknown>> {
     const config = portalIntegrationConfig();
-    if (!config) throw errors.disconnected();
+    if (!config) throw errors.disconnected('configuration');
     const headers: Record<string, string> = {
       authorization: `Bearer ${config.token}`,
       accept: 'application/json, application/problem+json',
     };
     if (body !== undefined) headers['content-type'] = 'application/json';
+    const signal = AbortSignal.timeout(timeoutMs);
     let response: Response;
     try {
       response = await fetchImpl(`${config.baseUrl}/api/integration${path}`, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
         redirect: 'error',
       });
     } catch (error) {
-      const name = error instanceof Error ? error.name : '';
-      if (name === 'TimeoutError' || name === 'AbortError') {
+      if (timedOut(signal, error)) {
         logger.warn(`Portal integration timed out after ${timeoutMs}ms`);
         throw errors.unavailable(504);
       }
@@ -81,23 +87,29 @@ export function portalTransport(
     try {
       const text = await response.text();
       parsed = text.trim() ? (JSON.parse(text) as unknown) : null;
-    } catch {
-      if (response.ok) throw errors.unavailable();
+    } catch (error) {
+      // A timeout can also happen after headers. Preserve the legacy fallback
+      // for consumers that do not distinguish body failures.
+      if (errors.responseFailure && timedOut(signal, error)) {
+        throw errors.responseFailure('timeout');
+      }
     }
     if (!response.ok) {
       const code =
         isRecord(parsed) && typeof parsed.code === 'string' ? parsed.code : '';
       if (code === 'invalid_token' || code === 'integration_disabled') {
         logger.error(`Portal rejected the service token (${code})`);
-        throw errors.disconnected();
+        throw errors.disconnected('rejected');
       }
       const detail =
         isRecord(parsed) && typeof parsed.detail === 'string'
           ? parsed.detail.slice(0, 300)
           : undefined;
-      throw errors.problem(code, detail);
+      throw errors.problem(code, detail, response.status);
     }
-    if (!isRecord(parsed)) throw errors.unavailable();
+    if (!isRecord(parsed)) {
+      throw errors.responseFailure?.('malformed') ?? errors.unavailable();
+    }
     return parsed;
   }
   return send;
