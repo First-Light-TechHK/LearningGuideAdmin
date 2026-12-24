@@ -134,11 +134,17 @@ export interface KnowledgeClient {
     versionId: string,
     lessonId: string,
     language: string,
+    assessmentId?: string,
   ): Promise<{
     scenario: string;
     referenceAnswer: string;
     assessmentCriteria?: string | null;
-    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+    questions?: Array<{
+      id: string;
+      question: string;
+      referenceAnswer: string;
+      assessmentCriteria?: string;
+    }>;
   } | null>;
   retrieveProfessorQa?(
     courseId: string,

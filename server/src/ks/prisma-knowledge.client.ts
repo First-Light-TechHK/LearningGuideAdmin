@@ -1,4 +1,5 @@
-import { publishedApplications } from '../commerce-courses/published-applications';
+import { selectApplication } from '../commerce-courses/published-applications';
+import { knowledgeApplications } from './published-assessments';
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { lockCourseRow } from '../prisma/course-lock';
 import {
@@ -126,6 +127,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     versionId: string,
     lessonId: string,
     language: string,
+    assessmentId?: string,
   ) {
     const row = await this.prisma.courseVersion.findFirst({
       where: {
@@ -138,11 +140,11 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
       },
       select: { snapshotData: true },
     });
-    return (
-      publishedApplications(row?.snapshotData).find(
-        (item) => item.lessonId === lessonId && item.language === language,
-      )?.test ?? null
+    const tests = knowledgeApplications(row?.snapshotData).filter(
+      (item) => item.lessonId === lessonId && item.language === language,
     );
+    if (!assessmentId && tests.some((item) => item.assessmentId)) return null;
+    return selectApplication(tests, assessmentId)?.test ?? null;
   }
 
   async resolveLearnerTutor(ref: TutorCourseRef): Promise<LearnerTutorMatch> {
