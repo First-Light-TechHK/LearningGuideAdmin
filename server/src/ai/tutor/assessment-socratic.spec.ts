@@ -189,8 +189,70 @@ function fixture(
         decision: {},
       },
     ).intercept();
-  return { open, standard, bridge, calls, service, knowledge, pack, reference };
+  return {
+    open,
+    standard,
+    bridge,
+    calls,
+    service,
+    knowledge,
+    pack,
+    reference,
+    release,
+  };
 }
+it('reads a completed Assessment table from its own release and keeps the original state', async () => {
+  const old = fixture(),
+    next = fixture();
+  for (const [f, n] of [
+    [old, 3],
+    [next, 8],
+  ] as const) {
+    Object.assign(f.release, {
+      teachingPackage: {
+        cards: [
+          {
+            approvedPayload: {
+              refObjects: [
+                {
+                  id: 't',
+                  code: 'T1',
+                  label: 'T1 · Birds',
+                  kind: 'table',
+                  requires: [],
+                  value: JSON.stringify({
+                    v: 1,
+                    headers: ['Period', 'Hawks'],
+                    rows: [['02', n]],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+  }
+  for (const [f, n] of [
+    [old, 3],
+    [next, 8],
+    [old, 3],
+  ] as const) {
+    const result = await f.bridge('How many Hawks in period 02?', {
+      key: 'task',
+      question,
+      returns: [],
+      completed: [],
+      prompted: false,
+      session: { version: 2, learning: 'explained' },
+    });
+    expect(result).toMatchObject({
+      state: { question, session: { learning: 'explained' } },
+    });
+    expect(JSON.stringify(result)).toContain('Hawks = ' + n);
+    expect(f.calls).toHaveLength(0);
+  }
+});
 it('L06 L10 L18–21 translates a teacher question, honours language requests and grades the original', async () => {
   const { service, standard, calls } = fixture();
   const translated = '余额会怎样变化？';
@@ -243,6 +305,25 @@ it('L06 L10 L18–21 translates a teacher question, honours language requests an
   });
 });
 
+it('R09 R10 R11 uses a released Professor question only on an evidenced error and resumes the adaptive task', async () => {
+  const { service } = fixture([
+    { kind: 'correct', evidence: 'down', resolved: true },
+  ]);
+  const args = { ...request, uiLocale: 'en-GB' as const };
+  const start = await service.tutor(args);
+  expect(start.text).toBe(qa.question);
+  expect(start.state?.guidanceVersion).toBe(1);
+  expect(start.state?.session?.card?.questionId).toBe(qa.id);
+  const back = await service.tutor({
+    ...args,
+    message: 'down',
+    state: start.state,
+  });
+  expect(back.state?.completed.some((row) => row.key === child.id)).toBe(true);
+  expect(back.state?.session?.card).toBeUndefined();
+  expect(back.state?.key).not.toBe(child.id);
+  expect(back.text).not.toContain(qa.question);
+});
 it('S01 S07 S09 S13 S14 A18 selects the same teacher questions, hint and prerequisite in both entries', async () => {
   const miss = {
     kind: 'insufficient',
@@ -441,6 +522,9 @@ it('S17 S18 S22 retains pending state on invalid output, recap, pause and resume
   const resumed = await open('resume', paused.state);
   expect(resumed.text).toBe(qa.question);
   expect(resumed.state?.session?.card).toEqual(initial.state?.session?.card);
+  const continued = await open('Continue', paused.state);
+  expect(continued.text).toBe(qa.question);
+  expect(continued.state?.session?.paused).toBe(false);
 });
 it('S19 A17 verifies a temporary concept against course material, excludes test pages and restores the pending question', async () => {
   const { open, calls } = fixture([

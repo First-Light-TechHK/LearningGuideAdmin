@@ -11,12 +11,20 @@ import {
 } from './tutor/application-evidence';
 
 import { excerpt, readAnalysis } from './tutor/student-response-analysis';
+import {
+  answerSegments,
+  answerScope,
+  auditSpans,
+  resolveProof,
+  validProof,
+  type Proof,
+} from './tutor/application-answer-evidence';
 
 type Plan = ReturnType<typeof planFor>;
 type Targets = Plan['dimensions'];
 export type AcceptedRow = NonNullable<
   ApplicationFeedback['dimensions']
->[number] & { key: string };
+>[number] & { key: string; proof?: Proof };
 const states = ['correct', 'incorrect', 'partial', 'unknown'];
 const judgement = { type: 'string', enum: states };
 const text = { type: 'string' };
@@ -28,16 +36,15 @@ function object<T extends Record<string, unknown>>(properties: T) {
     properties,
   };
 }
-export function batchSchema(targets: Targets) {
+export function batchSchema(targets: Targets, compact = false) {
   const item = object({
     result: judgement,
     process: judgement,
-    evidence: text,
     reason: text,
   });
   return object({
     dimensions: object(Object.fromEntries(targets.map((d) => [d.key, item]))),
-    diagnosis: text,
+    ...(!compact && { diagnosis: text }),
     reviewReason: text,
   });
 }
@@ -50,6 +57,21 @@ const clean = (value: unknown) =>
 
 export function repairInstruction(issues: string[] = []) {
   const actions: Record<string, string> = {
+    invalid_evidence_id:
+      'Use only supplied studentSegments IDs. Select the exact relevant excerpt when a segment contains multiple claims.',
+    reasoning_required:
+      'For reasoning cite a nonempty verbatim reasoning span. For a result without work use conclusion_only.',
+    claim_required: 'Cite the submitted conclusion as claim.',
+    conclusion_with_reasoning:
+      'With a demonstrated explanation select the appropriate reasoning form, not conclusion_only.',
+    evidence_overlap_conflict:
+      'Do not mark the same span both correct and incorrect.',
+    missing_required_evidence:
+      'Supply an exact passage for each assessed result and process or use unknown for unshown work.',
+    missing_required_goal:
+      'Supply valid required and optional keys without dropping any explicit criterion.',
+    teaching_incomplete:
+      'Provide the whole-answer condition, demonstrated steps, outstanding requirements and optional keys.',
     unsafeReason:
       'Omit all values, quotes and solution clues. Describe only the observed gap.',
     missing: 'Supply the missing requested key.',
@@ -62,6 +84,18 @@ export function repairInstruction(issues: string[] = []) {
     analysis:
       'Return a consistent analysis of the original response, with verbatim evidence.',
     length: 'Shorten all fields and quote only the shortest supporting spans.',
+    audit_missing:
+      'Include one audit row for each requested key, including unshown work.',
+    audit_duplicate: 'Include each requested key exactly once in audit.',
+    result_quote_not_found:
+      'Copy only an exact result span from studentAnswer or use unknown and an empty span.',
+    process_quote_not_found:
+      'Copy only an exact reasoning span from studentAnswer or use unknown and an empty span.',
+    quote_too_long: 'Use a short verbatim excerpt under 400 characters.',
+    invalid_dependency:
+      'Cite an earlier dimension for a propagated error or leave propagatedFrom empty.',
+    evidence_conflict:
+      'Align the judgement with the verified student spans and explicit errors.',
   };
   return [
     ...new Set(
@@ -142,6 +176,8 @@ export function collectBatch(
   reply: unknown,
 ) {
   const data = record(reply);
+  const segments = answerSegments(input.answer),
+    scope = answerScope(input);
   const source = data.dimensions;
   const rows: Record<string, unknown>[] = Array.isArray(source)
     ? source.map(record)
@@ -203,6 +239,21 @@ export function collectBatch(
       if (plan.source === 'general' && index !== plan.dimensions.length - 1)
         result = 'unknown';
     }
+    let proof: Proof | undefined;
+    if (existing.length && row.proof !== undefined) {
+      const p = row.proof;
+      if (
+        !validProof(p, scope, segments) ||
+        (result === 'unknown') !== !p.result.length ||
+        (process === 'unknown') !== !p.process.length ||
+        (p.result.length + p.process.length > 0 &&
+          resolveProof([...p.result, ...p.process], segments)[0] !== evidence)
+      ) {
+        errors.push(key + '.invalid_evidence_scope');
+        continue;
+      }
+      proof = p;
+    }
     let fallback = false;
     if (!existing.length && semantic) {
       if (!analysis) {
@@ -211,17 +262,37 @@ export function collectBatch(
       }
       const checks = audit.filter((item) => item.key === key);
       if (checks.length !== 1) {
-        errors.push(key + (checks.length ? '.conflict' : '.evidence'));
+        errors.push(
+          key + (checks.length ? '.audit_duplicate' : '.audit_missing'),
+        );
         continue;
       }
       const check = checks[0];
-      const resultQuote = excerpt(check.resultEvidence, input.answer);
-      const methodQuote = excerpt(check.processEvidence, input.answer);
+      const spans = auditSpans(check, segments, scope);
+      if (spans?.issue) {
+        errors.push(key + '.' + spans.issue);
+        continue;
+      }
+      if (spans?.duplicate) repairs.push(key + '.duplicate_id');
+      proof = spans?.proof;
+      const resultQuote =
+        spans?.quotes.result ?? excerpt(check.resultEvidence, input.answer);
+      const methodQuote =
+        spans?.quotes.process ?? excerpt(check.processEvidence, input.answer);
       if (
         (check.resultEvidence && !resultQuote) ||
         (check.processEvidence && !methodQuote)
       ) {
-        errors.push(key + '.evidence');
+        const badResult = check.resultEvidence && !resultQuote;
+        const bad = badResult ? check.resultEvidence : check.processEvidence;
+        errors.push(
+          key +
+            (typeof bad === 'string' && bad.trim().length > 400
+              ? '.quote_too_long'
+              : badResult
+                ? '.result_quote_not_found'
+                : '.process_quote_not_found'),
+        );
         continue;
       }
       if (
@@ -230,21 +301,76 @@ export function collectBatch(
           .slice(0, index)
           .some((d) => d.key === check.propagatedFrom)
       ) {
-        errors.push(key + '.conflict');
+        errors.push(key + '.invalid_dependency');
         continue;
       }
       const unseen =
         analysis.answerForm === 'no_attempt' ||
         analysis.answerForm === 'unclear';
+      if (
+        proof &&
+        !unseen &&
+        analysis.answerForm === 'conclusion_only' &&
+        methodQuote &&
+        process !== 'unknown' &&
+        resolveProof(proof.process, segments).some(
+          (q) => !analysis.claim.includes(q) && !q.includes(analysis.claim),
+        )
+      ) {
+        errors.push(key + '.conclusion_with_reasoning');
+        continue;
+      }
+      if (
+        proof &&
+        !unseen &&
+        ((result !== 'unknown' && !resultQuote) ||
+          (process !== 'unknown' && !methodQuote && !check.propagatedFrom))
+      ) {
+        errors.push(key + '.missing_required_evidence');
+        continue;
+      }
+      if (
+        proof &&
+        unseen &&
+        (result !== 'unknown' || process !== 'unknown') &&
+        (resultQuote || methodQuote)
+      ) {
+        errors.push(key + '.evidence_conflict');
+        continue;
+      }
       if (unseen || !resultQuote) result = 'unknown';
       if (
         unseen ||
-        !analysis.reasoning ||
+        (!analysis.reasoning &&
+          (!proof || analysis.answerForm === 'conclusion_only')) ||
         !methodQuote ||
         (check.propagatedFrom && process === 'incorrect')
       )
         process = 'unknown';
+      if (proof) {
+        if (result === 'unknown') proof.result = [];
+        if (process === 'unknown') proof.process = [];
+        const conflict = (state: string, refs: string[]) =>
+          resolveProof(refs, segments).some(
+            (q) =>
+              (state === 'correct' &&
+                !!analysis.incorrectPart &&
+                q.includes(analysis.incorrectPart)) ||
+              (state === 'incorrect' &&
+                !!analysis.correctPart &&
+                q.includes(analysis.correctPart)),
+          );
+        if (
+          conflict(result, proof.result) ||
+          conflict(process, proof.process)
+        ) {
+          errors.push(key + '.evidence_conflict');
+          continue;
+        }
+      }
       if (result !== row.result || process !== row.process) {
+        if (result !== row.result) repairs.push(key + '.unsupported_result');
+        if (process !== row.process) repairs.push(key + '.unsupported_process');
         repairs.push(key + '.unobserved');
         fallback = true;
       }
@@ -254,7 +380,7 @@ export function collectBatch(
         (process === 'correct' && methodQuote === analysis.incorrectPart) ||
         (process === 'incorrect' && methodQuote === analysis.correctPart)
       ) {
-        errors.push(key + '.conflict');
+        errors.push(key + '.evidence_conflict');
         continue;
       }
       if (
@@ -269,7 +395,10 @@ export function collectBatch(
         analysis.answerForm === 'conclusion_only'
       )
         fallback = true;
-      evidence = resultQuote || methodQuote || missing;
+      evidence = proof
+        ? resolveProof([...proof.result, ...proof.process], segments)[0] ||
+          missing
+        : resultQuote || methodQuote || missing;
     }
     if (!evidence && (result !== 'unknown' || process !== 'unknown')) {
       errors.push(key + '.evidence');
@@ -306,6 +435,7 @@ export function collectBatch(
       result,
       process,
       evidence: evidence || missing,
+      ...(proof && { proof }),
       reason,
     });
   }
@@ -356,7 +486,12 @@ export function collectBatch(
     schemaVersion: 'application_feedback.v4',
     // alignReport rewrites learner-facing reasons. Keep the accepted evidence stable across repairs.
     dimensions: accepted.map((row) => ({
-      ...row,
+      key: row.key,
+      name: row.name,
+      process: row.process,
+      result: row.result,
+      evidence: row.evidence,
+      reason: row.reason,
       ...(semantic && { evidence: publicEvidence(row, zh) }),
     })),
     diagnosis: previous.length ? fallback : diagnosis || fallback,

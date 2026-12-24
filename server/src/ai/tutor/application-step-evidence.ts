@@ -225,6 +225,13 @@ function inconsistentMath(text: string, support: string) {
     return true;
   const values = new Set((known.match(/\d+(?:\.\d+)?/gu) ?? []).map(Number));
   if (/probabilit|frequency|proportion|概率|比例/iu.test(known)) values.add(1);
+  return inconsistentCalculation(normalized, values);
+}
+
+export function inconsistentCalculation(
+  normalized: string,
+  values: Set<number>,
+) {
   for (const m of normalized.matchAll(
     /(?:^|[^\d.+*/×÷-])(-?\d+(?:\.\d+)?)\s*([+*/×÷-])\s*(-?\d+(?:\.\d+)?)\s*=\s*(-?\d+(?:\.\d+)?)(?!\d|\.\d|\s*[+*/×÷-])/gu,
   )) {

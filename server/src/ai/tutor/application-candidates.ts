@@ -16,10 +16,19 @@ export function applicationCandidates(
   criteria: string | undefined,
   goals: string[],
   legacy: string[],
+  uniquePrompt = true,
 ) {
   if (!cards.length) return [];
   const questionHash = applicationQuestionHash(input.question);
+  const active =
+    input.dialogueVersion === 'socratic.v2' ? input.state : undefined;
   const topic = [
+    active?.hint,
+    active?.question,
+    ...(active?.progress ?? [])
+      .filter((row) => row.key === active?.key)
+      .slice(-3)
+      .map((row) => row.contribution),
     input.question,
     input.question.slice(-300),
     reference,
@@ -29,8 +38,8 @@ export function applicationCandidates(
   const student = [
     input.message,
     input.state?.firstAttempt,
-    input.answer,
-    input.state?.question,
+    active ? undefined : input.answer,
+    active ? undefined : input.state?.question,
   ];
   // Only the learner's own words can justify a match. The task and the UI
   // can be in a different language from both the answer and the card.
@@ -53,6 +62,7 @@ export function applicationCandidates(
     input.message || input.answer,
     input.question,
   );
+  const pendingId = active?.pendingMatch?.id;
   const ranked = rankCards(cards, student, topic, true)
     .map(({ card, score: points }) => {
       const preferred = input.courseVersionId
@@ -61,7 +71,11 @@ export function applicationCandidates(
               link.courseId === courseId &&
               link.lessonId === input.lessonId &&
               link.language === input.contentLanguage &&
-              link.questionHash === questionHash,
+              link.questionHash === questionHash &&
+              (link.assessmentId
+                ? link.assessmentId === input.assessmentId
+                : uniquePrompt &&
+                  (!input.assessmentId || input.assessmentId === 'default')),
           )
         : legacy.includes(card.id);
       const label = card.name + ' ' + card.description;
@@ -71,7 +85,8 @@ export function applicationCandidates(
           (english && /\p{Script=Han}/u.test(label)));
       return {
         id: card.id,
-        preferred: !!preferred || example?.id === card.id,
+        preferred:
+          !!preferred || example?.id === card.id || pendingId === card.id,
         points,
         supplement:
           (!!evidence && !!preferred) ||
@@ -88,6 +103,9 @@ export function applicationCandidates(
   const ids = [
     ...new Set([
       ...(example ? [example.id] : []),
+      ...(pendingId && ranked.some((c) => c.id === pendingId)
+        ? [pendingId]
+        : []),
       ...[...priority, ...lexical].map((c) => c.id),
     ]),
   ].slice(0, APPLICATION_LEXICAL_LIMIT);

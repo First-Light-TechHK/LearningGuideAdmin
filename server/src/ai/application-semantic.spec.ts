@@ -96,6 +96,43 @@ it.each([
     expect(report.feedback?.dimensions?.[3].reason).toContain('计算过程');
   },
 );
+it('asks for support without presuming a calculation in a qualitative task', () => {
+  const answer = '我倾向于第二种观点。';
+  const question = '比较两种观点并说明理由。';
+  const source = '观点与论据需要相互支持。';
+  const discipline = 'Chinese Humanities' as const;
+  const task = buildPlan(
+    question,
+    source,
+    '[论证] 说明理由',
+    [],
+    [],
+    'humanities',
+    true,
+  );
+  const row = collectBatch(
+    { ...input, discipline, answer, question },
+    task,
+    source,
+    [],
+    task.dimensions,
+    {
+      analysis: {
+        ...analysis,
+        claim: answer,
+        incorrectPart: '',
+        claimedCalculation: false,
+        missingPart: '理由',
+      },
+      audit: [{ ...audit[0], resultEvidence: answer }],
+      dimensions: {
+        c1: { result: 'partial', process: 'unknown', reason: '缺少论据。' },
+      },
+    },
+  );
+  expect(row.feedback?.diagnosis).toContain('怎样得出');
+  expect(row.feedback?.diagnosis).not.toMatch(/推导|计算/);
+});
 it.each(['safe', 'indirect'])(
   'X17 separately handles indirect disclosure for a submission with actual reasoning (%s)',
   (risk) => {
@@ -180,12 +217,33 @@ it('X18 does not certify a result that contradicts the verified analysis', () =>
     audit,
     dimensions: { ...dimensions, c4: { ...dimensions.c4, result: 'correct' } },
   });
-  expect(run.errors).toEqual(['c4.conflict']);
+  expect(run.errors).toEqual(['c4.evidence_conflict']);
   expect(run.feedback).toBeUndefined();
 });
-it.each(['fake', 'duplicate', 'cycle', 'missing'])(
+it.each([
+  ['processEvidence', 'not in the submission', 'process_quote_not_found'],
+  ['resultEvidence', 'x'.repeat(401), 'quote_too_long'],
+])(
+  'A09 refuses invalid %s with a specific repair reason',
+  (field, quote, reason) => {
+    const run = collectBatch(input, plan, reference, [], plan.dimensions, {
+      analysis,
+      audit: [...audit.slice(0, 3), { ...audit[3], [field]: quote }],
+      dimensions,
+    });
+    expect(run.errors).toEqual(['c4.' + reason]);
+    expect(run.accepted.map((row) => row.key)).toEqual(['c1', 'c2', 'c3']);
+    expect(run.feedback).toBeUndefined();
+  },
+);
+it.each([
+  ['fake', 'result_quote_not_found'],
+  ['duplicate', 'audit_duplicate'],
+  ['cycle', 'invalid_dependency'],
+  ['missing', 'audit_missing'],
+])(
   'X13 X15 X18 preserves the first three rows when c4 has %s evidence',
-  (issue) => {
+  (issue, reason) => {
     const last = audit[3];
     const checks =
       issue === 'missing'
@@ -201,7 +259,7 @@ it.each(['fake', 'duplicate', 'cycle', 'missing'])(
       dimensions,
     });
     expect(run.accepted.map((r) => r.key)).toEqual(['c1', 'c2', 'c3']);
-    expect(run.errors[0]).toMatch(/^c4\.(conflict|evidence)$/);
+    expect(run.errors).toEqual(['c4.' + reason]);
     expect(run.feedback).toBeUndefined();
   },
 );

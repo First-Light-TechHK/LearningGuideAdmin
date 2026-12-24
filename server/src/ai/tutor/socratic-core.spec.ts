@@ -1,4 +1,5 @@
 import { questionStep, nextMove } from './question-cycle';
+import { outcomeSummary } from './application-coaching';
 import {
   firstQuestion,
   learnerEvidence,
@@ -383,4 +384,35 @@ it('checks the explanation against this step and reports help separately from th
   expect(reply.text).toContain('Answered with help · 2');
   expect(reply.text).toContain('Explained by the tutor · 3');
   expect(reply.state).toBeUndefined();
+});
+
+it('counts learning goals separately for each outcome', () => {
+  expect(
+    outcomeSummary(
+      [
+        { outcome: 'independent' },
+        { outcome: 'prompted' },
+        { outcome: 'prompted' },
+        { outcome: 'explained' },
+      ],
+      false,
+      false,
+    ),
+  ).toBe(
+    [
+      'Answered independently · 1 learning goal',
+      'Answered with help · 2 learning goals',
+      'Explained by the tutor · 1 learning goal',
+    ].join('\n'),
+  );
+});
+
+it('preserves empty, Chinese and numbered outcome summaries', () => {
+  expect(outcomeSummary([], false, false)).toBe('');
+  expect(outcomeSummary([{ outcome: 'prompted' }], true, false)).toBe(
+    '经提示答对 · 1 项学习目标',
+  );
+  expect(outcomeSummary([{ outcome: 'independent' }], false)).toBe(
+    'Answered independently · 1',
+  );
 });
