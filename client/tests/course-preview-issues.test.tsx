@@ -88,6 +88,34 @@ describe('CoursePreviewPage pending lesson issues', () => {
     }
   })
 
+  test('labels lessons with the learner Lesson Number instead of the filtered position', async () => {
+    const server = installFakeServer()
+    server.on('GET', '/api/backoffice/courses/c1/preview', {
+      data: {
+        ...previewCourse([]),
+        lessons: [{
+          id: 'l3', index: 1, lessonNumber: 3, code: 'S001-L03', title: 'Third lesson', description: null,
+          videoAssetId: null, videoDurationSeconds: 60, textHtml: null,
+          learningPoints: [], exhibits: [], readings: [],
+          knowledgeTest: { enabled: false, questions: [] }, applicationTest: null,
+          trial: null,
+        }],
+      } satisfies PreviewCourse,
+    })
+    try {
+      const page = render(
+        <MemoryRouter initialEntries={['/en-GB/course/c1/preview']}>
+          <Routes><Route path="/:locale/course/:courseId/preview" element={<CoursePreviewPage />} /></Routes>
+        </MemoryRouter>,
+      )
+      await waitFor(() => assert.match(page.container.textContent ?? '', /Lesson 3/))
+      assert.match(page.container.textContent ?? '', /Lesson 3/)
+      assert.doesNotMatch(page.container.textContent ?? '', /Lesson 1/)
+    } finally {
+      server.restore()
+    }
+  })
+
   test('the preview reports a course error in the route language instead of the API code', async () => {
     const server = installFakeServer()
     server.on('GET', '/api/backoffice/courses/c1/preview', { status: 404, error: 'COURSE_NOT_FOUND' })

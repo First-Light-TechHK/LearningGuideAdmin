@@ -15,6 +15,7 @@ import { parseLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
 import { lessonProjection } from './lesson-projection';
+import { customLessonNumberingEnabled, effectiveLessonNumber } from './lesson-numbering';
 import { learnerSnapshot } from './published-applications';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
@@ -742,6 +743,9 @@ export class PortalProjectionService {
               definition.knowledge.length || definition.application);
             return {
               id: lesson.id,
+              ...(customLessonNumberingEnabled()
+                ? { lessonNumber: effectiveLessonNumber(lesson) }
+                : {}),
               ...(hasAuthoredAssessments ? { assessmentByLanguage } : {}),
               title: lessonLoc?.title ?? lesson.code,
               titlesByLanguage: titleMap(lesson.localizations),

@@ -4,6 +4,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue } from '../../contracts/course';
 import { boRequest } from '../../lib/api';
+import { cachedCustomLessonNumberingEnabled } from '../../lib/capabilities';
+import { categoryLabel } from '../../lib/categoryLabel';
+import { courseCodeMatchesCategory, courseCodePrefixForCategory } from '../../lib/courseNumbering';
 import { issueLine } from '../../lib/courseIssues';
 import { informationBody } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
@@ -75,6 +78,7 @@ export function CourseInfoSection({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [issueFocus, onIssueFocused]);
+  const customNumbering = cachedCustomLessonNumberingEnabled();
   const [categoryId, setCategoryId] = useState(course.categoryId ?? '');
   const [code, setCode] = useState(course.code);
   const [rejectedCode, setRejectedCode] = useState<{ courseId: string; code: string } | null>(null);
@@ -82,11 +86,25 @@ export function CourseInfoSection({
   const trimmedCode = code.trim();
   const normalizedCode = trimmedCode.toUpperCase();
   const changedCode = code !== course.code && normalizedCode !== course.code;
+  const selectedCategoryName =
+    categories.find((category) => category.id === categoryId)?.name ??
+    (categoryId === (course.categoryId ?? '') ? (course.category?.name ?? null) : null);
+  const codePrefix = customNumbering ? courseCodePrefixForCategory(selectedCategoryName) : null;
+  const duplicateCode =
+    rejectedCode?.courseId === course.id && rejectedCode.code === normalizedCode
+      ? courseText(locale, 'course.errors.COURSE_CODE_DUPLICATE')
+      : null;
   const codeError = !changedCode ? null
-    : !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(trimmedCode)
-      ? courseText(locale, 'course.errors.COURSE_CODE_INVALID')
-      : rejectedCode?.courseId === course.id && rejectedCode.code === normalizedCode
-        ? courseText(locale, 'course.errors.COURSE_CODE_DUPLICATE') : null;
+    : codePrefix
+      ? !courseCodeMatchesCategory(trimmedCode, selectedCategoryName)
+        ? t(locale as Locale, 'course.errors.COURSE_CODE_INVALID_PREFIX', {
+            prefix: codePrefix,
+            category: categoryLabel(locale, selectedCategoryName),
+          })
+        : duplicateCode
+      : !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(trimmedCode)
+        ? courseText(locale, 'course.errors.COURSE_CODE_INVALID')
+        : duplicateCode;
   const [titleEn, setTitleEn] = useState('');
   const [titleZh, setTitleZh] = useState('');
   const [licensorEn, setLicensorEn] = useState('');

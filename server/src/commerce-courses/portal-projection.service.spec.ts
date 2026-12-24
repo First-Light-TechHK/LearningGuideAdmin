@@ -606,3 +606,63 @@ describe('published Study & Exploration visibility', () => {
     expect(publish.issues.filter(issue => issue.code === 'DELIVERY_TEXT_INVALID')).toHaveLength(3);
   });
 });
+
+
+describe('PortalProjectionService lesson numbers (BUG-0470)', () => {
+  const previousAppEnv = process.env.APP_ENV;
+  afterEach(() => {
+    if (previousAppEnv === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previousAppEnv;
+  });
+
+  function projectionFixture(lessons: VersionSnapshot['course']['lessons']) {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons = lessons;
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'S001', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        localizations: snapshot.course.localizations, trialEnabled: false,
+        lessons: [], trialRows: [], plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    return new PortalProjectionService(prisma as never);
+  }
+
+  it('projects effective lessonNumber derived from each lesson code in Sandbox', async () => {
+    process.env.APP_ENV = 'SANDBOX';
+    const baseLesson = buildSnapshot().course.lessons[0];
+    const service = projectionFixture([
+      { ...structuredClone(baseLesson), id: 'lesson-1', code: 'S001-L01', sortOrder: 1 },
+      {
+        ...structuredClone(baseLesson),
+        id: 'lesson-3',
+        code: 'S001-L03',
+        sortOrder: 3,
+        localizations: [{ ...structuredClone(baseLesson.localizations[0]), title: 'Lesson 3 EN' }],
+      },
+    ]);
+    const detail = await service.getCourseById('course-uuid-1');
+    expect(detail!.sections[0].lessons.map((lesson) => [lesson.id, lesson.lessonNumber])).toEqual([
+      ['lesson-1', 1],
+      ['lesson-3', 3],
+    ]);
+  });
+
+  it('omits lessonNumber outside Sandbox so reordered or compacted Production lessons keep index-based numbering', async () => {
+    process.env.APP_ENV = 'DEV';
+    const baseLesson = buildSnapshot().course.lessons[0];
+    const service = projectionFixture([
+      { ...structuredClone(baseLesson), id: 'lesson-1', code: 'L001', sortOrder: 1 },
+      { ...structuredClone(baseLesson), id: 'lesson-3', code: 'L003', sortOrder: 2 },
+    ]);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lessons = detail!.sections[0].lessons;
+    expect(lessons.map((lesson) => lesson.id)).toEqual(['lesson-1', 'lesson-3']);
+    expect(lessons.map((lesson) => Object.prototype.hasOwnProperty.call(lesson, 'lessonNumber'))).toEqual([false, false]);
+  });
+});

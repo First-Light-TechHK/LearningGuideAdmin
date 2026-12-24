@@ -37,6 +37,23 @@ describe('GET /api/backoffice/environment 的能力集字段', () => {
   });
 });
 
+describe('GET /api/backoffice/environment 的自定义编号能力字段', () => {
+  const previous = process.env.APP_ENV;
+  afterEach(() => {
+    if (previous === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previous;
+  });
+
+  it('is true only for APP_ENV=SANDBOX', () => {
+    process.env.APP_ENV = 'SANDBOX';
+    expect(controllerFor(undefined).get().customLessonNumberingEnabled).toBe(true);
+    for (const env of ['DEV', 'SIT', 'UAT', 'PPE', 'PROD']) {
+      process.env.APP_ENV = env;
+      expect(controllerFor(undefined).get().customLessonNumberingEnabled).toBe(false);
+    }
+  });
+});
+
 describe('GET /api/backoffice/environment 的预览入口字段（PREVIEW_ENTRY）', () => {
   function controllerWith(
     env: Record<string, string | undefined>,

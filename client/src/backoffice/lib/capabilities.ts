@@ -34,6 +34,8 @@ export type EnvironmentResponse = {
   versionNumberingMode?: 'sandbox' | 'production'
   /** Sandbox 课程内容重置入口：仅 Sandbox 且 SANDBOX_RESET_ENABLED=true 时为 true。 */
   sandboxResetEnabled?: unknown
+  /** Sandbox 自定义课程/课时编号：仅 Sandbox 为 true。 */
+  customLessonNumberingEnabled?: unknown
 }
 
 /** 解析 Sandbox 重置入口：只认布尔 true；缺失/旧服务端 = 关闭（不可见）。 */
@@ -41,6 +43,13 @@ export function sandboxResetEnabledFromEnvironment(
   payload: EnvironmentResponse | null | undefined,
 ): boolean {
   return payload?.sandboxResetEnabled === true
+}
+
+/** 解析 Sandbox 自定义编号能力：只认布尔 true；缺失/旧服务端/读取失败 = 关闭（旧行为）。 */
+export function customLessonNumberingEnabledFromEnvironment(
+  payload: EnvironmentResponse | null | undefined,
+): boolean {
+  return payload?.customLessonNumberingEnabled === true
 }
 
 /** 解析环境端点返回的能力集：缺失 / 非数组 = 全开；未知标识忽略（未来服务端新增能力不拖垮老前端）。 */
@@ -82,11 +91,13 @@ let environmentCache: {
   previewEntry: PreviewEntry
   numberingMode: 'sandbox' | 'production' | null
   sandboxResetEnabled: boolean
+  customLessonNumberingEnabled: boolean
 } = {
   capabilities: ALL_CAPABILITIES,
   previewEntry: DEFAULT_PREVIEW_ENTRY,
   numberingMode: null,
   sandboxResetEnabled: false,
+  customLessonNumberingEnabled: false,
 }
 
 /** 记住一次环境端点结果（ShellRoute 专用）；payload 为 null（读取失败）时回退全开 + learner。 */
@@ -101,6 +112,7 @@ export function rememberEnvironment(
         ? payload.versionNumberingMode
         : null,
     sandboxResetEnabled: sandboxResetEnabledFromEnvironment(payload),
+    customLessonNumberingEnabled: customLessonNumberingEnabledFromEnvironment(payload),
   }
 }
 
@@ -122,6 +134,11 @@ export function cachedPreviewEntry(): PreviewEntry {
 /** ShellRoute 拉过环境端点后的 Sandbox 重置入口（仅 Sandbox + 开关打开时为 true）。 */
 export function cachedSandboxResetEnabled(): boolean {
   return environmentCache.sandboxResetEnabled
+}
+
+/** ShellRoute 拉过环境端点后的 Sandbox 自定义编号能力（仅 Sandbox 为 true）。 */
+export function cachedCustomLessonNumberingEnabled(): boolean {
+  return environmentCache.customLessonNumberingEnabled
 }
 
 /**

@@ -36,6 +36,8 @@ export class EnvironmentController {
       // 前端只在为 true 时显示 Settings › Sandbox Reset；服务端另有三层守卫。
       sandboxResetEnabled:
         this.config.sandboxResetEnabled === true && appEnvName() === 'SANDBOX',
+      // Sandbox 自定义课程/课时编号（手动 Lesson Number、分类前缀 Course ID 等）。
+      customLessonNumberingEnabled: appEnvName() === 'SANDBOX',
     };
   }
 }
