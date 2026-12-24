@@ -2,8 +2,10 @@ import {
   exhibitCardPositions,
   matchTextPoints,
   parseTextStructure,
+  previewCutoffHeading,
   stampLearningPoints,
   previewTextThroughPoint,
+  splitTextPointSegments,
 } from './text-structure';
 
 describe('parseTextStructure', () => {
@@ -289,5 +291,56 @@ describe('previewTextThroughPoint', () => {
     expect(previewTextThroughPoint(opening + ending, 'missing', [])).toBe('');
     expect(previewTextThroughPoint(opening + opening + ending, 'T1', [])).toBe('');
     expect(previewTextThroughPoint(opening + ending, null, [])).toBe('');
+  });
+});
+
+describe('splitTextPointSegments', () => {
+  it('splits at each H1 and merges the prelude into the first segment', () => {
+    const html =
+      '<p>Prelude</p><h1 data-lp="T1">One</h1><p>a</p><h2>Sub</h2><h1>Two</h1><p>b</p>';
+    expect(splitTextPointSegments(html)).toEqual([
+      '<p>Prelude</p><h1 data-lp="T1">One</h1><p>a</p><h2>Sub</h2>',
+      '<h1>Two</h1><p>b</p>',
+    ]);
+  });
+
+  it('returns nothing when there is no H1', () => {
+    expect(splitTextPointSegments('<p>No headings</p><h2>Sub</h2>')).toEqual(
+      [],
+    );
+    expect(splitTextPointSegments('')).toEqual([]);
+  });
+});
+
+describe('previewCutoffHeading', () => {
+  it('prefers a unique stamp and falls back to a unique unstamped title', () => {
+    const headings = parseTextStructure(
+      '<h1 data-lp="T1">A</h1><h1>Unique</h1><h1>B</h1>',
+    );
+    expect(previewCutoffHeading(headings, 'T1', [])).toBe(0);
+    expect(
+      previewCutoffHeading(headings, 'T2', [
+        { code: 'T2', title: 'Unique' },
+      ]),
+    ).toBe(1);
+    expect(previewCutoffHeading(headings, null, [])).toBeNull();
+    expect(previewCutoffHeading(headings, 'missing', [])).toBeNull();
+  });
+
+  it('refuses duplicate stamps and duplicate title matches', () => {
+    expect(
+      previewCutoffHeading(
+        parseTextStructure('<h1 data-lp="T1">A</h1><h1 data-lp="T1">B</h1>'),
+        'T1',
+        [],
+      ),
+    ).toBeNull();
+    expect(
+      previewCutoffHeading(
+        parseTextStructure('<h1>Same</h1><h1>Same</h1>'),
+        'T1',
+        [{ code: 'T1', title: 'Same' }],
+      ),
+    ).toBeNull();
   });
 });

@@ -29,17 +29,20 @@ function fixture() {
     localizations: languages.map(language => ({
       language, title: 'Lesson', description: 'Summary', videoAssetId: 'video', videoDurationSeconds: 60,
       videoSegments: [{id: 'clip', assetId: 'video', durationSeconds: 60}],
-      textHtml: '<h1 data-lp="T1">Read</h1><p>Before</p><figure data-exhibit-code="E001">Map</figure>' +
-        '<p>After</p><img alt="a > b" SRC = "/api/backoffice/courses/' + courseId + '/media/word-image">',
+      textHtml: '<p>Prelude</p><h1 data-lp="T1">Read</h1><p>Before</p><figure data-exhibit-code="E001">Map</figure>' +
+        '<p>After</p><img alt="a > b" SRC = "/api/backoffice/courses/' + courseId + '/media/word-image">' +
+        '<h2>Nested</h2><h1 data-lp="T2">Practice</h1><p>Second segment</p>',
     })),
     exhibits: [{
       code: 'E001', type: 'IMAGE', mediaAssetId: 'picture', thumbnailAssetId: 'thumb', sourceText: 'Museum Archive',
       localized: { 'en-GB': { title: 'Map', description: 'Shanghai' }, 'zh-CN': { title: '地图', description: '上海' } },
     }],
     triggers: languages.map(language => ({ language, timeSeconds: 5, exhibitCode: 'E001', videoSegmentId: 'clip' })),
-    learningPoints: languages.map(language => ({
-      language, code: 'V1', source: 'VIDEO', timeSeconds: 0, title: 'Intro', videoSegmentId: 'clip',
-    })),
+    learningPoints: languages.flatMap(language => [
+      { language, code: 'V1', source: 'VIDEO', timeSeconds: 0, title: 'Intro', videoSegmentId: 'clip', sortOrder: 0 },
+      { language, code: 'T1', source: 'TEXT', timeSeconds: null, title: 'Read', anchorHeading: 'Read', sortOrder: 1 },
+      { language, code: 'T2', source: 'TEXT', timeSeconds: null, title: 'Practice', anchorHeading: 'Practice', sortOrder: 2 },
+    ]),
     questions: [], readings: [{ language: 'en-GB', type: 'BOOK', title: 'Maps', author: 'Museum', whyRecommended: 'Background' }],
   };
   return {formatVersion: 2, course: {
@@ -62,13 +65,23 @@ async function readPublished(snapshot, language) {
   const course = toProductCourseDetail(wire, '2026-12-13');
   const lesson = lessonForLanguage(course.sections[0].lessons[0], language);
   const { contents } = buildTextLessonPreview(lesson, course.id, true, course);
-  assert.deepEqual(contents.map(content => content.type), ['video', 'video', 'text']);
-  const text = contents[2];
-  assert.match(text.html, /<p>Before<\/p>.*data-exhibit-card.*<p>After<\/p>/);
-  assert.ok(text.html.includes('/assets/word-image?language=' + language));
+  assert.deepEqual(contents.map(content => content.type), ['video', 'video', 'text', 'text']);
+  const texts = contents.filter(content => content.type === 'text');
+  assert.equal(texts.length, 2);
+  const [firstText, secondText] = texts;
+  assert.equal(firstText.id, 'L001-text-T1');
+  assert.equal(firstText.title, 'Read');
+  assert.equal(secondText.id, 'L001-text-T2');
+  assert.equal(secondText.title, 'Practice');
+  assert.match(firstText.html, /^<p>Prelude<\/p><h1>Read<\/h1>/);
+  assert.match(firstText.html, /<p>Before<\/p>.*data-exhibit-card.*<p>After<\/p>/);
+  assert.match(firstText.html, /<h2>Nested<\/h2>/);
+  assert.ok(firstText.html.includes('/assets/word-image?language=' + language));
+  assert.equal(secondText.html, '<h1>Practice</h1><p>Second segment</p>');
+  assert.deepEqual(secondText.nodes, []);
   return {
     metadata: deliveryIssue(lesson.contents),
-    cards: [contents[0].nodes[0], contents[1].nodes[0], text.nodes[0], courseExploration(course, language).exhibits[0].node],
+    cards: [contents[0].nodes[0], contents[1].nodes[0], firstText.nodes[0], courseExploration(course, language).exhibits[0].node],
   };
 }
 

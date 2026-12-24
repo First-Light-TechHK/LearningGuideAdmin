@@ -62,6 +62,44 @@ export function parseTextStructure(
 }
 
 /**
+ * 按 H1 把正文切成学习点段落（PRD 12.5.2）：每段从该 H1 起（含）到下一个 H1 起之前，
+ * 最后一段到文末；第一个 H1 之前的内容（导语）并入第一段。没有 H1 时返回空数组，
+ * 段落数与 parseTextStructure 解析出的 H1 一一对应。
+ */
+export function splitTextPointSegments(html: string): string[] {
+  const matches = [...html.matchAll(HEADING)];
+  return matches.map((match, index) => {
+    const start = index === 0 ? 0 : (match.index ?? 0);
+    const end =
+      index + 1 < matches.length
+        ? (matches[index + 1].index ?? html.length)
+        : html.length;
+    return html.slice(start, end);
+  });
+}
+
+/**
+ * 试看截止点所在的 H1 位置（从 0 起，与 parseTextStructure 的 index 一致）。
+ * 带 data-lp 章的 H1 优先且必须唯一；否则按学习点标题唯一匹配无章 H1。
+ * 没有截止点、匹配不到或有歧义时返回 null——绝不把整篇文章当作试看。
+ */
+export function previewCutoffHeading(
+  headings: ReadonlyArray<Pick<TextHeading, 'code' | 'title' | 'index'>>,
+  code: string | null | undefined,
+  points: ReadonlyArray<{ code: string; title: string }>,
+): number | null {
+  if (!code) return null;
+  const stamped = headings.filter((heading) => heading.code === code);
+  if (stamped.length > 1) return null;
+  if (stamped.length === 1) return stamped[0].index;
+  const point = points.find((row) => row.code === code);
+  const named = headings.filter(
+    (heading) => !heading.code && heading.title === point?.title,
+  );
+  return named.length === 1 ? named[0].index : null;
+}
+
+/**
  * Text up to and including a configured learning point. Stamps take precedence
  * over historical titles. An ambiguous boundary never grants the whole article.
  */
@@ -72,19 +110,9 @@ export function previewTextThroughPoint(
 ): string {
   if (!code) return '';
   const matches = [...html.matchAll(HEADING)];
-  const headings = parseTextStructure(html);
-  const stamped = headings.filter((heading) => heading.code === code);
-  if (stamped.length > 1) return '';
-  let cutoff = stamped[0];
-  if (!cutoff) {
-    const point = points.find((row) => row.code === code);
-    const named = headings.filter(
-      (heading) => !heading.code && heading.title === point?.title,
-    );
-    if (named.length !== 1) return '';
-    cutoff = named[0];
-  }
-  return html.slice(0, matches[cutoff.index + 1]?.index ?? html.length);
+  const cutoff = previewCutoffHeading(parseTextStructure(html), code, points);
+  if (cutoff === null) return '';
+  return html.slice(0, matches[cutoff + 1]?.index ?? html.length);
 }
 
 /** 一个 H1 开头标签，或任何带展品 id / 编号的标签（编辑器插入的展品卡片）。 */

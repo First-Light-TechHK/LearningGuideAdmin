@@ -1379,6 +1379,7 @@
       "removeLessonDisappearsFromWebsite": "确认移除该课时？下次发布后才会从网站消失。",
       "deleteFailed": "删除失败",
       "reorderFailed": "排序失败",
+      "dragToReorder": "拖拽排序",
       "exhibitReorderFailed": "展品排序失败",
       "unsavedChangesLanguage": "当前语言（{language}）有未保存修改",
       "lessons": "课时",

@@ -48,6 +48,14 @@ function titleMap(localizations: Array<{ language: string; title: string }>) {
   );
 }
 
+function summaryMap(localizations: Array<{ language: string; description: string | null }>) {
+  return Object.fromEntries(
+    localizations
+      .map(({ language, description }) => [language, typeof description === 'string' ? description.trim() : ''] as const)
+      .filter(([, summary]) => summary.length > 0),
+  );
+}
+
 function readableTitle(loc: { title: string } | undefined, entries: Array<{ title: string }>, fallback: string) {
   return (typeof loc?.title === 'string' && loc.title.trim()) ||
     entries.find(entry => typeof entry?.title === 'string' && entry.title.trim())?.title.trim() || fallback;
@@ -745,6 +753,7 @@ export class PortalProjectionService {
               ...(hasAuthoredAssessments ? { assessmentByLanguage } : {}),
               title: lessonLoc?.title ?? lesson.code,
               titlesByLanguage: titleMap(lesson.localizations),
+              summariesByLanguage: summaryMap(lesson.localizations),
               summary: lessonLoc?.description ?? null,
               durationSeconds: lessonVideoDuration(lesson.id, lessonLoc?.language ?? '', lessonLoc),
               isPublic,

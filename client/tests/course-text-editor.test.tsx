@@ -100,6 +100,62 @@ test('links and unlinks a selected image without removing the image', () => {
   assert.match(changes.at(-1) ?? '', /<img /)
 })
 
+test('restores editor focus without scrolling after toolbar commands, exhibit linking and picker cancel', () => {
+  const originalExec = document.execCommand
+  const originalFocus = HTMLElement.prototype.focus
+  const focusCalls: Array<{ target: HTMLElement; preventScroll: boolean | undefined }> = []
+  document.execCommand = (() => true) as typeof document.execCommand
+  HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+    focusCalls.push({ target: this, preventScroll: options?.preventScroll })
+    return originalFocus.call(this, options)
+  }
+  try {
+    render(
+      <TextEditor
+        locale="en-GB"
+        courseId="course"
+        language="en-GB"
+        value={'<p><img src="/api/backoffice/courses/course/media/picture" alt="Picture"></p>'}
+        exhibits={[{ id: 'exhibit-1', code: 'E001', type: 'IMAGE', media: null, thumbnail: null, localized: { 'en-GB': { title: 'Diagram' } } }]}
+        onChange={() => {}}
+        onImportDocx={async () => null}
+        onNotice={() => {}}
+      />,
+    )
+    const editor = screen.getByTestId('text-editor')
+    const editorFocusCalls = () => focusCalls.filter((call) => call.target === editor)
+
+    fireEvent.click(screen.getByTestId('text-editor-h1'))
+    assert.equal(editorFocusCalls().length, 1)
+    assert.equal(editorFocusCalls()[0].preventScroll, true, 'toolbar commands must focus the editor without scrolling')
+
+    fireEvent.click(editor.querySelector('img')!)
+    fireEvent.click(screen.getByRole('button', { name: 'Link exhibit' }))
+    fireEvent.click(screen.getByRole('button', { name: /Diagram/ }))
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.ok(editorFocusCalls().length >= 2, 'linking must return focus to the editor')
+    assert.ok(
+      editorFocusCalls().every((call) => call.preventScroll === true),
+      'linking an exhibit must restore focus without scrolling',
+    )
+
+    // Reopening the picker on the linked image and dismissing it with Escape
+    // also returns focus to the editor without scrolling it.
+    fireEvent.click(editor.querySelector('img')!)
+    fireEvent.click(screen.getByRole('button', { name: 'Link exhibit' }))
+    assert.equal(screen.getByRole('dialog').contains(document.activeElement), true)
+    const beforeCancel = editorFocusCalls().length
+    fireEvent.keyDown(document, { key: 'Escape' })
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.equal(document.activeElement, editor)
+    assert.equal(editorFocusCalls().length, beforeCancel + 1)
+    assert.equal(editorFocusCalls().at(-1)?.preventScroll, true, 'cancelling the picker must return focus without scrolling')
+  } finally {
+    HTMLElement.prototype.focus = originalFocus
+    document.execCommand = originalExec
+  }
+})
+
 test('shows conversion warnings after loading a Word draft and never claims a clean import', async () => {
   const notices: string[] = []
   const { container } = render(<TextEditor locale="zh-CN" value="<p>Original</p>" language="zh-CN" exhibits={[]}

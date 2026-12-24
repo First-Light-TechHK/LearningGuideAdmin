@@ -10,6 +10,7 @@ import {
 import type { Response } from 'express';
 
 import { sendMedia } from './media-stream';
+import { OperationsService } from './operations.service';
 import { PortalProjectionService } from './portal-projection.service';
 import { PortalPreviewService } from './portal-preview.service';
 import { CourseStorageService } from './storage.service';
@@ -24,6 +25,7 @@ export class PortalCoursesController {
     private readonly projection: PortalProjectionService,
     private readonly preview: PortalPreviewService,
     private readonly storage: CourseStorageService,
+    private readonly operations: OperationsService,
   ) {}
 
   @Get('courses')
@@ -55,6 +57,12 @@ export class PortalCoursesController {
         message: 'Course not found',
       });
     return course;
+  }
+
+  /** Portal 首页 Popular Courses 运营位：仅已发布配置，按 sortOrder 升序，跳过失效课程。 */
+  @Get('popular-courses')
+  popularCourses() {
+    return this.operations.getPublishedPopular();
   }
 
   /** Portal 服务端用 preview token 取草稿/指定版本数据；仍需 X-API-Key 服务鉴权。 */

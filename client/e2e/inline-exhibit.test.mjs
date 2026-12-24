@@ -301,3 +301,77 @@ test('crossing existing links, images or paragraphs is rejected in either drag d
     }
   } finally { await browser.close(); }
 });
+
+test('linking or cancelling an exhibit keeps the editor scroll position and selection', async () => {
+  const bundle = await getBundle();
+  const browser = await chromium.launch({args:['--mute-audio']});
+  try {
+    const page = await browser.newPage({viewport: {width: 1600, height: 900}});
+    // Match the backoffice layout: main.content is the scroll container and the
+    // picker modal is fixed to the viewport, so focusing the modal search input
+    // does not move the editor beneath it. Disable scroll anchoring so toolbar
+    // buttons appearing does not mask or mimic a focus scroll.
+    await page.route('**/*', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<style>
+        html,body{margin:0;height:100%}
+        #root{height:100vh;overflow-y:auto;overflow-anchor:none}
+        .modalBackdrop{position:fixed;inset:0;display:flex;align-items:flex-start;justify-content:center;padding:180px 20px 40px;overflow-y:auto;z-index:1000}
+        .modal{width:100%;max-width:832px;background:#fff}
+      </style><div id="root"></div>`,
+    }));
+    await page.goto('http://inline-editor.test');
+    await page.addScriptTag({content: bundle});
+    const paragraphs = count => Array.from({length: count}, (_, index) =>
+      `<p>Paragraph ${index + 1}. Read this long lesson carefully before moving on.</p>`).join('');
+    const inMiddle = '<p>Paragraph 61. Look at this picture: <img src="/api/backoffice/courses/course/media/old" alt="Picture" style="display:block;width:240px;height:120px"> and keep reading.</p>';
+    await page.evaluate(html => window.mount('en-GB', html), `${paragraphs(60)}${inMiddle}${paragraphs(40)}`);
+    const editor = page.getByTestId('text-editor');
+    const scroller = page.locator('#root');
+    const image = editor.locator('img');
+    // Scroll the image into the middle of the scroll container: the user is
+    // editing in the body of a long lesson, far from the top of the editor.
+    const scrollTop = await page.evaluate(() => {
+      const container = document.querySelector('#root');
+      const img = document.querySelector('[data-testid="text-editor"] img');
+      const containerBox = container.getBoundingClientRect();
+      const imageBox = img.getBoundingClientRect();
+      container.scrollTop += (imageBox.top + imageBox.height / 2) - (containerBox.top + containerBox.height / 2);
+      return container.scrollTop;
+    });
+    assert.ok(scrollTop > 300, `expected the editor to be scrolled well down, got ${scrollTop}`);
+    await image.click();
+    await page.evaluate(() => {
+      const selection = window.getSelection();
+      window.selectionBeforeLink = selection && selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    });
+    assert.equal(await page.evaluate(() => {
+      const before = window.selectionBeforeLink;
+      const editorElement = document.querySelector('[data-testid="text-editor"]');
+      return Boolean(before && editorElement.contains(before.startContainer) && editorElement.contains(before.endContainer));
+    }), true, 'clicking the image should leave a selection inside the editor');
+    const selectionRestored = () => page.evaluate(() => {
+      const selection = window.getSelection();
+      const before = window.selectionBeforeLink;
+      if (!selection || !selection.rangeCount || !before) return false;
+      const range = selection.getRangeAt(0);
+      return range.startContainer === before.startContainer && range.startOffset === before.startOffset &&
+        range.endContainer === before.endContainer && range.endOffset === before.endOffset;
+    });
+    await page.getByRole('button', {name: 'Link exhibit', exact: true}).click();
+    await page.getByRole('dialog').waitFor({state: 'visible'});
+    await page.getByRole('button', {name: /Diagram/}).click();
+    assert.equal(await editor.locator('img[data-exhibit-id="e1"]').count(), 1);
+    assert.equal(await scroller.evaluate(el => el.scrollTop), scrollTop, 'linking an exhibit must not scroll the editor back to the top');
+    assert.equal(await selectionRestored(), true, 'the selection must return to where it was before linking');
+    // Opening the picker on the linked image and dismissing it with Escape must
+    // not move the viewport either.
+    await image.click();
+    await page.getByRole('button', {name: 'Link exhibit', exact: true}).click();
+    await page.getByRole('dialog').waitFor({state: 'visible'});
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({state: 'hidden'});
+    assert.equal(await scroller.evaluate(el => el.scrollTop), scrollTop, 'cancelling the picker must not scroll the editor back to the top');
+    assert.equal(await selectionRestored(), true, 'cancelling the picker must keep the selection where it was');
+  } finally { await browser.close(); }
+});

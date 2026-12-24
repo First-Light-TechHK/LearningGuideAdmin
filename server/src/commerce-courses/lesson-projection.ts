@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import { courseImage, imageSources } from './inline-images';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 import { EXHIBIT_FIELDS } from './localized-fields';
-import { previewTextThroughPoint } from './text-structure';
+import {
+  matchTextPoints,
+  parseTextStructure,
+  previewCutoffHeading,
+  previewTextThroughPoint,
+  splitTextPointSegments,
+} from './text-structure';
 import type { VersionSnapshot } from './version-snapshot';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
@@ -297,32 +303,89 @@ class LessonProjection {
       }
     }
     if (loc?.textHtml) {
-      const text = this.textContent(
-        lesson,
-        loc.language,
-        courseId,
-        loc.textHtml,
+      const textPoints = (lesson.learningPoints ?? []).filter(
+        (point) =>
+          point.source === 'TEXT' && point.language === loc.language,
       );
-      contents.push({
-        id: `${lesson.code}-text`,
-        title: loc.title || lesson.code,
-        type: 'text',
-        mode: 'lecture',
-        html: text.html,
-        ...(textCutoffCode !== undefined
-          ? {
-              previewHtml: previewTextThroughPoint(
-                text.html,
-                textCutoffCode,
-                (lesson.learningPoints ?? []).filter(
-                  (point) =>
-                    point.source === 'TEXT' && point.language === loc.language,
+      const headings = parseTextStructure(loc.textHtml);
+      if (headings.length === 0) {
+        const text = this.textContent(
+          lesson,
+          loc.language,
+          courseId,
+          loc.textHtml,
+        );
+        contents.push({
+          id: `${lesson.code}-text`,
+          title: loc.title || lesson.code,
+          type: 'text',
+          mode: 'lecture',
+          html: text.html,
+          ...(textCutoffCode !== undefined
+            ? {
+                previewHtml: previewTextThroughPoint(
+                  text.html,
+                  textCutoffCode,
+                  textPoints,
                 ),
-              ),
-            }
-          : {}),
-        nodes: text.nodes,
-      });
+              }
+            : {}),
+          nodes: text.nodes,
+        });
+      } else {
+        // PRD 12.5.2：每个 H1 是一个文字学习点。Portal 按 contents 逐条渲染，
+        // 所以这里按 H1 把正文拆成多条 text content，H2/H3 留在各自段落里。
+        const orderedPoints = [...textPoints].sort(
+          (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
+        );
+        const rows = orderedPoints.map((point, position) => ({
+          id: String(position),
+          code: point.code,
+          title: point.title,
+          point,
+        }));
+        const matches = matchTextPoints(headings, rows);
+        const cutoff =
+          textCutoffCode !== undefined
+            ? previewCutoffHeading(headings, textCutoffCode, orderedPoints)
+            : null;
+        const segments = splitTextPointSegments(loc.textHtml);
+        const usedIds = new Set<string>();
+        for (const [position, heading] of headings.entries()) {
+          const point = matches[position]?.point;
+          const codePart =
+            point?.code.replace(/[^A-Za-z0-9_-]/g, '') || String(position + 1);
+          const baseId = `${lesson.code}-text-${codePart}`;
+          let id = baseId;
+          let suffix = 2;
+          while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
+          usedIds.add(id);
+          const text = this.textContent(
+            lesson,
+            loc.language,
+            courseId,
+            segments[position] ?? '',
+          );
+          contents.push({
+            id,
+            title:
+              point?.title?.trim() ||
+              heading.title ||
+              loc.title ||
+              lesson.code,
+            type: 'text',
+            mode: 'lecture',
+            html: text.html,
+            ...(textCutoffCode !== undefined
+              ? {
+                  previewHtml:
+                    cutoff !== null && position <= cutoff ? text.html : '',
+                }
+              : {}),
+            nodes: text.nodes,
+          });
+        }
+      }
     }
     return contents;
   }

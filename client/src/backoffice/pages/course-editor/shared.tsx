@@ -207,7 +207,9 @@ export function Modal({
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
-      if (opener && opener.isConnected) opener.focus();
+      // Return focus without scrolling: the opener (e.g. the text editor) may be
+      // far down a long page inside a scrollable container.
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
     };
   }, []);
   return (

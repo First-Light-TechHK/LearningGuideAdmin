@@ -176,6 +176,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     const lesson = detail!.sections[0].lessons[0] as any;
     expect(detail).toMatchObject({ title: 'Workplace Communication', titlesByLanguage: { 'en-GB': 'Workplace Communication', 'zh-CN': '职场沟通' } });
     expect(lesson).toMatchObject({ title: 'Lesson 1 EN', titlesByLanguage: { 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' } });
+    expect(lesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
     expect(lesson.contents[0].url).toContain('asset-video-en');
     expect(lesson.trial.videoCutoffSeconds).toBe(4);
     expect(lesson.mediaByLanguage['en-GB']).toMatchObject({
@@ -186,15 +187,115 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       durationSeconds: 390, videoCutoffSeconds: 3, textCutoffLearningPointId: 'lp-zh',
     });
     expect(lesson.mediaByLanguage['zh-CN'].contents[0].url).toContain('asset-video-zh');
-    const englishText = lesson.mediaByLanguage['en-GB'].contents.find((item: { type: string }) => item.type === 'text');
-    const chineseText = lesson.mediaByLanguage['zh-CN'].contents.find((item: { type: string }) => item.type === 'text');
-    expect(englishText.html).toContain('Paid EN');
-    expect(englishText.previewHtml).toBe('<h1 data-lp="T1">Intro</h1><p>Public EN</p>');
-    expect(chineseText.html).toContain('付费内容');
-    expect(chineseText.previewHtml).toBe('<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p><h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>');
+    const englishTexts = lesson.mediaByLanguage['en-GB'].contents.filter((item: { type: string }) => item.type === 'text');
+    const chineseTexts = lesson.mediaByLanguage['zh-CN'].contents.filter((item: { type: string }) => item.type === 'text');
+    expect(englishTexts).toEqual([
+      {
+        id: 'L001-text-T1',
+        title: 'First',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T1">Intro</h1><p>Public EN</p>',
+        previewHtml: '<h1 data-lp="T1">Intro</h1><p>Public EN</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-2',
+        title: 'Outro',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T2">Outro</h1><p>Paid EN</p>',
+        previewHtml: '',
+        nodes: [],
+      },
+    ]);
+    expect(chineseTexts).toEqual([
+      {
+        id: 'L001-text-1',
+        title: '第一节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p>',
+        previewHtml: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-T2-ZH',
+        title: '第二节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>',
+        previewHtml: '<h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-3',
+        title: '第三节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T3-ZH">第三节</h1><p>付费内容</p>',
+        previewHtml: '',
+        nodes: [],
+      },
+    ]);
+    // cut-off content must never appear in any previewHtml value
+    const previews = [...englishTexts, ...chineseTexts].map((item: { previewHtml?: string }) => item.previewHtml ?? '');
+    expect(previews.join('')).not.toContain('Paid EN');
+    expect(previews.join('')).not.toContain('付费内容');
     snapshot.course.learningLanguages = ['en-GB'];
     const singleLanguageDetail = await service.getCourseById('course-uuid-1');
-    expect((singleLanguageDetail!.sections[0].lessons[0] as any).mediaByLanguage).not.toHaveProperty('zh-CN');
+    const singleLanguageLesson = singleLanguageDetail!.sections[0].lessons[0] as any;
+    // BUG-0477：标题/摘要的本地化映射不按 learningLanguages 过滤；仅 mediaByLanguage 按启用语言裁剪。
+    expect(singleLanguageLesson.titlesByLanguage).toEqual({ 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' });
+    expect(singleLanguageLesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
+    expect(singleLanguageLesson.summariesByLanguage['zh-CN']).toBe('中文简介');
+    expect(singleLanguageLesson.summary).toBe('Summary');
+    expect(singleLanguageLesson.mediaByLanguage).not.toHaveProperty('zh-CN');
+  });
+
+  it('projects summariesByLanguage from all lesson localizations and omits null or blank descriptions (BUG-0477)', async () => {
+    const snapshot = buildSnapshot({ learningLanguages: ['en-GB'] });
+    snapshot.visibleStudyLessonIds = ['lesson-1'];
+    snapshot.course.lessons[0].localizations = [
+      {
+        language: 'en-GB', title: 'Lesson 1 EN', description: '  Summary  ',
+        videoAssetId: 'asset-video-en', videoDurationSeconds: 434,
+        textHtml: '<p>Body</p>', textLearningPoints: [],
+      },
+      {
+        language: 'zh-CN', title: '第 1 课', description: '中文简介',
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+      {
+        language: 'fr-FR', title: 'Leçon 1', description: null,
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+      {
+        language: 'de-DE', title: 'Lektion 1', description: '   ',
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+    ];
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'C012', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        trialEnabled: false, trialRows: [], plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lesson = detail!.sections[0].lessons[0] as any;
+    expect(lesson.summary).toBe('  Summary  ');
+    expect(lesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
+    expect(lesson.mediaByLanguage).not.toHaveProperty('zh-CN');
+    expect(lesson.mediaByLanguage).not.toHaveProperty('fr-FR');
   });
 
   it('projects localized course information only from the published version, including custom item removals', async () => {

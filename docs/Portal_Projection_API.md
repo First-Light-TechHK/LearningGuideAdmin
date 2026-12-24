@@ -1,6 +1,6 @@
 # Portal 只读投影 API 文档
 
-> 版本：v1.3（2026-12-04）  
+> 版本：v1.4（2026-12-24）  
 > 适用范围：Portal 课程列表 / 详情 / 媒体 / 草稿预览  
 > 实现位置：`server/src/commerce-courses/portal-courses.controller.ts`、`portal-projection.service.ts`、`portal-preview.service.ts`、`media-stream.ts`
 >
@@ -8,6 +8,8 @@
 >
 > **v1.3 变更**：课程摘要/详情与课时增加可选的 `titlesByLanguage`，来源为 live 快照中的已填写标题；原 `title` 继续保持默认内容语言，供旧版 Portal 回退。
 > **v1.3 变更**：课时增加可选 `mediaByLanguage`，为每种已启用内容语言提供对应内容、时长和试看截止。原 `contents`、`durationSeconds` 与 `trial` 仍代表默认内容语言，供旧 Portal 客户端兼容。
+>
+> **v1.4 变更**：课时增加可选的 `summariesByLanguage`，来源为 live 快照中各语言已填写的课时描述，不按 `learningLanguages` 过滤；原 `summary` 继续保持默认内容语言，供旧版 Portal 回退。
 
 Admin 是课程数据的唯一写入方；Portal 通过只读投影 API 拉取**线上版本**内容。  
 Portal 页面不应直接读 Admin 的工作区草稿；草稿预览走短时效签名链接。
@@ -81,7 +83,7 @@ JSON 端点统一返回：
 | 你将学到什么 | `whatYouLearn` | live 快照本地化 | ✅ 新增 |
 | 课程大纲 | `sections[].lessons[]` | live 快照 lessons | ✅ |
 | 课时标题 | `sections[].lessons[].title` / `titlesByLanguage` | live 快照各语言 lesson 本地化；缺少所选语言标题时使用 `title` | ✅ |
-| 课时摘要 | `sections[].lessons[].summary` | live 快照 lesson 描述 | ✅ |
+| 课时摘要 | `sections[].lessons[].summary` / `summariesByLanguage` | live 快照各语言 lesson 描述；缺少所选语言摘要时使用 `summary` | ✅ |
 | 课时时长 | `sections[].lessons[].durationSeconds` | live 快照视频时长 | ✅ 新增 |
 | 试看标记 | `sections[].lessons[].isPublic` + `trial` | 当前环境 `TrialSetting.status='READY'` | ✅ |
 | 试看截止点 | `sections[].lessons[].trial` | `TrialSetting.videoCutoffByLanguage` / `textCutoffLearningPointId` | ✅ 新增 |
@@ -332,6 +334,7 @@ curl -s "https://cpzmzuzkkj.ap-southeast-1.awsapprunner.com/api/portal/v1/course
 | `sections[].lessons[].isPublic` | 该课时是否在试看中开放 |
 | `sections[].lessons[].trial` | 试看截止点：`videoCutoffSeconds`（按内容语言）、`textCutoffLearningPointId`、`textCutoffCode`；非试看课时为 `null` |
 | `sections[].lessons[].mediaByLanguage[language]` | 可选语言变体；`contents`、`durationSeconds` 与对应语言的试看截止字段。只包含课程已启用且快照中有本地化内容的语言 |
+| `sections[].lessons[].summariesByLanguage` | 可选语言映射：live 快照中各语言非空课时 `description`，不按 `learningLanguages` 过滤；Portal 按内容语言显示课时摘要，缺失时回退到 `summary` |
 | `contents[].url` | Portal 媒体端点相对路径 |
 | `contents[].nodes` | 展品 / 触发器节点 |
 | 文本 `contents[].previewHtml` | 试看课时为当前内容语言按指定 H1 学习点截出的正文。空字符串表示没有可公开的正文。完整 `html` 须经 Portal 课程权限验证后提供。 |
@@ -799,6 +802,10 @@ components:
         titlesByLanguage:
           type: object
           description: Published lesson titles keyed by content language.
+          additionalProperties: { type: string }
+        summariesByLanguage:
+          type: object
+          description: Published lesson summaries keyed by content language (not filtered by learningLanguages).
           additionalProperties: { type: string }
         summary: { type: [string, 'null'] }
         durationSeconds: { type: [integer, 'null'] }

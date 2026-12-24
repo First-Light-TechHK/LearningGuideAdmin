@@ -93,7 +93,8 @@ export function TextEditor({
   function restoreSelection() {
     const editor = editorRef.current;
     if (!editor) return null;
-    editor.focus();
+    // The scroll container must stay where the user was editing instead of jumping to the editor's top.
+    editor.focus({ preventScroll: true });
     const selection = window.getSelection();
     if (selection && rangeRef.current && editor.contains(rangeRef.current.commonAncestorContainer)) {
       selection.removeAllRanges();
@@ -229,7 +230,7 @@ export function TextEditor({
         selection.rangeCount > 0 &&
         editor.contains(selection.getRangeAt(0).commonAncestorContainer),
     );
-    editor.focus();
+    editor.focus({ preventScroll: true });
     if (
       !selectionInEditor &&
       selection &&

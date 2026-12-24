@@ -1379,6 +1379,7 @@
       "removeLessonDisappearsFromWebsite": "Remove this lesson? It disappears from the website after the next Publish.",
       "deleteFailed": "Delete failed",
       "reorderFailed": "Reorder failed",
+      "dragToReorder": "Drag to reorder",
       "exhibitReorderFailed": "Exhibit reorder failed",
       "unsavedChangesLanguage": "Unsaved changes ({language})",
       "lessons": "Lessons",

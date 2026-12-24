@@ -14,6 +14,7 @@ import {
   lessonTextBody,
   movedIds,
   readingsBody,
+  reorderedIds,
   timeToSend,
   triggersBody,
   videoPointsBody,
@@ -236,5 +237,19 @@ describe('request bodies', () => {
     assert.equal(movedIds(['a', 'b'], 'a', -1), null)
     assert.equal(movedIds(['a', 'b'], 'b', 1), null)
     assert.equal(movedIds(['a'], 'z', 1), null)
+  })
+
+  test('reorderedIds moves the dragged id to the target position and shifts the rest', () => {
+    assert.deepEqual(reorderedIds(['a', 'b', 'c'], 'a', 'c'), ['b', 'c', 'a'])
+    assert.deepEqual(reorderedIds(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b'])
+    assert.deepEqual(reorderedIds(['a', 'b', 'c', 'd'], 'a', 'b'), ['b', 'a', 'c', 'd'])
+    assert.deepEqual(reorderedIds(['a', 'b', 'c', 'd'], 'd', 'b'), ['a', 'd', 'b', 'c'])
+  })
+
+  test('reorderedIds is a no-op for the same row or an unknown id', () => {
+    assert.equal(reorderedIds(['a', 'b', 'c'], 'b', 'b'), null)
+    assert.equal(reorderedIds(['a', 'b', 'c'], 'x', 'a'), null)
+    assert.equal(reorderedIds(['a', 'b', 'c'], 'a', 'x'), null)
+    assert.equal(reorderedIds([], 'a', 'b'), null)
   })
 })

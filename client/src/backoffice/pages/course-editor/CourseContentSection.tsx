@@ -8,7 +8,7 @@ import { boRequest, type ApiResult } from '../../lib/api';
 import { courseErrorText, courseFailureNotice, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
-import { exhibitOrderBody, lessonCreateBody, lessonOrderBody, movedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
+import { exhibitOrderBody, lessonCreateBody, lessonOrderBody, movedIds, reorderedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
 import { useReportFailure } from './feedback';
 import { formatBytes } from '../../lib/upload';
@@ -167,6 +167,10 @@ export function CourseContentSection({
   const [exhibitUpload, setExhibitUpload] = useState<ExhibitUploadState>(null);
   const [videoList, setVideoList] = useState<{ key: string; segments: LessonVideoSegment[] } | null>(null);
   const [exhibitRefreshNotice, setExhibitRefreshNotice] = useState<{ lessonId: string; course: CourseDetail; text: string } | null>(null);
+  // 课时列表拖拽排序：被拖起的课时 id（ref 供 drop 立即读取）与高亮的目标行。
+  const dragLessonRef = useRef<string | null>(null);
+  const [dragLessonId, setDragLessonId] = useState<string | null>(null);
+  const [dropLessonId, setDropLessonId] = useState<string | null>(null);
 
   if (exhibitRefreshNotice && exhibitRefreshNotice.course !== course) setExhibitRefreshNotice(null);
 
@@ -608,17 +612,40 @@ export function CourseContentSection({
     }
   }
 
-  async function moveLesson(direction: -1 | 1) {
-    if (!activeLesson) return;
+  async function submitLessonOrder(ordered: string[]) {
     // 顺序接口要的是全部课时的新顺序（缺一个就整批拒绝），所以发完整列表。
-    const ordered = movedIds(sortedLessons.map((lesson) => lesson.id), activeLesson.id, direction);
-    if (!ordered) return;
     const result = await changeContent('lesson-order', () => boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/reorder`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(lessonOrderBody(ordered)),
     }));
     if (!result.success) reportFailure(courseText(locale, 'course.content.reorderFailed'), result);
+    return result;
+  }
+
+  async function moveLesson(direction: -1 | 1) {
+    if (!activeLesson) return;
+    const ordered = movedIds(sortedLessons.map((lesson) => lesson.id), activeLesson.id, direction);
+    if (!ordered) return;
+    await submitLessonOrder(ordered);
+  }
+
+  /** 拖拽排序：把拖起的课时放到目标课时的位置，发完整新顺序；服务器重载后列表与序号按新顺序刷新。 */
+  async function dropLessonOn(targetLessonId: string) {
+    const draggedId = dragLessonRef.current;
+    dragLessonRef.current = null;
+    setDragLessonId(null);
+    setDropLessonId(null);
+    if (busy || !draggedId || draggedId === targetLessonId) return;
+    const ordered = reorderedIds(sortedLessons.map((lesson) => lesson.id), draggedId, targetLessonId);
+    if (!ordered) return;
+    await submitLessonOrder(ordered);
+  }
+
+  function clearLessonDrag() {
+    dragLessonRef.current = null;
+    setDragLessonId(null);
+    setDropLessonId(null);
   }
 
   /** 展品排序：把这个展品和相邻的换位置，发本课时全部展品的新顺序。 */
@@ -693,6 +720,7 @@ export function CourseContentSection({
   };
 
   const narrow = useNarrowLayout();
+  const lessonDragEnabled = !busy && canEdit && sortedLessons.length > 1;
   /** 丢弃本地草稿：删掉存储记录，把当前 section 重置到最新服务器快照（不发任何服务器请求）。 */
   function discardDraft() {
     if (draftIdentity) removeDraft(draftIdentity);
@@ -772,14 +800,82 @@ export function CourseContentSection({
           const meta = part === 'study'
             ? [durationMeta, lpMeta, courseCount(locale, 'exhibits', lesson.exhibits.length)].filter(Boolean).join(' · ')
             : `${courseCount(locale, 'questions', lesson.questions.length)} · ${lesson.applicationTest ? courseText(locale, 'course.content.appTest') : courseText(locale, 'course.content.noAppTest')}`;
+          const dragging = dragLessonId === lesson.id;
+          const dropTarget = dropLessonId === lesson.id && !dragging;
           return (
-            <button key={lesson.id} type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', width: '100%', textAlign: 'left', marginBottom: 6, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
-              <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ fontWeight: 600 }}>{lesson.sortOrder}. {title}</span>
-                <span>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
+            <div
+              key={lesson.id}
+              data-testid="lesson-row"
+              data-lesson-id={lesson.id}
+              data-lesson-code={lesson.code}
+              onDragOver={(event) => {
+                if (!lessonDragEnabled) return;
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+                if (dragLessonRef.current && dragLessonRef.current !== lesson.id && dropLessonId !== lesson.id) setDropLessonId(lesson.id);
+              }}
+              onDragLeave={(event) => {
+                if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                if (dropLessonId === lesson.id) setDropLessonId(null);
+              }}
+              onDrop={(event) => {
+                if (!lessonDragEnabled) return;
+                event.preventDefault();
+                void dropLessonOn(lesson.id);
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'stretch',
+                gap: 4,
+                marginBottom: 6,
+                borderRadius: 8,
+                outline: dropTarget ? '2px solid #2B58C8' : 'none',
+                outlineOffset: 1,
+                opacity: dragging ? 0.5 : 1,
+              }}
+            >
+              <span
+                data-testid="lesson-drag-handle"
+                draggable={lessonDragEnabled}
+                aria-hidden="true"
+                title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
+                onDragStart={(event) => {
+                  if (!lessonDragEnabled) {
+                    event.preventDefault();
+                    return;
+                  }
+                  dragLessonRef.current = lesson.id;
+                  if (event.dataTransfer) {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', lesson.id);
+                  }
+                  setDragLessonId(lesson.id);
+                  setDropLessonId(null);
+                }}
+                onDragEnd={clearLessonDrag}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flex: '0 0 auto',
+                  width: 16,
+                  color: '#94A3B8',
+                  fontSize: 12,
+                  letterSpacing: -2,
+                  cursor: lessonDragEnabled ? 'grab' : 'default',
+                  userSelect: 'none',
+                }}
+              >
+                ⋮⋮
               </span>
-              <span style={{ display: 'block', fontSize: 11, color: '#5A6577', marginTop: 2 }}>{meta}</span>
-            </button>
+              <button type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', flex: 1, minWidth: 0, textAlign: 'left', marginBottom: 0, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
+                <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <span style={{ fontWeight: 600 }}>{lesson.sortOrder}. {title}</span>
+                  <span>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
+                </span>
+                <span style={{ display: 'block', fontSize: 11, color: '#5A6577', marginTop: 2 }}>{meta}</span>
+              </button>
+            </div>
           );
         })}
         {sortedLessons.length === 0 && <p style={{ opacity: 0.7, fontSize: 13 }}>{courseText(locale, 'course.content.noLessonsYet')}</p>}

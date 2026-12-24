@@ -68,6 +68,26 @@ export class OperationsService {
     };
   }
 
+  /**
+   * Portal v1 只读投影（`GET /api/portal/v1/popular-courses`）：
+   * 仅当 Popular Courses 已 Publish 才返回生效配置；按 sortOrder 升序；
+   * 已归档 / 非 ONLINE（含 HIDDEN）的课程跳过不展示（§18.1）。
+   * 取数口径与后台 getPopular 的 invalid 判定保持一致。
+   */
+  async getPublishedPopular(): Promise<{
+    published: boolean;
+    courses: Array<{ id: string }>;
+  }> {
+    const popular = await this.getPopular();
+    if (!popular.publishedAt) return { published: false, courses: [] };
+    return {
+      published: true,
+      courses: popular.items
+        .filter((item) => !item.invalid)
+        .map((item) => ({ id: item.courseId })),
+    };
+  }
+
   async savePopular(items: Array<{ courseId: string; sortOrder?: number }>) {
     if (items.length > 6) {
       throw new ConflictException({
@@ -107,6 +127,12 @@ export class OperationsService {
           data: { courseId: item.courseId, sortOrder: item.sortOrder ?? index },
         });
       }
+      // Saving is not publishing: withdraw the live projection until Publish.
+      // updateMany leaves a missing singleton row absent.
+      await tx.popularCoursesState.updateMany({
+        where: { id: 'singleton' },
+        data: { publishedAt: null, publishedBy: null },
+      });
     });
     return this.getPopular();
   }

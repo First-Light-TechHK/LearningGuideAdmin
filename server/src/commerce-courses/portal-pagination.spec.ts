@@ -25,7 +25,7 @@ describe('Portal course pagination', () => {
 
   it('passes pagination only when opted in', async () => {
     const projection = { listCourses: jest.fn() };
-    const controller = new PortalCoursesController(projection as never, {} as never, {} as never);
+    const controller = new PortalCoursesController(projection as never, {} as never, {} as never, {} as never);
     controller.list('200', '1', '00000000-0000-4000-8000-000000000001');
     expect(projection.listCourses).toHaveBeenCalledWith(200, { afterId: '00000000-0000-4000-8000-000000000001' });
     controller.list();
@@ -34,7 +34,7 @@ describe('Portal course pagination', () => {
 
   it('rejects invalid snapshot limits before accessing the database', () => {
     const projection = { listCourseSnapshot: jest.fn() };
-    const controller = new PortalCoursesController(projection as never, {} as never, {} as never);
+    const controller = new PortalCoursesController(projection as never, {} as never, {} as never, {} as never);
     for (const limit of ['0', '-1', '201', '1.5', 'NaN', '']) {
       expect(() => controller.list(limit, '1', undefined, undefined, '1')).toThrow();
     }
