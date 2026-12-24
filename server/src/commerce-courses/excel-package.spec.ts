@@ -554,7 +554,7 @@ describe('buildPackageFromRawZip video times (Modeling life)', () => {
 });
 
 /** 一个 .docx：Word 的「标题 1」段落一个，加粗的编号段落一个。 */
-async function docxWithBoldNumbered(): Promise<Buffer> {
+async function docxWithBoldNumbered(extraRuns = ''): Promise<Buffer> {
   const zip = new JSZip();
   const xml = '<?xml version="1.0" encoding="UTF-8"?>';
   const rels =
@@ -590,6 +590,7 @@ async function docxWithBoldNumbered(): Promise<Buffer> {
       '<w:p><w:r><w:t>Body text.</w:t></w:r></w:p>' +
       '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>1.1 Bold numbered line</w:t></w:r></w:p>' +
       '<w:p><w:r><w:t>More text.</w:t></w:r></w:p>' +
+      extraRuns +
       '</w:body></w:document>',
   );
   return zip.generateAsync({ type: 'nodebuffer' });
@@ -638,5 +639,22 @@ describe('buildPackageFromRawZip text courseware (.docx)', () => {
         .text?.html ?? '';
     expect(html.match(/<h1\b/g)).toHaveLength(2);
     expect(html).toContain('<h1>Bold numbered line</h1>');
+  });
+
+  it('keeps supported Word font styles on raw-material courseware import', async () => {
+    const zip = new JSZip();
+    zip.file('Legacy.xlsx', legacyWorkbook());
+    zip.file('Lesson 1文本课件.docx', await docxWithBoldNumbered(
+      '<w:p><w:r><w:rPr><w:rFonts w:ascii="Albert Sans"/></w:rPr><w:t>Styled raw line</w:t></w:r>' +
+      '<w:r><w:rPr><w:rFonts w:ascii="Comic Sans MS"/></w:rPr><w:t> unsupported</w:t></w:r></w:p>',
+    ));
+    const built = await buildPackageFromRawZip(
+      await zip.generateAsync({ type: 'nodebuffer' }),
+    );
+    const html =
+      (await readManifest(built.bytes)).course.lessons[0].localized['en-GB']
+        .text?.html ?? '';
+    expect(html).toContain('<span data-font="albert-sans">Styled raw line</span> unsupported');
+    expect(html).not.toMatch(/Comic Sans/i);
   });
 });

@@ -6,6 +6,7 @@ import '@fontsource/cormorant/500.css'
 import '@fontsource/cormorant/600.css'
 import './index.css'
 import './backoffice/backoffice.css'
+import './backoffice/courseFonts.css'
 import App from './App.tsx'
 import { startVersionWatch } from './lib/versionWatch'
 

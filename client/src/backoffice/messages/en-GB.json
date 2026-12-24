@@ -1305,7 +1305,13 @@
       "viewExhibit": "View exhibit",
       "unlinkExhibit": "Unlink exhibit",
       "missingExhibitLink": "An exhibit link is no longer available. Select it to change or unlink it.",
-      "modelLearnerPreview": "Open the model in the learner preview."
+      "modelLearnerPreview": "Open the model in the learner preview.",
+      "font": "Font",
+      "fontButtonTitle": "Set font for the selected text or paragraph",
+      "defaultFont": "Default font",
+      "fontGroupRational": "Rational",
+      "fontGroupLiterary": "Literary",
+      "fontAllCaps": "All caps"
     },
     "labels": {
       "chinese": "Chinese",

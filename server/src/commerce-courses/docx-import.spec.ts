@@ -1,4 +1,4 @@
-import { Document, ImageRun, Packer, Paragraph } from 'docx';
+import { Document, ImageRun, Packer, Paragraph, TextRun } from 'docx';
 import { CourseAuthoringService } from './course-authoring.service';
 
 async function wordWithPictures() {
@@ -43,4 +43,24 @@ it('reports a failed image and cleans up the imported files rather than replacin
     .rejects.toMatchObject({ response: { code: 'DOCX_IMAGE_FAILED' } });
   expect(deleteRow).toHaveBeenCalledWith({ where: { id: 'one' } });
   expect(remove).toHaveBeenCalledWith('course/one');
+});
+
+it('keeps supported Word fonts when the editor imports a .docx', async () => {
+  const { service } = setup();
+  const doc = new Document({
+    sections: [{
+      children: [
+        new Paragraph({
+          children: [
+            new TextRun({ text: 'Styled run', font: 'Albert Sans' }),
+            new TextRun({ text: ' and unsupported', font: 'Comic Sans MS' }),
+          ],
+        }),
+      ],
+    }],
+  });
+  const { html } = await service.parseDocx({ originalname: 'lesson.docx', buffer: await Packer.toBuffer(doc) }, 'course');
+  expect(html).toContain('<span data-font="albert-sans">Styled run</span>');
+  expect(html).toContain('unsupported');
+  expect(html).not.toMatch(/Comic Sans/i);
 });
