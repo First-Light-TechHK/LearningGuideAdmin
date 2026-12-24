@@ -87,6 +87,12 @@ export function publishedApplications(snapshot: unknown) {
         ...new Set([language, defaultContentLanguage, 'en-GB', ...languages]),
       ];
       for (const candidateLanguage of languagesToTry) {
+        const definition = candidateLanguage === defaultContentLanguage
+          ? lesson
+          : lesson.understandingByLanguage?.[candidateLanguage];
+        // An explicit applicationTests list supersedes the legacy single test
+        // field, including when another language falls back to this one.
+        if (definition && 'applicationTests' in definition) continue;
         const test = snapshotUnderstandingCandidates(
           lesson,
           candidateLanguage,
@@ -99,6 +105,9 @@ export function publishedApplications(snapshot: unknown) {
           lessonId: lesson.id,
           code: lesson.code,
           language,
+          // Fallback copies serve learner lookups only; published assessment
+          // links stay with the language that authored the test.
+          ...(candidateLanguage !== language ? { fallbackFrom: candidateLanguage } : {}),
           test: { ...test, referenceAnswer: test.referenceAnswer ?? '' },
         }];
       }

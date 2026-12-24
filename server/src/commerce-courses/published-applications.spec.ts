@@ -60,7 +60,8 @@ it('resolves only published visible lesson variants and exposes just question la
   const result = await new TeachingCardsService(
     prisma as never,
   ).listApplications('ks');
-  expect(result.items).toHaveLength(4);
+  // Published assessment links stay with authored languages; fallback copies are lookup-only.
+  expect(result.items).toHaveLength(3);
   expect(JSON.stringify(result)).not.toMatch(
     /referenceAnswer|assessmentCriteria|中文|判断依据/,
   );

@@ -122,7 +122,8 @@ describe('PreviewService lesson numbering (BUG-0470)', () => {
   it('uses the Lesson Number in Sandbox even after incomplete lessons are filtered out', async () => {
     process.env.APP_ENV = 'SANDBOX';
     const incomplete = completeLesson('l1', 'S001-L01', 1, 'First lesson');
-    incomplete.localizations[1].title = '';
+    // Default-language content is the required one; an incomplete lesson must miss it.
+    incomplete.localizations[0].title = '';
     const snapshot = snapshotWith([
       incomplete,
       completeLesson('l3', 'S001-L03', 3, 'Third lesson'),
