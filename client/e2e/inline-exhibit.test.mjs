@@ -375,3 +375,89 @@ test('linking or cancelling an exhibit keeps the editor scroll position and sele
     assert.equal(await selectionRestored(), true, 'cancelling the picker must keep the selection where it was');
   } finally { await browser.close(); }
 });
+
+test('cancelling the exhibit picker keeps focus on the trigger and selection inside the linked span in Chromium', async () => {
+  const bundle = await getBundle();
+  const browser = await chromium.launch({args: ['--mute-audio']});
+  try {
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}});
+    await page.route('**/*', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<style>
+        html,body{margin:0;height:100%}
+        #root{height:100vh;overflow-y:auto;overflow-anchor:none}
+        .modalBackdrop{position:fixed;inset:0;display:flex;align-items:flex-start;justify-content:center;padding:120px 20px 40px;overflow-y:auto;z-index:1000}
+        .modal{width:100%;max-width:560px;background:#fff}
+      </style><div id="root"></div>`,
+    }));
+    await page.goto('http://inline-editor.test');
+    await page.addScriptTag({content: bundle});
+    const filler = Array.from({length: 60}, (_, index) =>
+      `<p>Paragraph ${index + 1}. Read this long lesson carefully before moving on.</p>`).join('');
+    const initial = `<h1>Lesson title</h1>${filler}<p>Middle <span data-exhibit-id="e1" data-exhibit-code="E001">linked passage</span> here.</p>${filler}`;
+    await page.evaluate(html => window.mount('en-GB', html), initial);
+    const editor = page.getByTestId('text-editor');
+    const link = page.getByRole('button', {name: 'Link exhibit', exact: true});
+    const dialog = page.getByRole('dialog');
+    const span = editor.locator('span[data-exhibit-id="e1"]');
+    await span.scrollIntoViewIfNeeded();
+    const scrollTop = await page.evaluate(() => {
+      const container = document.querySelector('#root');
+      const target = document.querySelector('[data-testid="text-editor"] span[data-exhibit-id="e1"]');
+      const c = container.getBoundingClientRect();
+      const r = target.getBoundingClientRect();
+      container.scrollTop += (r.top + r.height / 2) - (c.top + c.height / 2);
+      return container.scrollTop;
+    });
+    assert.ok(scrollTop > 300, `expected the editor to be scrolled well down, got ${scrollTop}`);
+
+    async function selectLinkedPassage() {
+      await page.evaluate(() => {
+        const target = document.querySelector('[data-testid="text-editor"] span[data-exhibit-id="e1"]');
+        const text = target.firstChild;
+        const range = document.createRange();
+        range.setStart(text, 0);
+        range.setEnd(text, text.textContent.length);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      });
+    }
+    async function state() {
+      return page.evaluate(() => {
+        const selection = window.getSelection();
+        const range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+        const span = document.querySelector('[data-testid="text-editor"] span[data-exhibit-id="e1"]');
+        const linkButton = Array.from(document.querySelectorAll('button'))
+          .find(button => button.textContent.trim() === 'Link exhibit');
+        return {
+          activeIsLinkButton: document.activeElement === linkButton,
+          selected: selection?.toString(),
+          inLinkedSpan: Boolean(range && span && span.contains(range.startContainer) && span.contains(range.endContainer)),
+          startOffset: range?.startOffset,
+          endOffset: range?.endOffset,
+          html: document.querySelector('[data-testid="text-editor"]').innerHTML,
+          scrollTop: document.querySelector('#root').scrollTop,
+        };
+      });
+    }
+
+    for (const mode of ['Escape', 'closeButton', 'backdrop']) {
+      await selectLinkedPassage();
+      await link.click();
+      await dialog.waitFor({state: 'visible'});
+      if (mode === 'Escape') await page.keyboard.press('Escape');
+      else if (mode === 'closeButton') await page.locator('.modalClose').click();
+      else await page.locator('.modalBackdrop').click({position: {x: 5, y: 5}});
+      await dialog.waitFor({state: 'hidden'});
+      const after = await state();
+      assert.equal(after.activeIsLinkButton, true, `${mode}: activeElement must be the Link exhibit trigger button`);
+      assert.equal(after.selected, 'linked passage', `${mode}: the original range must be restored`);
+      assert.equal(after.inLinkedSpan, true, `${mode}: the restored selection must stay inside the linked span, not the heading`);
+      assert.equal(after.startOffset, 0, `${mode}: selection start offset must be restored`);
+      assert.equal(after.endOffset, 14, `${mode}: selection end offset must be restored`);
+      assert.equal(after.html, initial, `${mode}: cancelling the picker must not change the editor content`);
+      assert.equal(after.scrollTop, scrollTop, `${mode}: cancelling the picker must not scroll the editor`);
+    }
+  } finally { await browser.close(); }
+});

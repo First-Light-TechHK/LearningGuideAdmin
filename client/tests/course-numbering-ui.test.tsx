@@ -287,6 +287,11 @@ test('Create course dialog asks next-code with categoryId and refreshes when the
     fireEvent.click(await screen.findByRole('button', { name: /Create course/ }))
     const dialog = await screen.findByRole('dialog')
     assert.equal(fake.callsTo('GET', '/api/backoffice/courses/next-code').length, 0)
+    assert.equal(
+      within(dialog).getByTestId('create-course-id').getAttribute('value'),
+      'Select a category',
+      'without a category the Sandbox preview must not stay on Loading…',
+    )
     const select = dialog.querySelector<HTMLSelectElement>('select[required]')
     assert.ok(select, 'category select should be rendered')
     fireEvent.change(select, { target: { value: 'cat-science' } })

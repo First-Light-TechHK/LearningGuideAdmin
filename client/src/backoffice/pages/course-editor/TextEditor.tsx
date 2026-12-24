@@ -193,6 +193,9 @@ export function TextEditor({
   const imageTarget = useRef<HTMLImageElement | null>(null);
   const imageSelection = useRef<Range | null>(null);
   const linkTarget = useRef<HTMLElement | null>(null);
+  const [pickerTrigger, setPickerTrigger] = useState<HTMLButtonElement | null>(null);
+  const pickerRangeRef = useRef<Range | null>(null);
+  const restorePickerSelectionRef = useRef(false);
   const [selectionKind, setSelectionKind] = useState<'none' | 'image' | 'linked-image' | 'linked-text'>('none');
 
   // Chromium clamps a drag to the contenteditable boundary. The resulting
@@ -249,6 +252,25 @@ export function TextEditor({
     doc.addEventListener('selectionchange', sync);
     return () => doc.removeEventListener('selectionchange', sync);
   }, []);
+
+  // The picker modal moves focus into the dialog; after it closes, the selection
+  // captured before opening is restored and focus returns to the trigger button.
+  useEffect(() => {
+    if (pickerOpen || !restorePickerSelectionRef.current) return;
+    restorePickerSelectionRef.current = false;
+    const editor = editorRef.current;
+    const range = pickerRangeRef.current;
+    const selection = editor?.ownerDocument.getSelection();
+    if (!editor || !range || !selection) return;
+    if (editor.contains(range.startContainer) && editor.contains(range.endContainer)) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    // Chromium moves focus back into the contenteditable when addRange targets it.
+    // Refocus the trigger after the Range is restored, without scrolling, so the
+    // selection stays in place while the button keeps focus.
+    if (pickerTrigger?.isConnected) pickerTrigger.focus({ preventScroll: true });
+  }, [pickerOpen, pickerTrigger]);
 
   useEffect(() => {
     if (!fontMenuOpen) return;
@@ -621,7 +643,13 @@ export function TextEditor({
     onChange(editor.innerHTML);
   }
 
+  function closePicker() {
+    restorePickerSelectionRef.current = true;
+    setPickerOpen(false);
+  }
+
   function linkExhibit(exhibit: Exhibit) {
+    restorePickerSelectionRef.current = true;
     setPickerOpen(false);
     const editor = restoreSelection();
     if (!editor) return;
@@ -663,6 +691,10 @@ export function TextEditor({
       updateSelectionKind();
       normalizeEditor(editor);
       recordEdit(before, editor);
+    }
+    const selectionAfterLink = window.getSelection();
+    if (selectionAfterLink?.rangeCount && editor.contains(selectionAfterLink.getRangeAt(0).commonAncestorContainer)) {
+      pickerRangeRef.current = selectionAfterLink.getRangeAt(0).cloneRange();
     }
     onChange(editor.innerHTML);
   }
@@ -958,11 +990,14 @@ export function TextEditor({
           type="button"
           style={{ ...buttonStyle, padding: '5px 9px', color: '#2B58C8' }}
           onMouseDown={keepEditorSelection}
-          onClick={() => {
+          onClick={(event) => {
             if (updateSelection() === 'invalid') {
               onNotice(courseText(locale, 'course.textEditor.unsupportedExhibitSelection'));
               return;
             }
+            setPickerTrigger(event.currentTarget);
+            pickerRangeRef.current = rangeRef.current?.cloneRange() ?? null;
+            restorePickerSelectionRef.current = false;
             setSearch(''); setPickerOpen(true);
           }}
         >
@@ -1063,7 +1098,7 @@ export function TextEditor({
         <p>{viewing.localized?.[language]?.description}</p>
       </Modal>}
       {pickerOpen && (
-        <Modal title={courseText(locale, 'course.textEditor.linkExhibit')} onClose={() => setPickerOpen(false)}>
+        <Modal title={courseText(locale, 'course.textEditor.linkExhibit')} onClose={closePicker} returnFocusTo={pickerTrigger}>
           <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={courseText(locale, 'course.textEditor.searchLessonsExhibits')} style={inputStyle} />
           <div style={{ marginTop: 10, maxHeight: 360, overflow: 'auto' }}>
             {filtered.map(({ exhibit, label }) => {

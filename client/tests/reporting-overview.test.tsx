@@ -1,5 +1,6 @@
 import './support/dom'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -315,4 +316,14 @@ test('live registration totals, the last chart point and refresh all include tod
       view.unmount()
     } finally { server.restore() }
   }
+})
+
+test('chart hit targets reset the pointer focus outline while keeping a keyboard focus-visible outline', () => {
+  const css = readFileSync(new URL('../src/backoffice/pages/reporting/reporting.css', import.meta.url), 'utf8')
+  const pointerReset = /\.reportPlot \[tabindex\]:focus\s*\{[^}]*outline:\s*none\s*;?[^}]*\}/
+  assert.match(css, pointerReset, 'clicking a chart point must not leave the browser focus outline on the transparent hit rect')
+  const pointerResetAt = css.search(pointerReset)
+  const keyboardOutlineAt = css.search(/\.reportPlot \[tabindex\]:focus-visible\s*\{[^}]*outline:\s*3px solid #2774c8/)
+  assert.ok(keyboardOutlineAt >= 0, 'keyboard focus on chart points still needs a visible custom outline')
+  assert.ok(keyboardOutlineAt > pointerResetAt, 'the focus-visible rule must come after the focus reset to win the cascade')
 })

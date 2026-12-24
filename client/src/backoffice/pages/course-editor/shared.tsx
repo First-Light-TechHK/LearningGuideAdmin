@@ -155,23 +155,31 @@ export function Modal({
   title,
   children,
   onClose,
+  returnFocusTo,
   width = 560,
 }: {
   title: string;
   children: React.ReactNode;
   onClose: () => void;
+  /** Element to focus when the dialog closes; defaults to the element focused when it opened. */
+  returnFocusTo?: HTMLElement | null;
   width?: number;
 }) {
   const locale = useLocale();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  // Captured on mount: the dialog is conditionally rendered, so the trigger is
+  // already known when it opens and should not change while it stays open.
+  const returnFocusRef = useRef(returnFocusTo);
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
   useEffect(() => {
     const dialog = dialogRef.current;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // A toolbar button that keeps the editor selection with preventDefault leaves
+    // focus in the contenteditable editor, so callers can name the real trigger.
+    const opener = returnFocusRef.current ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const focusable = () =>
       Array.from(
         dialog?.querySelectorAll<HTMLElement>(

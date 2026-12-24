@@ -205,6 +205,12 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       cancelled = true
     }
   }, [showCreate, customNumbering, nextCodeCategory])
+  // Sandbox 未选分类时不请求下一编号，也不应显示“加载中…”作为永久状态。
+  const createCourseIdPreview = nextCode !== null
+    ? (nextCode || t(locale, 'course.ui.createCourseIdUnavailable'))
+    : (customNumbering && !nextCodeCategory
+      ? courseText(locale, 'course.list.selectCategory')
+      : t(locale, 'course.ui.createCourseIdLoading'))
 
   const categories = useMemo(() => {
     const map = new Map<string, string>()
@@ -627,7 +633,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleEnglish')} *<input name="titleEn" required autoFocus style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleChinese')} *<input name="titleZh" required style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{t(locale, 'course.ui.createCourseId')}<input data-testid="create-course-id" readOnly aria-readonly="true" value={nextCode === null ? t(locale, 'course.ui.createCourseIdLoading') : nextCode || t(locale, 'course.ui.createCourseIdUnavailable')} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', background: '#F5F7FA', boxSizing: 'border-box' }} /></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{t(locale, 'course.ui.createCourseId')}<input data-testid="create-course-id" readOnly aria-readonly="true" value={createCourseIdPreview} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', background: '#F5F7FA', boxSizing: 'border-box' }} /></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.learningMode')}<select value={createMode} onChange={(e) => setCreateMode(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="VIDEO_ONLY">{courseText(locale, 'course.list.videoOnly')}</option><option value="TEXT_ONLY">{courseText(locale, 'course.list.textOnly')}</option><option value="VIDEO_AND_TEXT">{courseText(locale, 'course.list.videoText')}</option></select></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.category')} *<select required value={createCategoryId} onChange={(e) => { setCreateCategoryId(e.target.value); if (customNumbering) setNextCode(null); }} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="">{courseText(locale, 'course.list.selectCategory')}</option>{catalogCategories.map((cat) => <option key={cat.id} value={cat.id}>{categoryLabel(locale, cat.name)}</option>)}</select></label>
             </div>
