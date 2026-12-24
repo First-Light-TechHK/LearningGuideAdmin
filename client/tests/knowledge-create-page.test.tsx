@@ -147,9 +147,37 @@ test('document import blocks repeated confirmation and closing until the write c
   assert.equal(requests.length, 1)
   assert.ok(requests[0])
   assert.equal(cancel.disabled, true)
+  assert.equal(screen.getByRole('progressbar', { name: /Saving.*lesson.md/ }).hasAttribute('value'), false)
   assert.equal(closeCalls, 0)
   await act(async () => finish())
   assert.equal(closeCalls, 1)
+})
+
+test('document timeout reconciles the same page id before a second submission', async t => {
+  setup()
+  let id = ''
+  let closed = 0
+  knowledgeApi.convertFile = async () => ({ title: page.title, markdown: page.contentMd })
+  knowledgeApi.createPage = async (_, input) => {
+    assert.equal(id, '')
+    id = input.requestId!
+    throw Object.assign(new Error('Timeout'), { uncertain: true })
+  }
+  knowledgeApi.getCourse = async () => ({ ...course, pages: [{ ...page, id }] })
+  const open = t.mock.method(useKnowledgeStore.getState(), 'selectPage', async () => undefined)
+  render(<ConfigProvider theme={{ token: { motion: false } }}><App>
+    <UploadDocumentModal target={{ courseId: course.id, courseTitle: course.title }} onClose={() => closed++} />
+  </App></ConfigProvider>)
+  const dialog = await screen.findByRole('dialog')
+  await act(async () => fireEvent.change(dialog.querySelector('input[type=file]')!, {
+    target: { files: [new File(['content'], 'retry.md')] },
+  }))
+  fireEvent.click(screen.getByRole('button', { name: /^Next/ }))
+  const button = await screen.findByRole('button', { name: 'Import' })
+  await act(async () => fireEvent.click(button))
+  assert.ok(id)
+  assert.equal(closed, 1)
+  assert.deepEqual(open.mock.calls[0].arguments, [course.id, id])
 })
 
 test('page reorder sends only the newest queued order after an in-flight write', async () => {
