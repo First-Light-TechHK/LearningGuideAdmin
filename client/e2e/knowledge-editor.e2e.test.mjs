@@ -11,18 +11,26 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const imageUrl = '/api/files/images/k1/diagram.png'
 const richTable = `<div class="joplin-table-wrapper"><table><tr><td><p>阅读时间</p><ol><li>虎先锋<img src="${imageUrl}"></li></ol></td><td>第21回</td></tr></table></div>`
 const course = { id: 'k1', title: '回归课程', externalId: null, description: null }
-let server, browser, base
+let server, browser, base, transferRoute
 
 before(async () => {
-  server = await createServer({ root, logLevel: 'error', server: { port: 0, host: '127.0.0.1' } })
+  server = await createServer({ root, logLevel: 'error', server: { port: 0, host: '127.0.0.1' },
+    plugins: [{ name: 'knowledge-transfer-fixtures', configureServer(vite) {
+      vite.middlewares.use((req, res, next) => transferRoute ? transferRoute(req, res, next).catch(next) : next())
+    } }],
+  })
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
-  browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {})
+  browser = await chromium.launch({
+    executablePath: process.env.PW_CHROMIUM || undefined,
+    args: ['--disable-gpu', '--renderer-process-limit=1', '--disable-dev-shm-usage'],
+  })
 })
 
 after(async () => {
   await browser?.close()
   await server?.close()
+  assert.ok(!server?.httpServer?.listening)
 })
 
 async function open(contentMd = '测试正文\n\n末尾', releases = [], locale = 'zh-CN', configurePage) {
@@ -437,6 +445,136 @@ test('rapid teaching list scrolling keeps title tooltips from expanding the page
   } finally { await context.close() }
 })
 
+test('knowledge transfers show generation and streamed bytes, cancel upload and retry a throttled chunk', async () => {
+  const { context, page, errors } = await open()
+  const api = '/api/courses/k1/teaching-cards'
+  const first = Promise.withResolvers()
+  const last = Promise.withResolvers()
+  const attempts = []
+  const cancelled = []
+  const ids = ['cancel', 'retry']
+  const file = Buffer.alloc(6 * 1024 * 1024, 65)
+  const result = data => ({ json: { success: true, data } })
+  try {
+    // The real HTTP response has no length and is intentionally split across reads.
+    transferRoute = async (req, res, next) => {
+      if (req.url.startsWith(api + '/templates/workbook')) {
+        await first.promise
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="Template.xlsx"' })
+        res.write('part')
+        await last.promise
+        res.end('two')
+      } else if (req.url.includes('/chunks/')) {
+        let bytes = 0
+        for await (const part of req) bytes += part.length
+        attempts.push([req.url.split('/').at(-1), bytes])
+        res.writeHead(attempts.length === 1 ? 503 : 200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ success: attempts.length > 1 }))
+      } else next()
+    }
+    await page.route('**' + api + '/templates/workbook?*', route => route.continue())
+    await page.route('**' + api + '/transfer', route => route.fulfill(result({ id: ids.shift(), chunkSize: 4 * 1024 * 1024 })))
+    await page.route('**' + api + '/transfer/cancel/chunks/0', route => route.abort('failed'))
+    await page.route('**' + api + '/transfer/cancel/cancel', route => {
+      cancelled.push(route.request().method())
+      return route.fulfill(result({}))
+    })
+    await page.route('**' + api + '/transfer/retry/chunks/*', route => route.continue())
+    await page.route('**' + api + '/transfer/retry/finish', route => route.fulfill(result({ state: 'reading' })))
+    await page.route('**' + api + '/transfer/retry', route => route.fulfill(result({ state: 'ready', review: { sheets: [], skippedSheets: [] } })))
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    await page.getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '上传教学条目' })
+    await dialog.getByRole('checkbox', { name: /图片引用/ }).check()
+    await dialog.getByRole('button', { name: '下一步' }).click()
+    await dialog.getByRole('button', { name: '下载模板' }).click()
+    await dialog.getByRole('progressbar', { name: /正在生成文件/ }).waitFor()
+    first.resolve()
+    const bar = dialog.getByRole('progressbar', { name: /正在下载.*Template/ })
+    await bar.waitFor()
+    assert.equal(await bar.getAttribute('value'), null)
+    assert.ok(await dialog.getByText('4 B', { exact: true }).isVisible())
+    const downloaded = page.waitForEvent('download')
+    last.resolve()
+    const saved = await downloaded
+    assert.equal(saved.suggestedFilename(), 'Template.xlsx')
+    const stream = await saved.createReadStream()
+    let bytes = ''
+    for await (const part of stream) bytes += part
+    assert.equal(bytes, 'parttwo')
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'Large.xlsx', mimeType: 'application/octet-stream', buffer: file })
+    await dialog.getByRole('button', { name: '预览文件' }).click()
+    const cleaned = page.waitForResponse(response => response.url().endsWith('/cancel/cancel'))
+    await dialog.getByRole('button', { name: '取消传输' }).click()
+    await cleaned
+    await dialog.getByRole('progressbar').waitFor({ state: 'hidden' })
+    assert.deepEqual(cancelled, ['POST'])
+    const network = await context.newCDPSession(page)
+    await network.send('Network.enable')
+    await network.send('Network.emulateNetworkConditions', { offline: false, latency: 10, downloadThroughput: -1, uploadThroughput: 2 * 1024 * 1024 })
+    await dialog.getByRole('button', { name: '预览文件' }).click()
+    await dialog.locator('progress[value]:not([value="0"])').waitFor()
+    assert.ok(Number(await dialog.locator('progress').getAttribute('value')) < 100)
+    await dialog.getByRole('progressbar').waitFor({ state: 'hidden', timeout: 20000 })
+    assert.deepEqual(attempts.map(([index]) => index), ['0', '0', '1'])
+    assert.ok(attempts[0][1] > 4 * 1024 * 1024)
+    assert.equal(attempts[0][1], attempts[1][1])
+    assert.deepEqual(errors, [])
+  } finally {
+    first.resolve()
+    last.resolve()
+    transferRoute = undefined
+    await context.close()
+  }
+})
+
+test('knowledge image transfers retain the previous asset on failure in both reference editors', async () => {
+  const { context, page, errors } = await open()
+  const draft = { type: 'frame', conceptId: 'Legacy', topic: '*', canonicalPoint: '',
+    bilingual: { conceptLabel: { zh: '旧框架', en: '' }, summary: { zh: '', en: '' }, triggers: { zh: [], en: [] } },
+    approvedPayload: { answerMd: '', refObjects: [] }, useWhen: ['*'], doNotUseWhen: [], evidence: [], links: [], priority: 10 }
+  const gates = []
+  const image = '/api/files/images/k1/12345678-aaaa-bbbb-cccc-123456789012.png'
+  try {
+    await page.route('**' + image, route => route.fulfill({ contentType: 'image/png', body: png }))
+    await page.route('**/api/courses/k1/teaching-cards', route => route.fulfill({ json: {
+      success: true, data: [{ id: 'old', revision: 1, approvedRevision: 1, approved: draft, draft }],
+    } }))
+    await page.route('**/api/files/images/k1', async route => {
+      const gate = gates.at(-1)
+      await gate.promise
+      if (gate.fail) return route.fulfill({ status: 400, json: { success: false, error: { message: 'Invalid image' } } })
+      return route.fulfill({ json: { success: true, data: { url: image } } })
+    })
+    await page.getByRole('tab', { name: '教学条目' }).click()
+    for (const embedded of [false, true]) {
+      if (embedded) {
+        await page.getByRole('button', { name: /旧框架/ }).click()
+        await page.getByRole('button', { name: '添加图式' }).click()
+        await page.getByRole('dialog', { name: '添加图式' }).getByRole('button', { name: /^取\s*消$/ }).waitFor()
+      } else {
+        await page.getByRole('button', { name: '新建条目' }).click()
+        await chooseTeachingType(page, '条目类型', '引用对象')
+      }
+      await chooseTeachingType(page, '对象类型', '图片')
+      const area = embedded ? page.getByRole('dialog', { name: '添加图式' }) : page.locator('.teaching-editor')
+      for (const fail of [false, true]) {
+        const gate = { ...Promise.withResolvers(), fail }
+        gates.push(gate)
+        await area.locator('input[type=file]').setInputFiles({ name: 'figure.png', mimeType: 'image/png', buffer: png })
+        await area.getByRole('progressbar', { name: /figure.png/ }).waitFor()
+        gate.resolve()
+        await area.getByRole('progressbar').waitFor({ state: 'hidden' })
+        await area.locator(`img[src="${image}"]`).waitFor()
+      }
+    }
+    assert.deepEqual(errors, [])
+  } finally {
+    for (const gate of gates) gate.resolve()
+    await context.close()
+  }
+})
+
 test('misunderstanding download sends the exact reviewed dependency digest', async () => {
   const { context, page, errors } = await open()
   const draft = {
@@ -691,6 +829,181 @@ test('DOCX HTML table and upload preview display loaded images', async () => {
   } finally { await context.close() }
 })
 
+test('phase one creates an unlinked card, links the only test, removes it and distinguishes two future IDs', async () => {
+  const { context, page, errors } = await open()
+  const path = '**/api/courses/k1/teaching-cards'
+  const link = {courseId:'course',lessonId:'L1',language:'en',questionHash:'a'.repeat(64)}
+  let saved, options = [{...link,title:'Find the share',code:'L1'}]
+  const reply = (route,data) => route.fulfill({json:{success:true,data}})
+  try {
+    await page.route(path, route => {
+      if (route.request().method()==='GET') return reply(route,saved ? [saved] : [])
+      const draft = route.request().postDataJSON()
+      saved = { id:'m1', draft, approved:draft, revision:1, approvedRevision:1 }
+      return reply(route,saved)
+    })
+    await page.route(path+'/applications', route=>reply(route,{source:'commerce',items:options}))
+    await page.route(path+'/m1', route=>{
+      const {draft,revision} = route.request().postDataJSON()
+      assert.equal(revision,saved.revision)
+      saved = {...saved,draft,approved:draft,revision:revision+1,approvedRevision:revision+1}
+      return reply(route,saved)
+    })
+    await page.getByRole('tab',{name:'教学条目'}).click()
+    await page.getByRole('button',{name:'新建条目'}).click()
+    await chooseTeachingType(page,'条目类型','误解')
+    await page.getByRole('textbox',{name:'误解名称',exact:true}).fill('Win rate')
+    await page.getByRole('textbox',{name:'正确回答',exact:true}).fill('Separate wins from population share.')
+    await page.getByText(/关联为可选项/).waitFor()
+    const save = async () => {
+      const response = page.waitForResponse(r=>/teaching-cards(\/m1)?$/.test(r.url()) && ['POST','PATCH'].includes(r.request().method()))
+      await page.getByRole('button',{name:'保存草稿'}).click()
+      await response
+      await page.getByRole('button',{name:/Win rate/}).waitFor()
+      await page.reload()
+      await page.getByRole('button',{name:'管理关联应用题'}).click()
+    }
+    await save()
+    const choice = page.getByRole('checkbox',{name:/Find the share/})
+    await choice.waitFor()
+    assert.equal((saved.draft.approvedPayload.applicationLinks ?? []).length,0)
+    await choice.check()
+    await save()
+    assert.equal(await choice.isChecked(),true)
+    assert.deepEqual(saved.draft.approvedPayload.applicationLinks,[link])
+    await choice.uncheck()
+    options = ['test-A','test-B'].map(assessmentId=>({...options[0],assessmentId,code:assessmentId}))
+    await save()
+    assert.deepEqual(saved.draft.approvedPayload.applicationLinks,[])
+    await page.getByRole('checkbox',{name:/test-B/}).check()
+    options.reverse()
+    await save()
+    assert.equal(await page.getByRole('checkbox',{name:/test-B/}).isChecked(),true)
+    assert.equal(await page.getByRole('checkbox',{name:/test-A/}).isChecked(),false)
+    assert.deepEqual(saved.draft.approvedPayload.applicationLinks,[{...link,assessmentId:'test-B'}])
+    assert.deepEqual(errors,[])
+  } finally {await context.close()}
+})
+
+test('actual Excel service corrects and downloads a reviewed workbook through browser clicks', async () => {
+  const { context, page, errors } = await open()
+  const registration = serverRequire('ts-node').register({transpileOnly:true,project:serverRequire.resolve('./tsconfig.json')})
+  const { TeachingCardsService } = serverRequire('./src/releases/teaching-cards.service.ts')
+  const { TeachingWorkbookUploadService } = serverRequire('./src/releases/teaching-workbook-upload.service.ts')
+  const excel = serverRequire('./src/releases/teaching-import-files.ts')
+  const data = [], chunks = new Map()
+  const tx = {
+    $executeRaw: async () => 0, $queryRaw: async () => [],
+    course: { findUnique: async () => ({updatedAt:new Date(0)}), findUniqueOrThrow: async () => ({title:'Course',updatedAt:new Date(0)}) },
+    tutorTeachingCard: {
+      findMany: async ({where}) => where.deletedAt?.not === null ? [] :
+        data.filter(item => (!where.draft || item.draft.type === 'ref_obj') && (!where.id || where.id.in.includes(item.id))),
+      create: async ({data:row}) => data.push({...row,revision:1}),
+      findFirst: async ({where}) => data.find(item => item.id === where.id),
+    },
+  }
+  const cards = new TeachingCardsService({$transaction: job => job(tx)}, {})
+  const uploads = new TeachingWorkbookUploadService({
+    stagingKey:(dir,name)=>dir+'/'+name, putStaging:async (k,v)=>chunks.set(k,v), getStaging:async k=>chunks.get(k),
+    removeStaging:async k=>chunks.delete(k), clearStagingPrefix:async ()=>chunks.clear(),
+  },{},cards)
+  const routeBase = '**/api/courses/k1/teaching-cards/transfer'
+  try {
+    const buffer = excel.teachingWorkbookSheets([
+      {kind:'professor_qa',rows:[['What is a square?', '', 'See {{ref:F1}}']]},
+      {kind:'latex',rows:[['F1','Square','Power','$$x^2$$']]},
+      {kind:'table',rows:[['T1','Counts','Birds',JSON.stringify({v:1,headers:['Period','Hawks'],rows:[['01',7],['02',3]]})]]},
+    ])
+    let id
+    const ok = (route, result) => route.fulfill({json:{success:true,data:result}})
+    await page.route(routeBase, route => {
+      const {fileName,bytes,kinds} = route.request().postDataJSON()
+      const started = uploads.start('k1','e1',fileName,bytes,kinds)
+      id = started.id
+      return ok(route,started)
+    })
+    await page.route(routeBase+'/*/chunks/0', async route => {
+      const raw = route.request().postDataBuffer()
+      const offset = raw.indexOf('\r\n\r\n') + 4
+      const chunk = raw.subarray(offset,offset+buffer.length)
+      assert.deepEqual(chunk,buffer)
+      return ok(route,await uploads.append('k1','e1',id,0,chunk))
+    })
+    await page.route(routeBase+'/*/finish', route => ok(route,uploads.finish('k1','e1',id)))
+    await page.route(routeBase+'/*', route => ok(route,uploads.status('k1','e1',id)))
+    await page.route(routeBase+'/*/review', async route => {
+      const {targets,version,correction} = route.request().postDataJSON()
+      return ok(route,await uploads.review('k1','e1',id,targets,version,correction))
+    })
+    await page.route(routeBase+'/*/apply', async route => {
+      const {selection,version} = route.request().postDataJSON()
+      return ok(route,await uploads.apply('k1','e1',id,selection,false,version))
+    })
+    await page.getByRole('tab',{name:'教学条目'}).click()
+    await page.getByRole('button',{name:'导入',exact:true}).click()
+    const dialog = page.getByRole('dialog',{name:'上传教学条目'})
+    for (const name of [/公式引用/,/表格引用/,/教授问答/]) await dialog.getByRole('checkbox',{name}).check()
+    await dialog.getByRole('button',{name:'下一步'}).click()
+    await dialog.locator('input[type=file]').setInputFiles({name:'Tables.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer})
+    await dialog.getByRole('button',{name:'预览文件'}).click()
+    const row = dialog.locator('.teaching-transfer-row').filter({has:page.getByRole('checkbox',{name:/F1/})})
+    await row.locator('summary').click()
+    await row.getByRole('button',{name:'修复可确定项'}).click()
+    await row.getByRole('button',{name:'重新检查'}).click()
+    await dialog.getByRole('checkbox',{name:/F1/}).check()
+    await dialog.getByRole('checkbox',{name:/What is a square/}).check()
+    await dialog.getByRole('button',{name:'导入 3 条'}).click()
+    await dialog.waitFor({state:'hidden'})
+    assert.equal(data.length,3)
+    const groups = data.map(item=>({kind:item.draft.approvedPayload.kind ?? item.draft.type,ids:[item.id]}))
+    const file = await cards.downloadTeachingWorkbook('k1',groups)
+    const result = await excel.readTeachingWorkbookSheets(file.buffer)
+    assert.equal(result.sheets.find(s=>s.kind==='latex').rows[0].values[3],'x^2')
+    assert.equal(result.sheets.find(s=>s.kind==='professor_qa').rows[0].socraticOnly,false)
+    assert.deepEqual(errors,[])
+  } finally {
+    uploads.onModuleDestroy()
+    registration.enabled(false)
+    await context.close()
+  }
+})
+
+test('table editor pastes a rectangle, resizes, saves and reopens on a phone viewport', async () => {
+  const { context, page, errors } = await open()
+  let stored
+  try {
+    await page.route('**/api/courses/k1/teaching-cards', route => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: { success: true, data: stored ? [stored] : [] } })
+      const draft = route.request().postDataJSON()
+      stored = { id:'table1', revision:1, draft, approved:draft, approvedRevision:1 }
+      return route.fulfill({ json: { success: true, data: stored } })
+    })
+    await page.route('**/teaching-cards/table1/reference-usage*', route => route.fulfill({json:{success:true,data:{blockers:['Definitions','Q&A','Misunderstandings','Wiki'].map(source=>({source}))}}}))
+    await page.getByRole('tab', {name:'教学条目'}).click()
+    await page.getByRole('button', {name:'新建条目'}).click()
+    await chooseTeachingType(page, '条目类型', '引用对象')
+    await chooseTeachingType(page, '对象类型', '表格')
+    await page.getByRole('textbox', {name:'课程内编号'}).fill('L1-T01')
+    await page.getByRole('textbox', {name:'名称',exact:true}).fill('Population counts')
+    await page.getByRole('textbox', {name:'解释',exact:true}).fill('Birds')
+    await page.getByLabel('表格 0,1',{exact:true}).evaluate(input=>{
+      const data = new DataTransfer()
+      data.setData('text/plain',"Period\tHawks\tShare\tNotes\n01\t0\t70%\t'0\n02\t3\t\t$x^2$\n")
+      input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))
+    })
+    for (const name of ['添加行','删除行 3','添加列','删除列 5','保存草稿']) await page.getByRole('button',{name}).click()
+    await page.getByRole('button',{name:/L1-T01/}).waitFor()
+    assert.deepEqual(JSON.parse(stored.draft.approvedPayload.refObjects[0].value).rows,[['01',0,{n:0.7,format:'0%'},'0'],['02',3,null,'$x^2$']])
+    await page.reload()
+    await page.getByText(/Definitions · Q&A · Misunderstandings · Wiki/).waitFor()
+    await page.setViewportSize({width:390,height:844})
+    await page.getByRole('columnheader',{name:'Hawks',exact:true}).waitFor()
+    await page.locator('td .katex').first().waitFor()
+    assert.equal(await page.getByLabel('表格 2,2',{exact:true}).inputValue(),'3')
+    assert.deepEqual(errors,[])
+  } finally { await context.close() }
+})
+
 test('a numbered formula can be authored without a teaching evidence card', async () => {
   const { context, page, errors } = await open()
   let stored
@@ -715,7 +1028,16 @@ test('a numbered formula can be authored without a teaching evidence card', asyn
     const formula = page.getByRole('textbox', { name: '公式', exact: true })
     const hint = page.getByText('只填公式正文。系统会自动在首尾添加 $$，粘贴公式时请去掉这两处标记。', { exact: true })
     await hint.waitFor()
+    await formula.fill('$$a+b$$')
+    await page.getByRole('button', { name: '修复可确定项' }).click()
+    assert.equal(await formula.inputValue(), 'a+b')
+    await page.getByRole('button', { name: '恢复原文' }).click()
+    assert.equal(await formula.inputValue(), '$$a+b$$')
+    await formula.fill('\\frac{a}{')
+    assert.equal(await page.getByRole('button', { name: '修复可确定项' }).isDisabled(), true)
     await formula.fill('a+b')
+    await page.getByRole('button', { name: '重新检查' }).click()
+    await page.getByText(/渲染通过/).waitFor()
     assert.ok(await hint.isVisible())
     assert.equal(await formula.getAttribute('aria-describedby'), await hint.getAttribute('id'))
     assert.equal(await page.getByLabel('教材原文摘录').count(), 0)
@@ -984,7 +1306,9 @@ test('module links return to the selected knowledge page preview', async () => {
     const editorPreview = page.getByRole('button', { name: /Preview$/ })
     await editorPreview.click()
     await page.locator('.wmde-markdown').getByText('测试正文').waitFor()
+    await page.waitForURL(url => url.searchParams.get('courseId') === 'k1' && url.searchParams.get('pageId') === 'p1')
     await page.locator('[data-menu=aiTutor]').click()
+    await page.locator('#ai-tutor-panel').waitFor()
     await page.locator('[data-menu=knowledge]').click()
     await page.locator('.wmde-markdown').getByText('测试正文').waitFor()
     assert.equal(new URL(page.url()).searchParams.get('pageId'), 'p1')
