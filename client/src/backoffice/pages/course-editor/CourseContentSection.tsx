@@ -1040,12 +1040,12 @@ export function CourseContentSection({
                       disabled={busy || !canEdit}
                       onChange={(event) => { setLessonNumberInput(event.target.value); setLessonNumberError(null); }}
                       aria-invalid={lessonNumberError ? true : undefined}
-                      style={{ ...inputStyle, ...(lessonNumberError ? { border: '1px solid #b42318' } : {}) }}
+                      style={{ ...inputStyle, minWidth: 0, ...(lessonNumberError ? { border: '1px solid #b42318' } : {}) }}
                     />
                     <button
                       type="button"
                       data-testid="save-lesson-number"
-                      style={buttonStyle}
+                      style={{ ...buttonStyle, whiteSpace: 'nowrap', flexShrink: 0 }}
                       disabled={busy || !canEdit || lessonNumberInput.trim() === String(activeLessonNumber)}
                       onClick={() => void saveLessonNumber()}
                     >

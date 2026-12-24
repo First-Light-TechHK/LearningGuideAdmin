@@ -82,6 +82,7 @@ export function CourseInfoSection({
   const [categoryId, setCategoryId] = useState(course.categoryId ?? '');
   const [code, setCode] = useState(course.code);
   const [rejectedCode, setRejectedCode] = useState<{ courseId: string; code: string } | null>(null);
+  const [codeFocused, setCodeFocused] = useState(false);
   const codeRef = useRef<HTMLInputElement | null>(null);
   const trimmedCode = code.trim();
   const normalizedCode = trimmedCode.toUpperCase();
@@ -557,7 +558,17 @@ export function CourseInfoSection({
               aria-label={t(locale as Locale, 'course.ui.infoCourseId')} aria-invalid={Boolean(codeError)}
               aria-describedby={codeError ? 'course-id-error' : undefined}
               value={code} onChange={event => { setCode(event.target.value); setRejectedCode(null); }}
-              style={{ ...inputStyle, ...(codeError ? { border: '1px solid #b42318' } : {}) }} />
+              onFocus={() => setCodeFocused(true)} onBlur={() => setCodeFocused(false)}
+              style={{
+                ...inputStyle,
+                ...(codeError
+                  ? {
+                      border: '1px solid #b42318',
+                      outline: 'none',
+                      ...(codeFocused ? { boxShadow: '0 0 0 3px rgba(180,35,24,0.12)' } : {}),
+                    }
+                  : {}),
+              }} />
             {codeError && <div id="course-id-error" role="alert" style={{ color: '#b42318' }}>{codeError}</div>}
           </Field>
           <Field label={t(locale as Locale, 'course.ui.infoSlug')} hint={t(locale as Locale, 'course.ui.systemAssigned')}>

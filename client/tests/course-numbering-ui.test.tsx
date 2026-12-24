@@ -124,6 +124,9 @@ test('Sandbox UI sorts and labels lessons by Lesson Number, hides reorder, and c
     assert.match(rows[1].textContent ?? '', /^3\. Lesson three/)
     assert.equal(screen.queryByTestId('lesson-move-up'), null)
     assert.equal(screen.queryByTestId('lesson-move-down'), null)
+    const saveLessonNumber = screen.getByTestId('save-lesson-number')
+    assert.equal(saveLessonNumber.style.whiteSpace, 'nowrap', 'Save Lesson Number must stay on one line')
+    assert.equal(saveLessonNumber.style.flexShrink, '0', 'Save Lesson Number must not shrink into wrapped text')
 
     // Active lesson starts at the first item in the server array (Lesson 3).
     assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 3 · Lesson three/)
@@ -239,16 +242,26 @@ test('Sandbox Course Information validates the category prefix and shows duplica
     })
     await screen.findByTestId('info-course-id')
 
-    fireEvent.change(screen.getByTestId('info-course-id'), { target: { value: 'S01' } })
+    const codeInput = screen.getByTestId('info-course-id') as HTMLInputElement
+    fireEvent.change(codeInput, { target: { value: 'S01' } })
     assert.equal(
       document.getElementById('course-id-error')?.textContent,
       'Course ID must be S followed by 3 digits for Science.',
     )
+    // The UA focus ring must not cover the red error border (screenshot A5 invalid format).
+    fireEvent.focus(codeInput)
+    assert.equal(codeInput.style.outline, 'none', 'error input must suppress the default blue focus ring')
+    assert.match(codeInput.style.borderColor, /#b42318|rgb\(180, 35, 24\)/i)
+    assert.match(codeInput.style.boxShadow, /rgba\(180,\s*35,\s*24,\s*0\.12\)/)
+    fireEvent.blur(codeInput)
+    assert.equal(codeInput.style.outline, 'none', 'error border stays red and unringed when blurred')
+    assert.equal(codeInput.style.boxShadow, '', 'error glow is only shown while focused')
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     assert.equal(server.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/information`).length, 0)
 
-    fireEvent.change(screen.getByTestId('info-course-id'), { target: { value: 'S002' } })
+    fireEvent.change(codeInput, { target: { value: 'S002' } })
     assert.equal(document.getElementById('course-id-error'), null)
+    assert.equal(codeInput.style.outline, '', 'valid input returns to the default focus style')
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => {
       assert.equal(server.fake.callsTo('PUT', `/api/backoffice/courses/${detail.id}/information`).length, 1)
