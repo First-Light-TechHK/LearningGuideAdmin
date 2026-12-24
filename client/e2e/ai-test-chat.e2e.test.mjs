@@ -58,6 +58,11 @@ async function assertToolbar(page, releaseName, { live, setLive, newChat, trunca
   const toolbar = page.locator('.ai-test-toolbar')
   const release = toolbar.getByRole('button', { name: releaseName, exact: true })
   await release.waitFor()
+  const testing = await page.getByRole('button', { name: /^AI (Testing|测试)$/ }).boundingBox()
+  const chat = await page.locator('.ant-card').filter({ has: toolbar }).boundingBox()
+  assert.ok(testing && chat && testing.y + testing.height <= chat.y)
+  assert.ok(Math.abs(testing.x - chat.x) <= 1, 'AI Testing aligns with the left edge of the chat')
+  assert.ok(Math.abs(testing.x + testing.width - chat.x - chat.width) <= 1, 'AI Testing spans the chat width')
   assert.ok(!await release.getAttribute('title'))
   assert.equal(await toolbar.locator('.knowledge-course-identity').count(), 0)
   if (truncated !== undefined) {
