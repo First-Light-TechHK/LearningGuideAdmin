@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { optionalString, requireArray } from './input';
+import { importRowNumber } from './lesson-import-target';
 import { normalizeHeader, sheetCell } from './sheet-table';
 
 /**
@@ -10,7 +11,7 @@ import { normalizeHeader, sheetCell } from './sheet-table';
  * 保存存下填的内容：标题、作者、推荐理由没填也存，没填完由完整性规则报告；
  * 只拒绝形状不对的输入和不在 Book / Article / Paper / Other 里的 Type。
  *
- * 导入只收没有错误的行：课时 ID 不存在、Type 不是 Book / Article / Paper / Other 的行
+ * 导入时先整批核对课程和课时，身份不明确则整批拒绝。Type 不是 Book / Article / Paper / Other 的行
  * 报错并跳过，其余照常导入；标题、作者、推荐理由没填的行照样导入（和保存一样）。
  * Type、Title、Author、Why 四列都空的行（模板里没动过的预填行）直接跳过，不算错。
  */
@@ -91,7 +92,7 @@ export interface ReadingImportCheck {
 
 /** 必须有的列；括号里是可接受的写法。 */
 const REQUIRED_COLUMNS: Array<{ label: string; names: string[] }> = [
-  { label: 'Lesson ID', names: ['Lesson ID', 'LessonID'] },
+  { label: 'Lesson ID', names: ['Lesson ID', 'LessonID', 'Lesson'] },
   { label: 'Type', names: ['Type'] },
   { label: 'Title', names: ['Title'] },
   { label: 'Author', names: ['Author'] },
@@ -110,6 +111,8 @@ export function missingReadingColumns(headers: readonly string[]): string[] {
   ).map((column) => column.label);
 }
 
+export const READING_CONTENT_FIELDS = REQUIRED_COLUMNS.slice(1).flatMap(({ names }) => names);
+
 export function checkReadingRows(
   rows: ReadonlyArray<Record<string, unknown>>,
   lessonCodes: Iterable<string>,
@@ -119,7 +122,7 @@ export function checkReadingRows(
 
   const result: ReadingImportCheck = { rowsRead: 0, valid: [], errors: [] };
   for (const [index, row] of rows.entries()) {
-    const rowNo = index + 2;
+    const rowNo = importRowNumber(row, index);
     const typed = sheetCell(row, 'Type');
     const title = sheetCell(row, 'Title');
     const author = sheetCell(row, 'Author');

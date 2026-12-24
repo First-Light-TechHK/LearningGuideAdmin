@@ -14,7 +14,29 @@ export class DownloadResponseError extends Error {
   }
 }
 
-export async function fetchFileDownload(url: string, fallback: string, request?: RequestInit): Promise<FileDownload> {
+export type DownloadOptions = {
+  signal: AbortSignal
+  progress: (filename: string, loaded: number, total?: number) => void
+}
+
+export async function fetchFileDownload(url: string, fallback: string, request?: RequestInit, options?: DownloadOptions): Promise<FileDownload> {
+  if (!options) return readDownload(url, fallback, request)
+  const timeout = new AbortController()
+  const signal = AbortSignal.any([options.signal, timeout.signal])
+  const expire = () => timeout.abort(new DOMException('Timeout', 'TimeoutError'))
+  let timer = setTimeout(expire, 180000)
+  try {
+    return await readDownload(url, fallback, { ...request, signal }, (name, loaded, total) => {
+      clearTimeout(timer)
+      timer = setTimeout(expire, 180000)
+      options.progress(name, loaded, total)
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readDownload(url: string, fallback: string, request?: RequestInit, progress?: DownloadOptions['progress']): Promise<FileDownload> {
   const response = await fetch(url, { ...request, credentials: 'include' })
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) notifySessionChanged()
@@ -28,7 +50,27 @@ export async function fetchFileDownload(url: string, fallback: string, request?:
   if (encoded) {
     try { filename = decodeURIComponent(encoded) } catch { /* Fall back to the plain filename. */ }
   }
-  return { blob: await response.blob(), filename }
+  if (!progress || !response.body) return { blob: await response.blob(), filename }
+  // Fetch decodes compressed bodies, but Content-Length describes the encoded bytes.
+  const encoding = response.headers.get('Content-Encoding')
+  const length = Number(response.headers.get('Content-Length'))
+  const total = (!encoding || encoding === 'identity') && Number.isSafeInteger(length) && length > 0 ? length : undefined
+  const reader = response.body.getReader()
+  let loaded = 0
+  const parts: BlobPart[] = []
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      loaded += value.byteLength
+      parts.push(value)
+      progress(filename, loaded, total && loaded <= total ? total : undefined)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total && loaded < total) throw new Error(serverText(null))
+  return { blob: new Blob(parts, { type: response.headers.get('Content-Type') ?? '' }), filename }
 }
 
 export function saveFileDownload({ blob, filename }: FileDownload) {

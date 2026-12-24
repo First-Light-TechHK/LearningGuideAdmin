@@ -25,7 +25,7 @@ before(async () => {
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   const executablePath = process.env.PW_CHROMIUM || undefined
-  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox'] } : {})
+  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox', '--mute-audio'] } : { args: ['--mute-audio'] })
 })
 
 after(async () => {
@@ -277,6 +277,130 @@ test('1672×941：课程编辑每个页签页面本体不滚动、吸顶页签�
   }
 })
 
+async function assertActionsAccessible(menu) {
+  // 元素即使被滚动容器裁切，仍可能有非零尺寸并通过 isVisible。逐个检查实际命中点。
+  const blocked = await menu.getByRole('button').evaluateAll((buttons) => buttons.filter(button => {
+    const { left, top, width, height } = button.getBoundingClientRect()
+    return !button.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+  }).map(button => button.innerText))
+  assert.deepEqual(blocked, [], '所有课程操作的中心点都应可点击')
+}
+
+for (const [locale, width, height] of [['en-GB', 1280, 800], ['zh-CN', 880, 680]]) {
+  test(`Course Actions: ${locale} 三行短表第二行和末行的菜单不被裁切`, async () => {
+    const { context, page } = await open({ width, height }, locale)
+    try {
+      const courses = COURSE_LIST.courses.slice(0, 3)
+      await page.route(url => url.pathname === '/api/backoffice/courses', route =>
+        route.fulfill(ok({ courses, total: courses.length, page: 1, pages: 1 })))
+      await page.goto(`${base}/${locale}/course`)
+      await page.getByTestId('course-actions-c2').click()
+      const menu = page.getByTestId('course-actions-menu-c2')
+      await menu.waitFor()
+      await shot(page, `course-actions-three-${locale}`)
+      assert.equal(await menu.getByRole('button').count(), 5)
+      await assertActionsAccessible(menu)
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'hidden' })
+      assert.ok(await page.getByTestId('course-actions-c2').evaluate(button => button === document.activeElement))
+      await page.getByTestId('course-actions-c3').click()
+      const last = page.getByTestId('course-actions-menu-c3')
+      await last.waitFor()
+      await assertActionsAccessible(last)
+      await last.getByTestId('course-delete-c3').click()
+      await page.getByTestId('delete-course-online-warning').waitFor()
+      assert.match(await page.getByRole('dialog').innerText(), /CRS-3/)
+    } finally {
+      await context.close()
+    }
+  })
+}
+
+test('Course Actions: 四行短表逐行检查，第三行向上展开也不能被表头裁切', async () => {
+  const { context, page } = await open({ width: 1280, height: 700 })
+  try {
+    const courses = COURSE_LIST.courses.slice(0, 4)
+    await page.route(url => url.pathname === '/api/backoffice/courses', route =>
+      route.fulfill(ok({ courses, total: courses.length, page: 1, pages: 1 })))
+    await page.goto(`${base}/en-GB/course`)
+    for (const { id } of courses) {
+      const button = page.getByTestId(`course-actions-${id}`)
+      await button.click()
+      const menu = page.getByTestId(`course-actions-menu-${id}`)
+      await menu.waitFor()
+      await assertActionsAccessible(menu)
+      const box = await menu.boundingBox()
+      const anchor = await button.boundingBox()
+      assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize().height)
+      assert.ok(box.y >= anchor.y + anchor.height || box.y + box.height <= anchor.y + 1)
+      if (id === 'c3') {
+        await shot(page, 'course-actions-four-third')
+        assert.ok(box.y < anchor.y, '用例必须实际覆盖第三行向上打开')
+      }
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'hidden' })
+    }
+  } finally {
+    await context.close()
+  }
+})
+
+test('Course Actions: 单击切换课程、点击外部关闭、键盘展开后可进入编辑页', async () => {
+  const { context, page } = await open({ width: 1280, height: 800 })
+  try {
+    await page.goto(`${base}/en-GB/course`)
+    const first = page.getByTestId('course-actions-c1')
+    const menu = page.getByTestId('course-actions-menu-c1')
+    await page.getByTestId('course-actions-c2').click()
+    await page.getByTestId('course-actions-menu-c2').waitFor()
+    await first.click()
+    await menu.waitFor()
+    assert.equal(await page.getByTestId('course-actions-menu-c2').count(), 0)
+    await page.getByRole('heading', { name: 'Course Overview' }).click()
+    await menu.waitFor({ state: 'hidden' })
+    await first.press('Enter')
+    const edit = menu.getByRole('button', { name: 'Edit content' })
+    assert.ok(await edit.evaluate(button => button === document.activeElement))
+    await page.keyboard.press('Enter')
+    await page.getByTestId('course-editor-page').waitFor()
+    assert.equal(new URL(page.url()).pathname, '/en-GB/course/c1')
+    await page.getByTestId('course-tab-panel-content').waitFor()
+    await page.goBack()
+    await first.click()
+    await menu.getByRole('button', { name: 'Versions', exact: true }).click()
+    await page.getByTestId('course-tab-panel-versions').waitFor()
+  } finally {
+    await context.close()
+  }
+})
+
+test('Course Actions: 矮视口长表末行可操作，表格滚动和窗口缩放不遗留菜单', async () => {
+  const { context, page } = await open({ width: 1024, height: 600 })
+  try {
+    await page.goto(`${base}/en-GB/course`)
+    const table = page.getByTestId('course-overview-table-wrap')
+    const pagination = page.getByTestId('course-overview-pagination')
+    const trigger = page.getByTestId('course-actions-c12')
+    const menu = page.getByTestId('course-actions-menu-c12')
+    await trigger.waitFor()
+    const before = await pagination.boundingBox()
+    await trigger.click()
+    await menu.waitFor()
+    await shot(page, 'course-actions-last-1024')
+    await assertActionsAccessible(menu)
+    assert.ok(await menu.getByRole('button', { name: 'Change status' }).isDisabled())
+    await table.evaluate(node => { node.scrollTop = 0 })
+    await menu.waitFor({ state: 'hidden' })
+    assert.deepEqual(await pagination.boundingBox(), before)
+    await trigger.click()
+    await menu.waitFor()
+    await page.setViewportSize({ width: 960, height: 600 })
+    await menu.waitFor({ state: 'hidden' })
+  } finally {
+    await context.close()
+  }
+})
+
 test('1672×941：课程列表页页面本体不滚动、表格内滚动、分页固定底部', async () => {
   const { context, page } = await open({ width: 1672, height: 941 })
   try {
@@ -419,11 +543,60 @@ test('the top course language selector is reachable on narrow screens and preser
   }
 })
 
+test('course information saves localized professor names separately and supports clearing just one', async () => {
+  const { context, page } = await open({ width: 1280, height: 800 })
+  try {
+    let course = structuredClone(DETAIL)
+    await page.route('**/api/backoffice/courses/c1', route => route.fulfill(ok(course)))
+    await page.route('**/api/backoffice/courses/c1/information', route => {
+      const { localizations } = route.request().postDataJSON()
+      course = {
+        ...course,
+        localizations: course.localizations.map(loc => ({ ...loc, ...localizations[loc.language] })),
+      }
+      return route.fulfill(ok(course))
+    })
+    const save = async () => {
+      const reload = page.waitForResponse(response => new URL(response.url()).pathname === '/api/backoffice/courses/c1')
+      await page.getByRole('button', { name: 'Save', exact: true }).click()
+      await reload
+    }
+    await page.goto(`${base}/en-GB/course/c1`)
+    await page.getByTestId('course-tab-info').click()
+    const en = page.getByTestId('info-professor-en')
+    const zh = page.getByTestId('info-professor-zh')
+    const licensor = page.getByTestId('info-licensor-en')
+    assert.equal(await en.inputValue(), '')
+    await licensor.fill('Institute')
+    await en.fill('A. Lee')
+    await zh.fill('李老师')
+    await save()
+    assert.equal(course.localizations[0].professorName, 'A. Lee')
+    assert.equal(course.localizations[1].professorName, '李老师')
+    await page.reload()
+    assert.equal(await en.inputValue(), 'A. Lee')
+    assert.equal(await zh.inputValue(), '李老师')
+    await zh.clear()
+    await save()
+    assert.equal(course.localizations[1].professorName, null)
+    await page.reload()
+    assert.equal(await licensor.inputValue(), 'Institute')
+    assert.equal(await en.inputValue(), 'A. Lee')
+    assert.equal(await zh.inputValue(), '')
+  } finally {
+    await context.close()
+  }
+})
+
 test('course preview reflows without obscuring lessons or metadata in either language', async () => {
   const slug = 'ocean-' + 'current'.repeat(8)
   const projection = {
     id: 'c1', code: 'CRS-1', slug, title: 'Oceans and climate',
     titlesByLanguage: { 'en-GB': 'Oceans and climate', 'zh-CN': '海洋与气候' },
+    detailByLanguage: {
+      'en-GB': { licensor: 'Institute', professorName: 'A. Lee', provides: ['One', 'Two', 'Three', 'Four', 'Five', 'Six'] },
+      'zh-CN': { professorName: '   ', provides: ['完整课程'] },
+    },
     description: 'How do currents affect the climate?', whatYouLearn: ['Compare the currents'],
     learningLanguages: ['en-GB', 'zh-CN'], defaultContentLanguage: 'en-GB',
     lessonCount: 1, totalDurationSeconds: 60, plans: [],
@@ -441,6 +614,18 @@ test('course preview reflows without obscuring lessons or metadata in either lan
       const preview = page.locator('[data-portal-preview]')
       await preview.getByRole('heading', {name: projection.titlesByLanguage[locale],exact:true}).waitFor()
       await preview.getByText(slug,{exact:true}).waitFor()
+      const credits = preview.locator('aside li')
+      if (locale === 'en-GB') {
+        const items = await credits.allTextContents()
+        assert.match(items[0], /Institute/)
+        assert.match(items[1], /Professor.*A\. Lee/)
+        assert.equal(items.length, 8)
+        assert.deepEqual(await credits.locator('span + span').allTextContents(), ['One', 'Two', 'Three', 'Four', 'Five', 'Six'])
+      } else {
+        assert.equal(await credits.count(), 1)
+        assert.match(await credits.first().textContent(), /完整课程/)
+        assert.doesNotMatch(await preview.innerText(), /A\. Lee|Professor|教授|Institute/)
+      }
       await page.evaluate(() => document.fonts.ready)
       for (const width of [1440, 880, 768, 390, 320]) {
         await page.setViewportSize({width,height:800})
@@ -465,6 +650,71 @@ test('course preview reflows without obscuring lessons or metadata in either lan
         if (width <= 390) assert.ok(result.below, label + ' stacks metadata')
         if (width >= 1280) assert.ok(result.beside, label + ' keeps the desktop layout')
       }
+    } finally {
+      await context.close()
+    }
+  }
+})
+
+test('course overview limits follow the current draft in both languages and recover after failed saves', async () => {
+  for (const locale of ['en-GB', 'zh-CN']) {
+    const { context, page } = await open({ width: 1440, height: 880 }, locale)
+    try {
+      await page.route(url => url.origin !== base, route => route.abort())
+      const course = structuredClone(DETAIL)
+      course.localizations.forEach(loc => { loc.overview = '' })
+      course.completeness.steps.courseInformation.complete = false
+      course.completeness.issues = course.localizations.map(({ language }) => ({
+        step: 'COURSE_INFORMATION', code: 'REQUIRED', field: 'overview', language, message: 'Required',
+      }))
+      let saves = 0
+      await page.route('**/api/backoffice/courses/c1', route => route.fulfill(ok(course)))
+      await page.route('**/api/backoffice/courses/c1/information', route => {
+        if (++saves === 1) return route.fulfill(fail(503, 'INTERNAL_ERROR', 'Service unavailable'))
+        const { localizations } = route.request().postDataJSON()
+        course.localizations = course.localizations.map(loc => ({ ...loc, ...localizations[loc.language] }))
+        course.completeness.issues = []
+        return route.fulfill(ok(course))
+      })
+      await page.goto(`${base}/${locale}/course/c1`)
+      const en = page.getByTestId('info-overview-en')
+      const zh = page.getByTestId('info-overview-zh')
+      const save = page.getByRole('button', { name: locale === 'en-GB' ? 'Save' : '保存', exact: true })
+      const normalBorder = await page.getByTestId('info-desc-en').evaluate(el => getComputedStyle(el).borderColor)
+      assert.equal(await en.getAttribute('aria-invalid'), 'true')
+      assert.equal(await zh.getAttribute('aria-invalid'), 'true')
+      await en.fill('a'.repeat(727))
+      await zh.fill('中'.repeat(218))
+      const failed = page.waitForResponse(response => response.url().endsWith('/c1/information'))
+      await save.click()
+      assert.equal((await failed).status(), 503)
+      for (const count of [727, 218]) await page.getByText(`${count} / 1000`, { exact: true }).waitFor()
+      assert.equal(await en.getAttribute('aria-invalid'), null)
+      assert.equal(await zh.getAttribute('aria-invalid'), null)
+      assert.equal(await en.evaluate(el => getComputedStyle(el).borderColor), normalBorder)
+      await page.getByText('727 / 1000', { exact: true }).scrollIntoViewIfNeeded()
+      await shot(page, 'overview-corrected-' + locale)
+      const text = 'b'.repeat(999) + '🌏'
+      await en.fill(text)
+      await zh.fill('中'.repeat(1001))
+      await save.click()
+      assert.ok(await zh.evaluate(el => el === document.activeElement))
+      assert.equal(await zh.inputValue(), '中'.repeat(1001))
+      assert.equal(await en.getAttribute('aria-invalid'), null)
+      await page.getByText(locale === 'en-GB' ? /1 character over/ : /超出 1 个字符/).waitFor()
+      await shot(page, 'overview-limit-' + locale)
+      assert.equal(saves, 1)
+      await zh.fill('中'.repeat(1000))
+      const reload = page.waitForResponse(response => response.url().endsWith('/courses/c1'))
+      await save.click()
+      await reload
+      assert.equal(saves, 2)
+      assert.equal(course.localizations[0].overview, text)
+      assert.equal(course.localizations[1].overview, '中'.repeat(1000))
+      await page.reload()
+      assert.equal(await en.inputValue(), text)
+      assert.equal(await zh.inputValue(), '中'.repeat(1000))
+      assert.equal(await page.getByText('1000 / 1000', { exact: true }).count(), 2)
     } finally {
       await context.close()
     }

@@ -14,6 +14,7 @@ import { insertSnippet, toggleLinePrefix } from './markdownCommands'
 import { useWorkspaceAccess } from '../../backoffice/lib/workspaceAccessState';
 import { tokens } from '../../theme/tokens'
 import { useKText } from './i18n'
+import { useFileTransfer } from './FileTransfer'
 import { IMAGE_UPLOAD_ACCEPT, IMAGE_UPLOAD_FORMATS, IMAGE_UPLOAD_MAX_BYTES, IMAGE_UPLOAD_MAX_MIB, IMAGE_UPLOAD_UNIT, knowledgeApi } from '../../api/knowledge'
 import { formatDateTime } from '../../backoffice/lib/i18n/format'
 import { extractWikiSources } from './wikiSources'
@@ -118,6 +119,7 @@ export function PageEditor() {
   const titleBeforeEdit = useRef('')
   const [imageDialog, setImageDialog] = useState<{ source: 'url' | 'upload'; target: EditorView } | null>(null)
   const [imageUrl, setImageUrl] = useState('')
+  const imageTransfer = useFileTransfer(pageKey)
   const imageUploadRef = useRef(false)
   const [imageUploading, setImageUploading] = useState(false)
   const imageInputRef = useRef<HTMLInputElement>(null)
@@ -593,15 +595,18 @@ export function PageEditor() {
                 }
                 imageUploadRef.current = true
                 setImageUploading(true)
+                const job = imageTransfer.begin(file.name, 'uploading')
                 try {
-                  const { url } = await knowledgeApi.uploadImage(file, courseId)
-                  if (viewRef.current !== target || useKnowledgeStore.getState().draft?.pageId !== pageId) return
+                  const { url } = await knowledgeApi.uploadImage(file, courseId, job.upload('processing'))
+                  if (!job.current() || viewRef.current !== target || useKnowledgeStore.getState().draft?.pageId !== pageId) return
                   const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\r\n]+/g, ' ').replace(/[\\[\]]/g, '\\$&')
                   setImageDialog(null)
                   insertImage(target, url, alt)
+                  message.success(text('transfer.inserted'))
                 } catch (error) {
-                  modal.error({ title: text('editor.insert.imageUploadFailed'), content: (error as Error).message })
+                  if (job.current()) modal.error({ title: text('editor.insert.imageUploadFailed'), content: (error as Error).message })
                 } finally {
+                  job.finish()
                   imageUploadRef.current = false
                   setImageUploading(false)
                 }
@@ -663,6 +668,7 @@ export function PageEditor() {
           }
         }}
       >
+        {imageTransfer.progress}
         {imageDialog?.source === 'url' ? (
           <Input aria-label={text('editor.insert.imageUrl')} value={imageUrl}
             placeholder="https://" onChange={(event) => setImageUrl(event.target.value)} />

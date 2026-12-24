@@ -1,5 +1,8 @@
 import { http } from './client'
-import { fetchFileDownload } from './fileDownload'
+import { fetchFileDownload, type DownloadOptions } from './fileDownload'
+import type { AxiosRequestConfig } from 'axios'
+
+type UploadOptions = Pick<AxiosRequestConfig, 'signal' | 'onUploadProgress'>
 
 // ============ 类型（与后端 Prisma 模型字段对齐，§2） ============
 
@@ -186,17 +189,18 @@ export const knowledgeApi = {
   exportRelease: (
     releaseId: string,
     kind: 'export' | 'package' = 'export',
+    options?: DownloadOptions,
   ) => fetchFileDownload(`/api/releases/${encodeURIComponent(releaseId)}/${kind}`,
-    releaseId + (kind === 'package' ? '.lgknowledge.zip' : '.zip'), { headers: { Accept: 'application/zip' } }),
+    releaseId + (kind === 'package' ? '.lgknowledge.zip' : '.zip'), { headers: { Accept: 'application/zip' } }, options),
 
-  exportKnowledgeDraft: (courseId: string) =>
+  exportKnowledgeDraft: (courseId: string, options?: DownloadOptions) =>
     fetchFileDownload(`/api/courses/${encodeURIComponent(courseId)}/knowledge-draft-package`,
-      courseId + '_draft.lgknowledge.zip', { headers: { Accept: 'application/zip' } }),
+      courseId + '_draft.lgknowledge.zip', { headers: { Accept: 'application/zip' } }, options),
 
-  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply') => {
+  importReleasePackage: (courseId: string, file: File, action: 'preview' | 'apply', options?: UploadOptions) => {
     const form = new FormData()
     form.append('file', file)
-    return http.post<ReleasePackagePreview>(`/courses/${courseId}/release-package/${action}`, form, { timeout: 180000 }).then(r => r.data)
+    return http.post<ReleasePackagePreview>(`/courses/${courseId}/release-package/${action}`, form, { ...options, timeout: 180000 }).then(r => r.data)
   },
 
   // 同步（§5.1.4 / §3.2.2 外部源接管模型）
@@ -211,17 +215,17 @@ export const knowledgeApi = {
 
   // 文档转换（§5.1.5 / §3.2.3 / §10）：仅本地转换返回预览，不建页；
   // Import 经上方 createPage（§5.1.2）建页
-  convertFile: (file: File, courseId: string) => {
+  convertFile: (file: File, courseId: string, options?: UploadOptions) => {
     const form = new FormData()
     form.append('file', file)
     return http
-      .post<ConvertedDocument>(`/files/convert?courseId=${encodeURIComponent(courseId)}`, form, { timeout: 60000 })
+      .post<ConvertedDocument>(`/files/convert?courseId=${encodeURIComponent(courseId)}`, form, { ...options, timeout: 60000 })
       .then((r) => r.data)
   },
-  uploadImage: (file: File, courseId: string) => {
+  uploadImage: (file: File, courseId: string, options?: UploadOptions) => {
     const form = new FormData()
     form.append('file', file)
-    return http.post<{ url: string }>(`/files/images/${encodeURIComponent(courseId)}`, form, { timeout: 120000 }).then((r) => r.data)
+    return http.post<{ url: string }>(`/files/images/${encodeURIComponent(courseId)}`, form, { ...options, timeout: 120000 }).then((r) => r.data)
   },
 }
 

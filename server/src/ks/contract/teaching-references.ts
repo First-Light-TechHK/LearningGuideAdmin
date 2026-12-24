@@ -1,9 +1,11 @@
+import { readTable } from './reference-table';
+
 export interface LectureReference {
   id: string;
   code?: string;
   label: string;
   requires: string[];
-  kind: 'image' | 'latex' | 'book';
+  kind: 'image' | 'latex' | 'book' | 'table';
   value: string;
   title?: string;
   author?: string;
@@ -73,6 +75,7 @@ export function readLectureReferences(
       !object.value.trim() ||
       (object.kind !== 'image' &&
         object.kind !== 'latex' &&
+        object.kind !== 'table' &&
         object.kind !== 'book') ||
       (object.kind === 'book' &&
         (typeof object.title !== 'string' ||
@@ -93,6 +96,11 @@ export function readLectureReferences(
     )
       throw new Error('invalid lecture reference');
     ids.add(object.id);
+    if (object.kind === 'table')
+      return {
+        ...object,
+        value: JSON.stringify(readTable(object.value)),
+      } as LectureReference;
     if (object.kind === 'latex') {
       return {
         ...object,

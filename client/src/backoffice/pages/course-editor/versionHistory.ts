@@ -5,6 +5,8 @@ import { versionName } from './versionNumbering'
 export function historyActionLabel(action: string, locale: string): string {
   const zh = locale.startsWith('zh')
   switch (action) {
+    case 'CHANGE_COURSE_CODE':
+      return zh ? '修改课程 ID' : 'Change Course ID'
     case 'PUBLISH':
       return zh ? '发布' : 'Publish'
     case 'DELETE_DRAFT':
@@ -39,6 +41,8 @@ export function historyDetailText(item: HistoryPage['items'][number], locale: st
   const vn = (value: unknown) =>
     value === null || value === undefined || value === '' ? '—' : versionName(locale, String(value))
   switch (item.action) {
+    case 'CHANGE_COURSE_CODE':
+      return `${text(detail.from)} → ${text(detail.to)}`
     case 'PUBLISH':
       return [
         vn(detail.versionLabel),

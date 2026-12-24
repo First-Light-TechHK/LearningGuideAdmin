@@ -6,6 +6,18 @@ const seed = Array.from({length: 6}, (_, i) => ({ code: 'K-010' + (i+1), questio
 const imported = ['2','5','8'].map((q,i) => ({ code: 'K-010' + (7+i), question: q, referenceAnswer: String(Number(q)+1) }))
 const base: UnderstandingDraft = {knowledgeEnabled: true, questions:seed, applicationEnabled:false, applicationScenario:'', applicationAnswer:'', applicationCriteria:''}
 const fresh = {...base,questions:[...seed,...imported]}
+
+test('application overrides stay with their question through refresh and restore', () => {
+  const a = { id: 'a', question: 'Same', referenceAnswer: '70%', assessmentCriteria: 'A' }
+  const b = { ...a, id: 'b', referenceAnswer: '30%', assessmentCriteria: 'B' }
+  const before = { ...base, applicationQuestions: [a, b] }
+  const mine = { ...before, applicationQuestions: [{ ...a, assessmentCriteria: 'local' }, b] }
+  const server = { ...before, applicationQuestions: [a, { ...b, assessmentCriteria: 'remote' }] }
+  const merged = mergeUnderstandingDraft(mine, before, server)
+  assert.deepEqual(merged.applicationQuestions?.map(q => q.assessmentCriteria), ['local', 'remote'])
+  assert.deepEqual(parseUnderstandingDraft(merged), merged)
+  assert.equal(parseUnderstandingDraft({ ...before, applicationQuestions: [{ ...b, assessmentCriteria: 2 }] }), null)
+})
 test('after three rows are imported, an empty unsaved draft keeps its local deletions and shows all three new questions', () => {
   const result = mergeUnderstandingDraft({...base,questions:[]},base,fresh)
   assert.deepEqual(result.questions, imported)

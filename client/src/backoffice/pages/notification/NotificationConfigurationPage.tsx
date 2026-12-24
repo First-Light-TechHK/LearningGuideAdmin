@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import '../../students.css'
 import '../../notification.css'
@@ -71,6 +71,7 @@ function NotificationConfigurationInner() {
   const [templates, setTemplates] = useState<NotificationTemplate[]>([])
   const [templateError, setTemplateError] = useState<string | null>(null)
   const [templateRequest, requestTemplates] = useState(0)
+  const onEditorReload = useRef<(() => void) | undefined>(undefined)
   const [completed, setCompleted] = useState<{ locale: string; request: number } | null>(null)
   const [broadcastRequest, requestBroadcasts] = useState(0)
   const templateLoading = completed?.locale !== locale || completed.request !== templateRequest
@@ -86,9 +87,12 @@ function NotificationConfigurationInner() {
     let current = true
     void notificationsApi.templates().then(result => {
       if (!current) return
+      const resetEditor = onEditorReload.current
+      onEditorReload.current = undefined
       if (result.success) {
         setTemplates(result.data.templates)
         setTemplateError(null)
+        resetEditor?.()
       } else {
         setTemplateError(notificationErrorText(key => t(locale, key), result))
       }
@@ -144,9 +148,15 @@ function NotificationConfigurationInner() {
     return (
       <section className="card cardGrow notificationPage">
         <NotificationEditor
+          key={editorTemplate.id}
           template={editorTemplate}
+          refreshing={templateLoading}
+          refreshError={templateError}
           onBack={() => setSubpage({ kind: 'system' })}
-          onReload={reloadTemplates}
+          onReload={resetEditor => {
+            onEditorReload.current = resetEditor
+            reloadTemplates()
+          }}
           onSaved={() => {
             setPageNotice(t(locale, 'notification.editor.saved'))
             setSubpage({ kind: 'system' })

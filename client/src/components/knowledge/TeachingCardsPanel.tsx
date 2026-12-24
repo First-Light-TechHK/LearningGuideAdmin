@@ -13,6 +13,7 @@ import { knowledgeApi, type PageNode } from '../../api/knowledge'
 import { definitionBody, definitionFields, followUpDepths, referenceNamePreview, teachingCardsApi, type DeleteBlocker, type TeachingDraft, type TeachingEntry, type TeachingRef } from '../../api/teachingCards'
 import { TutorMarkdown } from '../ai/TutorMarkdown'
 import { useKText } from './i18n'
+import { useFileTransfer } from './FileTransfer'
 import { DefinitionEditor } from './DefinitionEditor'
 import { assessmentRows } from './assessmentRows'
 import { MisunderstandingEditor } from './MisunderstandingEditor'
@@ -26,8 +27,13 @@ import { courseLabelText, inactiveCourse } from './courseIdentity'
 import './TeachingCardsPanel.css'
 
 const types = ['concept', 'misunderstanding', 'professor_qa', 'ref_obj']
-const referenceKinds = ['image', 'latex', 'book'] as const
-const referenceLabels = { image: 'image', latex: 'formula', book: 'book' } as const
+import { FormulaReview } from './FormulaReview'
+import { formulaError } from './formulaRepair'
+import { ReferenceTableEditor, ReferenceImpact } from './ReferenceTableEditor'
+import { validTable } from './referenceTable'
+
+const referenceKinds = ['image', 'latex', 'book', 'table'] as const
+const referenceLabels = { image: 'image', latex: 'formula', book: 'book', table: 'table' } as const
 const categories = ['*', 'factual_recall', 'concept_framework', 'interpretive_application']
 
 type CreationType = { type: string; kind?: TeachingRef['kind'] }
@@ -97,7 +103,7 @@ function requiredFields(draft: TeachingDraft): Record<string, string> {
   if (draft.type === 'ref_obj') return {
     code: data.code ?? '', referenceName: draft.bilingual.conceptLabel.en,
     referenceSummary: draft.bilingual.summary.en,
-    [data.refObjects?.[0]?.kind === 'image' ? 'image' : 'formula']: data.refObjects?.[0]?.value ?? '',
+    [ref?.kind === 'table' ? 'table' : ref?.kind === 'image' ? 'image' : 'formula']: data.refObjects?.[0]?.value ?? '',
   }
   if (draft.type === 'professor_qa') return { studentQuestion: data.question ?? '', professorAnswer: data.answerMd }
   const fields: Record<string, string> = {
@@ -237,6 +243,23 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const missing = Object.keys(required).filter((key) => !required[key]?.trim())
   const [operating, setBusy] = useState(false)
   const actions = useActionLock()
+  const assetTransfer = useFileTransfer(courseId)
+  const referenceTransfer = useFileTransfer(reference?.id)
+
+  async function uploadImage(input: HTMLInputElement, transfer: typeof assetTransfer, apply: (value: string) => void) {
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+    const unlock = actions.acquire()
+    if (!unlock) return
+    setBusy(true)
+    const job = transfer.begin(file.name, 'uploading')
+    try {
+      const asset = await knowledgeApi.uploadImage(file, courseId, job.upload('processing'))
+      if (job.current()) apply(asset.url.split('/').at(-1) ?? '')
+    } catch (error) { if (job.current()) message.error((error as Error).message) }
+    finally { job.finish(); setBusy(false); unlock() }
+  }
   const pendingSave = useStore(session.saving, state => state[key] === true)
   const busy = operating || pendingSave
   const [listResult, setListResult] = useState<{ courseId: string; error?: string } | null>(null)
@@ -401,6 +424,14 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
     if (!courseId || !draft || busy || actions.isLocked() || session.saving.getState()[key] || conflict || loading || loadError) return
     if (missing.length) {
       setShowMissing(true)
+      return
+    }
+    if (draft.type === 'ref_obj' && asset?.kind === 'table' && !validTable(asset.value)) {
+      message.error(text('batchTeaching.issues.tableInvalid'))
+      return
+    }
+    if (draft.type === 'ref_obj' && asset?.kind === 'latex' && formulaError(asset.value)) {
+      message.error(text('batchTeaching.formulaRender'))
       return
     }
     const items = (lines: string[]) => lines.map((line) => line.trim()).filter(Boolean)
@@ -716,18 +747,16 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
             update({ bilingual: { ...draft.bilingual, conceptLabel: { ...draft.bilingual.conceptLabel, en } } }))}
           {field('referenceSummary', draft.bilingual.summary.en, en =>
             update({ bilingual: { ...draft.bilingual, summary: { ...draft.bilingual.summary, en } } }), 2)}
-          {asset?.kind === 'image' ? <label>{caption('image')} <input aria-label={label('image')} type="file" disabled={!editable || busy}
-            accept="image/png,image/jpeg,image/gif,image/webp" onChange={async event => {
-              const file = event.target.files?.[0]
-              if (!file) return
-              const unlock = actions.acquire()
-              if (!unlock) return
-              setBusy(true)
-              try { const uploaded = await knowledgeApi.uploadImage(file, courseId); setAsset({ value: uploaded.url.split('/').at(-1) ?? '' }) }
-              catch (error) { message.error((error as Error).message) }
-              finally { setBusy(false); unlock() }
-            }} /></label> : field('formula', asset?.value ?? '', value => setAsset({ value }), 3)}
-          {asset?.value && <TutorMarkdown courseId={courseId} content={asset.kind === 'latex'
+          {asset?.kind === 'table' ? <ReferenceTableEditor value={asset.value} disabled={!editable || busy} change={value => setAsset({ value })} />
+            : asset?.kind === 'image' ? <label>{caption('image')} <input aria-label={label('image')} type="file" disabled={!editable || busy}
+            accept="image/png,image/jpeg,image/gif,image/webp" onChange={event =>
+              void uploadImage(event.target, assetTransfer, value => setAsset({ value }))} /></label> : field('formula', asset?.value ?? '', value => setAsset({ value }), 3)}
+          {asset?.kind === 'latex' && <FormulaReview key={slot + selected?.revision} value={asset.value}
+            original={selected?.draft.approvedPayload.refObjects?.[0]?.kind === 'latex' ? selected.draft.approvedPayload.refObjects[0].value : undefined}
+            change={value => setAsset({ value })} disabled={!editable || busy} />}
+          {selected && (asset?.kind === 'table' || asset?.kind === 'latex') && <ReferenceImpact key={selected.id} courseId={courseId} entry={selected} />}
+          {assetTransfer.progress}
+          {asset?.kind !== 'table' && asset?.value && <TutorMarkdown courseId={courseId} content={asset.kind === 'latex'
             ? `$$\n${asset.value}\n$$` : `![${asset.label}](/api/files/images/${courseId}/${asset.value})`} />}
           </>}
         </> : <>
@@ -772,6 +801,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         </>}
         {draft.type === 'misunderstanding' && <section>
           <Button onClick={() => void loadSourcePages(true)} disabled={busy}>{label('manageAssessments')}</Button>
+          <p>{label('optionalAssessmentLink')}</p>
           {applicationChoices && <Input placeholder={label('searchAssessments')}
             value={assessmentSearch} onChange={event => setAssessmentSearch(event.target.value)} />}
           {applicationChoices?.source === 'commerce' && <CourseApplicationLinks items={applicationChoices.items}
@@ -855,28 +885,20 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
       {deletion?.rows.some(row => row.approved) && <p>{label('deletePublishHint')}</p>}
       {!!deletion?.blockers.length && !!eligible.length && <Button disabled={busy} onClick={() => void deleteRows(eligible)}>{label('selectEligible')}</Button>}
     </Modal>
-    <Modal open={!!reference} title={label('addRef')} okText={label('insert')} okButtonProps={{ disabled: busy || !reference?.label.trim() || !reference.value.trim() }} onOk={insertReference}
+    <Modal open={!!reference} title={label('addRef')} cancelText={text('common.cancel')} okText={label('insert')} okButtonProps={{ disabled: busy || !reference?.label.trim() || !reference.value.trim() }} onOk={insertReference}
       onCancel={() => { if (!actions.isLocked()) setReference(null) }}>
       {reference && <div style={{ display: 'grid', gap: 12 }}>
         <label style={{ display: 'grid', gap: 4 }}>{caption('referenceType')}
-          <Select aria-required aria-label={label('referenceType')} value={reference.kind} options={[
+          <Select disabled={busy} aria-required aria-label={label('referenceType')} value={reference.kind} options={[
           { value: 'latex', label: label('formula') }, { value: 'image', label: label('image') },
         ]} onChange={(kind) => setReference({ ...reference, kind, value: '' })} /></label>
         {field('referenceLabel', reference.label, (value) => setReference({ ...reference, label: value }))}
         {reference.kind === 'latex' ? field('formula', reference.value, (value) => setReference({ ...reference, value }), 3)
-          : <label>{caption('image')} <input required type="file" aria-label={label('image')} accept="image/png,image/jpeg,image/gif,image/webp"
-              onChange={async (event) => {
-                const file = event.target.files?.[0]
-                if (!file) return
-                const unlock = actions.acquire()
-                if (!unlock) return
-                setBusy(true)
-                try {
-                  const asset = await knowledgeApi.uploadImage(file, courseId)
-                  setReference((value) => value?.id === reference.id ? { ...value, value: asset.url.split('/').at(-1) ?? '' } : value)
-                } catch (error) { message.error((error as Error).message) }
-                finally { setBusy(false); unlock() }
-              }} /></label>}
+          : <label>{caption('image')} <input disabled={busy} required type="file" aria-label={label('image')} accept="image/png,image/jpeg,image/gif,image/webp"
+              onChange={event => void uploadImage(event.target, referenceTransfer, value =>
+                setReference(current => current?.id === reference.id ? { ...current, value } : current))} /></label>}
+        {reference.kind === 'latex' && <FormulaReview key={reference.id} value={reference.value} change={value => setReference({ ...reference, value })} disabled={busy} />}
+        {referenceTransfer.progress}
         {reference.value && <TutorMarkdown courseId={courseId} content={reference.kind === 'latex'
           ? `$$\n${reference.value}\n$$` : `![${reference.label}](/api/files/images/${courseId}/${reference.value})`} />}
         {field('requires', reference.requires.join('\n'), (value) => setReference({ ...reference, requires: splitLines(value) }), 2)}

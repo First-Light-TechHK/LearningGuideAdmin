@@ -44,6 +44,12 @@ export class ApplicationAssessmentDto implements ApplicationAssessmentRequest {
   @MinLength(1)
   @MaxLength(100)
   applicationQuestionId?: string;
+  @ValidateIf((_object, value) => value !== undefined)
+  @Matches(/^[A-Za-z0-9_-]{1,100}$/)
+  assessmentId?: string;
+  @ValidateIf((_object, value) => value !== undefined)
+  @Matches(/^[a-f0-9]{64}$/)
+  bindingId?: string;
   @ValidateIf(
     (o: ApplicationAssessmentDto, value) =>
       value !== undefined && !(value === null && o.courseVersionId),
@@ -78,7 +84,6 @@ export class ApplicationTutorDto extends ApplicationAssessmentDto {
   @IsOptional() @IsIn(['zh-CN', 'en-GB']) uiLocale?: 'zh-CN' | 'en-GB';
   @IsOptional() @IsIn(['socratic.v2']) dialogueVersion?: 'socratic.v2';
   @IsOptional() @IsObject() teaching?: Record<string, unknown>;
-  @IsOptional() @Matches(/^[a-f0-9]{64}$/) bindingId?: string;
   @IsOptional()
   @IsObject()
   assessment?: import('../../contracts/application-assessment').ApplicationFeedback;

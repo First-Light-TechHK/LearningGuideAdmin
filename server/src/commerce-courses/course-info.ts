@@ -1,4 +1,5 @@
-import { BadRequestException } from '@nestjs/common';
+import { localizedProfessorName } from './course-credits';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { CourseTx } from './course-write';
@@ -119,6 +120,7 @@ export function parseTitles(
 export interface LocalizationPatch {
   title?: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription?: string | null;
   overview?: string | null;
   whatYouLearn?: string[] | null;
@@ -141,6 +143,8 @@ export function parseLocalizationPatch(
   }
   const licensor = nullableText(value.licensor, `${field}.licensor`);
   if (licensor !== undefined) patch.licensor = licensor?.trim() || null;
+  const professorName = nullableText(value.professorName, `${field}.professorName`);
+  if (professorName !== undefined) patch.professorName = localizedProfessorName(professorName);
   const shortDescription = nullableText(
     value.shortDescription,
     `${field}.shortDescription`,
@@ -164,6 +168,7 @@ export function localizationData(patch: LocalizationPatch) {
     list === null ? Prisma.DbNull : (list as Prisma.InputJsonValue);
   return {
     ...(patch.licensor !== undefined ? { licensor: patch.licensor } : {}),
+    ...(patch.professorName !== undefined ? { professorName: patch.professorName } : {}),
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.shortDescription !== undefined
       ? { shortDescription: patch.shortDescription }
@@ -178,6 +183,7 @@ export function localizationData(patch: LocalizationPatch) {
 
 /** `PUT :id/information` 的请求体。 */
 export interface InformationInput {
+  code?: string;
   /** undefined：不动；null 或空：清掉分类。 */
   categoryId?: string | null;
   localizations: Array<[CourseLanguage, LocalizationPatch]>;
@@ -186,6 +192,14 @@ export interface InformationInput {
 
 export function parseInformation(value: unknown): InformationInput {
   if (!isObject(value)) return refuse('body', 'body must be an object.');
+  const code = typeof value.code === 'string' ? value.code.trim() : '';
+  if (value.code !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(code)) {
+    throw new BadRequestException({
+      code: 'COURSE_CODE_INVALID',
+      message: 'Enter a Course ID of 1–64 letters, digits, hyphens or underscores, starting with a letter or digit.',
+      details: { field: 'code' },
+    });
+  }
   let categoryId: string | null | undefined;
   if (value.categoryId !== undefined) {
     const text = nullableText(value.categoryId, 'categoryId');
@@ -205,6 +219,7 @@ export function parseInformation(value: unknown): InformationInput {
     }
   }
   return {
+    ...(value.code !== undefined ? { code: code.toUpperCase() } : {}),
     ...(categoryId !== undefined ? { categoryId } : {}),
     localizations,
     addLearningLanguages:
@@ -213,6 +228,23 @@ export function parseInformation(value: unknown): InformationInput {
         'addLearningLanguages',
       ) ?? [],
   };
+}
+
+/** The caller has locked this UUID. Only the code is written here so a
+ * conflicting ID cannot be confused with another constraint in the form. */
+export async function changeCourseCode(tx: CourseTx, id: string, code: string) {
+  try {
+    await tx.commerceCourse.update({ where: { id }, data: { code } });
+  } catch (error) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+      throw error;
+    }
+    throw new ConflictException({
+      code: 'COURSE_CODE_DUPLICATE',
+      message: 'This Course ID is already in use or reserved by another course.',
+      details: { field: 'code' },
+    });
+  }
 }
 
 /**

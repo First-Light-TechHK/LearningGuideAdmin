@@ -14,6 +14,7 @@ export { learnerIntents };
 export const intentRules =
   analysisRules +
   ' ' +
+  'Choose answerForm from the latest message alone. For an explicit causal inference (including an incorrect one), use conceptual_reasoning and quote the reason. Any nonempty reasoning forbids conclusion_only. A lone value has answerForm conclusion_only, claim equal to the value and empty reasoning, even if an earlier method makes the combined answer correct. For denial without a new reason, use stance denial, answerForm mixed_response and empty reasoning. ' +
   'In the same JSON decision include the intent field by meaning in the active context: ' +
   learnerIntents.join(', ') +
   '. Separate intent from correctness. For mixed replies use partial_answer, assess substantive claims, quote only the verified correct part and address the specific missing or confusing point in the clue. For pure confusion or requests use insufficient, never incorrect or a misconception. Technical complaints are system_feedback, never grade them. A topical association or swapped result alone does not establish a specific reasoning error.';
@@ -45,6 +46,7 @@ export function helpIntent(intent: unknown) {
 export const turnRules = [
   'The server turn contract overrides any competing timing, format or disclosure instructions in course templates.',
   'Judge the active question by meaning. Combine firstAttempt and the latest contribution, accepting a correction but not unresolved contradictions. Accept equivalent justified methods. A guessed conclusion is not proof of required reasoning.',
+  'Judge the requested result separately from its justification. A value can fully answer a conversion or a request for the final result. If the method was already shown for this exact goal, do not ask again. Check the latest focus (including a changed quantity or complement). Discard withdrawn reasoning. Conditions, hints, examples, corrections and tutor prose are not learner reasoning. For a verified result without a required method, quote the result in correctPart and ask only for the missing operation or quantities.',
   'Each question allows one assist and at most two learner replies. Confusion, requests for conditions, hints or answers consume a reply but are not errors or claims. Address the requested condition. Distinguish a hypothetical from an assertion. A valid direction without the requested value is partial. First incomplete reply: give one specific clue about the gap without the result. On success or after that one assist, state the current answer and why, then ask only about a different unmet requirement or finish. Never answer the next question.',
   'Reply in the learner language without adding parenthetical foreign translations. For a missed step give a concrete clue that isolates the missing part. Never claim that the learner is close without evidence. Do not repeat the previous clue.',
   'Ask one open question at a time. Distinguish low (one concrete observation), medium (connect and apply), high (justify or check a boundary). A step is not the whole learning goal.',
@@ -263,6 +265,56 @@ export function advanceSteps(
   return { next: active ? { active, covered } : undefined, outcome: result };
 }
 
+export function isLearnerClaim(message: string) {
+  const text = message.trim();
+  if (
+    !text ||
+    needsHelp(text) ||
+    isTechnicalFeedback(text) ||
+    /^(?:我不同意|我不认为|并不是|并非|i disagree\b|i (?:do not|don['’]t) (?:think|believe|agree)\b)|(?:这个说法是错的|这种说法不成立|\bis (?:false|not true))\s*[.!。！]*$/iu.test(
+      text,
+    ) ||
+    /^(?:我?(?:不知道|不确定|不清楚|不会(?:[。.!！\s]|$))|(?:请)?(?:给我|给个|提示|直接告诉)|有人说|听说|同学说|老师说|[“「『"]|(?:i (?:do not|don['’]t) know|i['’]m not sure|someone (?:said|says)|hint|tell me|give me)\b)/iu.test(
+      text,
+    )
+  )
+    return false;
+  return (
+    !/[?？]$/u.test(text) ||
+    /^(?:我认为|我觉得|我的答案|我选|i (?:think|believe)|my answer)/iu.test(
+      text,
+    )
+  );
+}
+
+export function scalarReply(message: string) {
+  return /^[+−-]?\d+(?:\.\d+)?\s*%?$/u.test(message.trim().normalize('NFKC'));
+}
+
+export function asksForReason(question: string) {
+  return /为什么|说明(?:理由|依据|过程)|解释原因|写出算式|(?:如何|怎么)(?:计算|算出|得到|得出)|\b(?:why|justify|show your (?:work|calculation)|explain (?:your reasoning|how)|how (?:did|do|would) you (?:calculate|get|find|derive))\b/iu.test(
+    question,
+  );
+}
+
+export function confirmsPriorInference(
+  message: string,
+  analysis: ResponseAnalysis | undefined,
+  relation: unknown,
+) {
+  return (
+    relation === 'explicit' &&
+    analysis?.answerForm === 'conclusion_only' &&
+    analysis.stance === 'assertion' &&
+    analysis.certainty === 'asserted' &&
+    !helpIntent(analysis.intent) &&
+    !['self_correction', 'uncertain_guess', 'control', 'new_topic'].includes(
+      analysis.intent,
+    ) &&
+    isLearnerClaim(message)
+  );
+}
+
 export function questionStep(input: {
   verdict?: string;
   question?: string;
@@ -281,15 +333,30 @@ export function questionStep(input: {
     /^[+-]?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?%?[。.!！]?$/u.test(
       s.normalize('NFKC').trim(),
     );
+  const priorReason =
+    input.prompted &&
+    input.firstAttempt &&
+    isLearnerClaim(input.firstAttempt) &&
+    !uncertainReason(input.firstAttempt) &&
+    !numberOnly(input.firstAttempt) &&
+    a?.stance !== 'correction' &&
+    a?.stance !== 'denial';
   const missingReason =
     input.verdict === 'correct' &&
-    /为什么|说明理由|解释原因|写出算式|\b(?:why|justify|show your (?:work|calculation)|explain your reasoning)\b/iu.test(
-      input.question ?? '',
-    ) &&
+    asksForReason(input.question ?? '') &&
     (a ? a.answerForm === 'conclusion_only' : numberOnly(message)) &&
-    (!input.firstAttempt ||
-      needsHelp(input.firstAttempt) ||
-      numberOnly(input.firstAttempt));
+    !priorReason;
+  // The verdict covers both contributions. A gap in the last utterance alone need not be a gap in the step.
+  const combined =
+    priorReason &&
+    input.verdict === 'correct' &&
+    a?.answerForm === 'conclusion_only' &&
+    a.stance === 'assertion' &&
+    (a.intent === 'submit_answer' || a.intent === 'answer') &&
+    a.correctPart === a.claim &&
+    a.certainty === 'asserted' &&
+    !a.incorrectPart &&
+    (!a.confusionTarget || (numberOnly(message) && message.trim() === a.claim));
   const verdict: AnswerQuality =
     helpIntent(intent) ||
     a?.answerForm === 'no_attempt' ||
@@ -302,7 +369,8 @@ export function questionStep(input: {
       ? 'insufficient'
       : a?.incorrectPart && !a.correctPart && a.stance === 'assertion'
         ? 'incorrect'
-        : missingReason || (a && intent === 'partial_answer' && !!a.correctPart)
+        : missingReason ||
+            (!combined && a && intent === 'partial_answer' && !!a.correctPart)
           ? 'partial'
           : (input.verdict as AnswerQuality);
   const action: 'advance' | 'explain' | 'hint' =

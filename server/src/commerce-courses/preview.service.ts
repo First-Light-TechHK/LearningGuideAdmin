@@ -1,3 +1,4 @@
+import { localizedProfessorName } from './course-credits';
 import { applicationQuestions } from './application-questions';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -98,7 +99,7 @@ export class PreviewService {
         const previewLanguage = loc?.language ?? contentLanguage;
         const lessonComplete = completenessByLesson.get(lesson.id);
         const trialRow = trialByLesson.get(lesson.id);
-        const exhibits = lesson.exhibits.map((exhibit) => {
+        const exhibits = lesson.exhibits.map((exhibit, position) => {
           const localized = parseLocalized(exhibit.localized, EXHIBIT_FIELDS);
           return {
             code: exhibit.code,
@@ -109,7 +110,7 @@ export class PreviewService {
               localized,
               'title',
               previewLanguage,
-              exhibit.code,
+              String(position + 1),
             ),
             description:
               pickLocalized(localized, 'description', previewLanguage, '') ||
@@ -193,8 +194,8 @@ export class PreviewService {
       (sum, lesson) => sum + (lesson.videoDurationSeconds ?? 0),
       0,
     );
-    const selectedLoc =
-      content.localizations.find((loc) => loc.language === contentLanguage) ??
+    const exactLoc = content.localizations.find((loc) => loc.language === contentLanguage);
+    const selectedLoc = exactLoc ??
       content.localizations.find((loc) => loc.language === defaultLanguage) ??
       content.localizations[0];
 
@@ -211,7 +212,8 @@ export class PreviewService {
         ? `/api/backoffice/courses/${courseId}/cover`
         : null,
       title: selectedLoc?.title ?? content.slug,
-      licensor: content.localizations.find((loc) => loc.language === contentLanguage)?.licensor ?? null,
+      licensor: exactLoc?.licensor ?? null,
+      professorName: localizedProfessorName(exactLoc?.professorName),
       shortDescription: selectedLoc?.shortDescription ?? null,
       overview: selectedLoc?.overview ?? null,
       whatYouLearn: selectedLoc?.whatYouLearn ?? [],

@@ -1778,7 +1778,7 @@ body.tableColResizing {
   white-space: nowrap;
 }
 
-.course-ui-summaryLink:hover {
+.course-ui-summaryLink:enabled:hover {
   text-decoration: underline;
 }
 
@@ -1814,8 +1814,15 @@ body.tableColResizing {
   white-space: nowrap;
 }
 
-.course-ui-tab:hover {
+.course-ui-tab:enabled:hover {
   color: var(--cl-ink);
+}
+
+.course-ui-tab:disabled,
+.course-ui-summaryLink:disabled {
+  color: var(--cl-ink-3);
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .course-ui-tab[aria-pressed='true'] {
@@ -2042,6 +2049,28 @@ body.tableColResizing {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
+}
+
+.course-ui-actionsMenu {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: max-content;
+  min-width: min(170px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--lg-white);
+  border: 1px solid #d5dce8;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(16, 24, 40, 0.18);
+}
+
+.course-ui-actionsMenu .button {
+  justify-content: flex-start;
 }
 
 .course-ui-overviewFilters .filterSelect {

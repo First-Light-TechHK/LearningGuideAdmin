@@ -9,7 +9,7 @@ import { menuEffectiveLevel } from '../lib/capabilities'
 import { categoryLabel } from '../lib/categoryLabel'
 import { t } from '../lib/i18n/messages'
 import { useLocale } from '../lib/navigation'
-import { ordersApi, orderStatuses, type OrderDetail, type OrderRow, type OrdersPage, type OrderStatus } from '../lib/ordersApi'
+import { ordersApi, orderStatuses, type OrderDetail, type OrderRow, type OrdersPage, type OrderStatus, type RefundPreview } from '../lib/ordersApi'
 import { actionAllowedAtLevel } from '../rbac/permissions'
 import { MenuGuard } from './ModulePages'
 import '../orders.css'
@@ -53,6 +53,12 @@ function orderError(locale: ReturnType<typeof useLocale>, code?: string) {
     case 'ORDER_NOT_FOUND': return t(locale, 'orders.notFound')
     case 'ORDER_NOT_PAID': return t(locale, 'orders.notPaid')
     case 'ORDER_ACCESS_UNRESOLVED': return t(locale, 'orders.accessUnresolved')
+    case 'ORDER_REFUND_UNVERIFIED':
+    case 'ORDER_REFUND_CHANGED': return t(locale, 'orders.refundChanged')
+    case 'ORDER_REFUND_REVIEW': return t(locale, 'orders.refundReview')
+    case 'ORDER_REFUND_IN_PROGRESS': return t(locale, 'orders.refundProcessing')
+    case 'ORDER_REFUND_INCOMPLETE': return t(locale, 'orders.refundIncomplete')
+    case 'ORDER_REFUND_UNAVAILABLE': return t(locale, 'orders.refundUnavailable')
     default: return t(locale, 'orders.unavailable')
   }
 }
@@ -242,7 +248,8 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
   const [confirmation, setConfirmation] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const [confirmed, setConfirmed] = useState(false)
+  const [preview, setPreview] = useState<RefundPreview>()
+  const [confirmationMessage, setConfirmationMessage] = useState<string>()
   const footerClose = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -257,18 +264,35 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
     if (!busy) setConfirmation(false)
   }
 
-  async function confirmRefund() {
+  async function checkRefund() {
     if (busy) return
+    setConfirmation(true)
+    setPreview(undefined)
+    setError(undefined)
+    setBusy(true)
+    const result = await ordersApi.previewRefund(id)
+    setBusy(false)
+    if (result.success) setPreview(result.data)
+    else {
+      setError(orderError(locale, result.code))
+      setRetry(value => value + 1)
+    }
+  }
+
+  async function confirmRefund() {
+    if (busy || !preview?.revision || preview.result !== 'full') return
     setBusy(true)
     setError(undefined)
-    const result = await ordersApi.confirmRefund(id)
+    const result = await ordersApi.confirmRefund(id, preview.revision)
     setBusy(false)
     if (!result.success) {
-      setError(orderError(locale, result.code))
+      setPreview(undefined)
+      setError(result.code?.startsWith('ORDER_') ? orderError(locale, result.code) : t(locale, 'orders.refundUnknown'))
+      setRetry(value => value + 1)
       return
     }
     setDetail({ success: true, data: result.data.order, error: null })
-    setConfirmed(true)
+    setConfirmationMessage(t(locale, result.data.duplicate || result.data.impact === 'historical' || result.data.impact === 'record' ? 'orders.refundRecorded' : 'orders.confirmed'))
     setConfirmation(false)
     onRefund()
     window.requestAnimationFrame(() => footerClose.current?.focus())
@@ -296,7 +320,8 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
           <p role="alert">{orderError(locale, detail.code)}</p>
           <button className="button buttonGhost" type="button" onClick={() => { setDetail(undefined); setRetry(value => value + 1) }}>{t(locale, 'common.retry')}</button>
         </> : order && <>
-          {confirmed && <p className="orderSuccess" role="status">{t(locale, 'orders.confirmed')}</p>}
+          {confirmationMessage && <p className="orderSuccess" role="status">{confirmationMessage}</p>}
+          {canEdit && order.refundFollowUp === 'retry' && <p className="orderError" role="alert">{t(locale, 'orders.refundIncomplete')}</p>}
           <section><h3>{t(locale, 'orders.summary')}</h3>
             <Details fields={[...identity, [t(locale, 'orders.paymentDate'), formatDate(locale, order.paymentDate)], [t(locale, unpaid ? 'orders.amountDue' : 'orders.amount'), amount(locale, order)], [t(locale, 'orders.validPeriod'), displayPeriod(locale, order)]]} />
           </section>
@@ -314,18 +339,31 @@ function OrderDrawer({ id, canEdit, onClose, onRefund }: {
       </div>
       <footer>
         <button type="button" className="button buttonGhost" ref={footerClose} onClick={onClose}>{t(locale, 'common.close')}</button>
-        {canEdit && order?.status === 'paid' && <button type="button" className="button" onClick={() => { setError(undefined); setConfirmation(true) }}>{t(locale, 'orders.confirmTitle')}</button>}
+        {canEdit && order && (order.status === 'paid' || order.refundFollowUp) && <button type="button" className="button" onClick={() => void checkRefund()}>
+          {t(locale, order.refundFollowUp === 'retry' ? 'orders.refundResume' : order.refundFollowUp ? 'orders.refundCheck' : 'orders.confirmTitle')}
+        </button>}
       </footer>
     </OrderDialog>
     {confirmation && order && <OrderDialog className="orderConfirmation" title={t(locale, 'orders.confirmTitle')} onClose={cancelConfirmation}>
       <div className="orderConfirmationTitle" aria-hidden="true">{t(locale, 'orders.confirmTitle')}</div>
-      <p>{t(locale, 'orders.confirmIntro')}</p>
-      <div className="orderNotice"><strong>{t(locale, 'orders.stripeNotice')}</strong><p>{t(locale, 'orders.confirmImpact')}</p></div>
-      <Details fields={[...identity, [t(locale, 'orders.refundAmount'), amount(locale, order)]]} />
+      <p>{t(locale, 'orders.stripeNotice')}</p>
+      {busy && !preview && <p role="status">{t(locale, 'orders.refundChecking')}</p>}
+      {preview && <>
+        <Details fields={[...identity, [t(locale, 'orders.amount'), amount(locale, { ...order, amountMinor: preview.amountMinor })],
+          [t(locale, 'orders.refundAmount'), amount(locale, { ...order, amountMinor: preview.refundedMinor })]]} />
+        <div className="orderNotice" role="status">
+          <strong>{t(locale, `orders.verification.${preview.result}`)}</strong>
+          {preview.impact && <p>{t(locale, `orders.impact.${preview.impact}`)}</p>}
+        </div>
+      </>}
       {error && <p className="orderError" role="alert">{error}</p>}
       <footer>
         <button type="button" className="button buttonGhost" data-order-focus disabled={busy} onClick={cancelConfirmation}>{t(locale, 'common.cancel')}</button>
-        <button type="button" className="button orderDanger" disabled={busy} onClick={() => void confirmRefund()}>{t(locale, busy ? 'orders.confirming' : 'orders.confirmAction')}</button>
+        {preview?.result === 'full' && preview.revision && preview.impact
+          ? <button type="button" className="button orderDanger" disabled={busy} onClick={() => void confirmRefund()}>
+            {t(locale, busy ? 'orders.confirming' : preview.impact === 'historical' || preview.impact === 'record' ? 'orders.recordAction' : preview.impact === 'repair' ? 'orders.repairAction' : 'orders.confirmAction')}
+          </button>
+          : <button type="button" className="button" disabled={busy} onClick={() => void checkRefund()}>{t(locale, 'orders.refundCheck')}</button>}
       </footer>
     </OrderDialog>}
   </>

@@ -22,7 +22,7 @@
 6. **History**：Versions 页底部只读列表，记录 PRD 明确写入的 6 类操作（Publish / Delete draft / Restore / Export / Import / Change status）；内容编辑、试看、价格修改不写入（§24 待确认）。
 7. **删除**：课程仅软删除（archived），课时/章节软删除，媒体仅未引用可删；硬删除需校验无订单/进度/权益引用。
 8. **Operations**：Popular Courses（1–6，仅 Online 可加入）+ Discovery Banner（单例，featured course 必须 Online 且 Trial 启用），修改后 Publish 立即生效，不生成版本。
-9. **Portal**：课程主键对外以 `code`（Course ID）为主，`slug` 为路由别名；Admin 编辑器的"学员视角预览"投影与 Portal modeling-life 一致的字段集。
+9. **Portal** 沿用课程 UUID 关联同一门课，`slug` 用于路由。更改 Course ID 后，已有课程链接、授权和学习进度沿用原课程。
 10. **环境差异只在配置**，代码不按环境分支；Production 也有 Export 按钮但流程上不使用。
 
 ---
@@ -47,8 +47,9 @@
 ### 1.3 术语与数据层级（PRD §4）
 
 - 层级：**Course → Lesson → Learning Point**。Exhibit、Recommended Reading、Knowledge Test、Application Test 归属 Lesson。
-- **Course ID**：课程主体唯一且不可修改。对应 `CommerceCourse.code`（如 `C001`）。SDK/接口以 `code` 作为主键暴露给 Portal/AI。
-- **ID 规则**：所有 ID 在后台 UI 显示；同一环境内 ID 不随版本变化；删除后不复用；跨环境仅要求 Course ID 与 Lesson ID 导入后保持不变（进度/运营数据按这两个 ID 统计），其余 ID 是否保持由开发决定（§24）。
+- **Course ID** 对应 `CommerceCourse.code`（如 `C001`）。创建时系统分配，有编辑权限的员工可在课程信息中修改。保存时去掉首尾空白并转为大写。编号不能与其他课程的现用编号或保留编号重复。改号和课程信息一起保存，历史记录列出原编号和新编号。
+- **版本与导入** 改号保留课程 UUID 和短名。已发布版本保留发布时的编号。删除草稿或恢复版本时取回相应版本的编号。向现有课程导入前，先核对表格或课程包的 Course ID 与当前编号一致。旧编号不能用于新建另一门课。
+- **展品顺序** 每个课时独立从 1 排序。上传时按顺序追加，删除或移动后立即连续排号。例如 7 张图删除原第 5、6 张后，原第 7 张变为第 5 张，新增两张依次为第 6、7 张。序号变化保留展品 ID、媒体和学习点引用。
 - **Draft**：编辑、导入、恢复都只改草稿；保存不生成版本。
 
 ### 1.4 MVP 范围（PRD §2）
@@ -81,8 +82,8 @@
 
 所有字段中英文并列，均为必填；Course Information 是学生端卡片/详情页唯一数据源。
 
-- **Basics**：Category（CourseCatalogueEntry）、Course ID（只读）、Learning mode（创建后锁定）、Learning languages（只能增加）。
-- **Title and descriptions**：title（中/英）、shortDescription、overview；无硬性字数上限，超建议长度标黄 "Longer than recommended"，不阻止保存/发布。
+- **Basics** 包括 Category（CourseCatalogueEntry）、Course ID（可编辑）、Learning mode（创建后锁定）、Learning languages（只能增加）。
+- **Title and descriptions**：标题和简述保留建议长度。课程概览（`overview`）中英文分别最多 1000 个 Unicode 码点，空格和换行计入。新写入或修改超限时保留输入，指出相应语言和超出数量，不能保存或导入。原有超长内容仍可读取，未改动该字段时可保存其他修改。再次发布前需缩短到限制内，已发布版本不变。
 - **What you'll learn**：课程级，不从 LP 自动生成；每项中英文必填；可新增/删除/拖拽排序；最少 4 条，建议 6，无上限；4–5 条提示 "6 recommended"；建议长度英 55/中 25。
 - **This course provides**：最少 4，最多 6，建议 6；满 6 后添加置灰；预设项（图标+中英文固定，开发维护）+ 自定义项（2 个通用图标选 1，默认第 1 个；必须填中英文文案）；可拖拽/删除。
 - **多语言**：中文网站读中文 Course Information，英文读英文；单语言课程在网站语言不同时提示实际学习语言。
@@ -410,7 +411,7 @@ Portal 课程详情页字段：category、title、shortDescription、overview、
 ### 6.1 校验三级（PRD §20）
 
 - **Incomplete**：保存时字段标红，对应部分和步骤显示 Incomplete。
-- **提示（黄）**：字数超建议长度、4–5 条 "6 recommended" 等，不阻止保存/发布。
+- **提示（黄）**：超过标题或简述建议长度、4–5 条 "6 recommended" 等，不阻止保存/发布。课程概览的上限见 §1.8。
 - **拦截**：操作当时直接阻止并提示（如 Course ID 重复、包 Course ID 不匹配、时间点超出视频时长、文件列不一致等）。
 
 ### 6.2 Publish 门禁（PRD §15.2）

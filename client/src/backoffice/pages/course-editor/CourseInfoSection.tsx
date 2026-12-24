@@ -16,6 +16,7 @@ import { Chip, Field, IssueText, Modal } from './shared';
 import { buttonStyle, card, dangerBtn, inputStyle, labelStyle, languageLabel, learningModeLabel, primaryBtn, useNarrowLayout } from './shared-utils';
 import { PRESETS, infoDraftOf, mergeInfoDraft, parseInfoDraft, type InfoDraft, type LearnRowDraft, type ProvidesRowDraft } from './drafts/infoDraft';
 import { isDirty } from './drafts/merge';
+import { infoDraftIssues, infoSaveAction, overviewStatus } from './drafts/infoValidation';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
 import { removeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
@@ -39,7 +40,7 @@ export function CourseInfoSection({
   categories: Category[];
   busy: boolean;
   setBusy: (value: boolean) => void;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<CourseDetail | null | void>;
   onNotice: (message: string) => void;
   onNext: () => void;
   canEdit: boolean;
@@ -75,10 +76,23 @@ export function CourseInfoSection({
     return () => window.cancelAnimationFrame(frame);
   }, [issueFocus, onIssueFocused]);
   const [categoryId, setCategoryId] = useState(course.categoryId ?? '');
+  const [code, setCode] = useState(course.code);
+  const [rejectedCode, setRejectedCode] = useState<{ courseId: string; code: string } | null>(null);
+  const codeRef = useRef<HTMLInputElement | null>(null);
+  const trimmedCode = code.trim();
+  const normalizedCode = trimmedCode.toUpperCase();
+  const changedCode = code !== course.code && normalizedCode !== course.code;
+  const codeError = !changedCode ? null
+    : !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(trimmedCode)
+      ? courseText(locale, 'course.errors.COURSE_CODE_INVALID')
+      : rejectedCode?.courseId === course.id && rejectedCode.code === normalizedCode
+        ? courseText(locale, 'course.errors.COURSE_CODE_DUPLICATE') : null;
   const [titleEn, setTitleEn] = useState('');
   const [titleZh, setTitleZh] = useState('');
   const [licensorEn, setLicensorEn] = useState('');
+  const [professorNameEn, setProfessorNameEn] = useState('');
   const [licensorZh, setLicensorZh] = useState('');
+  const [professorNameZh, setProfessorNameZh] = useState('');
   const [descEn, setDescEn] = useState('');
   const [descZh, setDescZh] = useState('');
   const [overviewEn, setOverviewEn] = useState('');
@@ -97,14 +111,19 @@ export function CourseInfoSection({
   const [coverError, setCoverError] = useState('');
   const mediaLimits = useMediaLimits();
   const learnFocus = useRef<HTMLInputElement | null>(null);
+  const overviewEnRef = useRef<HTMLTextAreaElement | null>(null);
+  const overviewZhRef = useRef<HTMLTextAreaElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyInfoDraft = (draft: InfoDraft) => {
+    setCode(draft.code ?? course.code);
     setCategoryId(draft.categoryId);
     setTitleEn(draft.titleEn);
     setTitleZh(draft.titleZh);
     setLicensorEn(draft.licensorEn);
+    setProfessorNameEn(draft.professorNameEn);
     setLicensorZh(draft.licensorZh);
+    setProfessorNameZh(draft.professorNameZh);
     setDescEn(draft.descEn);
     setDescZh(draft.descZh);
     setOverviewEn(draft.overviewEn);
@@ -114,11 +133,14 @@ export function CourseInfoSection({
   };
 
   const currentDraft: InfoDraft = {
+    code,
     categoryId,
     titleEn,
     titleZh,
     licensorEn,
+    professorNameEn,
     licensorZh,
+    professorNameZh,
     descEn,
     descZh,
     overviewEn,
@@ -159,8 +181,10 @@ export function CourseInfoSection({
     setDraftServerChanged(false);
   }
 
-  // 完整与否、缺什么都以服务器为准（detail.completeness.issues，保存后重新载入）。
-  const issues = course.completeness.issues;
+  // The server owns the step verdict. Inline feedback follows the visible draft.
+  const issues = infoDraftIssues(course.completeness.issues, serverDraft, currentDraft);
+  const enOverview = overviewStatus(locale, overviewEn, serverDraft.overviewEn);
+  const zhOverview = overviewStatus(locale, overviewZh, serverDraft.overviewZh);
   const infoComplete = course.completeness.steps.courseInformation.complete;
   const at = (field: string, language?: string | null) => issueLine(locale, issues, { step: 'COURSE_INFORMATION', language, field });
   const listIssue = (list: 'learn' | 'provides') => [...new Set((['en-GB', 'zh-CN'] as const).map((language) => at(list, language)).filter(Boolean))].join(courseText(locale, 'course.info.issueSeparator')) || null;
@@ -241,7 +265,7 @@ export function CourseInfoSection({
   }
 
   async function uploadCover(file: File) {
-    if (coverInFlight.current) return;
+    if (busy || coverInFlight.current) return;
     if (mediaLimits && file.size > mediaLimits.imageBytes) {
       setCoverError(
         courseText(locale, 'course.info.coverFileTooLarge', { imageLimit: String(formatBytes(mediaLimits.imageBytes)), fileSize: String(formatBytes(file.size)) }),
@@ -250,6 +274,7 @@ export function CourseInfoSection({
     }
     coverInFlight.current = true;
     setCoverBusy(true);
+    setBusy(true);
     setCoverError('');
     setCoverPct(0);
     try {
@@ -273,13 +298,15 @@ export function CourseInfoSection({
       coverInFlight.current = false;
       setCoverPct(null);
       setCoverBusy(false);
+      setBusy(false);
     }
   }
 
   async function removeCover() {
-    if (coverInFlight.current || !window.confirm(courseText(locale, 'course.info.removeCurrentCover'))) return;
+    if (busy || coverInFlight.current || !window.confirm(courseText(locale, 'course.info.removeCurrentCover'))) return;
     coverInFlight.current = true;
     setCoverBusy(true);
+    setBusy(true);
     try {
       const result = await boRequest(`/api/backoffice/courses/${course.id}/cover`, { method: 'DELETE' });
       if (result.success) {
@@ -291,10 +318,22 @@ export function CourseInfoSection({
     } finally {
       coverInFlight.current = false;
       setCoverBusy(false);
+      setBusy(false);
     }
   }
 
   async function save(next: boolean) {
+    if (busy || coverInFlight.current) return;
+    if (codeError) {
+      codeRef.current?.focus();
+      return;
+    }
+    const invalid = enOverview.blocksSave ? overviewEnRef : zhOverview.blocksSave ? overviewZhRef : null;
+    if (invalid) {
+      invalid.current?.focus();
+      invalid.current?.scrollIntoView({ block: 'center' });
+      return;
+    }
     // 保存的是点击这一刻的草稿；保存期间新打的字与这份不同，仍会对新基线保持 dirty，不会被清除。
     const sent = currentDraft;
     setBusy(true);
@@ -302,18 +341,28 @@ export function CourseInfoSection({
     // 失败时页面上输入的内容保持不动。
     const result = await boRequest(`/api/backoffice/courses/${course.id}/information`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(informationBody(sent)),
+      headers: {
+        'content-type': 'application/json',
+        ...(course.revision == null ? {} : { 'If-Match': `"r${course.revision}"` }),
+      },
+      body: JSON.stringify({ ...informationBody(sent), ...(changedCode ? { code: normalizedCode } : {}) }),
     });
-    setBusy(false);
-    if (result.success) {
-      // 服务器已接受这份内容：把它作为新基线。草稿随之变 clean，由「只在脏时写」规则删除本地记录。
-      setDraftSource((current) => (current ? { ...current, snapshot: sent } : current));
-      onNotice(courseText(locale, 'course.info.courseInformationSaved'));
-      await onReload();
-      if (next) onNext();
-    } else {
-      reportFailure(courseText(locale, 'course.info.saveFailed'), result);
+    try {
+      if (result.success) {
+        // Keep the editor busy until the updated course has been read back.
+        setDraftSource((current) => (current ? { ...current, snapshot: sent } : current));
+        onNotice(courseText(locale, 'course.info.courseInformationSaved'));
+        const refreshed = await onReload();
+        if (next && refreshed !== null) onNext();
+      } else {
+        if (result.code === 'COURSE_CODE_DUPLICATE') {
+          setRejectedCode({ courseId: course.id, code: normalizedCode });
+          codeRef.current?.focus();
+        }
+        reportFailure(infoSaveAction(locale, course.code, result), result);
+      }
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -400,7 +449,7 @@ export function CourseInfoSection({
                     value={categoryId}
                     onChange={(event) => setCategoryId(event.target.value)}
                     aria-invalid={categoryIssue ? true : undefined}
-                    style={{ ...inputStyle, ...(categoryIssue ? { borderColor: '#b42318' } : {}) }}
+                    style={{ ...inputStyle, ...(categoryIssue ? { border: '1px solid #b42318' } : {}) }}
                   >
                     <option value="">{courseText(locale, 'course.info.uncategorized')}</option>
                     {categories.map((category) => (
@@ -436,10 +485,10 @@ export function CourseInfoSection({
                       <button
                         type="button"
                         data-testid="info-cover-trigger"
-                        disabled={coverBusy}
+                        disabled={busy || coverBusy}
                         aria-invalid={coverIssue ? true : undefined}
                         onClick={() => coverInputRef.current?.click()}
-                        style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', cursor: coverBusy ? 'not-allowed' : 'pointer', ...(coverIssue ? { borderColor: '#b42318' } : {}) }}
+                        style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', cursor: coverBusy ? 'not-allowed' : 'pointer', ...(coverIssue ? { border: '1px solid #b42318' } : {}) }}
                       >
                         {course.cover ? courseText(locale, 'course.info.replaceImage') : courseText(locale, 'course.info.uploadCover')}
                       </button>
@@ -447,7 +496,7 @@ export function CourseInfoSection({
                         ref={coverInputRef}
                         type="file"
                         accept="image/png,image/jpeg"
-                        disabled={coverBusy}
+                        disabled={busy || coverBusy}
                         style={{ display: 'none' }}
                         onChange={(event) => {
                           const file = event.target.files?.[0];
@@ -455,7 +504,7 @@ export function CourseInfoSection({
                           event.currentTarget.value = '';
                         }}
                       />
-                      {course.cover && <button type="button" style={dangerBtn} disabled={coverBusy} onClick={() => void removeCover()}>{courseText(locale, 'course.info.remove')}</button>}
+                      {course.cover && <button type="button" style={dangerBtn} disabled={busy || coverBusy} onClick={() => void removeCover()}>{courseText(locale, 'course.info.remove')}</button>}
                     </div>
                   </div>
                   {coverBusy && (
@@ -485,8 +534,13 @@ export function CourseInfoSection({
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 18 }}>
-          <Field label={t(locale as Locale, 'course.ui.infoCourseId')} hint={t(locale as Locale, 'course.ui.systemAssigned')}>
-            <input data-testid="info-course-id" readOnly aria-readonly="true" value={course.code} style={{ ...inputStyle, background: '#F5F7FA' }} />
+          <Field label={t(locale as Locale, 'course.ui.infoCourseId')} hint={canEdit ? t(locale as Locale, 'course.ui.courseIdHint') : undefined}>
+            <input ref={codeRef} data-testid="info-course-id" readOnly={!canEdit}
+              aria-label={t(locale as Locale, 'course.ui.infoCourseId')} aria-invalid={Boolean(codeError)}
+              aria-describedby={codeError ? 'course-id-error' : undefined}
+              value={code} onChange={event => { setCode(event.target.value); setRejectedCode(null); }}
+              style={{ ...inputStyle, ...(codeError ? { borderColor: '#b42318' } : {}) }} />
+            {codeError && <div id="course-id-error" role="alert" style={{ color: '#b42318' }}>{codeError}</div>}
           </Field>
           <Field label={t(locale as Locale, 'course.ui.infoSlug')} hint={t(locale as Locale, 'course.ui.systemAssigned')}>
             <input data-testid="info-slug" readOnly aria-readonly="true" value={course.slug} style={{ ...inputStyle, background: '#F5F7FA' }} />
@@ -514,8 +568,8 @@ export function CourseInfoSection({
           <div key={index}>
             <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, alignItems: 'center', marginTop: 8 }}>
               <span style={{ fontSize: 13 }}>{index + 1}</span>
-              <input data-testid={`learn-en-${index}`} ref={index === learnRows.length - 1 ? learnFocus : undefined} aria-invalid={enIssue ? true : undefined} value={row.en} onChange={(event) => setLearnRows((rows) => rows.map((item, i) => i === index ? { ...item, en: event.target.value } : item))} style={{ ...inputStyle, ...(enIssue ? { borderColor: '#b42318' } : {}) }} />
-              <input data-testid={`learn-zh-${index}`} aria-invalid={zhIssue ? true : undefined} value={row.zh} onChange={(event) => setLearnRows((rows) => rows.map((item, i) => i === index ? { ...item, zh: event.target.value } : item))} style={{ ...inputStyle, ...(zhIssue ? { borderColor: '#b42318' } : {}) }} />
+              <input data-testid={`learn-en-${index}`} ref={index === learnRows.length - 1 ? learnFocus : undefined} aria-invalid={enIssue ? true : undefined} value={row.en} onChange={(event) => setLearnRows((rows) => rows.map((item, i) => i === index ? { ...item, en: event.target.value } : item))} style={{ ...inputStyle, ...(enIssue ? { border: '1px solid #b42318' } : {}) }} />
+              <input data-testid={`learn-zh-${index}`} aria-invalid={zhIssue ? true : undefined} value={row.zh} onChange={(event) => setLearnRows((rows) => rows.map((item, i) => i === index ? { ...item, zh: event.target.value } : item))} style={{ ...inputStyle, ...(zhIssue ? { border: '1px solid #b42318' } : {}) }} />
               <div style={{ display: 'flex', gap: 4 }}>
                 <button type="button" style={{ ...buttonStyle, padding: '6px 8px' }} onClick={() => moveLearn(index, -1)}>↑</button>
                 <button type="button" style={{ ...buttonStyle, padding: '6px 8px' }} onClick={() => moveLearn(index, 1)}>↓</button>
@@ -554,10 +608,10 @@ export function CourseInfoSection({
               <div style={{ display: 'grid', gridTemplateColumns: '46px minmax(0, 1fr) minmax(0, 1fr) 92px', gap: 8, alignItems: 'center', marginTop: 8 }}>
                 <span style={{ fontSize: 13 }}>{index + 1}</span>
                 <div>
-                  <input data-testid={`provides-en-${index}`} aria-invalid={enIssue ? true : undefined} value={row.en} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, en: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(enIssue ? { borderColor: '#b42318' } : {}) }} />
+                  <input data-testid={`provides-en-${index}`} aria-invalid={enIssue ? true : undefined} value={row.en} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, en: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(enIssue ? { border: '1px solid #b42318' } : {}) }} />
                   {preset && <div style={{ fontSize: 11, color: '#5A6577', marginTop: 2 }}>{courseText(locale, 'course.info.preset')}</div>}
                 </div>
-                <input data-testid={`provides-zh-${index}`} aria-invalid={zhIssue ? true : undefined} value={row.zh} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, zh: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(zhIssue ? { borderColor: '#b42318' } : {}) }} />
+                <input data-testid={`provides-zh-${index}`} aria-invalid={zhIssue ? true : undefined} value={row.zh} readOnly={row.type === 'preset'} onChange={(event) => setProvidesRows((rows) => rows.map((item, i) => i === index ? { ...item, zh: event.target.value } : item))} style={{ ...inputStyle, background: row.type === 'preset' ? '#F5F7FA' : '#fff', ...(zhIssue ? { border: '1px solid #b42318' } : {}) }} />
                 <div style={{ display: 'flex', gap: 4 }}>
                   <button type="button" style={{ ...buttonStyle, padding: '6px 8px' }} onClick={() => moveProvide(index, -1)}>↑</button>
                   <button type="button" style={{ ...buttonStyle, padding: '6px 8px' }} onClick={() => moveProvide(index, 1)}>↓</button>
@@ -602,10 +656,10 @@ export function CourseInfoSection({
           {(() => {
             const titleEnIssue = at('title', 'en-GB');
             const descEnIssue = at('shortDescription', 'en-GB');
-            const overviewEnIssue = at('overview', 'en-GB');
+            const overviewEnIssue = enOverview.error ?? at('overview', 'en-GB');
             const titleZhIssue = at('title', 'zh-CN');
             const descZhIssue = at('shortDescription', 'zh-CN');
-            const overviewZhIssue = at('overview', 'zh-CN');
+            const overviewZhIssue = zhOverview.error ?? at('overview', 'zh-CN');
             return (
               <>
                 <div>
@@ -613,17 +667,20 @@ export function CourseInfoSection({
                   <Field label={courseText(locale, 'course.info.licensorOptional')}>
                     <input data-testid="info-licensor-en" value={licensorEn} onChange={(event) => setLicensorEn(event.target.value)} style={inputStyle} />
                   </Field>
+                  <Field label={courseText(locale, 'course.info.professorOptional')}>
+                    <input data-testid="info-professor-en" value={professorNameEn} onChange={(event) => setProfessorNameEn(event.target.value)} style={inputStyle} />
+                  </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleEn.length} / 30`}>
-                    <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-en" />
+                    <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-title-en" />
                     <IssueText>{titleEnIssue}</IssueText>
                   </Field>
                   <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descEn.length} / 225`}>
-                    <textarea rows={4} value={descEn} onChange={(event) => setDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-desc-en" />
+                    <textarea rows={4} value={descEn} onChange={(event) => setDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-desc-en" />
                     <IssueText>{descEnIssue}</IssueText>
                   </Field>
-                  <Field label={courseText(locale, 'course.info.overview')} hint={`${overviewEn.length} / 650`}>
-                    <textarea rows={7} value={overviewEn} onChange={(event) => setOverviewEn(event.target.value)} aria-invalid={overviewEnIssue ? true : undefined} style={{ ...inputStyle, ...(overviewEnIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-overview-en" />
-                    <IssueText>{overviewEnIssue}</IssueText>
+                  <Field label={courseText(locale, 'course.info.overview')} hint={enOverview.hint}>
+                    <textarea ref={overviewEnRef} rows={7} value={overviewEn} onChange={(event) => setOverviewEn(event.target.value)} aria-invalid={overviewEnIssue ? true : undefined} aria-describedby={overviewEnIssue ? 'overview-en-error' : undefined} style={{ ...inputStyle, ...(overviewEnIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-overview-en" />
+                    <IssueText id="overview-en-error">{overviewEnIssue}</IssueText>
                   </Field>
                 </div>
                 <div>
@@ -631,17 +688,20 @@ export function CourseInfoSection({
                   <Field label={courseText(locale, 'course.info.licensorOptional')}>
                     <input data-testid="info-licensor-zh" value={licensorZh} onChange={(event) => setLicensorZh(event.target.value)} style={inputStyle} />
                   </Field>
+                  <Field label={courseText(locale, 'course.info.professorOptional')}>
+                    <input data-testid="info-professor-zh" value={professorNameZh} onChange={(event) => setProfessorNameZh(event.target.value)} style={inputStyle} />
+                  </Field>
                   <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleZh.length} / 14`}>
-                    <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-title-zh" />
+                    <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-title-zh" />
                     <IssueText>{titleZhIssue}</IssueText>
                   </Field>
                   <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descZh.length} / 100`}>
-                    <textarea rows={4} value={descZh} onChange={(event) => setDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-desc-zh" />
+                    <textarea rows={4} value={descZh} onChange={(event) => setDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-desc-zh" />
                     <IssueText>{descZhIssue}</IssueText>
                   </Field>
-                  <Field label={courseText(locale, 'course.info.overview')} hint={`${overviewZh.length} / 380`}>
-                    <textarea rows={7} value={overviewZh} onChange={(event) => setOverviewZh(event.target.value)} aria-invalid={overviewZhIssue ? true : undefined} style={{ ...inputStyle, ...(overviewZhIssue ? { borderColor: '#b42318' } : {}) }} data-testid="info-overview-zh" />
-                    <IssueText>{overviewZhIssue}</IssueText>
+                  <Field label={courseText(locale, 'course.info.overview')} hint={zhOverview.hint}>
+                    <textarea ref={overviewZhRef} rows={7} value={overviewZh} onChange={(event) => setOverviewZh(event.target.value)} aria-invalid={overviewZhIssue ? true : undefined} aria-describedby={overviewZhIssue ? 'overview-zh-error' : undefined} style={{ ...inputStyle, ...(overviewZhIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-overview-zh" />
+                    <IssueText id="overview-zh-error">{overviewZhIssue}</IssueText>
                   </Field>
                 </div>
               </>

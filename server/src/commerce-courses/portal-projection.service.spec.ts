@@ -200,6 +200,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
   it('projects localized course information only from the published version, including custom item removals', async () => {
     const first = buildSnapshot();
     first.course.localizations[0].licensor = 'School A';
+    Object.assign(first.course.localizations[0], { professorName: 'Professor A' });
     first.course.localizations[0].provides = ['Dual mode', 'Custom credit'];
     first.course.localizations.push({
       language: 'zh-CN', title: '中文课程', shortDescription: '中文简介',
@@ -207,6 +208,8 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     });
     const next = structuredClone(first);
     next.course.localizations[0].licensor = null;
+    Object.assign(next.course.localizations[0], { professorName: '  ' });
+    Object.assign(next.course.localizations[1], { professorName: ' 刘教授 ' });
     next.course.localizations[1].licensor = '学院乙';
     next.course.localizations[0].provides = ['Dual mode'];
     next.course.localizations[1].provides = [{ text: '双模式' }];
@@ -223,7 +226,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     expect(await service.getCourseById(row.id)).toMatchObject({
       provides: [{ title: 'Dual mode' }, { title: 'Custom credit' }],
       detailByLanguage: {
-        'en-GB': { licensor: 'School A' },
+        'en-GB': { licensor: 'School A', professorName: 'Professor A' },
         'zh-CN': { shortDescription: '中文简介', overview: '中文完整概览', whatYouLearn: ['目标'],
           provides: [{ title: '双模式' }, { title: '自定义署名' }] },
       },
@@ -231,6 +234,8 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     row.liveVersionId = 'next';
     const updated = await service.getCourseById(row.id);
     expect(updated?.detailByLanguage['en-GB']).not.toHaveProperty('licensor');
+    expect(updated?.detailByLanguage['en-GB']).not.toHaveProperty('professorName');
+    expect(updated?.detailByLanguage['zh-CN']).toHaveProperty('professorName', '刘教授');
     expect(updated?.detailByLanguage['zh-CN'].licensor).toBe('学院乙');
     expect(updated).toMatchObject({
       provides: [{ title: 'Dual mode' }],

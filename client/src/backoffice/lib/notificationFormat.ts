@@ -8,14 +8,44 @@ import {
   type NotificationCategory,
   type NotificationCopy,
   type NotificationTemplate,
+  type NotificationLanguage,
 } from '../contracts/notifications'
 import { DEFAULT_LOCALE, type Locale } from './i18n/config'
-import { t } from './i18n/messages'
+import { getMessages, t } from './i18n/messages'
 
 /**
  * Notification Configuration 的纯逻辑（日期、分组、变量校验、预览、广播校验）。
  * 页面只负责渲染与提交；所有判定都可以单测（client/tests/notification-*.test.ts）。
  */
+
+// System labels belong to the operator UI. Editable copy belongs to the learner.
+function catalogueEntry(id: string, locale: Locale) {
+  const rules = getMessages(locale).notification.catalogue
+  return Object.hasOwn(rules, id) ? rules[id as keyof typeof rules] : undefined
+}
+
+export function notificationMetadata(template: NotificationTemplate, locale: Locale) {
+  return catalogueEntry(template.id, locale) ?? {
+    name: template.name || template.id,
+    triggerText: template.triggerText,
+    recipientText: template.recipientText,
+    sendsText: template.sendsText,
+  }
+}
+
+export function notificationFailure(reason: string, locale: Locale) {
+  const reasons = getMessages(locale).notification.failureReasons
+  const key = reason.trim().toLowerCase()
+  return Object.hasOwn(reasons, key) ? reasons[key as keyof typeof reasons] : reason
+}
+
+const copyLanguage: Record<Locale, NotificationLanguage> = { 'en-GB': 'en', 'zh-CN': 'zh' }
+const copyLocale: Record<NotificationLanguage, Locale> = { en: 'en-GB', zh: 'zh-CN' }
+
+export function notificationLanguage(locale: Locale, selected?: NotificationLanguage) {
+  const language = selected ?? copyLanguage[locale]
+  return { language, messageLocale: copyLocale[language] }
+}
 
 const HKT_DATE = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Hong_Kong',
@@ -51,10 +81,14 @@ export function formatHktDate(value: string | number | Date): string {
 }
 
 /** HKT 时间：02 Nov 2026 10:00（列表）/ 02 Nov 2026, 14:20 HKT（最后编辑）。 */
-export function formatHktDateTime(value: string | number | Date, withZone = false): string {
+export function formatHktDateTime(value: string | number | Date, withZone = false, locale: Locale = DEFAULT_LOCALE): string {
   const date = value instanceof Date ? value : new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
   const p = parts(date, HKT_DATETIME)
+  if (locale === 'zh-CN') {
+    const day = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeZone: 'Asia/Hong_Kong' }).format(date)
+    return `${day} ${p.hour}:${p.minute}${withZone ? ' ' + t(locale, 'notification.hkt') : ''}`
+  }
   const base = `${p.day} ${p.month} ${p.year}${withZone ? ',' : ''} ${p.hour}:${p.minute}`
   return withZone ? `${base} HKT` : base
 }
@@ -255,9 +289,11 @@ export function validateTemplateDraft(
     if (template.enabled && (en[field] ?? '').trim() === '')
       fields.push({ field: `en.${field}`, message: t(locale, 'notification.editor.englishRequired') })
   }
-  const anyChinese = NOTIFICATION_COPY_FIELDS.some((field) => (zh[field] ?? '').trim() !== '')
-  if (anyChinese) {
-    for (const field of required) {
+  // A learner may have an English inbox fallback and a Chinese email, or vice versa.
+  for (const channel of template.channels) {
+    const channelFields = requiredCopyFields([channel], template.en)
+    if (!channelFields.some((field) => (zh[field] ?? '').trim())) continue
+    for (const field of channelFields) {
       if ((zh[field] ?? '').trim() === '')
         fields.push({
           field: `zh.${field}`,
@@ -290,54 +326,70 @@ export function insertVariable(
 /** 预览/测试用样本值（PRD §13.2 的例子）。 */
 export const SAMPLE_VALUES: Record<string, string> = {
   user_name: 'Margaret',
-  plan_name: 'Everything · 12 months',
-  scope_name: 'Everything',
-  old_scope_name: 'History',
-  new_scope_name: 'Everything',
-  valid_to: '16 Nov 2026',
-  new_valid_to: '16 Nov 2027',
-  renewal_date: '16 Nov 2026',
   renewal_amount: 'US$149.00',
   amount_paid: 'US$60.00',
-  grace_end_date: '19 Nov 2026',
-  expired_date: '19 Nov 2026',
   ai_points: '10,000',
-  ticket_subject: "Can't play the video in Lesson 3",
-  course_title: 'The Renaissance in Florence',
-  category_name: 'Art & Humanities',
-  session_title: "Reading Plato's Republic",
-  group_name: 'Philosophy Circle',
-  session_date: '12 Nov 2026',
-  session_time: '7:00 PM (HKT)',
   app_url: 'https://learningguide.test',
   ticket_link: '/my-learning/support/1',
   course_link: '/courses/renaissance',
   session_link: '/portal/study-groups/sessions/1',
 }
 
-export function renderSample(value: string | undefined): string {
+const sampleDates: Record<string, string> = {
+  valid_to: '2026-11-16', new_valid_to: '2027-11-16', renewal_date: '2026-11-16',
+  grace_end_date: '2026-11-19', expired_date: '2026-11-19', session_date: '2026-11-12',
+}
+
+export function renderSample(value: string | undefined, locale: Locale = DEFAULT_LOCALE): string {
   if (!value) return ''
-  return value.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (match, name: string) =>
-    SAMPLE_VALUES[name] ?? match,
-  )
+  return value.replace(VARIABLE, (match, name: string) => {
+    if (name === 'plan_name') return t(locale, 'notification.preview.samplePlan')
+    if (name === 'scope_name' || name === 'new_scope_name') return t(locale, 'notification.preview.sampleScope')
+    const text = getMessages(locale).notification.preview.sampleText
+    if (Object.hasOwn(text, name)) return text[name as keyof typeof text]
+    if (Object.hasOwn(sampleDates, name)) {
+      return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeZone: 'Asia/Hong_Kong' }).format(
+        new Date(sampleDates[name] + 'T00:00:00Z'),
+      )
+    }
+    return Object.hasOwn(SAMPLE_VALUES, name) ? SAMPLE_VALUES[name] : match
+  })
 }
 
 export type PreviewContent = { title: string; body: string; buttonText: string; subject: string }
 
-export function previewContent(copy: NotificationCopy, channel: NotificationChannel): PreviewContent {
+export function previewContent(copy: NotificationCopy, channel: NotificationChannel, locale: Locale = DEFAULT_LOCALE): PreviewContent {
+  const sample = (value?: string) => renderSample(value, locale)
   if (channel === 'email') {
     return {
-      title: renderSample(copy.subject),
-      body: renderSample(copy.emailBody),
-      buttonText: renderSample(copy.emailButtonText),
-      subject: renderSample(copy.subject),
+      title: sample(copy.subject),
+      body: sample(copy.emailBody),
+      buttonText: sample(copy.emailButtonText),
+      subject: sample(copy.subject),
     }
   }
   return {
-    title: renderSample(copy.title),
-    body: renderSample(copy.message),
-    buttonText: renderSample(copy.buttonText),
+    title: sample(copy.title),
+    body: sample(copy.message),
+    buttonText: sample(copy.buttonText),
     subject: '',
+  }
+}
+
+// Match the delivery rule for old broadcasts. Never mix a translated title with an English body.
+function hasChineseBroadcast(broadcast: NotificationBroadcast) {
+  return Boolean(broadcast.titleZh?.trim() && broadcast.bodyZh?.trim())
+}
+
+export function broadcastPresentation(broadcast: NotificationBroadcast, locale: Locale) {
+  const useChinese = locale === 'zh-CN' && hasChineseBroadcast(broadcast)
+  const en = { title: broadcast.titleEn, message: broadcast.bodyEn }
+  const zh = { title: broadcast.titleZh ?? '', message: broadcast.bodyZh ?? '' }
+  const messageLocale: Locale = useChinese ? 'zh-CN' : 'en-GB'
+  return {
+    messageLocale,
+    copy: useChinese ? zh : en,
+    alternate: useChinese ? en : zh,
   }
 }
 
@@ -345,8 +397,7 @@ export function broadcastLanguageLabel(
   broadcast: NotificationBroadcast,
   locale: Locale = DEFAULT_LOCALE,
 ): string {
-  const hasChinese = Boolean(broadcast.titleZh?.trim() || broadcast.bodyZh?.trim())
-  return hasChinese
+  return hasChineseBroadcast(broadcast)
     ? t(locale, 'notification.broadcasts.languageBoth', { chinese: t(locale, 'notification.chinese') })
     : t(locale, 'notification.broadcasts.languageEnOnly')
 }
@@ -414,7 +465,10 @@ export function sendLogName(
   entry: { templateId: string | null; broadcastId: string | null; notificationName: string },
   locale: Locale = DEFAULT_LOCALE,
 ): string {
-  return entry.templateId || entry.broadcastId
+  if (entry.templateId && !entry.broadcastId) {
+    return catalogueEntry(entry.templateId, locale)?.name ?? entry.notificationName
+  }
+  return entry.broadcastId
     ? entry.notificationName
     : t(locale, 'notification.categories.subscription')
 }

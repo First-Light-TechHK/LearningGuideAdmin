@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import type { Response } from 'express';
+import sharp from 'sharp';
 import type { KnowledgeClient } from '../ks/contract/knowledge-client';
 import { LearnerImageController } from './learner-image.controller';
 
@@ -47,7 +48,7 @@ describe('LearnerImageController', () => {
         contentType: 'image/png',
       }),
     };
-    const res = { setHeader: jest.fn(), send: jest.fn() };
+    const res = { setHeader: jest.fn(), send: jest.fn<void, [Buffer]>() };
     const controller = new LearnerImageController(
       knowledge as unknown as KnowledgeClient,
       files,
@@ -70,6 +71,26 @@ describe('LearnerImageController', () => {
       'private, no-store',
     );
     expect(res.send).toHaveBeenCalledWith(Buffer.from('png'));
+  });
+
+  it('serves an oversized published image within the Portal proxy limit', async () => {
+    const { files, get, res } = setup();
+    const bytes = await sharp({
+      create: { width: 1800, height: 1100, channels: 3, background: 'red' },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+    expect(bytes.length).toBeGreaterThan(5 * 1024 * 1024);
+    files.getImage.mockResolvedValue({ bytes, contentType: 'image/png' });
+    await get();
+    const sent = res.send.mock.calls[0][0];
+    expect(sent.length).toBeLessThanOrEqual(5 * 1024 * 1024);
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'image/webp');
+    expect(await sharp(sent).metadata()).toMatchObject({
+      format: 'webp',
+      width: 1800,
+      height: 1100,
+    });
   });
 
   it('返回只在上线教学包中登记的图片', async () => {

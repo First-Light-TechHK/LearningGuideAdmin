@@ -12,6 +12,7 @@ import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { collectMediaRefs, PackageInspector, PackageError } from './package-inspector';
 import { PackageImporter, ImportError } from './package-importer';
+import { courseCodeReservation, nextTemporaryCode } from './code-allocator';
 import type {
   PackageManifest,
   PackageValidationReport,
@@ -227,16 +228,11 @@ export class PackageJobsService {
 
   /** 生成未被占用的兜底课程编号：TEMP001、TEMP002…（基于现有 TEMP* 课程自增）。 */
   private async nextTempCourseCode(): Promise<string> {
-    const rows = await this.prisma.commerceCourse.findMany({
+    const rows = await this.prisma.courseCodeReservation.findMany({
       where: { code: { startsWith: 'TEMP' } },
       select: { code: true },
     });
-    let max = 0;
-    for (const { code } of rows) {
-      const m = /^TEMP(\d+)$/i.exec(code);
-      if (m) max = Math.max(max, Number(m[1]));
-    }
-    return `TEMP${String(max + 1).padStart(3, '0')}`;
+    return nextTemporaryCode(rows.map(({ code }) => code));
   }
 
   /** 只读诊断：确认当前存储驱动（S3 或本地）。 */
@@ -1067,10 +1063,25 @@ export class PackageJobsService {
 
     if (!targetCourseId) {
       // 从包新建：按 Course ID（Excel 中的 Course ID 字段）判断是否已存在
-      const existing = await this.prisma.commerceCourse.findFirst({
-        where: { code: manifest.course.code },
-        select: { id: true, code: true, liveVersionId: true, archivedAt: true },
+      const [existing, reservation] = await Promise.all([
+        this.prisma.commerceCourse.findFirst({
+          where: { code: manifest.course.code },
+          select: { id: true, code: true, liveVersionId: true, archivedAt: true },
+        }),
+        courseCodeReservation(this.prisma, manifest.course.code),
+      ]).catch(async (error: unknown) => {
+        await releaseClaim();
+        throw error;
       });
+      // Never infer an overwrite target from a previous or ambiguous ID.
+      if (reservation && reservation.courseId !== existing?.id) {
+        await releaseClaim();
+        throw new PackageError(
+          'PACKAGE_CONFLICT',
+          409,
+          `Course ID ${manifest.course.code} is reserved. Choose an unused ID or import into the original course using its current ID.`,
+        );
+      }
       if (existing) {
         if (existing.archivedAt) {
           await releaseClaim();
@@ -1359,7 +1370,7 @@ export class PackageJobsService {
     const exportable = await this.publishing.assertExportable(courseId);
     const sourceVersionId = exportable.versionId;
     const label = exportable.versionLabel;
-    const fileLabel = `${course.code}_${label}.zip`;
+    const fileLabel = `${exportable.courseCode}_${label}.zip`;
     const jobId = randomUUID();
     await this.prisma.coursePackageJob.create({
       data: {

@@ -27,7 +27,9 @@ export type InfoDraft = {
   titleEn: string;
   titleZh: string;
   licensorEn?: string;
+  professorNameEn?: string;
   licensorZh?: string;
+  professorNameZh?: string;
   descEn: string;
   descZh: string;
   overviewEn: string;
@@ -35,6 +37,10 @@ export type InfoDraft = {
   learnRows: Array<{ en: string; zh: string }>;
   providesRows: Array<{ en: string; zh: string }>;
 };
+
+function professorField(name: string | undefined) {
+  return name === undefined ? {} : { professorName: name.trim() || null };
+}
 
 /**
  * Course Information 一次保存（PUT /courses/:id/information）：
@@ -44,8 +50,10 @@ export function informationBody(draft: InfoDraft, addLearningLanguages: string[]
   const side = (language: 'en' | 'zh') => ({
     title: (language === 'en' ? draft.titleEn : draft.titleZh).trim(),
     licensor: (language === 'en' ? draft.licensorEn : draft.licensorZh)?.trim() || null,
+    ...professorField(language === 'en' ? draft.professorNameEn : draft.professorNameZh),
     shortDescription: (language === 'en' ? draft.descEn : draft.descZh).trim(),
-    overview: (language === 'en' ? draft.overviewEn : draft.overviewZh).trim(),
+    // Preserve the exact counted text, including imported legacy overviews.
+    overview: language === 'en' ? draft.overviewEn : draft.overviewZh,
     whatYouLearn: draft.learnRows.map((row) => row[language].trim()),
     provides: draft.providesRows.map((row) => row[language].trim()),
   });

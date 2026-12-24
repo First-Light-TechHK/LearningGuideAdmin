@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { CourseAuthoringService } from './course-authoring.service';
@@ -16,11 +16,28 @@ import {
   type MediaDescriptor,
 } from './media-validate';
 
+// Map a server-generated session to a namespaced UUID without exposing
+// the session handle as a media ID. Only a live session can write an asset.
+function uploadAssetId(sessionId: string) {
+  const hash = createHash('sha256')
+    .update('course-media-upload/v1:' + sessionId)
+    .digest('hex');
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    '8' + hash.slice(13, 16),
+    '8' + hash.slice(17, 20),
+    hash.slice(20, 32),
+  ].join('-');
+}
+
 type SessionPhase = 'UPLOADING' | 'PROCESSING';
 
 interface MediaUploadSession {
   id: string;
   courseId: string;
+  owner: string;
+  completion?: ReturnType<CourseAuthoringService['uploadMedia']>;
   fileName: string;
   bytesTotal: number;
   descriptor: MediaDescriptor;
@@ -96,10 +113,11 @@ export class MediaUploadService {
   private requireSession(
     courseId: string,
     sessionId: string,
+    owner: string,
   ): MediaUploadSession {
     this.purgeExpired();
     const session = this.sessions.get(sessionId);
-    if (!session || session.courseId !== courseId) {
+    if (!session || session.courseId !== courseId || session.owner !== owner) {
       throw new NotFoundException({
         code: 'UPLOAD_SESSION_NOT_FOUND',
         message: 'Upload session not found or expired. Upload the file again.',
@@ -146,6 +164,7 @@ export class MediaUploadService {
   async createSession(
     courseId: string,
     body: { fileName?: string; bytesTotal?: number },
+    owner: string,
   ): Promise<MediaSessionView> {
     this.purgeExpired();
     await this.authoring.ensureCourseExists(courseId);
@@ -167,6 +186,7 @@ export class MediaUploadService {
     }
     const session: MediaUploadSession = {
       id: randomUUID(),
+      owner,
       courseId,
       fileName,
       bytesTotal,
@@ -181,8 +201,8 @@ export class MediaUploadService {
     return this.view(session);
   }
 
-  status(courseId: string, sessionId: string): MediaSessionView {
-    return this.view(this.requireSession(courseId, sessionId));
+  status(courseId: string, sessionId: string, owner: string): MediaSessionView {
+    return this.view(this.requireSession(courseId, sessionId, owner));
   }
 
   /** 写入单块（可重复写同一 index，用于前端重试；大小不符直接拒绝）。 */
@@ -191,8 +211,9 @@ export class MediaUploadService {
     sessionId: string,
     index: number,
     bytes: Buffer | undefined,
+    owner: string,
   ): Promise<MediaSessionView> {
-    const session = this.requireSession(courseId, sessionId);
+    const session = this.requireSession(courseId, sessionId, owner);
     if (session.phase !== 'UPLOADING') {
       throw new BadRequestException({
         code: 'UPLOAD_NOT_ACTIVE',
@@ -249,14 +270,22 @@ export class MediaUploadService {
    * 合并并登记媒体资产。视频文件较大，合并 + 校验放在这个请求里完成；
    * 前端此时已把进度切到“处理中”，失败会给出可读错误。
    */
-  async complete(courseId: string, sessionId: string) {
-    const session = this.requireSession(courseId, sessionId);
-    if (session.phase !== 'UPLOADING') {
-      throw new BadRequestException({
-        code: 'UPLOAD_NOT_ACTIVE',
-        message: 'This upload is already being processed.',
-      });
+  async complete(courseId: string, sessionId: string, owner: string) {
+    this.purgeExpired();
+    const id = uploadAssetId(sessionId);
+    if (!this.sessions.has(sessionId)) {
+      // Persisted asset metadata doubles as the receipt. Expiration bounds
+      // the acknowledgement window and never removes an existing asset.
+      const receipt = await this.authoring.findMediaUploadReceipt(
+        courseId,
+        id,
+        owner,
+        new Date(Date.now() - MediaUploadService.SESSION_TTL_MS),
+      );
+      if (receipt) return receipt;
     }
+    const session = this.requireSession(courseId, sessionId, owner);
+    if (session.completion) return session.completion;
     const expected = this.chunkCountFor(session);
     for (let i = 0; i < expected; i++) {
       if (!session.chunks.has(i)) {
@@ -274,6 +303,12 @@ export class MediaUploadService {
     }
     session.phase = 'PROCESSING';
     session.updatedAt = Date.now();
+    session.completion = this.assemble(session, id);
+    return session.completion;
+  }
+
+  private async assemble(session: MediaUploadSession, id: string) {
+    const expected = this.chunkCountFor(session);
     try {
       // 逐块拷进一整块预分配 Buffer：避免同时持有「所有分块 + 拼接结果」两倍内存。
       const buffer = Buffer.allocUnsafe(session.bytesTotal);
@@ -291,14 +326,19 @@ export class MediaUploadService {
           message: 'Assembled file size does not match. Retry the upload.',
         });
       }
-      const asset = await this.authoring.uploadMedia(courseId, {
-        originalname: session.fileName,
-        mimetype: session.descriptor.mimeType,
-        buffer,
-      });
+      const asset = await this.authoring.uploadMedia(
+        session.courseId,
+        {
+          originalname: session.fileName,
+          mimetype: session.descriptor.mimeType,
+          buffer,
+        },
+        undefined,
+        { id, owner: session.owner },
+      );
       return asset;
     } finally {
-      // 成功或失败都释放会话与分块；失败时需要重新上传整份文件（分块已清理）。
+      // 只清理分片。若成功响应丢失，可用同一上传标识读取已提交的媒体回执。
       this.sessions.delete(session.id);
       await this.storage
         .clearStagingPrefix(`media-session-${session.id}`)
@@ -313,11 +353,18 @@ export class MediaUploadService {
   async cancel(
     courseId: string,
     sessionId: string,
+    owner: string,
   ): Promise<{ cancelled: true }> {
     const session = this.sessions.get(sessionId);
-    if (session && session.courseId === courseId) {
-      this.sessions.delete(sessionId);
+    if (
+      !session ||
+      session.courseId !== courseId ||
+      session.owner !== owner ||
+      session.phase !== 'UPLOADING'
+    ) {
+      return { cancelled: true };
     }
+    this.sessions.delete(sessionId);
     await this.storage
       .clearStagingPrefix(`media-session-${sessionId}`)
       .catch(() => undefined);

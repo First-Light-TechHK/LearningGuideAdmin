@@ -10,6 +10,7 @@ export type CourseIssue = {
   lessonId?: string;
   lessonCode?: string;
   lessonPosition?: number;
+  exhibitPosition?: number;
   language?: string;
   /** 稳定的字段路径，如 `title`、`learn[3]`、`videoLearningPoints[V3].timeSeconds`、`readings[0].title`。 */
   field: string;
@@ -53,6 +54,7 @@ export type CourseLocalization = {
   language: string;
   title: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -102,7 +104,8 @@ export type Exhibit = {
 
 export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
-export type ApplicationTest = { questions?: Array<{ id: string; question: string; referenceAnswer: string }>; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
+export type ApplicationQuestion = { id: string; question: string; referenceAnswer: string; assessmentCriteria?: string };
+export type ApplicationTest = { questions?: ApplicationQuestion[]; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
 
 type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
 
@@ -304,6 +307,7 @@ export type PreviewCourse = {
   coverUrl: string | null;
   title: string;
   licensor?: string | null;
+  professorName?: string | null;
   shortDescription: string | null;
   overview: string | null;
   whatYouLearn: unknown;
@@ -362,6 +366,7 @@ export type PortalPreviewDetail = {
   provides: unknown;
   detailByLanguage?: Record<string, {
     licensor?: string | null;
+    professorName?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;

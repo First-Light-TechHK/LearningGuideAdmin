@@ -81,7 +81,7 @@ export function alignReport(
     ? '原答没有展示这一步的推理，暂时无法判断。'
     : 'This step was not shown in the submitted reasoning.';
   const diagnostic = zh
-    ? '你给出了结论。请先说明判断依据，再检查推导与计算。'
+    ? '你给出了结论。请说明你是怎样得出这个判断的。'
     : 'You gave a conclusion. Explain how you reached it so we can check the reasoning.';
   const unsafe = (s: string) =>
     s.trim() === input.answer.trim() ||

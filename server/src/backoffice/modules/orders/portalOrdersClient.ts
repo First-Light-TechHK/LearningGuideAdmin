@@ -5,6 +5,12 @@ const portalProblems = {
   order_not_found: { status: 404, code: 'ORDER_NOT_FOUND' },
   order_not_paid: { status: 409, code: 'ORDER_NOT_PAID' },
   access_unresolved: { status: 409, code: 'ORDER_ACCESS_UNRESOLVED' },
+  refund_changed: { status: 409, code: 'ORDER_REFUND_CHANGED' },
+  refund_unverified: { status: 409, code: 'ORDER_REFUND_UNVERIFIED' },
+  refund_review: { status: 409, code: 'ORDER_REFUND_REVIEW' },
+  refund_in_progress: { status: 409, code: 'ORDER_REFUND_IN_PROGRESS' },
+  refund_incomplete: { status: 503, code: 'ORDER_REFUND_INCOMPLETE' },
+  refund_unavailable: { status: 503, code: 'ORDER_REFUND_UNAVAILABLE' },
   receipt_unavailable: { status: 404, code: 'ORDER_RECEIPT_UNAVAILABLE' },
   integration_disabled: { status: 503, code: 'ORDERS_NOT_CONNECTED' },
   invalid_token: { status: 503, code: 'ORDERS_NOT_CONNECTED' },
@@ -19,6 +25,7 @@ export class PortalOrdersClient {
   async request(
     path: string,
     operatorId?: string,
+    revision?: string,
   ): Promise<Record<string, unknown>> {
     const origin =
       process.env.PORTAL_ORDERS_BASE_URL?.trim() ||
@@ -40,8 +47,8 @@ export class PortalOrdersClient {
       response = await fetch(`${base.origin}/api/integration/orders${path}`, {
         method: operatorId ? 'POST' : 'GET',
         headers,
-        body: operatorId ? JSON.stringify({ operatorId }) : undefined,
-        signal: AbortSignal.timeout(8000),
+        body: operatorId ? JSON.stringify({ operatorId, revision }) : undefined,
+        signal: AbortSignal.timeout(operatorId ? 25000 : 8000),
         redirect: 'error',
       });
       const parsed: unknown = await response.json();

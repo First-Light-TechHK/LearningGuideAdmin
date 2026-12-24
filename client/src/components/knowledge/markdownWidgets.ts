@@ -174,12 +174,23 @@ export class ImageWidget extends WidgetType {
   }
 }
 
+import { decodeTable, cellText, mathParts } from './referenceTable'
+
 function renderCourseReference(context: CourseReferencePreview, id: string, label: string, text: TextFn): string {
   const item = context.byId.get(id)
   if (!item) {
     return `<span class="cm-md-course-reference-missing">${escapeHtml(label)} (${escapeHtml(text('teaching.refUnavailable', { id }))})</span>`
   }
   const caption = escapeHtml(item.label)
+  if (item.kind === 'table') {
+    const data = decodeTable(item.value)
+    if (!data) return escapeHtml(text('batchTeaching.issues.tableInvalid'))
+    const row = (cells: string[], tag: string) => '<tr>' + cells.map(value => '<' + tag + '>' +
+      mathParts(value).map((part, i) => i % 2 ? renderMath(part.slice(1,-1), false) : escapeHtml(part)).join('') +
+      '</' + tag + '>').join('') + '</tr>'
+    return '<span style="display:block;overflow-x:auto">' + caption + '<table><thead>' + row(data.headers, 'th') +
+      '</thead><tbody>' + data.rows.map(cells => row(cells.map(cellText), 'td')).join('') + '</tbody></table></span>'
+  }
   if (item.kind === 'book') {
     const title = escapeHtml([item.title ?? item.label, item.author].filter(Boolean).join(' · '))
     const source = item.sourceUrl && /^https?:\/\//i.test(item.sourceUrl)

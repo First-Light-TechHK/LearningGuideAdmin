@@ -12,18 +12,21 @@ import { AllExceptionsFilter } from './all-exceptions.filter';
 describe('AllExceptionsFilter（§5.3 统一错误格式、§9 不泄露内部细节）', () => {
   const filter = new AllExceptionsFilter();
   let mockResponse: {
-    setHeader: jest.Mock;
+    setHeader: jest.Mock<void, [string, string]>;
     status: jest.Mock;
     json: jest.Mock<void, [Record<string, unknown>]>;
   };
   let mockHost: ArgumentsHost;
+  let logError: jest.SpyInstance;
 
   beforeEach(() => {
     // 屏蔽测试中的错误/警告日志输出
-    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    logError = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     mockResponse = {
-      setHeader: jest.fn(),
+      setHeader: jest.fn<void, [string, string]>(),
       status: jest.fn().mockReturnThis(),
       json: jest.fn<void, [Record<string, unknown>]>(),
     };
@@ -55,6 +58,48 @@ describe('AllExceptionsFilter（§5.3 统一错误格式、§9 不泄露内部�
   function getBody(): Record<string, unknown> {
     return mockResponse.json.mock.calls[0][0];
   }
+
+  it('links a course error to the server log without exposing the exception or request data', () => {
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => mockResponse,
+        getRequest: () => ({
+          path: '/api/backoffice/courses/c1/information',
+          method: 'PUT',
+        }),
+      }),
+    } as unknown as ArgumentsHost;
+    filter.catch(new Error('internal storage failure'), host);
+    const id =
+      mockResponse.setHeader.mock.calls.find(
+        ([name]) => name === 'X-Request-Id',
+      )?.[1] ?? '';
+    expect(id).toMatch(/^[a-f0-9-]{36}$/);
+    expect(logError).toHaveBeenCalledWith(
+      expect.stringContaining(id),
+      expect.anything(),
+    );
+    expect(getBody().error).toEqual({
+      code: 'INTERNAL_ERROR',
+      message: '服务器内部错误',
+    });
+  });
+
+  it('does not report the unrelated 15 MB document limit for course uploads', () => {
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => mockResponse,
+        getRequest: () => ({
+          path: '/api/backoffice/courses/c1/media',
+          method: 'POST',
+        }),
+      }),
+    } as unknown as ArgumentsHost;
+    filter.catch(new HttpException('Too large', 413), host);
+    expect(mockResponse.status).toHaveBeenCalledWith(413);
+    expect(getBody().error).toMatchObject({ code: 'COURSE_PAYLOAD_TOO_LARGE' });
+    expect(JSON.stringify(getBody())).not.toContain('15MB');
+  });
 
   it('BadRequestException 应映射为 400 + VALIDATION_ERROR', () => {
     filter.catch(new BadRequestException('参数校验失败'), mockHost);

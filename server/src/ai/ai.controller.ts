@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
+  HttpException,
   Param,
   Post,
   Put,
@@ -9,6 +11,8 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { isUUID } from 'class-validator';
 import type { Request, Response } from 'express';
 import { AiChatService } from './ai-chat.service';
 import { AiConfigService } from './ai-config.service';
@@ -21,6 +25,16 @@ import { ResetAiConfigDto } from './dto/reset-config.dto';
 import { SetOnlineDto } from './dto/set-online.dto';
 import { SetActiveReleaseDto } from './dto/set-active-release.dto';
 import { parseTutorCourseRef } from '../ks/contract/knowledge-client';
+
+function learnerStreamError(error: unknown) {
+  return {
+    error: 'AI 服务暂时不可用，请稍后重试',
+    code:
+      error instanceof HttpException && error.getStatus() === 504
+        ? 'AI_TUTOR_UPSTREAM_TIMEOUT'
+        : 'KS_TUTOR_STREAM_ERROR',
+  };
+}
 
 type BackofficeRequest = Request & { employee?: { employeeId: string } };
 
@@ -188,15 +202,29 @@ export class UserAiController {
   async learnerChatStream(
     @Body() dto: LearnerChatStreamDto,
     @Res() res: Response,
+    @Headers('x-tutor-request-id') incomingId?: string,
   ) {
+    const personal = dto.channel !== 'study-group';
+    const requestId = personal
+      ? incomingId && isUUID(incomingId, '4')
+        ? incomingId
+        : randomUUID()
+      : undefined;
+    if (requestId) res.setHeader('X-Tutor-Request-Id', requestId);
     let runtime: unknown;
     await pipeSseWithAbort(
       (signal) =>
-        this.chat.streamLearnerChat(dto, signal, (value) => {
-          runtime = value;
-        }),
+        this.chat.streamLearnerChat(
+          dto,
+          signal,
+          (value) => {
+            runtime = value;
+          },
+          requestId,
+        ),
       res,
       () => runtime,
+      personal ? learnerStreamError : undefined,
     );
   }
 }
