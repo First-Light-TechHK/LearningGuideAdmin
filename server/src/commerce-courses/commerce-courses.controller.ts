@@ -127,8 +127,8 @@ export class CommerceCoursesController {
 
   /** 创建对话框显示的下一个 Course ID（只看不占）。需声明在 :id 之前；GET 属 VIEW。 */
   @Get('next-code')
-  nextCode() {
-    return this.courses.nextCode();
+  nextCode(@Query('categoryId') categoryId?: string) {
+    return this.courses.nextCode(categoryId);
   }
 
   @Get('categories')

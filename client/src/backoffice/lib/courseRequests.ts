@@ -141,8 +141,16 @@ export function lessonTextBody(language: string, textHtml: string) {
   return { language, textHtml };
 }
 
-export function lessonCreateBody(language: string, title: string) {
-  return { titles: { [language]: title } };
+export function lessonCreateBody(language: string, title: string, lessonNumber?: number) {
+  return {
+    titles: { [language]: title },
+    ...(lessonNumber === undefined ? {} : { lessonNumber }),
+  };
+}
+
+/** Sandbox 改课时编号：只发 lessonNumber，服务端据此重算 Lesson ID 与顺序。 */
+export function lessonNumberBody(lessonNumber: number) {
+  return { lessonNumber };
 }
 
 export function lessonOrderBody(lessonIds: string[]) {

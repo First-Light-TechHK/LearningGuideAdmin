@@ -183,7 +183,7 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
                 style={{ textAlign: 'left', padding: '14px 16px', borderRadius: 12, border: active ? '1px solid #2B58C8' : '1px solid #E8EDF5', background: active ? '#F5F8FF' : '#fff', cursor: 'pointer' }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                  <strong>{courseText(locale, 'course.preview.lesson')} {lesson.index}　{lesson.title}</strong>
+                  <strong>{courseText(locale, 'course.preview.lesson')} {lesson.lessonNumber ?? lesson.index}　{lesson.title}</strong>
                   <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     {lesson.trial && <span style={{ fontSize: 12, color: '#2B58C8' }}>{courseText(locale, 'course.preview.trial')}</span>}
                     <span style={{ opacity: 0.7, fontSize: 13 }}>{fmtMMSS(lesson.videoDurationSeconds)}</span>
@@ -262,7 +262,7 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
 
       {activeLesson && (
         <div style={{ marginTop: 32, borderTop: '1px solid #E8EDF5', paddingTop: 24 }}>
-          <h2 style={{ fontSize: 22 }}>{courseText(locale, 'course.preview.lesson')} {activeLesson.index}　{activeLesson.title}</h2>
+          <h2 style={{ fontSize: 22 }}>{courseText(locale, 'course.preview.lesson')} {activeLesson.lessonNumber ?? activeLesson.index}　{activeLesson.title}</h2>
           {activeLesson.trial && (
             <p style={{ fontSize: 13, color: '#2B58C8' }}>
               {courseText(locale, 'course.preview.trialRangePrefix')}

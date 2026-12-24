@@ -5,10 +5,12 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
 import { boRequest, type ApiResult } from '../../lib/api';
+import { cachedCustomLessonNumberingEnabled } from '../../lib/capabilities';
 import { courseErrorText, courseFailureNotice, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
-import { exhibitOrderBody, lessonCreateBody, lessonOrderBody, movedIds, reorderedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
+import { lessonNumberOf, parseLessonNumberInput, sortLessonsByNumber } from '../../lib/courseNumbering';
+import { exhibitOrderBody, lessonCreateBody, lessonNumberBody, lessonOrderBody, movedIds, reorderedIds, timeToSend, understandingImportForm, type PointDraft, type ReadingDraft, type TriggerDraft } from '../../lib/courseRequests';
 import { t } from '../../lib/i18n/messages';
 import { useReportFailure } from './feedback';
 import { formatBytes } from '../../lib/upload';
@@ -128,8 +130,12 @@ export function CourseContentSection({
 }) {
   const [part, setPart] = useState<'study' | 'understanding'>('study');
   const [studyTab, setStudyTab] = useState<'video' | 'text'>('video');
+  const customNumbering = cachedCustomLessonNumberingEnabled();
   const reportFailure = useReportFailure();
   const pendingTitle = useRef<{ courseId: string; language: string; title: string } | null>(null);
+  const [lessonNumberInput, setLessonNumberInput] = useState('');
+  const [lessonNumberError, setLessonNumberError] = useState<string | null>(null);
+  const [lessonNumberFor, setLessonNumberFor] = useState('');
   const [lessonTitleEn, setLessonTitleEn] = useState('');
   const [lessonTitleZh, setLessonTitleZh] = useState('');
   const [lessonDescEn, setLessonDescEn] = useState('');
@@ -174,8 +180,20 @@ export function CourseContentSection({
 
   if (exhibitRefreshNotice && exhibitRefreshNotice.course !== course) setExhibitRefreshNotice(null);
 
-  const sortedLessons = useMemo(() => [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder), [course.lessons]);
+  const sortedLessons = useMemo(
+    () => (customNumbering ? sortLessonsByNumber(course.lessons) : [...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder)),
+    [course.lessons, customNumbering],
+  );
   const activeLesson = sortedLessons.find((lesson) => lesson.id === activeLessonId) ?? sortedLessons[0];
+  const activeLessonNumber = activeLesson
+    ? (customNumbering ? lessonNumberOf(activeLesson) : activeLesson.sortOrder)
+    : 0;
+  const lessonNumberKey = `${course.id}:${activeLesson?.id ?? ''}:${activeLessonNumber}`;
+  if (lessonNumberFor !== lessonNumberKey) {
+    setLessonNumberFor(lessonNumberKey);
+    setLessonNumberInput(activeLesson ? String(activeLessonNumber) : '');
+    setLessonNumberError(null);
+  }
   const currentDraftIdentity = `${course.id}:${activeLesson?.id ?? ''}:${contentLanguage}`;
   const visibleRowErrors = rowErrorIdentity === currentDraftIdentity
     ? rowErrors
@@ -542,6 +560,22 @@ export function CourseContentSection({
 
   async function addLesson() {
     if (busy || !canEdit) return;
+    let lessonNumber: number | undefined;
+    if (customNumbering) {
+      const raw = window.prompt(courseText(locale, 'course.content.lessonNumberPrompt'), '');
+      if (raw === null) return;
+      const parsed = parseLessonNumberInput(raw);
+      if (parsed === null) {
+        reportFailure(courseText(locale, 'course.content.couldNotAddLesson'), {
+          success: false,
+          data: null,
+          error: 'INTERNAL_ERROR',
+          code: 'LESSON_NUMBER_INVALID',
+        });
+        return;
+      }
+      lessonNumber = parsed;
+    }
     const previous = pendingTitle.current;
     const initial = previous?.courseId === course.id && previous.language === contentLanguage ? previous.title : '';
     const title = window.prompt(courseText(locale, 'course.content.lessonTitle'), initial)?.trim();
@@ -552,14 +586,16 @@ export function CourseContentSection({
       const result = await boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(lessonCreateBody(contentLanguage, title)),
+        body: JSON.stringify(lessonCreateBody(contentLanguage, title, lessonNumber)),
       });
       if (!result.success) {
         reportFailure(courseText(locale, 'course.content.couldNotAddLesson'), result);
         return;
       }
       pendingTitle.current = null;
-      const newest = [...result.data.lessons].sort((a, b) => b.sortOrder - a.sortOrder)[0];
+      const newest = customNumbering
+        ? result.data.lessons.find((lesson) => lessonNumberOf(lesson) === lessonNumber)
+        : [...result.data.lessons].sort((a, b) => b.sortOrder - a.sortOrder)[0];
       if (newest) setActiveLessonId(newest.id);
       await onReload();
     } finally {
@@ -648,6 +684,44 @@ export function CourseContentSection({
     setDropLessonId(null);
   }
 
+  /** Sandbox：改 Lesson Number；服务端同步更新 Lesson ID 与顺序，成功后重载显示新编号。 */
+  async function saveLessonNumber() {
+    if (busy || !canEdit || !activeLesson || !customNumbering) return;
+    const parsed = parseLessonNumberInput(lessonNumberInput);
+    if (parsed === null) {
+      const failure = {
+        success: false as const,
+        data: null,
+        error: 'INTERNAL_ERROR' as const,
+        code: 'LESSON_NUMBER_INVALID',
+      };
+      setLessonNumberError(courseErrorText(locale, failure));
+      reportFailure(courseText(locale, 'course.content.lessonNumberUpdateFailed'), failure);
+      return;
+    }
+    if (parsed === activeLessonNumber) return;
+    setLessonNumberError(null);
+    setBusy(true);
+    try {
+      const result = await boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          ...(course.revision == null ? {} : { 'If-Match': `"r${course.revision}"` }),
+        },
+        body: JSON.stringify(lessonNumberBody(parsed)),
+      });
+      if (!result.success) {
+        setLessonNumberError(courseErrorText(locale, result));
+        reportFailure(courseText(locale, 'course.content.lessonNumberUpdateFailed'), result);
+        return;
+      }
+      await onReload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /** 展品排序：把这个展品和相邻的换位置，发本课时全部展品的新顺序。 */
   async function moveExhibit(exhibitId: string, direction: -1 | 1) {
     if (!activeLesson) return;
@@ -720,7 +794,7 @@ export function CourseContentSection({
   };
 
   const narrow = useNarrowLayout();
-  const lessonDragEnabled = !busy && canEdit && sortedLessons.length > 1;
+  const lessonDragEnabled = !busy && canEdit && sortedLessons.length > 1 && !customNumbering;
   /** 丢弃本地草稿：删掉存储记录，把当前 section 重置到最新服务器快照（不发任何服务器请求）。 */
   function discardDraft() {
     if (draftIdentity) removeDraft(draftIdentity);
@@ -803,78 +877,80 @@ export function CourseContentSection({
           const dragging = dragLessonId === lesson.id;
           const dropTarget = dropLessonId === lesson.id && !dragging;
           return (
-            <div
-              key={lesson.id}
-              data-testid="lesson-row"
-              data-lesson-id={lesson.id}
-              data-lesson-code={lesson.code}
-              onDragOver={(event) => {
-                if (!lessonDragEnabled) return;
-                event.preventDefault();
-                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-                if (dragLessonRef.current && dragLessonRef.current !== lesson.id && dropLessonId !== lesson.id) setDropLessonId(lesson.id);
-              }}
-              onDragLeave={(event) => {
-                if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-                if (dropLessonId === lesson.id) setDropLessonId(null);
-              }}
-              onDrop={(event) => {
-                if (!lessonDragEnabled) return;
-                event.preventDefault();
-                void dropLessonOn(lesson.id);
-              }}
-              style={{
-                display: 'flex',
-                alignItems: 'stretch',
-                gap: 4,
-                marginBottom: 6,
-                borderRadius: 8,
-                outline: dropTarget ? '2px solid #2B58C8' : 'none',
-                outlineOffset: 1,
-                opacity: dragging ? 0.5 : 1,
-              }}
-            >
-              <span
-                data-testid="lesson-drag-handle"
-                draggable={lessonDragEnabled}
-                aria-hidden="true"
-                title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
-                onDragStart={(event) => {
-                  if (!lessonDragEnabled) {
-                    event.preventDefault();
-                    return;
-                  }
-                  dragLessonRef.current = lesson.id;
-                  if (event.dataTransfer) {
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('text/plain', lesson.id);
-                  }
-                  setDragLessonId(lesson.id);
-                  setDropLessonId(null);
+            <div key={lesson.id} style={{ display: 'flex', alignItems: 'stretch', gap: 4, marginBottom: 6 }}>
+              {!customNumbering && (
+                <span
+                  data-testid="lesson-drag-handle"
+                  draggable={lessonDragEnabled}
+                  aria-hidden="true"
+                  title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
+                  onDragStart={(event) => {
+                    if (!lessonDragEnabled) {
+                      event.preventDefault();
+                      return;
+                    }
+                    dragLessonRef.current = lesson.id;
+                    if (event.dataTransfer) {
+                      event.dataTransfer.effectAllowed = 'move';
+                      event.dataTransfer.setData('text/plain', lesson.id);
+                    }
+                    setDragLessonId(lesson.id);
+                    setDropLessonId(null);
+                  }}
+                  onDragEnd={clearLessonDrag}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flex: '0 0 auto',
+                    width: 16,
+                    color: '#94A3B8',
+                    fontSize: 12,
+                    letterSpacing: -2,
+                    cursor: lessonDragEnabled ? 'grab' : 'default',
+                    userSelect: 'none',
+                  }}
+                >
+                  ⋮⋮
+                </span>
+              )}
+              <div
+                data-testid="lesson-row"
+                data-lesson-id={lesson.id}
+                data-lesson-code={lesson.code}
+                onDragOver={(event) => {
+                  if (!lessonDragEnabled) return;
+                  event.preventDefault();
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+                  if (dragLessonRef.current && dragLessonRef.current !== lesson.id && dropLessonId !== lesson.id) setDropLessonId(lesson.id);
                 }}
-                onDragEnd={clearLessonDrag}
+                onDragLeave={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                  if (dropLessonId === lesson.id) setDropLessonId(null);
+                }}
+                onDrop={(event) => {
+                  if (!lessonDragEnabled) return;
+                  event.preventDefault();
+                  void dropLessonOn(lesson.id);
+                }}
                 style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flex: '0 0 auto',
-                  width: 16,
-                  color: '#94A3B8',
-                  fontSize: 12,
-                  letterSpacing: -2,
-                  cursor: lessonDragEnabled ? 'grab' : 'default',
-                  userSelect: 'none',
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  borderRadius: 8,
+                  outline: dropTarget ? '2px solid #2B58C8' : 'none',
+                  outlineOffset: 1,
+                  opacity: dragging ? 0.5 : 1,
                 }}
               >
-                ⋮⋮
-              </span>
-              <button type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', flex: 1, minWidth: 0, textAlign: 'left', marginBottom: 0, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
-                <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                  <span style={{ fontWeight: 600 }}>{lesson.sortOrder}. {title}</span>
-                  <span>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
-                </span>
-                <span style={{ display: 'block', fontSize: 11, color: '#5A6577', marginTop: 2 }}>{meta}</span>
-              </button>
+                <button type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', flex: 1, minWidth: 0, textAlign: 'left', marginBottom: 0, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
+                  <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                    <span style={{ fontWeight: 600 }}>{customNumbering ? lessonNumberOf(lesson) : lesson.sortOrder}. {title}</span>
+                    <span>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
+                  </span>
+                  <span style={{ display: 'block', fontSize: 11, color: '#5A6577', marginTop: 2 }}>{meta}</span>
+                </button>
+              </div>
             </div>
           );
         })}
@@ -916,7 +992,7 @@ export function CourseContentSection({
           <div style={{ ...card, marginTop: 0, padding: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
               <div>
-                <h2 className="course-ui-blockTitle">{courseText(locale, 'course.content.lesson')} {activeLesson.sortOrder} · {displayLessonTitle(activeLesson, contentLanguage)}</h2>
+                <h2 className="course-ui-blockTitle">{courseText(locale, 'course.content.lesson')} {activeLessonNumber} · {displayLessonTitle(activeLesson, contentLanguage)}</h2>
                 <div style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{activeLesson.code} · {activeLesson.id}</div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -937,8 +1013,12 @@ export function CourseContentSection({
                 <Chip tone={activeLesson.applicationTest ? 'green' : 'grey'}>{courseText(locale, 'course.content.application')} {activeLesson.applicationTest ? '✓' : '—'}</Chip>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(-1)}>↑</button>
-                <button type="button" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(1)}>↓</button>
+                {!customNumbering && (
+                  <>
+                    <button type="button" data-testid="lesson-move-up" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(-1)}>↑</button>
+                    <button type="button" data-testid="lesson-move-down" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(1)}>↓</button>
+                  </>
+                )}
                 <button type="button" style={{ ...dangerBtn, padding: '4px 8px' }} disabled={busy} onClick={() => void deleteLesson()}>{courseText(locale, 'course.content.remove')}</button>
               </div>
             </div>
@@ -946,10 +1026,40 @@ export function CourseContentSection({
 
           <div style={{ ...card, marginTop: 14, padding: 16 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>{courseText(locale, 'course.content.lessonInfo')}</h3>
+            {customNumbering && (
+              <div data-testid="lesson-number-editor" style={{ marginTop: 10, maxWidth: 360 }}>
+                <Field label={courseText(locale, 'course.content.lessonNumber')} hint={courseText(locale, 'course.content.lessonNumberHint')}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                      data-testid="lesson-number-input"
+                      type="number"
+                      min={1}
+                      max={9999}
+                      step={1}
+                      value={lessonNumberInput}
+                      disabled={busy || !canEdit}
+                      onChange={(event) => { setLessonNumberInput(event.target.value); setLessonNumberError(null); }}
+                      aria-invalid={lessonNumberError ? true : undefined}
+                      style={{ ...inputStyle, ...(lessonNumberError ? { border: '1px solid #b42318' } : {}) }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="save-lesson-number"
+                      style={buttonStyle}
+                      disabled={busy || !canEdit || lessonNumberInput.trim() === String(activeLessonNumber)}
+                      onClick={() => void saveLessonNumber()}
+                    >
+                      {courseText(locale, 'course.content.saveLessonNumber')}
+                    </button>
+                  </div>
+                  {lessonNumberError && <div role="alert" data-testid="lesson-number-error" style={{ color: '#b42318' }}>{lessonNumberError}</div>}
+                </Field>
+              </div>
+            )}
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16, marginTop: 10 }}>
               <div>
                 <label style={labelStyle}>{courseText(locale, 'course.content.english')}</label>
-                <Field label={courseText(locale, 'course.content.lessonId')} hint={t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
+                <Field label={courseText(locale, 'course.content.lessonId')} hint={customNumbering ? t(locale as Locale, 'course.ui.lessonIdAuto') : t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
                 <Field label={courseText(locale, 'course.content.lessonTitleRequired')}><input data-testid="lesson-title-en" value={lessonTitleEn} onChange={(event) => setLessonTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleEnIssue}</IssueText></Field>
                 <Field label={courseText(locale, 'course.content.lessonDescription')}><textarea data-testid="lesson-desc-en" rows={2} value={lessonDescEn} onChange={(event) => setLessonDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descEnIssue}</IssueText></Field>
               </div>
@@ -1149,7 +1259,7 @@ export function CourseContentSection({
                         const timeInvalid = Boolean(rowError || (timeIssue && !beyondHint?.neutral));
                         return (
                           <div key={point.id ?? point.clientId ?? `new-${index}`} data-testid="point-row" data-issue-row={rowKey} style={{ display: 'grid', gridTemplateColumns: '70px minmax(0, 1fr) 110px 40px', gap: 8, marginTop: 8, alignItems: 'center' }}>
-                            <span style={{ fontSize: 12, color: '#5A6577' }}>{point.code ?? `${activeLesson.sortOrder}.${index + 1}`}</span>
+                            <span style={{ fontSize: 12, color: '#5A6577' }}>{point.code ?? `${activeLessonNumber}.${index + 1}`}</span>
                             {visibleSegments.length > 1 && <select aria-label={courseText(locale, 'course.content.learningPointVideo')} value={point.videoSegmentId ?? visibleSegments[0].id} onChange={(event) => setVideoLps((rows) => rows.map((item, i) => i === index ? { ...item, videoSegmentId: event.target.value } : item))} style={{ ...inputStyle, gridColumn: '1 / -1' }}>
                               {visibleSegments.map((segment, index) => <option key={segment.id} value={segment.id}>{index + 1}. {segment.originalName ?? courseText(locale, 'course.content.video')}</option>)}
                             </select>}

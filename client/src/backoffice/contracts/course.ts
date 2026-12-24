@@ -113,6 +113,8 @@ export type Lesson = {
   id: string;
   code: string;
   sortOrder: number;
+  /** 服务端按 Lesson ID 尾部数字派生的有效编号（所有环境都返回）。 */
+  lessonNumber?: number;
   localizations: LessonLocalization[];
   exhibits: Exhibit[];
   readings: Reading[];
@@ -280,6 +282,8 @@ export type PreviewLesson = {
   id: string;
   code: string;
   index: number;
+  /** Sandbox 下按 Lesson Number 展示；旧数据/非 Sandbox 缺省时回退 index。 */
+  lessonNumber?: number;
   title: string;
   description: string | null;
   videoAssetId: string | null;
