@@ -46,6 +46,7 @@ export type NotificationTemplate = {
   channels: NotificationChannel[];
   locked: boolean;
   enabled: boolean;
+  emailEnabled?: boolean;
   triggerText: string;
   recipientText: string;
   sendsText: string;

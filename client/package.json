@@ -11,7 +11,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "audit:i18n": "node scripts/i18n-audit.cjs",
-    "lint": "oxlint",
+    "lint": "oxlint && node scripts/lint-course-ui.mjs",
     "preview": "vite preview",
     "test:e2e:students": "node --test e2e/students.e2e.test.mjs",
     "test:e2e:course-layout": "node --test e2e/course-layout.e2e.test.mjs",

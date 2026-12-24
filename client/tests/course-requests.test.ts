@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
+import { parseInfoDraft, mergeInfoDraft, infoDraftOf } from '../src/backoffice/pages/course-editor/drafts/infoDraft'
+import type { CourseDetail } from '../src/backoffice/contracts/course'
+
 import {
   createCourseBody,
   exhibitOrderBody,
@@ -47,6 +50,36 @@ describe('informationBody', () => {
       assert.ok(side.provides.every((item) => typeof item === 'string'))
       assert.ok(side.whatYouLearn.every((item) => typeof item === 'string'))
     }
+  })
+
+  test('keeps the optional professor separate from the licensor, and never clears it for older clients', () => {
+    const original = informationBody(draft)
+    assert.ok(!Object.hasOwn(original.localizations['en-GB'], 'professorName'))
+    const { localizations } = informationBody({
+      ...draft, licensorEn: 'Academy', professorNameEn: '  A. Lee  ', professorNameZh: ' ',
+    })
+    assert.equal(localizations['en-GB'].professorName, 'A. Lee')
+    assert.equal(localizations['en-GB'].licensor, 'Academy')
+    assert.equal(localizations['zh-CN'].professorName, null)
+    assert.deepEqual(localizations['en-GB'].provides, ['Provide A', 'Provide B'])
+  })
+
+  test('restoring an old draft preserves new server names and merges edits per locale', () => {
+    const raw = { ...draft, providesRows: [] }
+    const base = parseInfoDraft(raw)
+    assert.ok(base)
+    const server = infoDraftOf({ localizations: [
+      { language: 'en-GB', professorName: 'A. Lee', licensor: 'Academy' },
+      { language: 'zh-CN', professorName: '李老师' },
+    ] } as CourseDetail)
+    const merged = mergeInfoDraft({ ...base, titleZh: '课程' }, base, server)
+    assert.equal(merged.professorNameEn, 'A. Lee')
+    assert.equal(merged.professorNameZh, '李老师')
+    assert.equal(merged.titleZh, '课程')
+    assert.equal(parseInfoDraft({ ...raw, professorNameZh: 42 }), null)
+    const edit = parseInfoDraft({ ...raw, professorNameZh: '新姓名' })
+    assert.ok(edit)
+    assert.equal(mergeInfoDraft(edit, base, server).professorNameZh, '新姓名')
   })
 
   test('sends licenses independently without replacing provided items', () => {

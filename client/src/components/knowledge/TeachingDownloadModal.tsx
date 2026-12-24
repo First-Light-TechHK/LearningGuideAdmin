@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useActionLock } from '../../lib/useActionLock'
 import { Button, Input, Space, Tabs } from '../ui'
 import { teachingCardsApi, teachingSheetNames, type TeachingSheetKind } from '../../api/teachingCards'
-import { saveFileDownload } from '../../api/fileDownload'
+import { useFileTransfer } from './FileTransfer'
 import { useKText } from './i18n'
 import { teachingImportErrors } from './teachingImportMessages'
 import { TEACHING_TRANSFER_PAGE_SIZE, TeachingTransferPagination, TeachingTransferSection, TeachingTransferStep, type TransferContentProps } from './TeachingTransferStep'
@@ -20,6 +20,7 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
   const [activeKind, setActiveKind] = useState<TeachingSheetKind | undefined>(() => (groups.find(group => group.entries.length) ?? groups[0])?.kind)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
+  const transfer = useFileTransfer(courseId)
   const actions = useActionLock()
   const selectedEntries = entries.filter(entry => selected.has(entry.id))
   const group = groups.find(group => group.kind === activeKind)
@@ -43,12 +44,16 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
     const unlock = actions.acquire()
     if (!unlock) return
     setBusy(true)
+    const job = transfer.begin('Teaching Entries.xlsx', 'planning')
     try {
-      setPlan(await teachingCardsApi.previewDownload(courseId, sheets))
+      const result = await teachingCardsApi.previewDownload(courseId, sheets)
+      if (!job.current()) return
+      setPlan(result)
       confirm()
     } catch (cause) {
       setError(teachingImportErrors(text, cause).join('\n'))
     } finally {
+      job.finish()
       setBusy(false)
       unlock()
     }
@@ -73,9 +78,8 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
     setBusy(true)
     setError('')
     try {
-      saveFileDownload(plan ? await teachingCardsApi.downloadWorkbook(courseId, sheets, plan.digest) :
-        await teachingCardsApi.downloadWorkbook(courseId, sheets))
-      close()
+      if (await transfer.download('Teaching Entries.xlsx',
+        options => teachingCardsApi.downloadWorkbook(courseId, sheets, plan?.digest, options))) close()
     } catch (cause) {
       setError(teachingImportErrors(text, cause).join('\n'))
     } finally {
@@ -85,7 +89,7 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
   }
 
 
-  if (stage === 'prepare') return <TeachingTransferStep back={back} close={close} scrollBody={false}
+  if (stage === 'prepare') return <TeachingTransferStep progress={transfer.progress} back={back} close={close} busy={busy} scrollBody={false}
     action={() => void prepare()} disabled={!selectedEntries.length} label={text('batchTeaching.stepNext')}>
     <TeachingTransferSection title={text('batchTeaching.downloadableEntries')} actions={entries.length > 0 && <Space wrap>
       <span className="teaching-transfer-muted" role="status">{text('batchTeaching.selectedEntries', { count: selectedEntries.length, total: entries.length })}</span>
@@ -133,7 +137,7 @@ export function TeachingDownload({ courseId, groups, close, stage, busy, setBusy
     </TeachingTransferSection>
   </TeachingTransferStep>
 
-  return <TeachingTransferStep back={back} close={close} busy={busy} action={() => void download()}
+  return <TeachingTransferStep progress={transfer.progress} back={back} close={close} busy={busy} action={() => void download()}
     label={text('batchTeaching.downloadCount', { count: total })} disabled={!selectedEntries.length}>
     <TeachingTransferSection title={text('batchTeaching.downloadContent')}>
       <dl className="teaching-transfer-inset teaching-transfer-summary">

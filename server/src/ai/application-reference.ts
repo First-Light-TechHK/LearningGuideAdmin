@@ -113,6 +113,11 @@ export async function assessmentSource(
 ) {
   const { courseVersionId, lessonId, contentLanguage, question } = input;
   if (courseVersionId === undefined && lessonId === undefined) {
+    if (
+      input.assessmentId !== undefined ||
+      input.applicationQuestionId !== undefined
+    )
+      throw new ConflictException('ASSESSMENT_SOURCE_INVALID');
     if (sync && !course.currentReleaseId)
       throw new ConflictException('NO_LIVE_RELEASE');
     const releaseId =
@@ -143,12 +148,26 @@ export async function assessmentSource(
     courseVersionId,
     lessonId,
     contentLanguage,
+    ...(input.assessmentId !== undefined ? [input.assessmentId] : []),
   );
   const canonical = (s: string) => s.replace(/\r\n?/g, '\n').trim();
-  if (input.applicationQuestionId && !published?.questions) throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
-  const matches = published?.questions?.filter(q => (input.applicationQuestionId ? q.id === input.applicationQuestionId : canonical(q.question) === canonical(question)));
-  if (matches && matches.length !== 1) throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
-  const test = matches ? { ...published!, scenario: matches[0].question, referenceAnswer: matches[0].referenceAnswer } : published;
+  const rows = published?.questions;
+  const matches = rows?.filter((q) => q.id === input.applicationQuestionId);
+  if (
+    rows
+      ? !input.applicationQuestionId || matches?.length !== 1
+      : input.applicationQuestionId !== undefined
+  )
+    throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
+  const row = matches?.[0];
+  const test = row
+    ? {
+        scenario: row.question,
+        referenceAnswer: row.referenceAnswer,
+        assessmentCriteria:
+          row.assessmentCriteria ?? published?.assessmentCriteria,
+      }
+    : published;
 
   if (
     !test?.referenceAnswer.trim() ||
@@ -160,11 +179,30 @@ export async function assessmentSource(
   const release = releaseId
     ? await loadTutorRelease(knowledge, course.id, releaseId, true)
     : undefined;
-  const assessmentCriteria = test.assessmentCriteria?.trim() || undefined;
+  const authored = test.assessmentCriteria?.trim() || undefined;
+  const assessmentCriteria =
+    input.assessmentId === undefined
+      ? authored
+      : authored
+          ?.split(/\r\n?|\n/)
+          .filter((line) => line.trim())
+          .join('\n');
   const bindingId = createHash('sha256')
     .update(
       JSON.stringify([
-        'course.v1',
+        // Existing submissions without a test identity keep their original binding.
+        ...(input.assessmentId === undefined
+          ? ['course.v1']
+          : [
+              'course.v2',
+              courseVersionId,
+              input.assessmentId,
+              row?.assessmentCriteria
+                ? 'question'
+                : assessmentCriteria
+                  ? 'default'
+                  : 'general',
+            ]),
         ref.key,
         lessonId,
         contentLanguage,
@@ -176,7 +214,8 @@ export async function assessmentSource(
       ]),
     )
     .digest('hex');
-  if (identity?.bindingId && identity.bindingId !== bindingId)
+  const expected = identity?.bindingId ?? input.bindingId;
+  if (expected !== undefined && expected !== bindingId)
     throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
   const binding: AssessmentReference = {
     status: 'available',
@@ -185,5 +224,10 @@ export async function assessmentSource(
     assessmentCriteria,
     bindingId,
   };
-  return { release, releaseId, binding };
+  // An old link identifies a prompt, not a particular row with that prompt.
+  const uniquePrompt =
+    !rows ||
+    rows.filter((q) => canonical(q.question) === canonical(question)).length ===
+      1;
+  return { release, releaseId, binding, uniquePrompt };
 }

@@ -7,12 +7,14 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { Request, Response } from 'express';
 import { ApiErrorResponse } from '../interfaces/api-response.interface';
 import { ProblemJsonFilter } from './problem-json.filter';
 
 /** Portal → Admin 的 Helpdesk 集成接口：错误一律 RFC 9457（即使在进入控制器前就失败）。 */
 const HELPDESK_INTEGRATION_PATH = /^\/api\/integration\/helpdesk(\/|$)/i;
+const COURSE_PATH = /^\/api\/backoffice\/courses(?:\/|$)/i;
 
 /** 异常响应体里已有固定去处的键，不再放进 details。 */
 const RESERVED_BODY_KEYS = new Set(['code', 'message', 'error', 'statusCode']);
@@ -35,10 +37,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     // 2026-10-28：请求体解析失败、路由不存在等发生在控制器之外的错误，
     // 对 Helpdesk 集成接口同样输出 problem+json（其余接口行为不变）
-    const path =
-      typeof ctx.getRequest === 'function'
-        ? ctx.getRequest<Request | undefined>()?.path
-        : undefined;
+    const request = ctx.getRequest?.<Request | undefined>();
+    const path = request?.path;
     if (typeof path === 'string' && HELPDESK_INTEGRATION_PATH.test(path)) {
       this.problemFilter.catch(exception, host);
       return;
@@ -48,7 +48,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let code = 'INTERNAL_ERROR';
     let message = '服务器内部错误';
 
-    if (exception instanceof HttpException) {
+    const courseRequest = typeof path === 'string' && COURSE_PATH.test(path);
+    if (courseRequest && this.isEntityTooLarge(exception)) {
+      // The course upload policy varies by media type and by deployment.
+      // The document importer’s fixed 15 MB message does not apply here.
+      status = HttpStatus.PAYLOAD_TOO_LARGE;
+      code = 'COURSE_PAYLOAD_TOO_LARGE';
+      message = 'The course request exceeds the accepted size.';
+    } else if (exception instanceof HttpException) {
       // HttpException 按状态码映射业务错误码
       status = exception.getStatus();
       if (status === Number(HttpStatus.PAYLOAD_TOO_LARGE)) {
@@ -101,7 +108,15 @@ export class AllExceptionsFilter implements ExceptionFilter {
     // 服务器日志记录原始错误（含堆栈），仅落日志、不进响应。
     // 按状态码区分级别：5xx 服务器故障用 error（需告警），4xx 客户端错误用 warn
     // （会话过期 401、越权 403、资源不存在 404 等属正常业务场景，不应误报为故障）。
-    const logMsg = `请求处理异常 [${status}] ${
+    // Correlate an editor error with this request, never with a client-supplied
+    // identifier or the idempotency key of a study command.
+    const requestId = courseRequest ? randomUUID() : undefined;
+    if (requestId) response.setHeader('X-Request-Id', requestId);
+    const route = (request?.route as { path?: unknown } | undefined)?.path;
+    const context = requestId
+      ? `[${requestId}] ${request?.method ?? ''} ${typeof route === 'string' ? route : 'courses'} ${code} `
+      : '';
+    const logMsg = `${context}请求处理异常 [${status}] ${
       exception instanceof Error ? exception.message : String(exception)
     }`;
     if (status >= Number(HttpStatus.INTERNAL_SERVER_ERROR)) {

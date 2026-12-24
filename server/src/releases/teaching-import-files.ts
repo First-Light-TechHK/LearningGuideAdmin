@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import { Readable } from 'node:stream';
 import sharp from 'sharp';
 import * as XLSX from 'xlsx';
+import { tableSheet, tableRows } from './teaching-table-sheet';
 import type { SheetRow } from './teaching-sheet-rows';
 import { referenceDocument } from './teaching-reference-document';
 import { prepareKnowledgeImage } from '../files/knowledge-image';
@@ -78,6 +79,11 @@ const workbookDefinitions = {
     en: ['Course reference number', 'Name', 'Explanation', 'Formula'],
     zh: ['课程引用编号', '名称', '解释', '公式'],
   },
+  table: {
+    name: 'Table References',
+    en: ['Course reference number', 'Name', 'Explanation', 'Table'],
+    zh: ['课程引用编号', '名称', '解释', '表格'],
+  },
   book: {
     name: 'Reading List',
     en: [
@@ -94,11 +100,11 @@ export type WorkbookKind = keyof typeof workbookDefinitions;
 export const workbookKinds = Object.keys(workbookDefinitions) as WorkbookKind[];
 export const isTextSheet = (kind: WorkbookKind): kind is SheetKind =>
   kind === 'concept' || kind === 'professor_qa';
-export type ReferenceSheetKind = 'image' | 'latex' | 'book';
+export type ReferenceSheetKind = 'image' | 'latex' | 'book' | 'table';
 export const isReferenceSheet = (
   kind: WorkbookKind,
 ): kind is ReferenceSheetKind =>
-  kind === 'image' || kind === 'latex' || kind === 'book';
+  kind === 'image' || kind === 'latex' || kind === 'book' || kind === 'table';
 const originHeader = '_TeachingEntryV1';
 export const workbookRowLimit = (kind: WorkbookKind) =>
   kind === 'image' ? 300 : TEACHING_BATCH_LIMIT;
@@ -110,6 +116,7 @@ const archiveMib = 256;
 const dependencySheet = '_TeachingReferences';
 const maximumDependencies = 1000;
 const workbookFormat = 1;
+const tableWorkbookFormat = 2;
 const workbookColumns = [0, 2, 1] as const;
 const definitionColumns = [0, 2] as const;
 
@@ -181,10 +188,22 @@ function writeWorkbook(
 ) {
   const book = XLSX.utils.book_new();
   const nativeRows = new Set(equations.map(({ row }) => row));
-  if (format !== undefined) book.Custprops = { TeachingWorkbookFormat: format };
-  const linked = sheets.some((sheet) => sheet.kind === 'misunderstanding');
+  if (format !== undefined)
+    book.Custprops = {
+      TeachingWorkbookFormat: sheets.some((s) => s.kind === 'table')
+        ? tableWorkbookFormat
+        : format,
+    };
   for (const { kind, rows, origins, purposes } of sheets) {
     const definition = workbookDefinitions[kind];
+    if (kind === 'table') {
+      XLSX.utils.book_append_sheet(
+        book,
+        tableSheet(rows, definition.name),
+        definition.name,
+      );
+      continue;
+    }
     const language = chinese ? 'zh' : 'en';
     const columns =
       kind === 'concept'
@@ -201,7 +220,7 @@ function writeWorkbook(
             : ' (optional)'
           : ''),
     );
-    const purpose = linked && kind === 'professor_qa';
+    const purpose = kind === 'professor_qa' && !!purposes;
     if (purpose) header.push('Socratic only');
     if (origins) header.push(originHeader);
     const sheet = XLSX.utils.aoa_to_sheet([
@@ -226,7 +245,8 @@ function writeWorkbook(
     sheet['!cols'] = Array.from({ length: header.length }, (_, i) => ({
       wch: i === 0 ? 35 : kind === 'latex' && i === 3 ? 85 : 65,
     }));
-    if (origins) {
+    if (purpose) sheet['!cols'][columns.length].hidden = true;
+    if (origins || purpose) {
       sheet['!cols'][header.length - 1].hidden = true;
       sheet['!autofilter'] = {
         ref: XLSX.utils.encode_range(
@@ -284,8 +304,9 @@ export function teachingWorkbook(
   rows: readonly string[][],
   chinese: boolean,
   dependencies?: ReadonlyMap<string, string>,
+  metadata?: Pick<SheetOutput, 'origins' | 'purposes'>,
 ) {
-  return writeWorkbook([{ kind, rows }], chinese, dependencies);
+  return writeWorkbook([{ kind, rows, ...metadata }], chinese, dependencies);
 }
 
 export function teachingWorkbookSheets(
@@ -381,6 +402,7 @@ async function openTeachingWorkbook(
     ...(includes && { sheets: includes }),
     type: 'buffer',
     dense: false,
+    cellNF: true,
     sheetStubs: true,
   });
   const dependencies = new Map<string, string>();
@@ -446,6 +468,7 @@ function readTeachingSheet(
   sheet: XLSX.WorkSheet,
   dependencies: Map<string, string>,
 ) {
+  if (kind === 'table') return tableRows(sheet, name, workbookRowLimit(kind));
   const cellAt = (r: number, c: number) =>
     sheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined;
   const keys = Object.keys(sheet)
@@ -541,6 +564,13 @@ function readTeachingSheet(
         values,
         errors,
         ...(origin && { origin }),
+        ...(kind === 'professor_qa' &&
+          columns.has(purposeColumn) && {
+            purposeCell: XLSX.utils.encode_cell({
+              r,
+              c: columns.get(purposeColumn)!,
+            }),
+          }),
         ...(purpose && { socraticOnly: purpose === 'yes' || purpose === '是' }),
         cells: definition.en.map((_, column) => {
           const c = columns.get(column);
@@ -604,7 +634,11 @@ export async function readTeachingWorkbookSheets(
     const format = (
       book.Custprops as { TeachingWorkbookFormat?: unknown } | undefined
     )?.TeachingWorkbookFormat;
-    if (format !== undefined && format !== workbookFormat)
+    if (
+      format !== undefined &&
+      format !== workbookFormat &&
+      format !== tableWorkbookFormat
+    )
       throw new TeachingImportError([{ code: 'workbookVersion' }]);
     const names = book.SheetNames.filter(
       (name) => name !== dependencySheet && name !== formulaSourceSheet,
@@ -808,6 +842,38 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
         ],
         images: [{ row: 0, bytes, extension: 'png' }],
       });
+    } else if (kind === 'table') {
+      sheets.push({
+        kind,
+        rows: [
+          [
+            'L1-T01',
+            'Population counts',
+            'Counts in each observation period',
+            JSON.stringify({
+              v: 1,
+              headers: ['Period', 'Hawks', 'Doves', 'Total'],
+              rows: [
+                ['01', 7, 3, 10],
+                ['02', 3, 7, 10],
+              ],
+            }),
+          ],
+          [
+            'L1-T02',
+            'Strategy shares',
+            'Shares for period 01',
+            JSON.stringify({
+              v: 1,
+              headers: ['Strategy', 'Share'],
+              rows: [
+                ['Hawk', { n: 0.7, format: '0%' }],
+                ['Dove', { n: 0.3, format: '0%' }],
+              ],
+            }),
+          ],
+        ],
+      });
     } else if (kind === 'latex') {
       sheets.push({
         kind,
@@ -849,6 +915,7 @@ export async function teachingWorkbookExample(kinds: readonly WorkbookKind[]) {
     else {
       const examples = [
         kinds.includes('latex') && '{{ref:L3-F01}}',
+        kinds.includes('table') && '{{ref:L1-T01}}',
         kinds.includes('image') && '{{ref:L3-I01}}',
         kinds.includes('book') && '{{ref:' + book[0] + '}}',
       ].filter(Boolean);

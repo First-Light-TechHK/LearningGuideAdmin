@@ -111,7 +111,7 @@ erDiagram
 **CourseLocalization（课程级多语言文本）**
 
 - `courseId` + `language`
-- `title`（≤30）、`shortDescription`（≤225）、`overview`（≤650）
+- `title`、`shortDescription` 采用课程信息页的建议长度。`overview` 按语言分别限制为 1000 个 Unicode 码点，所有本地化版本都检查，不限于学习语言。
 - `whatYouLearn Json`（最多 6 条）
 - `provides Json`（最多 6 条：preset 或 custom，含 icon、双语）
 
@@ -901,9 +901,9 @@ model CourseLocalization {
   courseId         String
   course           CommerceCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
   language         String                              // en-GB / zh-CN
-  title            String                              // <=30
-  shortDescription String?                             // <=225
-  overview         String?        @db.Text             // <=650
+  title            String
+  shortDescription String?
+  overview         String?        @db.Text             // 每种语言最多 1000 个 Unicode 码点，保留历史数据
   whatYouLearn     Json?                               // string[] <=6
   provides         Json?                               // [{type,key?,title,titleZh?,icon?}] <=6
 
@@ -1304,9 +1304,9 @@ model Course {
 | `course.category` | 是 | 必须是目标环境存在的分类名，否则导入报错（或按配置自动创建） |
 | `course.learningMode` | 是 | `VIDEO_AND_TEXT / VIDEO_ONLY / TEXT_ONLY`；与课时内容一致 |
 | `course.learningLanguages` | 是 | 至少 1；必须含 `defaultContentLanguage` |
-| `course.localized[lang].title` | 是 | ≤30 字符 |
-| `shortDescription` | 否 | ≤225 |
-| `overview` | 否 | ≤650 |
+| `course.localized[lang].title` | 是 | 建议英文 30、中文 14 字符 |
+| `shortDescription` | 否 | 建议英文 225、中文 100 字符 |
+| `overview` | 否 | 每种语言最多 1000 个 Unicode 码点。导入校验和确认写入均检查，超限报 COURSE_OVERVIEW_TOO_LONG，不截断原文 |
 | `whatYouLearn` | 否 | ≤6 条，每条 ≤55（英文）/≤25（中文，建议） |
 | `provides` | 否 | ≤6 条；`type=preset` 需 `key`，`type=custom` 需 `title` |
 

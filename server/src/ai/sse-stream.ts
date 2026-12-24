@@ -10,6 +10,7 @@ export async function pipeSse(
   gen: AsyncGenerator<string>,
   res: Response,
   metadata?: () => unknown,
+  errorFrame?: (error: unknown) => { error: string; code: string },
 ): Promise<void> {
   const first = await gen.next();
 
@@ -29,12 +30,14 @@ export async function pipeSse(
     const runtime = metadata?.();
     write(runtime ? { done: true, runtime } : { done: true });
   } catch (err) {
-    write({
-      error:
-        err instanceof HttpException
-          ? err.message
-          : 'AI 服务暂时不可用，请稍后重试',
-    });
+    write(
+      errorFrame?.(err) ?? {
+        error:
+          err instanceof HttpException
+            ? err.message
+            : 'AI 服务暂时不可用，请稍后重试',
+      },
+    );
   } finally {
     res.end();
   }
@@ -45,12 +48,18 @@ export async function pipeSseWithAbort(
   createGenerator: (signal: AbortSignal) => AsyncGenerator<string>,
   res: Response,
   metadata?: () => unknown,
+  errorFrame?: (error: unknown) => { error: string; code: string },
 ): Promise<void> {
   const controller = new AbortController();
   const abort = () => controller.abort();
   res.once('close', abort);
   try {
-    await pipeSse(createGenerator(controller.signal), res, metadata);
+    await pipeSse(
+      createGenerator(controller.signal),
+      res,
+      metadata,
+      errorFrame,
+    );
   } finally {
     res.off('close', abort);
   }

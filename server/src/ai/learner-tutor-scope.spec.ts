@@ -1,4 +1,8 @@
-import { ConflictException, ValidationPipe } from '@nestjs/common';
+import {
+  ConflictException,
+  GatewayTimeoutException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Server } from 'node:http';
 import request from 'supertest';
@@ -8,6 +12,61 @@ import { PrismaKnowledgeClient } from '../ks/prisma-knowledge.client';
 import { AiChatService } from './ai-chat.service';
 import { AiConfigService } from './ai-config.service';
 import { UserAiController } from './ai.controller';
+
+it('correlates personal chat requests and sends safe failure codes after streaming starts', async () => {
+  const ids: (string | undefined)[] = [];
+  let timeout = true;
+  const moduleRef = await Test.createTestingModule({
+    controllers: [UserAiController],
+    providers: [
+      { provide: AiConfigService, useValue: {} },
+      {
+        provide: AiChatService,
+        useValue: {
+          async *streamLearnerChat(
+            _dto: unknown,
+            _signal: AbortSignal,
+            _done: unknown,
+            id?: string,
+          ) {
+            ids.push(id);
+            yield await Promise.resolve('partial');
+            if (timeout) throw new GatewayTimeoutException('internal details');
+            throw new Error('internal details');
+          },
+        },
+      },
+    ],
+  }).compile();
+  const app = moduleRef.createNestApplication({ logger: false });
+  await app.init();
+  try {
+    const send = (id: string, channel = 'portal') =>
+      request(app.getHttpServer() as Server)
+        .post('/user/ai/chat-stream')
+        .set('X-Tutor-Request-Id', id)
+        .send({ channel })
+        .expect(200);
+    const valid = '11acb2ff-4b33-43a0-aa3c-73a54a3cfbc6';
+    const first = await send(valid);
+    expect(first.headers['x-tutor-request-id']).toBe(valid);
+    expect(ids[0]).toBe(valid);
+    expect(first.text).toContain('AI_TUTOR_UPSTREAM_TIMEOUT');
+    expect(first.text).not.toMatch(/internal details|"done"/);
+    timeout = false;
+    const fallback = await send('not-a-uuid');
+    expect(ids[1]).toMatch(/^[a-f0-9-]{36}$/);
+    expect(fallback.headers['x-tutor-request-id']).toBe(ids[1]);
+    expect(fallback.text).toContain('KS_TUTOR_STREAM_ERROR');
+    expect(fallback.text).not.toMatch(/internal details|"done"/);
+    const group = await send(valid, 'study-group');
+    expect(ids[2]).toBeUndefined();
+    expect(group.headers['x-tutor-request-id']).toBeUndefined();
+    expect(group.text).not.toContain('"code"');
+  } finally {
+    await app.close();
+  }
+});
 
 const slug = 'modeling-life';
 const commerceId = 'a6fd0ad8-3a52-4b58-a31f-65dd9dc169fc';

@@ -1,4 +1,5 @@
 import { CourseAuthoringService } from './course-authoring.service';
+import { draftRevision } from './draft-revision';
 import { readSheetTable } from './sheet-table';
 import type { CommerceCourseConfig } from './commerce.config';
 
@@ -56,6 +57,7 @@ function makeTxMock(options?: {
     $executeRaw: jest.fn().mockResolvedValue(1),
     commerceCourse: {
       findUniqueOrThrow: jest.fn().mockResolvedValue({
+        code: 'C001',
         defaultContentLanguage: options?.defaultContentLanguage ?? 'en-GB',
         learningLanguages: options?.learningLanguages ?? ['en-GB', 'zh-CN'],
       }),
@@ -95,6 +97,10 @@ function makeTxMock(options?: {
         createdExhibits.push(data);
         return Promise.resolve({ id: 'exhibit-1', ...data });
       }),
+    },
+    recommendedReading: {
+      groupBy: jest.fn().mockResolvedValue([]),
+      create: jest.fn(({ data }: { data: Record<string, unknown> }) => Promise.resolve(data)),
     },
     knowledgeQuestion: {
       count: jest.fn(() => Promise.resolve(createdKnowledge.length)),
@@ -158,6 +164,231 @@ function makeTxMock(options?: {
   };
 }
 
+describe('spreadsheet import draft revisions', () => {
+  const csv = (text: string) => ({
+    originalname: 'import.csv',
+    buffer: Buffer.from(text),
+  });
+  const readingHeader = 'Lesson ID,Type,Title,Author,Why\n';
+  const questionHeader = 'Lesson ID,Type,Question,Reference answer\n';
+
+  it.each(['', 'L001,,,,'])(
+    'keeps the current revision on a zero-lesson course for template row "%s"',
+    async (row) => {
+      const { prisma, tx } = makeTxMock({
+        lessons: [],
+        learningLanguages: ['en-GB'],
+      });
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const confirmed = jest.fn();
+      const revision = draftRevision('editor', 1, confirmed);
+      await expect(
+        service.importReadings('course-1', csv(readingHeader + row), revision),
+      ).resolves.toEqual({ rowsRead: 0, added: 0, byLesson: [], errors: [] });
+      await expect(
+        service.importUnderstanding(
+          'course-1',
+          'en-GB',
+          csv(questionHeader + row),
+          undefined,
+          revision,
+        ),
+      ).resolves.toEqual({ added: 0, byLesson: {}, errors: [] });
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+      expect(confirmed.mock.calls).toEqual([[1], [1]]);
+    },
+  );
+
+  it('returns row errors and filters other lessons without marking a draft', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const readings = await service.importReadings(
+      'course-1',
+      csv(readingHeader + 'L001,Podcast,A,B,C'),
+    );
+    expect(readings).toMatchObject({
+      rowsRead: 1,
+      added: 0,
+      errors: [{ row: 2 }],
+    });
+    const questions = await service.importUnderstanding(
+      'course-1',
+      'en-GB',
+      csv(questionHeader + 'L001,Knowledge,Q,\nL002,Knowledge,Q,A'),
+      'l1',
+    );
+    expect(questions).toMatchObject({
+      added: 0,
+      errors: [{ row: 2, message: 'Reference answer is empty' }],
+    });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(tx.knowledgeQuestion.create).not.toHaveBeenCalled();
+    expect(tx.recommendedReading.create).not.toHaveBeenCalled();
+  });
+
+  it('checks stale revisions, missing courses and disabled languages even on empty templates', async () => {
+    const { prisma, tx } = makeTxMock({ learningLanguages: ['en-GB'] });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const confirmed = jest.fn();
+    await expect(
+      service.importReadings(
+        'course-1',
+        csv(readingHeader),
+        draftRevision('editor', 0, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'COURSE_STALE' },
+    });
+    await expect(
+      service.importUnderstanding(
+        'course-1',
+        'zh-CN',
+        csv(questionHeader),
+        undefined,
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' },
+    });
+    tx.$queryRaw.mockResolvedValueOnce([]);
+    await expect(
+      service.importUnderstanding(
+        'missing',
+        'en-GB',
+        csv(questionHeader),
+        undefined,
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'COURSE_NOT_FOUND' },
+    });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(confirmed).not.toHaveBeenCalled();
+  });
+
+  it.each(['readings', 'questions'])(
+    'advances once for a mixed %s import with multiple accepted rows',
+    async (kind) => {
+      const { prisma, tx } = makeTxMock();
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const confirmed = jest.fn();
+      const revision = draftRevision('editor', 1, confirmed);
+      const result =
+        kind === 'readings'
+          ? await service.importReadings(
+              'course-1',
+              csv(
+                readingHeader +
+                  'L001,Book,A,B,C\nL002,Other,D,E,F\nL002,Podcast,G,H,I',
+              ),
+              revision,
+            )
+          : await service.importUnderstanding(
+              'course-1',
+              'en-GB',
+              csv(
+                questionHeader +
+                  'L001,Knowledge,Q,A\nL002,Knowledge,Q,A\nL002,Knowledge,Q,',
+              ),
+              undefined,
+              revision,
+            );
+      expect(result).toMatchObject({ added: 2, errors: [{ row: 4 }] });
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(tx.commerceCourse.update).toHaveBeenCalledTimes(1);
+      expect(confirmed.mock.calls).toEqual([[2]]);
+    },
+  );
+
+  it('does not confirm a revision when an insert fails', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const confirmed = jest.fn();
+    tx.recommendedReading.create.mockRejectedValueOnce(
+      new Error('insert failed'),
+    );
+    await expect(
+      service.importReadings(
+        'course-1',
+        csv(readingHeader + 'L001,Book,A,B,C'),
+        draftRevision('editor', 1, confirmed),
+      ),
+    ).rejects.toThrow('insert failed');
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    expect(confirmed).not.toHaveBeenCalled();
+  });
+});
+
+describe('CourseAuthoringService spreadsheet identity checks', () => {
+  it('rejects a reused Lesson ID from another course without touching draft metadata', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importReadings('course-1', {
+      originalname: 'readings.csv',
+      buffer: Buffer.from([
+        'Course ID,Lesson ID,Type,Title,Author,Why',
+        'C001,L001,Book,One,Ann,Intro',
+        '',
+        'W001,L001,Book,Two,Bob,Intro',
+      ].join('\n')),
+    });
+    expect(result).toEqual({
+      rowsRead: 2, added: 0, byLesson: [],
+      errors: [{ row: 4, message: 'Row 4 · Course ID W001 does not match C001' }],
+    });
+    expect(tx.recommendedReading.create).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+
+  it('accepts a Lesson-only import, retaining ordinary row errors and successful rows', async () => {
+    const { prisma, tx } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const result = await service.importReadings('course-1', {
+      originalname: 'readings.csv',
+      buffer: Buffer.from([
+        'Lesson,Type,Title,Author,Why',
+        'Lesson 2,Paper,One,Ann,Intro',
+        '',
+        'Lesson 1,Podcast,Two,Bob,Intro',
+      ].join('\n')),
+    });
+    expect(result).toEqual({
+      rowsRead: 2, added: 1, byLesson: [{ lessonCode: 'L002', added: 1 }],
+      errors: [{ row: 4, message: 'Row 4 · Type must be Book, Article, Paper or Other' }],
+    });
+    expect(tx.recommendedReading.create).toHaveBeenCalledTimes(1);
+    expect(tx.recommendedReading.create.mock.calls[0][0]).toMatchObject({
+      data: { lessonId: 'l2', type: 'PAPER', title: 'One' },
+    });
+  });
+});
+
 describe('CourseAuthoringService.saveApplicationTest', () => {
   const body = {
     enabled: true,
@@ -218,6 +449,34 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
     ] });
   });
 
+  it('distinguishes an older editor from an explicit return to inheritance', async () => {
+    const { prisma, tx, updatedApps } = makeTxMock();
+    const row = { id: 'stable', question: 'Q', referenceAnswer: 'A' };
+    tx.applicationTest.findUnique.mockResolvedValue({
+      id: 'test',
+      questions: [{ ...row, assessmentCriteria: 'Original' }],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const save = (assessmentCriteria?: string | null) =>
+      service.saveApplicationTest('course-1', 'l1', {
+        ...body,
+        questions: [{ ...row, assessmentCriteria }],
+      });
+    await save();
+    await save(null);
+    await expect(save('  ')).rejects.toMatchObject({ status: 400 });
+    expect(updatedApps[0].data).toMatchObject({
+      questions: [{ ...row, assessmentCriteria: 'Original' }],
+    });
+    expect((updatedApps[1].data as { questions: unknown[] }).questions).toEqual(
+      [row],
+    );
+  });
+
   it('rejects invalid question IDs even when disabling the test', async () => {
     const { prisma, createdApps } = makeTxMock();
     const service = new CourseAuthoringService(prisma as never, {} as never, config);
@@ -247,7 +506,7 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
 });
 
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
-  it('downloads a UTF-8 BOM CSV with five columns and one row per active lesson', async () => {
+  it('downloads a UTF-8 BOM CSV with the assessment columns and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
     const service = new CourseAuthoringService(
       prisma as never,
@@ -259,10 +518,10 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
     expect(lines[0]).toBe(
-      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria',
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria,Question ID,Question order,Question criteria,Use default',
     );
-    expect(lines[1]).toBe('C001,L001,,,,');
-    expect(lines[2]).toBe('C001,L002,,,,');
+    expect(lines[1]).toBe('C001,L001,,,,,,,,');
+    expect(lines[2]).toBe('C001,L002,,,,,,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
@@ -272,8 +531,111 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       'Question',
       'Reference answer',
       'Assessment criteria',
+      'Question ID',
+      'Question order',
+      'Question criteria',
+      'Use default',
     ]);
     expect(table.rows).toHaveLength(2);
+  });
+
+  it('round-trips saved question IDs, order and multiline criteria only in the original language', async () => {
+    const test = {
+      id: 'test',
+      code: 'A001',
+      language: 'en-GB',
+      enabled: true,
+      assessmentCriteria: 'Shared',
+      questions: [
+        {
+          id: 'b',
+          question: 'Same',
+          referenceAnswer: '30%',
+          assessmentCriteria: 'Count three\nDivide by ten',
+        },
+        { id: 'a', question: 'Same', referenceAnswer: '70%' },
+      ],
+    };
+    const lesson = {
+      id: 'l1',
+      code: 'L001',
+      course: { code: 'C001' },
+      sortOrder: 1,
+      applicationTests: [test],
+    };
+    const { prisma, updatedApps, createdApps } = makeTxMock({
+      lessons: [lesson],
+    });
+    Object.assign(prisma.lesson, {
+      findFirstOrThrow: jest.fn().mockResolvedValue(lesson),
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const file = {
+      originalname: 'saved.xlsx',
+      buffer: await service.downloadApplicationQuestions(
+        'course-1',
+        'l1',
+        'en-GB',
+      ),
+    };
+    expect(
+      (await service.importUnderstanding('course-1', 'zh-CN', file)).errors,
+    ).toHaveLength(2);
+    expect(createdApps).toHaveLength(0);
+    expect(
+      (await service.importUnderstanding('course-1', 'en-GB', file)).errors,
+    ).toEqual([]);
+    expect(updatedApps).toEqual([
+      {
+        where: { id: 'test' },
+        data: {
+          scenario: 'Same',
+          referenceAnswer: '30%',
+          enabled: true,
+          assessmentCriteria: 'Shared',
+          questions: test.questions,
+        },
+      },
+    ]);
+  });
+
+  it('validates criteria for every row before writing any part of a multi-question test', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const header = (
+      await service.downloadUnderstandingTemplate('course-1')
+    ).split('\r\n')[0];
+    const upload = (shared: string) =>
+      service.importUnderstanding('course-1', 'en-GB', {
+        originalname: 'questions.csv',
+        buffer: Buffer.from(
+          [
+            header,
+            'C001,L001,Application,Same,30%,Common,b,2,Three,No',
+            'C001,L001,Application,Same,70%,' + shared + ',a,1,,Yes',
+          ].join('\n'),
+        ),
+      });
+    expect((await upload('Other')).errors).toMatchObject([{ row: 3 }]);
+    expect(createdApps).toHaveLength(0);
+    expect((await upload('Common')).added).toBe(2);
+    expect(createdApps[0].questions).toEqual([
+      { id: 'a', question: 'Same', referenceAnswer: '70%' },
+      {
+        id: 'b',
+        question: 'Same',
+        referenceAnswer: '30%',
+        assessmentCriteria: 'Three',
+      },
+    ]);
   });
 
   it('round-trips the downloaded identifiers, 15 knowledge questions and one application without shifting fields', async () => {
@@ -285,7 +647,7 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     );
     const template = await service.downloadUnderstandingTemplate('course-1');
     const [header, row, untouched] = template.trimEnd().split('\r\n');
-    const ids = row.replace(/,,,,$/, '');
+    const ids = row.replace(/,+$/, '');
     const questions = Array.from(
       { length: 15 },
       (_, i) =>
@@ -496,19 +858,19 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(createdKnowledge).toEqual([]);
   });
 
-  it('reports invalid Lesson IDs even during single-lesson import while skipping other valid lessons', async () => {
-    const { prisma } = makeTxMock();
-    const service = new CourseAuthoringService(
-      prisma as never,
-      {} as never,
-      config,
-    );
-
+  it.each([
+    ['C001,L999,Lesson 1', 'L999'],
+    ['E001,L001,Lesson 1', 'E001'],
+    ['C001,L001,Lesson 2', 'Lesson 2'],
+  ])('checks all identifiers before writing even for a selected lesson (%s)', async (identity, problem) => {
+    const { prisma, tx, createdKnowledge } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
     const csv = [
-      'Course ID,Lesson ID,Lesson title,Type,Question,Reference answer',
+      'Course ID,Lesson ID,Lesson,Type,Question,Reference answer',
       'C001,L001,Lesson 1,Knowledge,Q1,A1',
       'C001,L002,Lesson 2,Knowledge,Q2,A2',
-      'C001,L999,Bad,Knowledge,Q3,A3',
+      '',
+      identity + ',Knowledge,Q3,A3',
     ].join('\n');
 
     const result = await service.importUnderstanding(
@@ -517,12 +879,28 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       { originalname: 'template.csv', buffer: Buffer.from(csv, 'utf8') },
       'l1',
     );
+    expect(result).toMatchObject({ added: 0, byLesson: {}, errors: [{ row: 5 }] });
+    expect(result.errors[0].message).toContain(problem);
+    expect(createdKnowledge).toEqual([]);
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
 
-    expect(result.added).toBe(1);
-    expect(result.byLesson).toEqual({ L001: 1 });
-    expect(result.errors).toEqual([
-      { row: 4, message: "Lesson ID L999 doesn't exist" },
-    ]);
+  it('selects a unique Lesson by position and still filters other valid lessons', async () => {
+    const { prisma, createdKnowledge } = makeTxMock();
+    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const csv = [
+      'Lesson,Type,Question,Reference answer',
+      'Lesson 1,Knowledge,Q1,A1',
+      'Lesson 2,Knowledge,Q2,A2',
+    ].join('\n');
+    const result = await service.importUnderstanding(
+      'course-1',
+      'en-GB',
+      { originalname: 'template.csv', buffer: Buffer.from(csv) },
+      'l2',
+    );
+    expect(result).toEqual({ added: 1, byLesson: { L002: 1 }, errors: [] });
+    expect(createdKnowledge).toMatchObject([{ lessonId: 'l2', question: 'Q2' }]);
   });
 
   it('decodes GB18030/GBK CSV files saved by Chinese Windows Excel', () => {

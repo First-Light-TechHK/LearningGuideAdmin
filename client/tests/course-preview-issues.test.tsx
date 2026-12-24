@@ -2,16 +2,21 @@ import './support/dom'
 
 import assert from 'node:assert/strict'
 import { afterEach, describe, test } from 'node:test'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type { CourseDetail, CourseIssue, Lesson, PreviewCourse } from '../src/backoffice/contracts/course'
 import { CoursePreviewPage } from '../src/backoffice/pages/CoursePreviewPage'
 import { CourseInfoSection } from '../src/backoffice/pages/course-editor/CourseInfoSection'
+import { FailureProvider } from '../src/backoffice/pages/course-editor/feedback'
 import { UnderstandingPanel } from '../src/backoffice/pages/course-editor/UnderstandingPanel'
 import { installFakeServer } from './support/helpdesk-fake'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  // Unmount flushes the editor's unsaved draft into this test tab.
+  window.sessionStorage.clear()
+})
 
 function previewCourse(lessons: PreviewCourse['completeness']['steps']['content']['lessons']): PreviewCourse {
   return {
@@ -236,6 +241,113 @@ describe('CourseInfoSection issue highlighting and focus', () => {
       ],
     },
   }
+
+  const infoProps = {
+    locale: 'en-GB', categories: [{ id: 'cat-1', name: 'Science' }], busy: false,
+    setBusy: () => {}, onReload: async () => {}, onNotice: () => {}, onNext: () => {}, canEdit: true,
+  }
+
+  test('a failed save does not apply old Required and list errors to the current bilingual draft', async () => {
+    const course = structuredClone(baseCourse)
+    course.completeness.issues!.push(
+      { code: 'REQUIRED', step: 'COURSE_INFORMATION', field: 'overview', language: 'zh-CN', message: 'Required' },
+      { code: 'MIN_ITEMS', step: 'COURSE_INFORMATION', field: 'learn', language: 'en-GB', message: 'At least 4 items' },
+    )
+    const server = installFakeServer()
+    const path = '/api/backoffice/courses/c1/information'
+    server.on('PUT', path, { error: 'VALIDATION_ERROR', details: { field: 'localizations.en-GB.overview' } })
+    const failures: string[] = []
+    try {
+      render(<FailureProvider value={(action) => failures.push(action)}>
+        <CourseInfoSection {...infoProps} course={course} />
+      </FailureProvider>)
+      const en = screen.getByTestId('info-overview-en') as HTMLTextAreaElement
+      const zh = screen.getByTestId('info-overview-zh') as HTMLTextAreaElement
+      fireEvent.change(en, { target: { value: 'a'.repeat(727) } })
+      fireEvent.change(zh, { target: { value: '中'.repeat(218) } })
+      assert.ok(screen.getByText('727 / 1000'))
+      assert.ok(screen.getByText('218 / 1000'))
+      assert.equal(en.hasAttribute('aria-invalid'), false)
+      assert.equal(zh.hasAttribute('aria-invalid'), false)
+      assert.ok(screen.getByText('At least 4 items'))
+      for (let n = 0; n < 3; n++) fireEvent.click(screen.getByTestId('info-add-learn'))
+      assert.equal(screen.queryByText('At least 4 items'), null)
+      assert.equal(screen.getByTestId('learn-zh-3').getAttribute('aria-invalid'), 'true')
+      fireEvent.change(screen.getByTestId('learn-zh-3'), { target: { value: '新增' } })
+      assert.equal(screen.getByTestId('learn-zh-3').hasAttribute('aria-invalid'), false)
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => assert.match(failures[0] ?? '', /C001.*English.*Overview/))
+      assert.equal(en.value.length, 727)
+      assert.equal(zh.hasAttribute('aria-invalid'), false)
+      fireEvent.change(en, { target: { value: '   ' } })
+      assert.equal(en.getAttribute('aria-invalid'), 'true')
+      assert.equal(zh.hasAttribute('aria-invalid'), false)
+    } finally {
+      server.restore()
+    }
+  })
+
+  test('each overview accepts 1000 Unicode code points and blocks changed excess without clipping the draft', async () => {
+    const server = installFakeServer()
+    const path = '/api/backoffice/courses/c1/information'
+    server.on('PUT', path, { data: {} })
+    const course = structuredClone(baseCourse)
+    let next = 0
+    const props = { ...infoProps, course, onNext: () => { next++ } }
+    try {
+      const view = render(<CourseInfoSection {...props} />)
+      const en = screen.getByTestId('info-overview-en') as HTMLTextAreaElement
+      const zh = screen.getByTestId('info-overview-zh') as HTMLTextAreaElement
+      const text = 'a'.repeat(999) + '🌏'
+      fireEvent.change(en, { target: { value: text } })
+      fireEvent.change(zh, { target: { value: '中'.repeat(1001) } })
+      assert.equal(en.hasAttribute('aria-invalid'), false)
+      assert.ok(screen.getByText('1000 / 1000'))
+      assert.equal(zh.getAttribute('aria-invalid'), 'true')
+      assert.equal(zh.value.length, 1001)
+      assert.match(within(zh.parentElement!).getByTestId('field-issue').textContent ?? '', /1 character over/)
+      fireEvent.click(screen.getByRole('button', { name: 'Save & next' }))
+      assert.equal(server.callsTo('PUT', path).length, 0)
+      assert.equal(next, 0)
+      assert.equal(document.activeElement, zh)
+      view.rerender(<CourseInfoSection {...props} locale="zh-CN" />)
+      assert.match(within(zh.parentElement!).getByTestId('field-issue').textContent ?? '', /超出 1 个字符/)
+      fireEvent.change(zh, { target: { value: '中'.repeat(1000) } })
+      fireEvent.click(screen.getByRole('button', { name: /保存.*下一步/ }))
+      await waitFor(() => assert.equal(next, 1))
+      const body = server.callsTo('PUT', path)[0].body as { localizations: Record<string, { overview: string }> }
+      assert.equal(body.localizations['en-GB'].overview, text)
+      assert.equal(body.localizations['zh-CN'].overview, '中'.repeat(1000))
+    } finally {
+      server.restore()
+    }
+  })
+
+  test('an existing oversized overview stays editable without blocking unrelated field saves', async () => {
+    const server = installFakeServer()
+    const path = '/api/backoffice/courses/c1/information'
+    server.on('PUT', path, { data: {} })
+    const course = structuredClone(baseCourse)
+    const legacy = ' '.repeat(2) + 'a'.repeat(1003)
+    course.localizations[0].overview = legacy
+    course.completeness.issues = [
+      { code: 'COURSE_OVERVIEW_TOO_LONG', step: 'COURSE_INFORMATION', field: 'overview', language: 'en-GB', message: 'Too long (5)' },
+    ]
+    try {
+      render(<CourseInfoSection {...infoProps} course={course} />)
+      const en = screen.getByTestId('info-overview-en') as HTMLTextAreaElement
+      assert.match(within(en.parentElement!).getByTestId('field-issue').textContent ?? '', /5 characters over/)
+      fireEvent.change(screen.getByTestId('info-title-zh'), { target: { value: '新名' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+      const body = server.callsTo('PUT', path)[0].body as { localizations: Record<string, { overview: string }> }
+      assert.equal(body.localizations['en-GB'].overview, legacy)
+      fireEvent.change(en, { target: { value: 'a'.repeat(999) } })
+      assert.equal(en.hasAttribute('aria-invalid'), false)
+    } finally {
+      server.restore()
+    }
+  })
 
   test('applies red border and aria-invalid on fields with server issues', () => {
     render(

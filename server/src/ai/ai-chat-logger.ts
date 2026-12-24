@@ -7,6 +7,8 @@ import type {
 } from '../common/approved-translation';
 import type { LlmStreamFailureStage } from './providers/llm-provider.interface';
 import type { AiRateLimitChannel } from './rate-limit.service';
+import type { ImageRecoveryTrace } from './tutor/lecture-image-recovery';
+import type { LearnerTiming } from './tutor/learner-chat-budget';
 import type { passageSource } from './tutor/course-context';
 
 /** 日志目录（相对后端启动目录；已在 .gitignore 中排除） */
@@ -36,6 +38,8 @@ export interface AiChatLogEntry {
   historyCount: number;
   latencyMs: number;
   status: AiChatStatus;
+  timingMs?: LearnerTiming;
+  deadlineExceeded?: boolean;
   promptHash?: string;
   socratic?: import('./tutor/socratic-dialogue').SocraticLog;
   retrieval?: { languages: Array<'en' | 'zh' | 'original'>; fallback: boolean };
@@ -127,6 +131,7 @@ export interface AiChatLogEntry {
     excluded: Array<{ cardId: string; reason: string }>;
     objectIds: string[];
     exhibitCandidateIds?: string[];
+    imageRecovery?: ImageRecoveryTrace;
     outcome: string;
     field4Hash?: string;
   };
@@ -193,6 +198,8 @@ export class AiChatLogger {
         model: entry.model,
         historyCount: entry.historyCount,
         latencyMs: entry.latencyMs,
+        ...(entry.timingMs ? { timingMs: entry.timingMs } : {}),
+        ...(entry.deadlineExceeded ? { deadlineExceeded: true } : {}),
         status: entry.status,
         ...(entry.promptHash ? { promptHash: entry.promptHash } : {}),
         ...(entry.socratic ? { socratic: entry.socratic } : {}),

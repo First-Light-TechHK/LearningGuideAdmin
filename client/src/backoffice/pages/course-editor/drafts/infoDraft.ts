@@ -15,11 +15,14 @@ export type ProvidesRowDraft = { type: string; key?: string; en: string; zh: str
 
 /** 课程信息步的全部本地草稿，与页面上的输入一一对应。 */
 export type InfoDraft = {
+  code?: string;
   categoryId: string;
   titleEn: string;
   titleZh: string;
   licensorEn: string;
+  professorNameEn: string;
   licensorZh: string;
+  professorNameZh: string;
   descEn: string;
   descZh: string;
   overviewEn: string;
@@ -68,11 +71,14 @@ export function infoDraftOf(course: CourseDetail): InfoDraft {
   const enProvides = providerList(enLoc?.provides);
   const zhProvides = providerList(zhLoc?.provides);
   return {
+    code: course.code,
     categoryId: course.categoryId ?? '',
     titleEn: enLoc?.title ?? '',
     titleZh: zhLoc?.title ?? '',
     licensorEn: enLoc?.licensor ?? '',
+    professorNameEn: enLoc?.professorName ?? '',
     licensorZh: zhLoc?.licensor ?? '',
+    professorNameZh: zhLoc?.professorName ?? '',
     descEn: enLoc?.shortDescription ?? '',
     descZh: zhLoc?.shortDescription ?? '',
     overviewEn: enLoc?.overview ?? '',
@@ -100,11 +106,15 @@ export function infoDraftOf(course: CourseDetail): InfoDraft {
 /** 重载后的合并：按行数组整体比较（与 6a833b2 对数组的处理一致）。 */
 export function mergeInfoDraft(current: InfoDraft, snapshot: InfoDraft, server: InfoDraft): InfoDraft {
   return {
+    // Drafts saved before editable IDs have no code. Use the current server ID.
+    code: keepIfDirty(current.code, snapshot.code, server.code) ?? server.code,
     categoryId: keepIfDirty(current.categoryId, snapshot.categoryId, server.categoryId),
     titleEn: keepIfDirty(current.titleEn, snapshot.titleEn, server.titleEn),
     titleZh: keepIfDirty(current.titleZh, snapshot.titleZh, server.titleZh),
     licensorEn: keepIfDirty(current.licensorEn, snapshot.licensorEn, server.licensorEn),
+    professorNameEn: keepIfDirty(current.professorNameEn, snapshot.professorNameEn, server.professorNameEn),
     licensorZh: keepIfDirty(current.licensorZh, snapshot.licensorZh, server.licensorZh),
+    professorNameZh: keepIfDirty(current.professorNameZh, snapshot.professorNameZh, server.professorNameZh),
     descEn: keepIfDirty(current.descEn, snapshot.descEn, server.descEn),
     descZh: keepIfDirty(current.descZh, snapshot.descZh, server.descZh),
     overviewEn: keepIfDirty(current.overviewEn, snapshot.overviewEn, server.overviewEn),
@@ -148,17 +158,23 @@ export function parseInfoDraft(raw: unknown): InfoDraft | null {
   if (!isRecord(raw)) return null;
   const strings = ['categoryId', 'titleEn', 'titleZh', 'descEn', 'descZh', 'overviewEn', 'overviewZh'] as const;
   if (!strings.every((key) => isString(raw[key]))) return null;
+  if (raw.code !== undefined && !isString(raw.code)) return null;
   if (raw.licensorEn !== undefined && !isString(raw.licensorEn)) return null;
+  if (raw.professorNameEn !== undefined && !isString(raw.professorNameEn)) return null;
   if (raw.licensorZh !== undefined && !isString(raw.licensorZh)) return null;
+  if (raw.professorNameZh !== undefined && !isString(raw.professorNameZh)) return null;
   const learnRows = parseLearnRows(raw.learnRows);
   const providesRows = parseProvidesRows(raw.providesRows);
   if (!learnRows || !providesRows) return null;
   return {
+    code: raw.code,
     categoryId: raw.categoryId as string,
     titleEn: raw.titleEn as string,
     titleZh: raw.titleZh as string,
     licensorEn: raw.licensorEn ?? '',
+    professorNameEn: raw.professorNameEn ?? '',
     licensorZh: raw.licensorZh ?? '',
+    professorNameZh: raw.professorNameZh ?? '',
     descEn: raw.descEn as string,
     descZh: raw.descZh as string,
     overviewEn: raw.overviewEn as string,

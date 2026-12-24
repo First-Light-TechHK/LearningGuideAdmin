@@ -184,6 +184,7 @@ export function ExhibitDrawer({
     }
   }
 
+  const exhibitIndex = lesson.exhibits.findIndex((row) => row.id === exhibit?.id);
   const previewText = localized[previewLanguage] ?? localized[learningLanguages[0]] ?? { title: '', description: '' };
 
   return (
@@ -191,7 +192,12 @@ export function ExhibitDrawer({
       <Modal title={exhibit ? courseText(locale, 'course.exhibit.editExhibit') : courseText(locale, 'course.exhibit.addExhibit')} onClose={onClose} width={680}>
         <p style={{ margin: '0 0 12px', fontSize: 12, opacity: 0.65 }}>{courseText(locale, 'course.exhibit.lesson')} {lesson.sortOrder} · {lesson.localizations[0]?.title ?? lesson.code}</p>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-          <Field label={courseText(locale, 'course.exhibit.exhibitId')}>
+          {exhibitIndex >= 0 && (
+            <Field label={courseText(locale, 'course.exhibit.position')}>
+              <strong data-testid="exhibit-current-position">{exhibitIndex + 1}</strong>
+            </Field>
+          )}
+          <Field label={courseText(locale, 'course.exhibit.exhibitId')} hint={courseText(locale, 'course.exhibit.referenceHint')}>
             <input readOnly value={exhibit?.code ?? courseText(locale, 'course.exhibit.generatedOnSave')} style={{ ...inputStyle, background: '#F5F7FA' }} />
           </Field>
           <Field label={courseText(locale, 'course.exhibit.mediaType')}>

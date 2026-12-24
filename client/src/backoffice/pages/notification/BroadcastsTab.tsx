@@ -18,8 +18,10 @@ import {
   BROADCAST_BODY_MAX_LENGTH,
   BROADCAST_TITLE_MAX_LENGTH,
   broadcastLanguageLabel,
+  broadcastPresentation,
   countLabel,
   formatHktDateTime,
+  notificationLanguage,
   notificationErrorText,
   readRateLabel,
   validateBroadcastDraft,
@@ -165,11 +167,11 @@ export function BroadcastsTab({
             {rows.map((broadcast) => (
               <tr key={broadcast.id} data-testid={`broadcast-row-${broadcast.id}`}>
                 <td className="notificationNameCell">
-                  <span className="notificationName">{broadcast.titleEn}</span>
+                  <span className="notificationName">{broadcastPresentation(broadcast, locale).copy.title}</span>
                   {broadcast.status === 'withdrawn' ? (
                     <span className="notificationId">
                       {t(locale, 'notification.broadcasts.withdrawnBy', {
-                        date: broadcast.withdrawnAt ? formatHktDateTime(broadcast.withdrawnAt, true) : '—',
+                        date: broadcast.withdrawnAt ? formatHktDateTime(broadcast.withdrawnAt, true, locale) : '—',
                         name: broadcast.withdrawnBy || '—',
                       })}
                     </span>
@@ -187,8 +189,8 @@ export function BroadcastsTab({
                     {statusLabel(locale, broadcast.status)}
                   </span>
                 </td>
-                <td className={broadcast.status === 'withdrawn' ? 'notificationNoWrap notificationMutedCell' : 'notificationNoWrap'}>
-                  {broadcast.sentAt ? formatHktDateTime(broadcast.sentAt) : '—'}
+                <td className={broadcast.status === 'withdrawn' ? 'notificationDateTime notificationMutedCell' : 'notificationDateTime'}>
+                  {broadcast.sentAt ? formatHktDateTime(broadcast.sentAt, false, locale) : '—'}
                 </td>
                 <td>
                   {broadcast.status === 'draft' || broadcast.status === 'withdrawn' ? (
@@ -297,10 +299,7 @@ function BroadcastDetailDrawer({
 }) {
   const locale = useLocale()
   const broadcast = detail.broadcast
-  const copy: NotificationCopy =
-    broadcast.titleZh || broadcast.bodyZh
-      ? { title: broadcast.titleEn, message: broadcast.bodyEn }
-      : { title: broadcast.titleEn, message: broadcast.bodyEn }
+  const { messageLocale, copy, alternate } = broadcastPresentation(broadcast, locale)
   return (
     <div
       className="smDrawerBackdrop"
@@ -311,7 +310,7 @@ function BroadcastDetailDrawer({
       <div className="smDrawer">
         <div className="smDrawerHead">
           <div>
-            <h2 className="smDrawerTitle">{broadcast.titleEn}</h2>
+            <h2 className="smDrawerTitle" lang={messageLocale}>{copy.title}</h2>
             <div className="smDrawerMeta">
               <span className={statusPill(broadcast.status)}>{statusLabel(locale, broadcast.status)}</span>
               <span>{broadcastLanguageLabel(broadcast, locale)}</span>
@@ -324,12 +323,15 @@ function BroadcastDetailDrawer({
         <div className="smDrawerBody">
           <section className="smSection">
             <h3 className="smSectionTitle">{t(locale, 'notification.broadcasts.sectionMessage')}</h3>
-            <p className="notificationDetailBody">{broadcast.bodyEn}</p>
-            {broadcast.titleZh || broadcast.bodyZh ? (
-              <p className="notificationDetailBody notificationDetailZh">
-                {broadcast.titleZh || ''}
-                {broadcast.bodyZh ? ` — ${broadcast.bodyZh}` : ''}
-              </p>
+            <p className="notificationDetailBody" lang={messageLocale}>{copy.message}</p>
+            {alternate.title || alternate.message ? (
+              <details>
+                <summary>{t(locale, messageLocale === 'zh-CN' ? 'notification.english' : 'notification.chinese')}</summary>
+                <p className="notificationDetailBody" lang={messageLocale === 'zh-CN' ? 'en-GB' : 'zh-CN'}>
+                  {alternate.title}
+                  {alternate.message ? ` — ${alternate.message}` : ''}
+                </p>
+              </details>
             ) : null}
             {broadcast.buttonText ? (
               <p className="notificationDetailLink">
@@ -354,11 +356,11 @@ function BroadcastDetailDrawer({
               <dt>{t(locale, 'notification.broadcasts.createdBy')}</dt>
               <dd>{broadcast.createdBy || '—'}</dd>
               <dt>{t(locale, 'notification.broadcasts.sentAt')}</dt>
-              <dd>{broadcast.sentAt ? formatHktDateTime(broadcast.sentAt) : '—'}</dd>
+              <dd>{broadcast.sentAt ? formatHktDateTime(broadcast.sentAt, false, locale) : '—'}</dd>
               <dt>{t(locale, 'notification.broadcasts.withdrawnField')}</dt>
               <dd>
                 {broadcast.withdrawnAt
-                  ? `${formatHktDateTime(broadcast.withdrawnAt, true)} · ${broadcast.withdrawnBy || '—'}`
+                  ? `${formatHktDateTime(broadcast.withdrawnAt, true, locale)} · ${broadcast.withdrawnBy || '—'}`
                   : '—'}
               </dd>
             </dl>
@@ -366,7 +368,8 @@ function BroadcastDetailDrawer({
           <NotificationPreview
             copy={copy}
             channel="in_app"
-            label={t(locale, 'notification.broadcasts.announcement')}
+            messageLocale={messageLocale}
+            label={t(messageLocale, 'notification.broadcasts.announcement')}
             locale={locale}
             sample={false}
           />
@@ -390,7 +393,8 @@ export function BroadcastEditor({
   const editing = Boolean(broadcast)
   const [audiences, setAudiences] = useState<AudienceResponse | null>(null)
   const [audience, setAudience] = useState<'all' | 'paid'>(broadcast?.audience ?? 'all')
-  const [language, setLanguage] = useState<NotificationLanguage>('en')
+  const [selectedLanguage, setLanguage] = useState<NotificationLanguage>()
+  const { language, messageLocale } = notificationLanguage(locale, selectedLanguage)
   const [titleEn, setTitleEn] = useState(broadcast?.titleEn ?? '')
   const [bodyEn, setBodyEn] = useState(broadcast?.bodyEn ?? '')
   const [titleZh, setTitleZh] = useState(broadcast?.titleZh ?? '')
@@ -641,6 +645,7 @@ export function BroadcastEditor({
                     ? 'notificationLangButton notificationLangButtonActive'
                     : 'notificationLangButton'
                 }
+                aria-pressed={language === 'en'}
                 onClick={() => setLanguage('en')}
               >
                 {t(locale, 'notification.english')}
@@ -652,6 +657,7 @@ export function BroadcastEditor({
                     ? 'notificationLangButton notificationLangButtonActive'
                     : 'notificationLangButton'
                 }
+                aria-pressed={language === 'zh'}
                 onClick={() => setLanguage('zh')}
               >
                 {t(locale, 'notification.chinese')}
@@ -738,7 +744,8 @@ export function BroadcastEditor({
         <NotificationPreview
           copy={copy}
           channel="in_app"
-          label={t(locale, 'notification.broadcasts.announcement')}
+          messageLocale={messageLocale}
+          label={t(messageLocale, 'notification.broadcasts.announcement')}
           locale={locale}
           sample={false}
         />

@@ -235,11 +235,12 @@ function CoursePreview({ locale, courseId, versionId, contentLanguage }: { local
         </div>
       </div>
 
-      {(course.licensor?.trim() || providerItems(course.provides).length > 0) && (
+      {(course.licensor?.trim() || course.professorName?.trim() || providerItems(course.provides).length > 0) && (
         <div style={{ marginTop: 28 }}>
           <h2 style={{ fontSize: 20 }}>{courseText(locale, 'course.preview.courseProvides')}</h2>
           <ul style={{ lineHeight: 1.9, overflowWrap: 'anywhere' }}>
             {course.licensor?.trim() && <li>{courseText(locale, 'course.info.licensor')} {course.licensor}</li>}
+            {course.professorName?.trim() && <li>{courseText(locale, 'course.info.professor')} {course.professorName}</li>}
             {providerItems(course.provides).map((item, index) => <li key={index}>{item.title}</li>)}</ul>
         </div>
       )}

@@ -10,6 +10,7 @@ import JSZip from 'jszip';
 import { Readable } from 'node:stream';
 import { MAX_IMAGE_UPLOAD_BYTES } from '../files/knowledge-image';
 import { compileSocraticPackage } from '../ks/contract/socratic-package';
+import { expandReferenceCard } from './reference-card-content';
 import {
   wikiTeachingReferenceIds,
   teachingReferenceCatalogue,
@@ -29,9 +30,11 @@ export const sha256 = (bytes: Buffer | string) =>
 export function invalid(message: string): never {
   throw new BadRequestException(message);
 }
+function isObject(value: unknown): value is Prisma.JsonObject {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
 function object(value: unknown): Prisma.JsonObject {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    invalid('版本包缺少有效的对象');
+  if (!isObject(value)) invalid('版本包缺少有效的对象');
   return value;
 }
 function list(value: unknown): Prisma.JsonValue[] {
@@ -121,6 +124,40 @@ export function contentOf(value: unknown) {
   };
 }
 export type Content = ReturnType<typeof contentOf>;
+
+// 按编辑器实际读取的结构校验，保留紧凑引用原文和已删除条目的历史数据。
+function validateEditorCards(content: Content) {
+  for (const { id, draft, deletedAt } of content.editor.cards) {
+    if (deletedAt) continue;
+    const { type, approvedPayload, bilingual } = expandReferenceCard(draft, id);
+    if (
+      typeof type !== 'string' ||
+      !isObject(approvedPayload) ||
+      !isObject(bilingual)
+    )
+      invalid(`版本包教学条目 ${id} 的草稿结构无效`);
+    for (const field of ['conceptLabel', 'summary']) {
+      const text = bilingual[field];
+      if (
+        !isObject(text) ||
+        (text.en === undefined && text.zh === undefined) ||
+        (text.en !== undefined && typeof text.en !== 'string') ||
+        (text.zh !== undefined && typeof text.zh !== 'string')
+      )
+        invalid(`版本包教学条目 ${id} 的 bilingual.${field} 无效`);
+    }
+    for (const language of ['en', 'zh']) {
+      const triggers = bilingual.triggers;
+      const lines = isObject(triggers) && triggers[language];
+      if (
+        !Array.isArray(lines) ||
+        !lines.every((line) => typeof line === 'string')
+      )
+        invalid(`版本包教学条目 ${id} 的 bilingual.triggers.${language} 无效`);
+    }
+  }
+}
+
 type IdMaps = {
   pages: Record<string, string>;
   cards: Record<string, string>;
@@ -172,14 +209,16 @@ export function bindPackageContent(
       const matched = new Set<ApplicationLink>();
       for (const link of links) {
         const options = byQuestion.get(link.language + ':' + link.questionHash);
-        const match =
-          options?.length === 1
-            ? options[0]
-            : options?.find(
-                (item) =>
-                  item.courseId === link.courseId &&
-                  item.lessonId === link.lessonId,
-              );
+        // Never move a stale link to another lesson or pick the first duplicate.
+        const eligible = sameCourse
+          ? options?.filter(
+              (item) =>
+                item.courseId === link.courseId &&
+                item.lessonId === link.lessonId &&
+                (!link.assessmentId || item.assessmentId === link.assessmentId),
+            )
+          : options;
+        const match = eligible?.length === 1 ? eligible[0] : undefined;
         if (match) matched.add(match);
         else if (!card.deletedAt) {
           const name = payload.misunderstandingName;
@@ -363,9 +402,13 @@ export function translate(
         if (
           k === 'id' &&
           typeof x === 'string' &&
-          (obj.kind === 'image' || obj.kind === 'latex' || obj.kind === 'book')
+          (obj.kind === 'image' ||
+            obj.kind === 'latex' ||
+            obj.kind === 'book' ||
+            obj.kind === 'table')
         )
           return [k, lookup(m.cards, x)];
+        if (k === 'value' && obj.kind === 'table') return [k, x];
         if (k === 'value' && obj.kind === 'image') return [k, image(string(x))];
         if (
           obj.kind === 'book' &&
@@ -609,6 +652,7 @@ export async function unpack(buffer: Buffer) {
       invalid('不支持的版本包格式');
     const origin = object(raw.origin);
     const content = contentOf(raw.content);
+    validateEditorCards(content);
     const images = new Map<string, Buffer>();
     let remaining = PACKAGE_BYTES - bytes.length;
     for (const [k, hash] of Object.entries(object(raw.images))) {

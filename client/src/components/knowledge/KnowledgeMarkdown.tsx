@@ -9,6 +9,7 @@ import { previewUrl, sanitizeHtml } from './markdownHtml'
 import { tokens } from '../../theme/tokens'
 import type { TeachingRef } from '../../api/teachingCards'
 import { useKText } from './i18n'
+import { cellText, decodeTable, mathParts } from './referenceTable'
 import { courseReferenceId, courseReferenceImageUrl } from './courseReferencePreview'
 
 const remarkPlugins = [remarkGfm, remarkMath]
@@ -34,6 +35,17 @@ function resolveCourseReferences(courseId: string, references: TeachingRef[], un
         const object = byId.get(id)
         const withCaption = (content: MarkdownNode): MarkdownNode => object?.code
           ? { type: 'emphasis', children: [{ type: 'text', value: object.label + ' ' }, content] } : content
+        if (object?.kind === 'table') {
+          const data = decodeTable(object.value)
+          if (!data) return { type: 'text', value: unavailable(id) }
+          const row = (cells: string[]) => ({ type: 'tableRow', children: cells.map(value => ({
+            type: 'tableCell', children: mathParts(value).map((part,i) => i % 2 ?
+              { type: 'inlineMath', value: part.slice(1,-1), data: { hName:'code', hProperties:{className:['language-math','math-inline']},
+                hChildren:[{type:'text',value:part.slice(1,-1)}] } } : { type:'text', value:part }),
+          })) })
+          return { type: 'div', data:{hName:'div'}, children: [{type:'strong',children:[{type:'text',value:object.label}]},
+            {type:'table',children:[row(data.headers), ...data.rows.map(cells => row(cells.map(cellText)))]}] }
+        }
         if (object?.kind === 'book') {
           const caption = [object.title ?? object.label, object.author].filter(Boolean).join(' · ')
           return { type: 'emphasis', data: { hName: 'span' }, children: [

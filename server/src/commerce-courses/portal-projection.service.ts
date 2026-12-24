@@ -1,3 +1,4 @@
+import { professorCredit } from './course-credits';
 import { applicationQuestions } from './application-questions';
 import { createHash } from 'node:crypto';
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
@@ -776,6 +777,7 @@ export class PortalProjectionService {
   private localizedDetail(localization: VersionSnapshot['course']['localizations'][number]) {
     return {
       ...(localization.licensor ? { licensor: localization.licensor } : {}),
+      ...professorCredit(localization.professorName),
       shortDescription: localization.shortDescription ?? null,
       overview: localization.overview ?? null,
       whatYouLearn: localization.whatYouLearn ?? [],

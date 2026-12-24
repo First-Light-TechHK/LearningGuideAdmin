@@ -303,6 +303,24 @@
   border-bottom-color: var(--lg-blue);
 }
 
+.notificationEmailDelivery {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--lg-line-soft);
+  font-size: 14px;
+}
+.notificationEmailDelivery p {
+  color: var(--lg-muted);
+  margin: 4px 0 0;
+  line-height: 1.5;
+  font-size: 13px;
+}
+.notificationEmailDelivery .smSwitch { flex-shrink: 0; }
+
 .notificationLanguageBar {
   display: flex;
   align-items: center;
@@ -518,6 +536,7 @@
 }
 .notificationListCount { font-size: 13px; color: var(--lg-muted); }
 .notificationBroadcastTable td { vertical-align: middle; }
+.notificationTable td.notificationDateTime { word-break: keep-all; }
 .notificationTable td.notificationNoWrap,
 .notificationTable th.notificationNoWrap { white-space: nowrap; }
 .notificationTable td.notificationMutedCell { color: #98a2b3; }
@@ -642,4 +661,83 @@
   .notificationPage { padding: 14px 20px 12px; }
   .notificationEditorTitle { font-size: 20px; }
   .notificationSystemBox { padding: 10px 12px; margin-bottom: 10px; }
+}
+
+/* The two sidebars change the space left for settings, even on a wide screen. */
+.notificationPage { container: notification / inline-size; }
+.notificationSystemTable { min-width: 0; }
+.notificationSystemTable .notificationTagList { flex-wrap: wrap; }
+
+@container notification (max-width: 720px) {
+  .notificationSystemTable,
+  .notificationSystemTable tbody { display: block; }
+  .notificationSystemTable colgroup { display: none; }
+  .notificationSystemTable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .notificationSystemTable tr:not(.notificationGroupRow) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding-block: 6px;
+    border-bottom: 1px solid var(--lg-line-soft);
+  }
+  .notificationSystemTable tr:not(.notificationGroupRow) td {
+    height: auto;
+    min-height: 0;
+    padding-block: 4px;
+    border-bottom: 0;
+  }
+  .notificationSystemTable .notificationGroupRow,
+  .notificationSystemTable .notificationGroupRow td { display: block; }
+  .notificationSystemTable .notificationNameCell,
+  .notificationSystemTable .notificationTriggerCell { flex-basis: 100%; }
+  .notificationSystemTable td:last-child { flex: 1 0 220px; }
+  .notificationSystemTable .linkButton { min-height: 36px; }
+
+  /* One scroll area for the form and preview, so neither can shrink over the other. */
+  .notificationEditor { overflow-y: auto; }
+  .notificationEditorHead { flex-wrap: wrap; gap: 10px; }
+  .notificationEditorGrid { display: block; flex: none; }
+  .notificationEditorForm { overflow: visible; padding-right: 0; }
+  .notificationPreviewPanel { max-height: none; margin-top: 16px; }
+}
+
+@media (max-width: 900px) {
+  .content:has(.notificationPage) .subNavItem,
+  .notificationTopTab { flex-shrink: 0; }
+}
+
+/* A save notice can otherwise consume the entire list on a short screen. */
+@media (max-width: 900px), (max-height: 700px) {
+  .notificationPage:has(.notificationSystemTable) { overflow-y: auto; }
+  .notificationTabBody:has(.notificationSystemTable),
+  .tableWrap:has(.notificationSystemTable) { flex: none; max-height: none; }
+}
+
+/* Match the course editor's compact navigation only while notifications are open. */
+@media (max-width: 650px) {
+  .appSurface:has(.notificationPage) .header { gap: 8px; padding-inline: 12px; }
+  .appSurface:has(.notificationPage) .headerBrand { white-space: normal; font-size: 16px; }
+  .appSurface:has(.notificationPage) .headerRight { gap: 8px; }
+  .appSurface:has(.notificationPage) .employeeMeta { display: none; }
+  .shellBody:has(.notificationPage) { flex-direction: column; }
+  .shellBody:has(.notificationPage) .sidebar {
+    flex: none;
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    padding: 4px 8px;
+  }
+  .shellBody:has(.notificationPage) .sidebarToggle { position: static; flex: 0 0 24px; margin: 0; }
+  .shellBody:has(.notificationPage) .navItem { flex: none; width: auto; height: 36px; padding-inline: 8px; }
+  .notificationSystemBox { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .notificationEditor { overflow-wrap: anywhere; }
+  .notificationEditorActions { flex-wrap: wrap; }
+  .notificationTabs { gap: 16px; }
 }

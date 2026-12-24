@@ -73,6 +73,8 @@ function v1Manifest(courseCode: string, slug: string) {
       localized: {
         'en-GB': {
           title: 'Learning point identity',
+          professorName: '  A. Lee ',
+          licensor: 'Institute',
           shortDescription: 'Same code on video and text points.',
           overview: 'Video and text learning points may share a code.',
           whatYouLearn: ['Codes are per source'],
@@ -339,6 +341,9 @@ describe('Course package learning-point identity (e2e)', () => {
         courseId = result.body.data!.courseId!;
         fixtures.track(courseId);
       }
+      expect(await prisma.courseLocalization.findFirst({
+        where: { courseId, language: 'en-GB' },
+      })).toMatchObject({ professorName: 'A. Lee', licensor: 'Institute' });
       const triggers = await prisma.exhibitTrigger.findMany({
         where: { lesson: { courseId } },
         select: { videoSegmentId: true, timeSeconds: true, exhibit: { select: { code: true } } },
@@ -458,6 +463,9 @@ describe('Course package learning-point identity (e2e)', () => {
         };
       };
     };
+    expect(exported.course).toMatchObject({
+      localized: { 'en-GB': { professorName: 'A. Lee', licensor: 'Institute' } },
+    });
     const exportedLoc = exported.course.lessons[0].localized['en-GB'];
     expect(exportedLoc.video.learningPoints.map((lp) => lp.code)).toEqual([
       '1.1',

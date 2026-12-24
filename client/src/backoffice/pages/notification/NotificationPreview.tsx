@@ -30,8 +30,8 @@ export function NotificationPreview({
   messageLocale?: Locale
   sample?: boolean
 }) {
-  const content = previewContent(copy, channel)
-  const category = label ?? (template ? categoryLabel(template.category, locale) : t(locale, 'notification.title'))
+  const content = previewContent(copy, channel, messageLocale)
+  const category = label ?? (template ? categoryLabel(template.category, messageLocale) : t(messageLocale, 'notification.title'))
   const head = (
     <div className="notificationPreviewHead">
       <span>{t(locale, 'notification.preview.title')}</span>
@@ -71,25 +71,25 @@ export function NotificationPreview({
   return (
     <div className="notificationPreviewPanel" data-testid="notification-preview">
       {head}
-      <div className="notificationCenterCard">
+      <div className="notificationCenterCard" lang={messageLocale}>
         <div className="notificationCenterHead">
           <BellIcon className="notificationBellIcon" size={16} />
-          <strong>{t(locale, 'notification.preview.centerTitle')}</strong>
+          <strong>{t(messageLocale, 'notification.preview.centerTitle')}</strong>
         </div>
         <div className="notificationCenterItem">
           <span className="notificationUnreadDot" aria-hidden="true" />
           <div className="notificationCenterItemBody">
             <span className="notificationCategoryLabel">{category.toUpperCase()}</span>
             <strong className="notificationCardTitle">
-              {content.title || t(locale, 'notification.preview.titlePlaceholder')}
+              {content.title || t(messageLocale, 'notification.preview.titlePlaceholder')}
             </strong>
             <p className="notificationCardBody">
-              {content.body || t(locale, 'notification.preview.messagePlaceholder')}
+              {content.body || t(messageLocale, 'notification.preview.messagePlaceholder')}
             </p>
             {content.buttonText ? (
               <span className="notificationCardLink">{content.buttonText} →</span>
             ) : null}
-            <span className="notificationCardTime">{t(locale, 'notification.preview.justNow')}</span>
+            <span className="notificationCardTime">{t(messageLocale, 'notification.preview.justNow')}</span>
           </div>
         </div>
       </div>

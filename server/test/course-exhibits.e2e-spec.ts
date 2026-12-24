@@ -1,10 +1,19 @@
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { randomUUID } from 'node:crypto';
 import { App } from 'supertest/types';
 import type TestAgent from 'supertest/lib/agent';
 
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
+import {
+  draftContentHash,
+  snapshotContentHash,
+} from '../src/commerce-courses/content-hash';
+import {
+  applyVersionSnapshotInTx,
+  captureVersionSnapshot,
+} from '../src/commerce-courses/version-snapshot';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { CourseFixtures } from './helpers/course-fixture';
 import type { ErrorResponse, SuccessResponse } from './helpers/http-response';
@@ -264,6 +273,254 @@ describe('Exhibits (e2e)', () => {
 
     const card = (exhibit: ExhibitRow) =>
       `<figure data-exhibit-code="${exhibit.code}" data-exhibit-id="${exhibit.id}" class="course-exhibit-card"><div><strong>Map</strong></div></figure><p><br/></p>`;
+
+    it.each(['restore', 'delete-draft'])(
+      '%s keeps linked text editable after the exhibit was removed, including legacy snapshots',
+      async (action) => {
+        const { course: made, lessons } = await course(2);
+        const lessonId = lessons[0].id;
+        const first = await addExhibit(made.id, lessonId);
+        const linked = await addExhibit(made.id, lessonId);
+        const foreign = await addExhibit(made.id, lessons[1].id);
+        const base = `/api/backoffice/courses/${made.id}`;
+        const html = `<p><span data-exhibit-id="${linked.id}" data-exhibit-code="${linked.code}">Map</span></p><figure data-exhibit-code="${first.code}"></figure>`;
+        await saveText(made.id, lessonId, html);
+        await saveTriggers(made.id, lessonId, [
+          { exhibitId: linked.id, timeSeconds: 10 },
+        ]);
+        const snapshot = await captureVersionSnapshot(prisma, made.id);
+        const hash = await snapshotContentHash(prisma, snapshot, made.id);
+        if (action === 'delete-draft') {
+          for (const lesson of snapshot.course.lessons)
+            for (const exhibit of lesson.exhibits) delete exhibit.id;
+          expect(await snapshotContentHash(prisma, snapshot, made.id)).toBe(
+            hash,
+          );
+        }
+        const version = await prisma.courseVersion.create({
+          data: {
+            courseId: made.id,
+            versionNo: 1,
+            contentHash: hash,
+            snapshotData: snapshot as never,
+          },
+        });
+        await prisma.commerceCourse.update({
+          where: { id: made.id },
+          data: { liveVersionId: version.id, hasDraft: true },
+        });
+        await saveText(made.id, lessonId, '<p>Draft</p>');
+        await saveTriggers(made.id, lessonId, []);
+        await agent
+          .delete(`${exhibitsUrl(made.id, lessonId)}/${linked.id}`)
+          .expect(200);
+        const replacement = await addExhibit(made.id, lessonId);
+        expect(replacement.sortOrder).toBe(linked.sortOrder);
+        await agent
+          .post(`${base}/${action}`)
+          .send({ versionId: version.id })
+          .expect(200);
+        expect(await listed(made.id, lessonId)).toMatchObject(
+          [first, linked].map(({ id, code, sortOrder }) => ({
+            id,
+            code,
+            sortOrder,
+          })),
+        );
+        expect(
+          await prisma.exhibitTrigger.findFirst({ where: { lessonId } }),
+        ).toMatchObject({ exhibitId: linked.id });
+        expect(await draftContentHash(prisma, made.id)).toBe(hash);
+        const restored = await prisma.lessonLocalization.findFirstOrThrow({
+          where: { lessonId, language: 'en-GB' },
+        });
+        expect(restored.textHtml).toBe(html);
+        const { revision } = await prisma.commerceCourse.findUniqueOrThrow({
+          where: { id: made.id },
+        });
+        const edit = (textHtml: string) =>
+          agent
+            .put(`${base}/lessons/${lessonId}/study`)
+            .set('If-Match', `"r${revision}"`)
+            .send({
+              requestId: randomUUID(),
+              language: 'en-GB',
+              patch: { textHtml },
+            });
+        const denied: ErrorResponse = await edit(
+          html.replace(linked.id, foreign.id),
+        ).expect(400);
+        expect(denied.body.error.code).toBe('EXHIBIT_NOT_IN_LESSON');
+        await edit(restored.textHtml + '<p>Edited</p>').expect(200);
+      },
+    );
+
+    it('rolls back conflicting lesson or course identities without granting package HTML authority over exhibit IDs', async () => {
+      const { course: made, lessons } = await course(2);
+      const other = await course();
+      const lessonId = lessons[0].id;
+      const linked = await addExhibit(made.id, lessonId);
+      const wrong = await addExhibit(made.id, lessonId);
+      const neighbour = await addExhibit(made.id, lessons[1].id);
+      const foreign = await addExhibit(other.course.id, other.lessons[0].id);
+      await saveText(made.id, lessonId, card(linked));
+      const snapshot = await captureVersionSnapshot(prisma, made.id);
+      for (const lesson of snapshot.course.lessons)
+        for (const exhibit of lesson.exhibits) delete exhibit.id;
+      const loc = snapshot.course.lessons[0].localizations[0];
+      for (const [index, conflict] of [wrong, neighbour, foreign].entries()) {
+        loc.textHtml = card({ ...linked, id: conflict.id });
+        const version = await prisma.courseVersion.create({
+          data: {
+            courseId: made.id,
+            versionNo: index + 1,
+            snapshotData: snapshot as never,
+          },
+        });
+        const response: ErrorResponse = await agent
+          .post(`/api/backoffice/courses/${made.id}/restore`)
+          .send({ versionId: version.id })
+          .expect(409);
+        expect(response.body.error.code).toBe('EXHIBIT_NOT_IN_LESSON');
+        expect(await listed(made.id, lessonId)).toMatchObject([linked, wrong]);
+      }
+      const inventedId = randomUUID();
+      loc.textHtml = card({ ...linked, id: inventedId });
+      snapshot.course.lessons[0].exhibits[0].id = inventedId;
+      await prisma.$transaction((tx) =>
+        applyVersionSnapshotInTx(tx, made.id, snapshot),
+      );
+      expect(
+        await prisma.exhibit.findUnique({ where: { id: inventedId } }),
+      ).toBeNull();
+    });
+
+    it('compacts positions after each deletion and appends after the surviving image, preserving references and manual order', async () => {
+      const { course: made, lessons } = await course(2);
+      const lesson = lessons[0].id;
+      const path = exhibitsUrl(made.id, lesson);
+      const other = await addExhibit(made.id, lessons[1].id);
+      const image = await prisma.courseMediaAsset.create({
+        data: {
+          courseId: made.id,
+          kind: 'IMAGE',
+          originalName: 'image-7.png',
+          mimeType: 'image/png',
+          extension: 'png',
+          size: 10,
+          storageKey: 'e2e/' + made.id + '/image-7.png',
+        },
+      });
+      const initial: ExhibitRow[] = [];
+      for (let i = 1; i <= 7; i++) {
+        initial.push(
+          await addExhibit(
+            made.id,
+            lesson,
+            i === 7 ? { mediaAssetId: image.id } : {},
+          ),
+        );
+      }
+      const [one, two, three, four, five, six, seven] = initial;
+      await saveText(
+        made.id,
+        lesson,
+        '<h1>Topic</h1><p>Body</p>' + card(seven),
+      );
+      await saveTriggers(made.id, lesson, [
+        { exhibitId: seven.id, timeSeconds: 10 },
+      ]);
+      const expectOrder = async (rows: ExhibitRow[]) => {
+        const expected = rows.map(({ id, code }, index) => ({
+          id,
+          code,
+          sortOrder: index + 1,
+        }));
+        const persisted = await prisma.exhibit.findMany({
+          where: { lessonId: lesson },
+          orderBy: { sortOrder: 'asc' },
+          select: { id: true, code: true, sortOrder: true },
+        });
+        expect(persisted).toEqual(expected);
+        expect(await listed(made.id, lesson)).toMatchObject(expected);
+      };
+      await expectOrder(initial);
+      await agent.delete(path + '/' + five.id).expect(200);
+      await expectOrder([one, two, three, four, six, seven]);
+      await agent.delete(path + '/' + six.id).expect(200);
+      await expectOrder([one, two, three, four, seven]);
+      const eight = await addExhibit(made.id, lesson);
+      const nine = await addExhibit(made.id, lesson);
+      expect([eight.sortOrder, nine.sortOrder]).toEqual([6, 7]);
+      await expectOrder([one, two, three, four, seven, eight, nine]);
+      const shuffled = [seven, two, three, four, one, eight, nine];
+      await agent
+        .put(path + '/order')
+        .send({ exhibitIds: shuffled.map((row) => row.id) })
+        .expect(200);
+      await agent.delete(path + '/' + one.id).expect(200);
+      const ten = await addExhibit(made.id, lesson);
+      await expectOrder([seven, two, three, four, eight, nine, ten]);
+      expect(await listed(made.id, lessons[1].id)).toMatchObject([other]);
+      const retained = await prisma.exhibit.findUniqueOrThrow({
+        where: { id: seven.id },
+        include: { media: true },
+      });
+      expect(retained).toMatchObject({
+        courseId: made.id,
+        lessonId: lesson,
+        code: seven.code,
+        mediaAssetId: image.id,
+        thumbnailAssetId: image.id,
+        media: { originalName: 'image-7.png', storageKey: image.storageKey },
+      });
+      const error = await deleteInUse(made.id, lesson, seven.id);
+      expect(error.message).toContain('Video');
+      expect(error.message).toContain('Text');
+      await expectOrder([seven, two, three, four, eight, nine, ten]);
+    });
+
+    it('repairs historical gaps and tied positions in detail order without replacing imported IDs', async () => {
+      const { course: made, lessons } = await course();
+      const lessonId = lessons[0].id;
+      for (const [code, sortOrder] of [
+        ['E103', 9],
+        ['E0102', 5],
+        ['E0101', 5],
+      ] as const) {
+        await prisma.exhibit.create({
+          data: {
+            lessonId,
+            courseId: made.id,
+            code,
+            type: 'IMAGE',
+            localized: {},
+            sortOrder,
+          },
+        });
+      }
+      const original = await listed(made.id, lessonId);
+      expect(original.map((row) => row.code)).toEqual([
+        'E0101',
+        'E0102',
+        'E103',
+      ]);
+      const appended = await addExhibit(made.id, lessonId);
+      expect(appended.sortOrder).toBe(4);
+      expect(
+        await prisma.exhibit.findMany({
+          where: { lessonId },
+          orderBy: { sortOrder: 'asc' },
+          select: { id: true, code: true, sortOrder: true },
+        }),
+      ).toEqual(
+        [...original, appended].map(({ id, code }, index) => ({
+          id,
+          code,
+          sortOrder: index + 1,
+        })),
+      );
+    });
 
     it('deletes an exhibit that nothing uses', async () => {
       const { course: made, lessons, exhibit } = await inLessonTwo();

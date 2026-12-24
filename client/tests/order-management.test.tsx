@@ -20,10 +20,10 @@ const order: OrderRow = {
 }
 const everything: OrderRow = { ...order, id: 'all', purchaseScope: { kind: 'everything' } }
 
-function renderOrders(locale: 'zh-CN' | 'en-GB') {
+function renderOrders(locale: 'zh-CN' | 'en-GB', role: 'ADMIN' | 'COURSE_CREATOR' = 'COURSE_CREATOR') {
   render(
     <MemoryRouter initialEntries={[`/${locale}/order`]}>
-      <EmployeeContext.Provider value={employee('COURSE_CREATOR')}>
+      <EmployeeContext.Provider value={employee(role)}>
         <Routes><Route path="/:locale/order" element={<OrderManagementPage />} /></Routes>
       </EmployeeContext.Provider>
     </MemoryRouter>,
@@ -88,6 +88,94 @@ test('the English list and Everything filter remain available when the catalogue
   } finally {
     cleanup()
     server.restore()
+  }
+})
+
+test('refund verification is on demand, displays actual refunds and requires a fresh preview after failure', async () => {
+  const server = installFakeServer()
+  const path = '/api/orders/' + order.id
+  const dialog = window.HTMLDialogElement.prototype
+  const needsShim = typeof dialog.showModal !== 'function'
+  if (needsShim) {
+    dialog.showModal = function () { this.open = true }
+    dialog.close = function () { this.open = false }
+  }
+  try {
+    server.on('GET', '/api/orders', { data: { items: [order], categories, total: 1, page: 1, pageSize: 10 } })
+    server.on('GET', path, { data: order })
+    server.on('POST', path + '/refund-preview', { data: { amountMinor: 3900, refundedMinor: 1200, result: 'partial' } })
+    renderOrders('en-GB', 'ADMIN')
+    fireEvent.click(await screen.findByRole('button', { name: 'View order order-science' }))
+    const start = await screen.findByRole('button', { name: 'Confirm Refund & Revoke Access' })
+    assert.equal(server.callsTo('POST', path + '/refund-preview').length, 0)
+    fireEvent.click(start)
+    const modal = within(await screen.findByRole('dialog', { name: 'Confirm Refund & Revoke Access' }))
+    assert.ok(await modal.findByText(/12\.00/))
+    assert.equal(modal.queryByRole('button', { name: 'Confirm & Revoke Access' }), null)
+    const revision = 'a'.repeat(64)
+    server.on('POST', path + '/refund-preview', { data: { amountMinor: 3900, refundedMinor: 3900, result: 'full', impact: 'historical', revision } })
+    server.on('POST', path + '/confirm-refund', { error: 'ORDER_REFUND_CHANGED', status: 409 })
+    fireEvent.click(modal.getByText('Check again'))
+    fireEvent.click(await modal.findByText('Confirm refund'))
+    assert.ok(await modal.findByRole('alert'))
+    assert.deepEqual(server.callsTo('POST', path + '/confirm-refund')[0].body, { revision })
+    assert.equal(modal.queryByText('Confirm refund'), null)
+    server.on('POST', path + '/confirm-refund', { data: { order: { ...order, status: 'refunded' }, impact: 'historical', duplicate: false } })
+    fireEvent.click(modal.getByText('Check again'))
+    fireEvent.click(await modal.findByText('Confirm refund'))
+    assert.ok(await screen.findByText('Refund verified and recorded.'))
+  } finally {
+    cleanup()
+    server.restore()
+    if (needsShim) {
+      Reflect.deleteProperty(dialog, 'showModal')
+      Reflect.deleteProperty(dialog, 'close')
+    }
+  }
+})
+
+test('Chinese refund recovery is editor-only and closing a verified preview makes no change', async () => {
+  const server = installFakeServer()
+  const path = '/api/orders/' + order.id
+  const dialog = window.HTMLDialogElement.prototype
+  const needsShim = typeof dialog.showModal !== 'function'
+  if (needsShim) {
+    dialog.showModal = function () { this.open = true }
+    dialog.close = function () { this.open = false }
+  }
+  try {
+    server.on('GET', '/api/orders', { data: { items: [order], categories, total: 1, page: 1, pageSize: 10 } })
+    server.on('GET', path, { data: { ...order, refundFollowUp: 'retry' } })
+    server.on('POST', path + '/refund-preview', { data: {
+      amountMinor: 3900, refundedMinor: 3900, result: 'full', impact: 'cancel', revision: 'a'.repeat(64),
+    } })
+    for (const role of ['COURSE_CREATOR', 'ADMIN'] as const) {
+      renderOrders('zh-CN', role)
+      fireEvent.click(await screen.findByRole('button', { name: '查看订单 order-science' }))
+      await screen.findByText('订单摘要')
+      if (role === 'COURSE_CREATOR') {
+        assert.equal(screen.queryByText('重新核验并继续处理'), null)
+        assert.equal(screen.queryByText('确认退款并撤销访问权限'), null)
+        assert.equal(server.callsTo('POST', path + '/refund-preview').length, 0)
+      } else {
+        fireEvent.click(await screen.findByText('重新核验并继续处理'))
+        const modal = within(await screen.findByRole('dialog', { name: '确认退款并撤销访问权限' }))
+        await modal.findByText('已核实 Stripe 全额退款成功。')
+        assert.ok(modal.getByText(/关闭自动续费/))
+        assert.equal(modal.getAllByText(/39\.00/).length, 2)
+        fireEvent.click(modal.getByRole('button', { name: '取消' }))
+        assert.equal(screen.queryByText('确认并撤销访问权限'), null)
+        assert.equal(server.callsTo('POST', path + '/confirm-refund').length, 0)
+      }
+      cleanup()
+    }
+  } finally {
+    cleanup()
+    server.restore()
+    if (needsShim) {
+      Reflect.deleteProperty(dialog, 'showModal')
+      Reflect.deleteProperty(dialog, 'close')
+    }
   }
 })
 

@@ -105,6 +105,43 @@ it('uses the same confirmed misconception with or without a link and never diagn
   }
 });
 
+it('prioritises only the matching identity and keeps unique single-test links', () => {
+  const link = {
+    courseId: 'c',
+    lessonId: 'l',
+    language: 'en-GB',
+    questionHash: applicationQuestionHash(request.question),
+  };
+  const options = [undefined, 'a', 'b'].map((assessmentId, i) => ({
+    ...cards[i],
+    applicationLinks: [{ ...link, assessmentId }],
+  }));
+  const select = (assessmentId?: string, unique = true) =>
+    applicationCandidates(
+      {
+        ...request,
+        message: '',
+        courseVersionId: 'v',
+        lessonId: 'l',
+        contentLanguage: 'en-GB',
+        assessmentId,
+      },
+      'c',
+      options,
+      '',
+      undefined,
+      [],
+      [],
+      unique,
+    );
+  expect(select()).toEqual(['main']);
+  expect(select('default')).toEqual(['main']);
+  expect(select('default', false)).toEqual([]);
+  expect(select('a')).toEqual(['parent']);
+  expect(select('b')).toEqual(['root']);
+  expect(select('unknown')).toEqual([]);
+});
+
 const loss = {
   ...cards[0],
   id: 'loss',

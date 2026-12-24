@@ -43,6 +43,33 @@ test('understanding drafts survive parent renders and reset on lesson/language c
   assert.equal(screen.queryByDisplayValue('Question one'), null)
 })
 
+test('per-question criteria can be edited, validated and explicitly reset to the default', async () => {
+  const server = installFakeServer()
+  const path = '/api/backoffice/courses/course/lessons/overrides/application-test'
+  server.on('PUT', path, { data: { enabled: true } })
+  const first = lesson('overrides')
+  const row = { id: 'b', question: 'Same', referenceAnswer: '30%', assessmentCriteria: 'Three' }
+  first.applicationTest = { ...first.applicationTest!, questions: [row], assessmentCriteria: 'Shared' }
+  try {
+    render(<UnderstandingPanel locale="en-GB" courseId="course" lesson={first} language="en-GB" busy={false}
+      canEdit setBusy={() => {}} onSaved={() => Promise.resolve()} onNotice={() => {}} />)
+    const override = screen.getByDisplayValue('Three')
+    const save = () => act(async () => { fireEvent.click(screen.getByText('Save Application Test')) })
+    fireEvent.change(override, {target: {value: ' '}})
+    await save()
+    assert.equal(server.callsTo('PUT', path).length, 0)
+    fireEvent.change(override, {target: {value: 'Three out of ten'}})
+    await save()
+    fireEvent.click(screen.getByLabelText('Use the default criteria for this test'))
+    assert.equal(screen.queryByTestId('application-question-criteria'), null)
+    await save()
+    const rows = server.callsTo('PUT', path).map(call => (call.body as {questions: unknown[]}).questions)
+    assert.deepEqual(rows, [[{ ...row, assessmentCriteria: 'Three out of ten' }], [{ ...row, assessmentCriteria: null }]])
+  } finally {
+    server.restore()
+  }
+})
+
 test('application criteria are optional free text, isolated by language and saved or cleared with the test', async () => {
   const server = installFakeServer()
   const path = '/api/backoffice/courses/course/lessons/criteria/application-test'

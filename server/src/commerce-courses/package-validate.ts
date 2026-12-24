@@ -1,5 +1,9 @@
 import { exhibitWindowIssues } from './exhibit-windows';
-import { validApplicationQuestionId } from './application-questions';
+import { overviewProblem } from './course-overview';
+import {
+  validApplicationQuestionId,
+  validQuestionCriteria,
+} from './application-questions';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import type {
@@ -33,8 +37,18 @@ export function validateCourseContent(
   const structureErrors: PackageValidationIssue[] = [];
 
   for (const [language, copy] of Object.entries(course.localized ?? {})) {
+    const problem = overviewProblem(copy?.overview, language);
+    if (problem)
+      err(
+        problem.code,
+        problem.message,
+        `course.localized.${language}.overview`,
+      );
     if (copy?.licensor != null && typeof copy.licensor !== 'string') {
       err('COURSE_LICENSOR_INVALID', 'Licensor must be text.', `course.localized.${language}.licensor`);
+    }
+    if (copy?.professorName != null && typeof copy.professorName !== 'string') {
+      err('COURSE_PROFESSOR_INVALID', 'Professor name must be text.', `course.localized.${language}.professorName`);
     }
   }
   // 课程级
@@ -58,7 +72,10 @@ export function validateCourseContent(
       );
     if (!loc.shortDescription?.trim())
       warn('COURSE_SHORT_DESC_MISSING', `short description missing (${lang})`);
-    if (!loc.overview?.trim())
+    if (
+      loc.overview == null ||
+      (typeof loc.overview === 'string' && !loc.overview.trim())
+    )
       warn('COURSE_OVERVIEW_MISSING', `overview missing (${lang})`);
     if (!loc.whatYouLearn || loc.whatYouLearn.length === 0)
       warn('COURSE_WHAT_YOU_LEARN_MISSING', `whatYouLearn missing (${lang})`);
@@ -134,10 +151,15 @@ export function validateCourseContent(
 }
 
 /** Design §17.4：这些错误在 Import 阶段就阻断（而不是等到发布）。 */
-const IMPORT_BLOCKING_CODES = new Set(['LEARNING_POINT_TIME_BEYOND_VIDEO']);
+const IMPORT_BLOCKING_CODES = new Set([
+  'LEARNING_POINT_TIME_BEYOND_VIDEO',
+  'COURSE_OVERVIEW_TOO_LONG',
+  'COURSE_OVERVIEW_INVALID',
+]);
 
 function isStructural(code: string): boolean {
   return (
+    code === 'COURSE_PROFESSOR_INVALID' ||
     code === 'UNDERSTANDING_INVALID' ||
     code === 'VIDEO_SEGMENT_NOT_IN_LESSON' ||
     code.includes('UNKNOWN') ||
@@ -314,7 +336,14 @@ function validateLesson(
   }
   for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
     if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
-      test.questions.some(q => !q || !validApplicationQuestionId(q.id) || typeof q.question !== 'string' || typeof q.referenceAnswer !== 'string') ||
+        test.questions.some(
+          (q) =>
+            !q ||
+            !validApplicationQuestionId(q.id) ||
+            typeof q.question !== 'string' ||
+            typeof q.referenceAnswer !== 'string' ||
+            !validQuestionCriteria(q.assessmentCriteria),
+        ) ||
       new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
       out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
     }

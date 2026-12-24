@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import type { CourseList } from '../contracts/course'
+import { CourseActionsMenu } from '../components/CourseActionsMenu'
 import { useResizableColumns } from '../components/resizableColumns'
 import { Pagination } from '../components/Pagination';
 import { usePageSize } from '../components/paginationState';
@@ -133,7 +134,8 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   const { run: runExport, exportingId } = useCourseExport('course-list')
   const fileRef = useRef<HTMLInputElement | null>(null)
   const rawFileRef = useRef<HTMLInputElement | null>(null)
-  const openCourse = (id: string) => navigate(`/${locale}/course/${id}`)
+  const openCourse = (id: string, tab?: 'content' | 'versions') =>
+    navigate(`/${locale}/course/${id}${tab ? '?tab=' + tab : ''}`)
   const courseTable = useResizableColumns({
     // Total 900 so the Actions column stays whole inside the wall at 1280 wide.
     storageKey: 'course-list-v2',
@@ -165,9 +167,11 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
     loadSource.pageSize !== pageSize
   ) {
     setLoadSource({ locale, categoryId, page, pageSize })
+    setActionMenuId(null)
     setLoading(true)
   }
   const load = useCallback(() => {
+    setActionMenuId(null)
     setLoading(true)
     return fetchLoad()
   }, [fetchLoad])
@@ -824,9 +828,7 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
               </tr>
             </thead>
             <tbody>
-              {list.courses.map((course, rowIndex) => {
-                const openUp = list.courses.length > 2 && rowIndex >= list.courses.length - 2
-                return (
+              {list.courses.map((course) => (
                 <tr key={course.id}>
                   <td>
                     <button type="button" onClick={() => openCourse(course.id)} style={{ fontWeight: 600, background: 'none', border: 0, padding: 0, color: 'var(--cl-text)', cursor: 'pointer', textAlign: 'left', fontSize: 13.5 }}>{course.title}</button>
@@ -863,82 +865,54 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
                     </div>
                   </td>
                   <td>
-                    <div style={{ position: 'relative', display: 'inline-block' }}>
-                      <button
+                    <CourseActionsMenu
+                      courseId={course.id}
+                      label={courseText(locale, 'course.list.actions')}
+                      open={actionMenuId === course.id}
+                      onChange={setActionMenuId}
+                    >
+                      <button type="button" className="button buttonGhost" onClick={() => { setActionMenuId(null); openCourse(course.id, 'content') }}>{courseText(locale, 'course.list.editContent')}</button>
+                      <button type="button" className="button buttonGhost" onClick={() => { setActionMenuId(null); openCourse(course.id, 'versions') }}>{courseText(locale, 'course.list.versions')}</button>
+                      {canPublish && <button
                         type="button"
-                        data-testid={`course-actions-${course.id}`}
                         className="button buttonGhost"
-                        onClick={() => setActionMenuId((current) => (current === course.id ? null : course.id))}
+                        disabled={!course.published}
+                        onClick={() => { setActionMenuId(null); if (course.published) setStatusCourse(course) }}
+                        title={!course.published ? courseText(locale, 'course.list.publishFirst') : undefined}
                       >
-                        {courseText(locale, 'course.list.actions')} ▾
-                      </button>
-                      {actionMenuId === course.id && (
-                        <div
-                          data-testid={`course-actions-menu-${course.id}`}
-                          style={{
-                            position: 'absolute',
-                            right: 0,
-                            ...(openUp ? { bottom: 'calc(100% + 4px)' } : { top: 'calc(100% + 4px)' }),
-                            zIndex: 20,
-                            minWidth: 170,
-                            background: '#fff',
-                            border: '1px solid #D5DCE8',
-                            borderRadius: 10,
-                            boxShadow: '0 12px 32px rgba(16, 24, 40, 0.18)',
-                            padding: 6,
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 4,
-                          }}
-                        >
-                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{courseText(locale, 'course.list.editContent')}</button>
-                          <button type="button" className="button buttonGhost" style={{ justifyContent: 'flex-start' }} onClick={() => { setActionMenuId(null); openCourse(course.id) }}>{courseText(locale, 'course.list.versions')}</button>
-                          {canPublish && <button
+                        {courseText(locale, 'course.list.changeStatus')}
+                      </button>}
+                      {canExport && <button
+                        type="button"
+                        className="button buttonGhost"
+                        disabled={busy || exportingId !== null || !course.liveVersionId}
+                        title={!course.liveVersionId ? courseText(locale, 'course.list.publishLiveVersionFirst') : undefined}
+                        onClick={() => { setActionMenuId(null); void exportCourse(course) }}
+                      >
+                        {exportingId === course.id ? courseText(locale, 'course.list.exporting') : courseText(locale, 'course.list.export')}
+                      </button>}
+                      {canDelete && (
+                        <>
+                          <div style={{ height: 1, background: '#EEF1F6', margin: '2px 4px' }} aria-hidden="true" />
+                          <button
                             type="button"
                             className="button buttonGhost"
-                            disabled={!course.published}
-                            style={{ justifyContent: 'flex-start' }}
-                            onClick={() => { setActionMenuId(null); if (course.published) setStatusCourse(course) }}
-                            title={!course.published ? courseText(locale, 'course.list.publishFirst') : undefined}
+                            data-testid={`course-delete-${course.id}`}
+                            disabled={busy}
+                            style={{
+                              color: '#B42318',
+                              borderColor: '#F3D0CD',
+                            }}
+                            onClick={() => { setActionMenuId(null); setDeleteTarget(course) }}
                           >
-                            {courseText(locale, 'course.list.changeStatus')}
-                          </button>}
-                          {canExport && <button
-                            type="button"
-                            className="button buttonGhost"
-                            disabled={busy || exportingId !== null || !course.liveVersionId}
-                            style={{ justifyContent: 'flex-start' }}
-                            title={!course.liveVersionId ? courseText(locale, 'course.list.publishLiveVersionFirst') : undefined}
-                            onClick={() => { setActionMenuId(null); void exportCourse(course) }}
-                          >
-                            {exportingId === course.id ? courseText(locale, 'course.list.exporting') : courseText(locale, 'course.list.export')}
-                          </button>}
-                          {canDelete && (
-                            <>
-                              <div style={{ height: 1, background: '#EEF1F6', margin: '2px 4px' }} aria-hidden="true" />
-                              <button
-                                type="button"
-                                className="button buttonGhost"
-                                data-testid={`course-delete-${course.id}`}
-                                disabled={busy}
-                                style={{
-                                  justifyContent: 'flex-start',
-                                  color: '#B42318',
-                                  borderColor: '#F3D0CD',
-                                }}
-                                onClick={() => { setActionMenuId(null); setDeleteTarget(course) }}
-                              >
-                                {courseText(locale, 'course.list.delete')}
-                              </button>
-                            </>
-                          )}
-                        </div>
+                            {courseText(locale, 'course.list.delete')}
+                          </button>
+                        </>
                       )}
-                    </div>
+                    </CourseActionsMenu>
                   </td>
                 </tr>
-                )
-              })}
+              ))}
               {list.courses.length === 0 && (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', padding: 24, opacity: 0.7 }}>

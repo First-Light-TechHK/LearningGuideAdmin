@@ -1,4 +1,7 @@
 import {
+  allocateCourseCode,
+  nextTemporaryCode,
+  peekCourseCode,
   formatApplicationCode,
   formatCourseCode,
   formatExhibitCode,
@@ -7,6 +10,36 @@ import {
   formatLessonCode,
   lessonNumber,
 } from './code-allocator';
+
+describe('Course IDs reserved by manual edits and older packages', () => {
+  it('skips retained C numbers for both preview and actual allocation', async () => {
+    let next = 17;
+    const db = {
+      courseCodeReservation: {
+        findUnique: ({ where }: { where: { code: string } }) =>
+          Promise.resolve(where.code === 'C017' ? { code: 'C017' } : null),
+      },
+      $queryRaw: ([sql]: TemplateStringsArray) =>
+        Promise.resolve(sql.includes('SELECT') ? [{ next }] : [{ n: next++ }]),
+    };
+    await expect(peekCourseCode(db as never)).resolves.toBe('C018');
+    await expect(allocateCourseCode(db as never)).resolves.toBe('C018');
+    expect(next).toBe(19);
+  });
+
+  it('increments temporary IDs exactly and finds a free gap at the length limit', () => {
+    expect(nextTemporaryCode([])).toBe('TEMP001');
+    expect(nextTemporaryCode(['TEMP002', 'TEMP009', 'TEMPERATURE'])).toBe(
+      'TEMP010',
+    );
+    expect(nextTemporaryCode(['TEMP9007199254740992'])).toBe(
+      'TEMP9007199254740993',
+    );
+    expect(
+      nextTemporaryCode(['TEMP001', 'TEMP003', 'TEMP' + '9'.repeat(60)]),
+    ).toBe('TEMP002');
+  });
+});
 
 describe('code formats', () => {
   it('pads Course, Lesson and Exhibit IDs to three digits and grows past 999', () => {

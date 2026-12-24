@@ -4,7 +4,37 @@ export {
   type LectureReference,
 } from '../../ks/contract/teaching-references';
 
-function literalMarkdown(value: string) {
+import { readTable, cellText } from '../../ks/contract/reference-table';
+
+function tableMarkdown(object: LectureReference) {
+  const { headers, rows } = readTable(object.value);
+  const line = (cells: string[]) =>
+    '| ' +
+    cells
+      .map((cell) =>
+        cell
+          .replace(/\r?\n/g, ' ')
+          .split(/(\$[^$\n]+\$)/g)
+          .map((part, i) =>
+            i % 2 && !/[|<>]/.test(part) ? part : literalMarkdown(part),
+          )
+          .join(''),
+      )
+      .join(' | ') +
+    ' |';
+  return (
+    '\n\n' +
+    literalMarkdown(object.label) +
+    '\n\n' +
+    [
+      line(headers),
+      line(headers.map(() => '---')),
+      ...rows.map((row) => line(row.map(cellText))),
+    ].join('\n') +
+    '\n\n'
+  );
+}
+export function literalMarkdown(value: string) {
   return value.replace(
     /[\\`*_{}[\]<>#+!|~$&［］【】]/g,
     (character) => '&#' + character.charCodeAt(0) + ';',
@@ -58,6 +88,7 @@ export function lectureReferenceMarkdown(
   releaseId?: string,
   precedingText = '',
 ) {
+  if (object.kind === 'table') return tableMarkdown(object);
   if (object.kind === 'book') return bookMarkdown(object);
   let caption = object.code ? object.label + '\n\n' : '';
   if (caption && object.kind === 'image' && precedingText) {

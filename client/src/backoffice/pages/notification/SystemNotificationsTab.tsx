@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { LockIcon } from '../../components/icons'
-import type {
-  NotificationChannel,
-  NotificationCopy,
-  NotificationLanguage,
-  NotificationTemplate,
+import {
+  NOTIFICATION_COPY_FIELDS,
+  type NotificationChannel,
+  type NotificationCopy,
+  type NotificationLanguage,
+  type NotificationTemplate,
 } from '../../contracts/notifications'
 import { t } from '../../lib/i18n/messages'
 import { useLocale } from '../../lib/navigation'
@@ -16,6 +17,8 @@ import {
   chineseCopyMissing,
   copyLimit,
   formatHktDateTime,
+  notificationLanguage,
+  notificationMetadata,
   groupTemplates,
   insertVariable,
   notificationErrorText,
@@ -45,7 +48,7 @@ function cleanCopy(copy: NotificationCopy): NotificationCopy {
   return result
 }
 
-/** Tab 1：13 条系统通知（B01）。分组、渠道/语言标签、锁定开关与编辑入口。 */
+/** Tab 1：系统通知（B01）。分组、渠道/语言标签、锁定开关与编辑入口。 */
 export function SystemNotificationsTab({
   templates,
   loading,
@@ -72,7 +75,7 @@ export function SystemNotificationsTab({
     setActionError(null)
     const result = await notificationsApi.updateTemplate(template.id, {
       enabled,
-      expectedUpdatedAt: template.updatedAt,
+      expectedUpdatedAt: template.updatedAt ?? null,
     })
     setBusy(false)
     if (result.success) {
@@ -108,13 +111,13 @@ export function SystemNotificationsTab({
       ) : null}
 
       <div className="tableWrap">
-        <table className="table notificationTable" data-testid="system-notifications-table">
+        <table className="table notificationTable notificationSystemTable" data-testid="system-notifications-table">
           <colgroup>
             <col style={{ width: '23%' }} />
             <col />
-            <col style={{ width: '112px' }} />
-            <col style={{ width: '124px' }} />
-            <col style={{ width: '184px' }} />
+            <col style={{ width: '132px' }} />
+            <col style={{ width: '96px' }} />
+            <col style={{ width: '220px' }} />
           </colgroup>
           <thead>
             <tr>
@@ -198,7 +201,8 @@ function NotificationGroup({
       </tr>
       {templates.map((template) => {
         const missing = chineseCopyMissing(template)
-        const name = template.name ?? template.en.title ?? template.id
+        const meta = notificationMetadata(template, locale)
+        const name = meta.name
         return (
           <tr key={template.id} data-testid={`notification-row-${template.id}`}>
             <td className="notificationNameCell">
@@ -206,8 +210,8 @@ function NotificationGroup({
               <span className="notificationId"><SoftBreak text={template.id} /></span>
             </td>
             <td className="notificationTriggerCell">
-              <div className="notificationTriggerClamp" title={template.triggerText}>
-                {template.triggerText}
+              <div className="notificationTriggerClamp" title={meta.triggerText}>
+                {meta.triggerText}
               </div>
             </td>
             <td>
@@ -221,7 +225,9 @@ function NotificationGroup({
                         : 'notificationTag notificationTagInApp'
                     }
                   >
-                    {channelLabel(channel, locale)}
+                    {channel === 'email' && typeof template.emailEnabled === 'boolean'
+                      ? t(locale, template.emailEnabled ? 'notification.editor.emailOn' : 'notification.editor.emailOff')
+                      : channelLabel(channel, locale)}
                   </span>
                 ))}
               </span>
@@ -256,7 +262,7 @@ function NotificationGroup({
                   <span className="notificationToggleText">
                     {template.locked ? (
                       <>
-                        <LockIcon size={13} /> {t(locale, 'notification.alwaysOn')}
+                        <LockIcon size={13} /> {t(locale, typeof template.emailEnabled === 'boolean' ? 'notification.editor.inboxLocked' : 'notification.alwaysOn')}
                       </>
                     ) : template.enabled ? (
                       t(locale, 'notification.on')
@@ -282,26 +288,52 @@ function NotificationGroup({
   )
 }
 
+type EditableCopy = Pick<NotificationTemplate, 'en' | 'zh' | 'emailEnabled'>
+type TemplateDraft = EditableCopy & { base: NotificationTemplate }
+
+function sameCopy(left: EditableCopy, right: EditableCopy) {
+  return left.emailEnabled === right.emailEnabled && NOTIFICATION_COPY_FIELDS.every(field =>
+    (left.en[field] ?? '') === (right.en[field] ?? '') &&
+    (left.zh[field] ?? '') === (right.zh[field] ?? ''),
+  )
+}
+
+// Some older templates have no timestamp. Check the actual editable fields too,
+// without treating a translated display name as a change to learner content.
+function sameSnapshot(left: NotificationTemplate, right: NotificationTemplate) {
+  return left.id === right.id && (left.updatedAt ?? null) === (right.updatedAt ?? null) &&
+    left.enabled === right.enabled && sameCopy(left, right)
+}
+
 /** Edit（B02/B03）：频道/语言、限长、变量、实时预览、Send test、乐观并发与离开确认。 */
 export function NotificationEditor({
-  template,
+  template: incoming,
+  refreshing = false,
+  refreshError = null,
   onBack,
   onReload,
   onSaved,
 }: {
   template: NotificationTemplate
+  refreshing?: boolean
+  refreshError?: string | null
   onBack: () => void
-  onReload: () => void
+  onReload: (onSuccess?: () => void) => void
   onSaved: () => void
 }) {
   const locale = useLocale()
   const employee = useEmployee()
+  // Read through to the latest result until the first edit. A draft always
+  // owns the snapshot (and revision) it was edited against.
+  const [draft, setDraft] = useState<TemplateDraft | null>(null)
+  const template = draft?.base ?? incoming
+  const { en, zh, emailEnabled } = draft ?? template
+  const meta = notificationMetadata(template, locale)
   const [channel, setChannel] = useState<NotificationChannel>(
     template.channels.includes('in_app') ? 'in_app' : 'email',
   )
-  const [language, setLanguage] = useState<NotificationLanguage>('en')
-  const [en, setEn] = useState<NotificationCopy>({ ...template.en })
-  const [zh, setZh] = useState<NotificationCopy>({ ...template.zh })
+  const [selectedLanguage, setLanguage] = useState<NotificationLanguage>()
+  const { language, messageLocale } = notificationLanguage(locale, selectedLanguage)
   const [focus, setFocus] = useState<{
     language: NotificationLanguage
     field: keyof NotificationCopy
@@ -313,7 +345,10 @@ export function NotificationEditor({
   const [notice, setNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
-  const [conflict, setConflict] = useState(false)
+  const [serverConflict, setConflict] = useState(false)
+  const conflict = serverConflict || !sameSnapshot(template, incoming)
+  const busy = saving || refreshing
+  const saveBlocked = busy || conflict || Boolean(refreshError)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const allowed = useMemo(
@@ -324,12 +359,24 @@ export function NotificationEditor({
       ),
     [template.variables],
   )
-  const dirty = useMemo(
-    () =>
-      JSON.stringify(cleanCopy(en)) !== JSON.stringify(cleanCopy(template.en)) ||
-      JSON.stringify(cleanCopy(zh)) !== JSON.stringify(cleanCopy(template.zh)),
-    [en, zh, template.en, template.zh],
-  )
+  const dirty = draft !== null
+
+  function changeDraft(patch: Partial<EditableCopy>) {
+    const next = { base: template, en, zh, emailEnabled, ...patch }
+    setDraft(sameCopy(next, template) ? null : next)
+    setError(null)
+  }
+
+  // Only an explicit, successful reload may discard unsaved work. Locale
+  // changes also fetch templates but leave the draft and message tab alone.
+  function resetDraft() {
+    setDraft(null)
+    setConflict(false)
+    setIssues(null)
+    setFocus(null)
+    setError(null)
+    setNotice(null)
+  }
 
   useEffect(() => {
     if (!dirty) return
@@ -361,7 +408,6 @@ export function NotificationEditor({
   }, [])
 
   const copy = language === 'en' ? en : zh
-  const setCopy = language === 'en' ? setEn : setZh
   const templateHasButton = template.en.buttonText !== undefined
   const templateHasEmailButton = template.en.emailButtonText !== undefined
 
@@ -371,8 +417,7 @@ export function NotificationEditor({
   }
 
   function updateField(field: keyof NotificationCopy, value: string) {
-    setCopy({ ...copy, [field]: value })
-    setError(null)
+    changeDraft({ [language]: { ...copy, [field]: value } })
   }
 
   function insertToken(field: keyof NotificationCopy, name: string) {
@@ -402,7 +447,7 @@ export function NotificationEditor({
   }
 
   async function save() {
-    if (saving) return
+    if (saveBlocked) return
     const nextIssues = validateTemplateDraft(template, en, zh, allowed, locale)
     if (nextIssues.fields.length > 0 || nextIssues.unknown.length > 0) {
       setIssues(nextIssues)
@@ -415,10 +460,15 @@ export function NotificationEditor({
     const result = await notificationsApi.updateTemplate(template.id, {
       en: cleanCopy(en),
       zh: cleanCopy(zh),
-      expectedUpdatedAt: template.updatedAt,
+      ...(typeof emailEnabled === 'boolean' ? { emailEnabled } : {}),
+      expectedUpdatedAt: template.updatedAt ?? null,
     })
     setSaving(false)
     if (result.success) {
+      if (typeof emailEnabled === 'boolean' && result.data.template?.emailEnabled !== emailEnabled) {
+        setError(t(locale, 'notification.editor.emailNotSaved'))
+        return
+      }
       setNotice(t(locale, 'notification.editor.saved'))
       onSaved()
       return
@@ -466,12 +516,12 @@ export function NotificationEditor({
           {t(locale, 'notification.backToSettings')}
         </button>
         <span aria-hidden="true">/</span>
-        <span>{template.name ?? template.en.title ?? template.id}</span>
+        <span>{meta.name}</span>
       </div>
 
       <div className="notificationEditorHead">
         <div>
-          <h1 className="notificationEditorTitle">{template.name ?? template.en.title ?? template.id}</h1>
+          <h1 className="notificationEditorTitle">{meta.name}</h1>
           <div className="notificationEditorMeta">
             <span className="notificationIdInline">{template.id}</span>
             {template.category === 'subscription' ? (
@@ -481,7 +531,7 @@ export function NotificationEditor({
               <span className={template.enabled ? 'smSwitch smSwitchOn smSwitchStatic' : 'smSwitch smSwitchStatic'} />
               {template.locked ? (
                 <span>
-                  <LockIcon size={13} /> {t(locale, 'notification.alwaysOn')}
+                  <LockIcon size={13} /> {t(locale, typeof template.emailEnabled === 'boolean' ? 'notification.editor.inboxLocked' : 'notification.alwaysOn')}
                 </span>
               ) : template.enabled ? (
                 t(locale, 'notification.on')
@@ -492,7 +542,7 @@ export function NotificationEditor({
             <span className="notificationLastEdited">
               {template.updatedAt
                 ? t(locale, 'notification.lastEdited', {
-                    date: formatHktDateTime(template.updatedAt, true),
+                    date: formatHktDateTime(template.updatedAt, true, locale),
                     name: template.updatedBy || '—',
                   })
                 : t(locale, 'notification.systemDefault')}
@@ -512,7 +562,7 @@ export function NotificationEditor({
             type="button"
             className="button buttonCompact"
             onClick={() => void save()}
-            disabled={saving}
+            disabled={saveBlocked}
             data-testid="notification-save"
           >
             {saving ? t(locale, 'notification.saving') : t(locale, 'notification.save')}
@@ -523,15 +573,15 @@ export function NotificationEditor({
       <div className="notificationSystemBox">
         <div className="notificationSystemField">
           <span className="notificationSystemLabel">{t(locale, 'notification.editor.trigger')}</span>
-          <span className="notificationSystemValue">{template.triggerText}</span>
+          <span className="notificationSystemValue">{meta.triggerText}</span>
         </div>
         <div className="notificationSystemField">
           <span className="notificationSystemLabel">{t(locale, 'notification.editor.recipient')}</span>
-          <span className="notificationSystemValue">{template.recipientText}</span>
+          <span className="notificationSystemValue">{meta.recipientText}</span>
         </div>
         <div className="notificationSystemField">
           <span className="notificationSystemLabel">{t(locale, 'notification.editor.sends')}</span>
-          <span className="notificationSystemValue">{template.sendsText}</span>
+          <span className="notificationSystemValue">{meta.sendsText}</span>
         </div>
         <span className="notificationSystemLocked">
           <LockIcon size={12} /> {t(locale, 'notification.editor.setBySystem')}
@@ -540,16 +590,15 @@ export function NotificationEditor({
 
       {notice ? <div className="alert alertOk notificationToast" role="status">{notice}</div> : null}
       {error ? <div className="alert alertError" role="alert">{error}</div> : null}
-      {conflict ? (
+      {conflict || refreshError ? (
         <div className="alert alertError" role="alert" data-testid="notification-conflict">
-          {t(locale, 'notification.editor.conflict')}{' '}
+          {conflict ? t(locale, 'notification.editor.conflict') : null}{' '}
+          {refreshError}{' '}
           <button
             type="button"
             className="linkButton"
-            onClick={() => {
-              onReload()
-              onBack()
-            }}
+            disabled={busy}
+            onClick={() => onReload(conflict ? resetDraft : undefined)}
           >
             {t(locale, 'notification.editor.reload')}
           </button>
@@ -589,6 +638,25 @@ export function NotificationEditor({
             ) : null}
           </div>
 
+          {channel === 'email' && typeof emailEnabled === 'boolean' ? (
+            <div className="notificationEmailDelivery">
+              <div>
+                <strong>{t(locale, 'notification.editor.emailDelivery')}</strong>
+                <p id="email-delivery-hint">{t(locale, 'notification.editor.emailHint')}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label={t(locale, 'notification.editor.emailDelivery')}
+                aria-describedby="email-delivery-hint"
+                aria-checked={emailEnabled}
+                disabled={busy}
+                className={emailEnabled ? 'smSwitch smSwitchOn' : 'smSwitch'}
+                onClick={() => changeDraft({ emailEnabled: !emailEnabled })}
+              />
+            </div>
+          ) : null}
+
           <div className="notificationLanguageBar">
             <span className="notificationLanguageSwitch" role="group" aria-label={t(locale, 'common.language')}>
               <button
@@ -598,6 +666,7 @@ export function NotificationEditor({
                     ? 'notificationLangButton notificationLangButtonActive'
                     : 'notificationLangButton'
                 }
+                aria-pressed={language === 'en'}
                 onClick={() => setLanguage('en')}
               >
                 {t(locale, 'notification.english')}
@@ -609,6 +678,7 @@ export function NotificationEditor({
                     ? 'notificationLangButton notificationLangButtonActive'
                     : 'notificationLangButton'
                 }
+                aria-pressed={language === 'zh'}
                 onClick={() => setLanguage('zh')}
               >
                 {t(locale, 'notification.chinese')}
@@ -653,6 +723,7 @@ export function NotificationEditor({
                 <span className="notificationVariableTools">
                   <select
                     className="notificationVariableSelect"
+                    disabled={busy}
                     value=""
                     aria-label={t(locale, 'notification.editor.insertVariable')}
                     onChange={(event) => insertSelected(field, event.target.value)}
@@ -672,6 +743,7 @@ export function NotificationEditor({
                     }
                     value={value}
                     maxLength={max + 200}
+                    disabled={busy}
                     onChange={(event) => updateField(field, event.target.value)}
                     onFocus={(event) =>
                       setFocus({
@@ -699,6 +771,7 @@ export function NotificationEditor({
                     }
                     value={value}
                     maxLength={max + 200}
+                    disabled={busy}
                     onChange={(event) => updateField(field, event.target.value)}
                     onFocus={(event) =>
                       setFocus({
@@ -758,7 +831,7 @@ export function NotificationEditor({
           </div>
         </div>
 
-        <NotificationPreview template={template} copy={copy} channel={channel} locale={locale} messageLocale={language === 'zh' ? 'zh-CN' : 'en-GB'} />
+        <NotificationPreview template={template} copy={copy} channel={channel} locale={locale} messageLocale={messageLocale} />
       </div>
     </div>
   )

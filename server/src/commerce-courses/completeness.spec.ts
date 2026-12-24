@@ -131,6 +131,25 @@ describe('computeCompleteness', () => {
   });
 
   describe('Course Information', () => {
+    it('checks each overview independently on publication, even for a single learning language', () => {
+      const input = baseInput();
+      input.localizations[0].overview = 'a'.repeat(999) + '🌏';
+      input.localizations[1].overview = '中'.repeat(1000);
+      expect(computeCompleteness(input).canPublish).toBe(true);
+      input.localizations[1].overview += '中';
+      const invalid = computeCompleteness(input);
+      expect(invalid.canPublish).toBe(false);
+      expect(invalid.issues).toEqual([
+        expect.objectContaining({
+          step: 'COURSE_INFORMATION',
+          code: 'COURSE_OVERVIEW_TOO_LONG',
+          field: 'overview',
+          language: 'zh-CN',
+        }),
+      ]);
+      expect(input.localizations[1].overview).toHaveLength(1001);
+    });
+
     it('blocks publish when Course Information is incomplete', () => {
       const result = computeCompleteness(
         baseInput({
