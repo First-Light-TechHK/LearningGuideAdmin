@@ -92,7 +92,12 @@ export interface ContentLesson {
     referenceAnswer?: string | null;
   }>;
   applicationTest?: {
-    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+    questions?: Array<{
+      id: string;
+      question: string;
+      referenceAnswer: string;
+      assessmentCriteria?: string;
+    }>;
     scenario?: string | null;
     referenceAnswer?: string | null;
     enabled?: boolean;

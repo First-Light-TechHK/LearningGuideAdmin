@@ -54,7 +54,12 @@ type LessonRow = Lesson & {
     sortOrder: number;
   }[];
   applicationTest: {
-    questions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+    questions?: Array<{
+      id: string;
+      question: string;
+      referenceAnswer: string;
+      assessmentCriteria?: string;
+    }>;
     scenario: string;
     referenceAnswer: string | null;
     assessmentCriteria?: string | null;

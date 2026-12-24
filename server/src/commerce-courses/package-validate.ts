@@ -1,6 +1,9 @@
 import { exhibitWindowIssues } from './exhibit-windows';
 import { overviewProblem } from './course-overview';
-import { validApplicationQuestionId } from './application-questions';
+import {
+  validApplicationQuestionId,
+  validQuestionCriteria,
+} from './application-questions';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import type {
@@ -333,7 +336,14 @@ function validateLesson(
   }
   for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
     if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
-      test.questions.some(q => !q || !validApplicationQuestionId(q.id) || typeof q.question !== 'string' || typeof q.referenceAnswer !== 'string') ||
+        test.questions.some(
+          (q) =>
+            !q ||
+            !validApplicationQuestionId(q.id) ||
+            typeof q.question !== 'string' ||
+            typeof q.referenceAnswer !== 'string' ||
+            !validQuestionCriteria(q.assessmentCriteria),
+        ) ||
       new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
       out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
     }
