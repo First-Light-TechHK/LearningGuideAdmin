@@ -38,6 +38,7 @@ type Payload = Links & {
   misunderstandingName?: string;
   misunderstandingDescription?: string;
   socraticOnly?: boolean;
+  applicationLinks?: unknown[];
 };
 type TextKind = 'concept' | 'professor_qa' | 'misunderstanding';
 type Origin = {
@@ -46,6 +47,8 @@ type Origin = {
   version: number;
   name: string;
   links?: [string, string][][];
+  dedicated?: boolean;
+  hadAssessment?: boolean;
 };
 type RefContext = ReturnType<typeof sheetReferences>;
 const card = (entry: Entry) =>
@@ -87,6 +90,26 @@ export function misunderstandingValues(entry: Entry, byId: Map<string, Entry>) {
       group.map(([, name]) => name).join('\n'),
     ),
   ];
+}
+function entryOrigin(course: string, entry: Entry) {
+  const { type, approvedPayload } = card(entry);
+  return {
+    course,
+    id: entry.id,
+    version: entry.revision,
+    name: title(entry),
+    ...(type === 'professor_qa' && {
+      dedicated: !!approvedPayload.socraticOnly,
+    }),
+  };
+}
+export function questionMetadata(course: string, entries: Entry[]) {
+  return {
+    purposes: entries.map((e) =>
+      card(e).approvedPayload.socraticOnly ? 'Yes' : 'No',
+    ),
+    origins: entries.map((entry) => JSON.stringify(entryOrigin(course, entry))),
+  };
 }
 export function exportSelection(
   course: string,
@@ -150,11 +173,9 @@ export function exportSelection(
   function origin(entry: Entry) {
     const { type, approvedPayload: p } = card(entry);
     return JSON.stringify({
-      course,
-      id: entry.id,
-      version: entry.revision,
-      name: title(entry),
+      ...entryOrigin(course, entry),
       ...(type === 'misunderstanding' && {
+        hadAssessment: !!p.applicationLinks?.length,
         links: linkedValues(p, byId).map((group) =>
           group.map(([id, name]) => [id, transferHash(cellKey(name))]),
         ),
@@ -173,6 +194,9 @@ function parseOrigin(value: string | undefined): Origin | undefined {
       typeof data.id === 'string' &&
       Number.isSafeInteger(data.version) &&
       typeof data.name === 'string' &&
+      (data.dedicated === undefined || typeof data.dedicated === 'boolean') &&
+      (data.hadAssessment === undefined ||
+        typeof data.hadAssessment === 'boolean') &&
       (data.links === undefined ||
         (Array.isArray(data.links) &&
           data.links.length === 5 &&
@@ -218,6 +242,8 @@ type Candidate = {
   draft?: unknown;
   links?: Links;
   warning?: boolean;
+  dedicated?: boolean;
+  choosePurpose?: boolean;
   removed?: number;
 };
 export type Overrides = Record<string, string>;
@@ -225,6 +251,7 @@ export function linkedWorkbook(sheets: readonly WorkbookSheet[]) {
   return sheets.some(
     (s) =>
       s.kind === 'misunderstanding' ||
+      s.kind === 'professor_qa' ||
       s.rows.some((row) => row.origin || row.socraticOnly !== undefined),
   );
 }
@@ -233,7 +260,10 @@ function issue(c: Candidate, column: number, code: string, detail?: string) {
     column,
     code,
     detail,
-    cell: c.row.cells?.[column] ?? undefined,
+    cell:
+      code === 'purposeConflict'
+        ? c.row.purposeCell
+        : (c.row.cells?.[column] ?? undefined),
   });
   c.status = 'invalid';
 }
@@ -341,6 +371,21 @@ export function planLinkedRows(
       if (originKey) originIndex.set(originKey, c);
     }
   }
+  // Excel can reorder just the visible columns and leave purpose metadata behind.
+  for (const c of candidates) {
+    if (
+      c.kind !== 'professor_qa' ||
+      !c.origin ||
+      c.origin.course === course ||
+      cellKey(c.origin.name) === cellKey(c.name)
+    )
+      continue;
+    const moved = names.get(indexKey(c.kind, c.origin.name));
+    if (moved && moved !== c && moved.origin?.course === c.origin.course) {
+      issue(c, 0, 'staleEntry');
+      if (moved.status !== 'invalid') issue(moved, 0, 'staleEntry');
+    }
+  }
   function resolve(
     c: Candidate,
     column: number,
@@ -420,17 +465,25 @@ export function planLinkedRows(
       c.binding = prepared.binding;
       c.issues = prepared.issues.map((e) => ({
         ...e,
-        cell: row.cells?.[e.column] ?? undefined,
+        ...(kind === 'professor_qa' && e.column === 3
+          ? { code: 'purposeConflict', cell: row.purposeCell }
+          : { cell: row.cells?.[e.column] ?? undefined }),
       }));
       c.draft = prepared.draft;
       if (kind === 'professor_qa') {
+        const purpose = row.socraticOnly ?? c.origin?.dedicated;
+        c.choosePurpose = !previous && purpose === undefined;
+        c.dedicated = previous
+          ? !!previous.socraticOnly
+          : (purpose ?? overrides['purpose:' + row.row] === 'dedicated');
         if (
-          row.socraticOnly !== undefined &&
-          previous &&
-          !!previous.socraticOnly !== row.socraticOnly
+          (purpose !== undefined &&
+            previous &&
+            !!previous.socraticOnly !== purpose) ||
+          (c.origin?.dedicated !== undefined && c.origin.dedicated !== purpose)
         )
           issue(c, 3, 'purposeConflict');
-        if (row.socraticOnly)
+        if (c.dedicated)
           Object.assign(prepared.draft.approvedPayload, { socraticOnly: true });
         if (row.similarQuestionsOmitted) values[1] = prepared.cells[1];
       }
@@ -550,7 +603,7 @@ export function planLinkedRows(
       if (dep) requires(c, dep.key, dep.code);
       else if (
         (c.kind === 'misunderstanding' ||
-          row.socraticOnly ||
+          c.dedicated ||
           previous?.socraticOnly) &&
         !byId.has(ref.id)
       )
@@ -586,6 +639,7 @@ export function planLinkedRows(
         c.id,
         c.target?.revision,
         c.links,
+        c.dedicated,
         [...ids, ...seen, ...c.references.map((r) => r.id)].map((id) => [
           id,
           byId.get(id)?.revision,
@@ -621,7 +675,12 @@ export function planLinkedRows(
         warning: c.warning,
         removed: c.removed,
         fixed: c.origin?.course === course,
-        socraticOnly: c.row.socraticOnly,
+        socraticOnly: c.dedicated,
+        choosePurpose: c.choosePurpose,
+        checkAssessment:
+          c.kind === 'misunderstanding' &&
+          c.origin?.course !== course &&
+          c.origin?.hadAssessment !== false,
         suggestedIds:
           c.status === 'rename'
             ? targets

@@ -10,7 +10,9 @@ import type { Prisma } from '@prisma/client';
 import { expandReferenceCard } from './reference-card-content';
 import { mergeApprovedCards } from './teaching-card-publication';
 import {
+  bindPackageContent,
   contentOf,
+  restorePackageBindings,
   makeMapping,
   pack,
   rebuild,
@@ -42,6 +44,57 @@ function content(markdown: string) {
     },
   });
 }
+
+it('never guesses an ambiguous link or moves an existing link to a different lesson', () => {
+  const link = {
+    courseId: 'c',
+    lessonId: 'l',
+    language: 'en-GB',
+    questionHash: 'a'.repeat(64),
+  };
+  const a = { ...link, assessmentId: 'a' };
+  const b = { ...link, assessmentId: 'b' };
+  for (const [source, targets, sameCourse, matched] of [
+    [link, [a, b], true, false],
+    [b, [a, b], true, true],
+    [b, [a], true, false],
+    [link, [{ ...link, lessonId: 'other' }], true, false],
+    [b, [a, b], false, false],
+  ] as const) {
+    const data = contentOf({
+      editor: {
+        version: 1,
+        pages: [],
+        cards: [
+          {
+            id: 'card',
+            revision: 1,
+            createdAt: null,
+            deletedAt: null,
+            additionPosition: 0,
+            draft: {
+              type: 'misunderstanding',
+              approvedPayload: { applicationLinks: [source] },
+            },
+          },
+        ],
+      },
+    });
+    const transfer = { origin, mapping: { pages: {}, cards: {}, images: {} } };
+    const unlinked = bindPackageContent(
+      data,
+      transfer,
+      [...targets],
+      sameCourse,
+    );
+    expect(unlinked).toEqual(matched ? [] : ['card']);
+    const payload = data.editor.cards[0].draft.approvedPayload;
+    if (matched) expect(payload).toMatchObject({ applicationLinks: [b] });
+    else expect(payload).not.toHaveProperty('applicationLinks');
+    restorePackageBindings(data, transfer);
+    expect(payload).toMatchObject({ applicationLinks: [source] });
+  }
+});
 
 it('keeps Word math metadata in the editor only when publishing and rebuilding a release', () => {
   const formula = {
@@ -100,6 +153,82 @@ it('keeps Word math metadata in the editor only when publishing and rebuilding a
       authored: mergeApprovedCards(undefined, [{ ...row, approved }])!,
     }),
   ).toThrow('INVALID_CARD');
+});
+
+it('preserves table data, cell order and rebinds wiki links across a release ZIP round trip', async () => {
+  const value = JSON.stringify({
+    v: 1,
+    headers: ['Period', 'Hawks'],
+    rows: [
+      ['02', 3],
+      ['01', null],
+      ['[x](refobj:book-1)', 0],
+    ],
+  });
+  const draft = {
+    type: 'ref_obj',
+    approvedPayload: {
+      code: 'T1',
+      name: 'Population',
+      explanation: 'Birds',
+      kind: 'table',
+      value,
+    },
+  };
+  const cards = [
+    {
+      id: 'table-1',
+      draft,
+      approved: draft,
+      revision: 1,
+      approvedRevision: 1,
+      reviewerId: 'editor',
+      deletedAt: null,
+      createdAt: null,
+      additionPosition: 0,
+    },
+  ];
+  const base = content('[Population](refobj:table-1)');
+  const original = {
+    ...base,
+    editor: { ...base.editor, cards },
+    teachingPackageInput: mergeApprovedCards(
+      undefined,
+      cards,
+    ) as Prisma.JsonObject,
+  };
+  const { manifest } = await unpack(
+    await pack(
+      {
+        format: 'knowledge-release-v1',
+        origin,
+        versionTag: 'V1',
+        revisionNotes: '',
+        content: original,
+        images: {},
+      },
+      new Map(),
+    ),
+  );
+  const ids = makeMapping(manifest.content, origin, 'target');
+  const restored = rebuild(
+    translate(manifest.content, origin.courseId, 'target', ids, new Set()),
+    'target',
+    'r2',
+    compileTeachingPublication,
+  );
+  expect(restored.pages[0].contentMd).toContain(
+    'refobj:' + ids.cards['table-1'],
+  );
+  expect(restored.teachingPackage).toMatchObject({
+    cards: [
+      {
+        approvedPayload: {
+          refObjects: [{ id: ids.cards['table-1'], kind: 'table', value }],
+        },
+      },
+    ],
+  });
 });
 
 it('remaps linked books on restore while preserving the recommendation and URL', () => {

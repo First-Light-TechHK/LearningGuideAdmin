@@ -1,9 +1,5 @@
-import { applicationQuestions } from '../commerce-courses/application-questions';
-import { publishedApplications } from '../commerce-courses/published-applications';
-import {
-  applicationLinks,
-  applicationQuestionHash,
-} from '../ks/contract/application-link';
+import { publishedAssessmentLinks } from '../ks/published-assessments';
+import { applicationLinks } from '../ks/contract/application-link';
 import {
   BadRequestException,
   ConflictException,
@@ -17,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { lockCourseRow } from '../prisma/course-lock';
 import { PrismaService } from '../prisma/prisma.service';
+import { readTable, tableLimits } from '../ks/contract/reference-table';
 import {
   bookReferenceLabel,
   isBookSource,
@@ -80,6 +77,7 @@ import type { LectureReference } from '../ks/contract/teaching-references';
 
 import {
   exportSelection,
+  questionMetadata,
   linkedWorkbook,
   misunderstandingValues,
   planLinkedRows,
@@ -552,6 +550,7 @@ export class TeachingCardsService {
       sheets[0].rows,
       chinese,
       dependencies,
+      kind === 'professor_qa' ? questionMetadata(courseId, entries) : undefined,
     );
     if (buffer.length > TEACHING_SHEET_BYTES)
       throw new PayloadTooLargeException('TEACHING_TRANSFER_TOO_LARGE');
@@ -652,17 +651,11 @@ export class TeachingCardsService {
             kind,
             drafts: subset.map((e) => e.draft),
             ...(selection &&
+              kind !== 'professor_qa' &&
               !isReferenceSheet(kind) && {
                 origins: subset.map(selection.origin),
               }),
-            ...(kind === 'professor_qa' &&
-              selection && {
-                purposes: subset.map((e) =>
-                  object(object(e.draft).approvedPayload).socraticOnly
-                    ? 'Yes'
-                    : 'No',
-                ),
-              }),
+            ...(kind === 'professor_qa' && questionMetadata(courseId, subset)),
             ...(kind === 'misunderstanding' &&
               selection && {
                 values: subset.map((e) =>
@@ -782,7 +775,7 @@ export class TeachingCardsService {
           string(payload.code, 80),
           optionalText(names.en, 100) || string(names.zh, 100),
           optionalText(summaries.en, 2000) || string(summaries.zh, 2000),
-          kind === 'latex' ? rawFormula : '',
+          kind === 'latex' || kind === 'table' ? rawFormula : '',
         ]);
       }
       formatted.push({ kind, rows, images, wordMath });
@@ -955,13 +948,7 @@ export class TeachingCardsService {
         : null;
     return {
       source: 'commerce',
-      items: publishedApplications(version?.snapshotData).flatMap(
-        ({ lessonId, language, code, test }) => applicationQuestions(test).map(q => ({
-          courseId: course.id, lessonId, language, code,
-          questionHash: applicationQuestionHash(q.question),
-          title: q.question.trim().slice(0, 200),
-        })),
-      ),
+      items: publishedAssessmentLinks(course.id, version?.snapshotData),
     };
   }
 
@@ -1222,7 +1209,16 @@ export class TeachingCardsService {
         kind === 'image'
           ? [number, name, description]
           : [number, name, description, value];
-      const limits = book ? [80, 100, 200, 2000] : [80, 100, 2000, 2000];
+      const limits = book
+        ? [80, 100, 200, 2000]
+        : [80, 100, 2000, kind === 'table' ? tableLimits.chars : 2000];
+      if (kind === 'table' && !issues.length) {
+        try {
+          readTable(value);
+        } catch {
+          issue(3, 'tableInvalid');
+        }
+      }
       fields.forEach((value, column) => {
         if (issues.some((item) => item.column === column)) return;
         if (!value.trim() && !(book && column === 0)) issue(column, 'required');
@@ -1351,14 +1347,15 @@ export class TeachingCardsService {
     return {
       targets: candidates.flatMap(({ target, row }) => {
         if (!target) return [];
+        const previous = readLectureReferences(
+          object(object(target.draft).approvedPayload),
+        )[0];
         const values =
           kind === 'book'
-            ? bookWorkbookValues(
-                readLectureReferences(
-                  object(object(target.draft).approvedPayload),
-                )[0],
-              )
-            : row.values;
+            ? bookWorkbookValues(previous)
+            : kind === 'latex' || kind === 'table'
+              ? [...row.values.slice(0, 3), previous.value]
+              : row.values;
         return [
           {
             id: target.id,

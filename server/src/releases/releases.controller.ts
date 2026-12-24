@@ -373,8 +373,17 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('targets') targets: unknown,
+    @Body('version') version?: unknown,
+    @Body('correction') correction?: unknown,
   ) {
-    return this.transfers().review(id, employeeId(request), token, targets);
+    return this.transfers().review(
+      id,
+      employeeId(request),
+      token,
+      targets,
+      version,
+      correction,
+    );
   }
 
   @Post('courses/:id/teaching-cards/transfer/:token/apply')
@@ -383,6 +392,7 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('selection') selection: unknown,
+    @Body('version') version?: unknown,
   ) {
     return this.transfers().apply(
       id,
@@ -390,6 +400,7 @@ export class ReleasesController {
       token,
       selection,
       false,
+      version,
     );
   }
 
@@ -399,6 +410,7 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('selection') selection: unknown,
+    @Body('version') version?: unknown,
   ) {
     return this.transfers().apply(
       id,
@@ -406,6 +418,7 @@ export class ReleasesController {
       token,
       selection,
       true,
+      version,
     );
   }
 

@@ -273,6 +273,245 @@ it('keeps legacy formulas importable and exports piecewise functions as native e
   expect(old.sheets[0].rows.every((row) => !row.wordMath)).toBe(true);
 });
 
+it('rebuilds an invalid formula before saving, rejects a stale revision and drops stale native data', async () => {
+  const { uploads, committed } = workbookFixture();
+  const bytes = await writeTeachingTransferWorkbook([
+    { kind: 'latex', rows: [['F1', 'One', 'Summary', '$$x^2$$']] },
+  ]);
+  const { id } = uploads.start('course', 'author', 'edit.xlsx', bytes.length, [
+    'latex',
+  ]);
+  try {
+    await uploads.append('course', 'author', id, 0, bytes);
+    uploads.finish('course', 'author', id);
+    for (
+      let n = 0;
+      n < 80 && uploads.status('course', 'author', id).state === 'reading';
+      n++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    const initial = uploads.status('course', 'author', id).review!;
+    expect(initial.sheets[0].rows[0].status).toBe('invalid');
+    const change = {
+      kind: 'latex',
+      row: 2,
+      code: 'F1',
+      digest: initial.formulas[0].digest,
+      value: 'x^2',
+    };
+    await expect(
+      uploads.review('course', 'other', id, {}, 0, change),
+    ).rejects.toThrow();
+    const updated = await uploads.review('course', 'author', id, {}, 0, change);
+    expect(updated.sheets[0].rows[0].values[3]).toBe('x^2');
+    expect(updated.formulas[0].original).toBe('$$x^2$$');
+    await expect(
+      uploads.review('course', 'author', id, {}, 0, change),
+    ).rejects.toThrow();
+    const picks = [{ kind: 'latex', row: 2 }];
+    await expect(
+      uploads.apply('course', 'author', id, picks, false, 0),
+    ).rejects.toThrow();
+    expect(committed).toHaveLength(0);
+    await uploads.apply('course', 'author', id, picks, false, updated.version);
+    expect(committed[0].draft.approvedPayload).toMatchObject({ value: 'x^2' });
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
+it('saves table blocks, question purpose and dependencies and downloads the real selection', async () => {
+  const { cards, uploads, committed } = workbookFixture();
+  try {
+    const bytes = await writeTeachingTransferWorkbook([
+      {
+        kind: 'table',
+        rows: [
+          [
+            'T1',
+            'Counts',
+            'Birds',
+            JSON.stringify({
+              v: 1,
+              headers: ['Period', 'Hawks'],
+              rows: [
+                ['01', 0],
+                ['02', 3],
+              ],
+            }),
+          ],
+        ],
+      },
+      {
+        kind: 'professor_qa',
+        rows: [['How many?', '', 'See {{ref:T1}}']],
+        purposes: ['Yes'],
+      },
+      {
+        kind: 'misunderstanding',
+        rows: [
+          ['Wrong count', '', 'Check {{ref:T1}}', '', 'How many?', '', '', ''],
+        ],
+      },
+    ]);
+    const { id } = uploads.start(
+      'course',
+      'author',
+      'table.xlsx',
+      bytes.length,
+      ['table', 'professor_qa', 'misunderstanding'],
+    );
+    await uploads.append('course', 'author', id, 0, bytes);
+    uploads.finish('course', 'author', id);
+    for (
+      let n = 0;
+      n < 80 && uploads.status('course', 'author', id).state === 'reading';
+      n++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    const review = uploads.status('course', 'author', id).review!;
+    const picks = review.sheets.flatMap((s) =>
+      s.rows.map((r) => ({
+        kind: s.kind,
+        row: r.row,
+        ...('binding' in r && { binding: r.binding }),
+      })),
+    );
+    expect(picks).toHaveLength(3);
+    await expect(
+      uploads.apply('course', 'author', id, picks, false, 0),
+    ).resolves.toEqual({ saved: 3 });
+    const [table, qa, issue] = committed;
+    expect(qa.draft.approvedPayload.answerMd).toContain('refobj:' + table.id);
+    const single = await cards.downloadTeachingWorkbook('course', [
+      { kind: 'professor_qa', ids: [qa.id] },
+    ]);
+    const row = (await readTeachingWorkbookSheets(single.buffer)).sheets[0]
+      .rows[0];
+    expect(row.socraticOnly).toBe(true);
+    expect(row.origin).toContain('dedicated');
+    const group = [{ kind: 'misunderstanding', ids: [issue.id] }];
+    const plan = await cards.previewDownload('course', group);
+    const workbook = await cards.downloadTeachingWorkbook(
+      'course',
+      group,
+      true,
+      plan.digest,
+    );
+    const { sheets } = await readTeachingWorkbookSheets(workbook.buffer);
+    expect(sheets.find((s) => s.kind === 'table')?.rows[0].values[3]).toContain(
+      '["02",3]',
+    );
+    const after = await cards.previewTeachingWorkbook('other', sheets, {});
+    expect(
+      after.sheets.find((s) => s.kind === 'professor_qa')?.rows[0],
+    ).toMatchObject({ socraticOnly: true });
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
+it('F04 F05 F07 rechecks a formula concurrently and updates only the formula linked to a test card', async () => {
+  const { cards, committed, uploads } = workbookFixture();
+  try {
+    const bytes = await writeTeachingTransferWorkbook([
+      { kind: 'latex', rows: [['F1', 'Square', 'Power', 'x^2']] },
+      { kind: 'professor_qa', rows: [['What power?', '', 'Check {{ref:F1}}']] },
+      {
+        kind: 'misunderstanding',
+        rows: [
+          ['Wrong power', '', 'See {{ref:F1}}', '', 'What power?', '', '', ''],
+        ],
+      },
+    ]);
+    const { sheets } = await readTeachingWorkbookSheets(bytes);
+    const initial = await cards.previewTeachingWorkbook('course', sheets);
+    const picks = initial.sheets.flatMap((sheet) =>
+      sheet.rows.map((row) => ({
+        kind: sheet.kind,
+        row: row.row,
+        binding: 'binding' in row ? row.binding : undefined,
+      })),
+    );
+    await cards.applyTransferWorkbook(
+      'course',
+      sheets,
+      picks,
+      false,
+      'author',
+      initial.stamp,
+    );
+    const [formula, , issue] = committed;
+    Object.assign(issue.draft.approvedPayload, {
+      applicationLinks: [
+        {
+          courseId: 'course',
+          lessonId: 'lesson',
+          language: 'en',
+          questionHash: 'a'.repeat(64),
+        },
+      ],
+    });
+    const frozen = structuredClone(committed);
+    const upload = await cards.downloadTeachingWorkbook('course', [
+      { kind: 'latex', ids: [formula.id] },
+    ]);
+    const { id } = uploads.start(
+      'course',
+      'author',
+      'recheck.xlsx',
+      upload.buffer.length,
+      ['latex'],
+    );
+    await uploads.append('course', 'author', id, 0, upload.buffer);
+    uploads.finish('course', 'author', id);
+    for (
+      let i = 0;
+      i < 80 && uploads.status('course', 'author', id).state === 'reading';
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    const current = uploads.status('course', 'author', id).review!;
+    const source = current.formulas[0];
+    const patch = {
+      kind: 'latex',
+      row: source.row,
+      code: source.code,
+      digest: source.digest,
+      value: 'x^3',
+    };
+    const race = await Promise.allSettled([
+      uploads.review('course', 'author', id, {}, 0, patch),
+      uploads.review('course', 'author', id, {}, 0, patch),
+    ]);
+    expect(race.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const review = uploads.status('course', 'author', id).review!;
+    expect(review.sheets[0].targets[0].values[3]).toBe('x^2');
+    expect(review.sheets[0].rows[0].values[3]).toBe('x^3');
+    await uploads.apply(
+      'course',
+      'author',
+      id,
+      [{ kind: 'latex', row: 2, id: formula.id, revision: formula.revision }],
+      true,
+      review.version,
+    );
+    expect(committed.slice(1)).toEqual(frozen.slice(1));
+    expect(frozen[0].draft.approvedPayload).toMatchObject({ value: 'x^2' });
+    expect(committed[0].draft.approvedPayload).toMatchObject({ value: 'x^3' });
+    expect(referenceWordMath(committed[0].draft)).toBeUndefined();
+    const output = await cards.downloadTeachingWorkbook('course', [
+      { kind: 'latex', ids: [formula.id] },
+    ]);
+    expect(
+      (await readTeachingWorkbookSheets(output.buffer)).sheets[0].rows[0]
+        .values[3],
+    ).toBe('x^3');
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
 function workbookFixture(onCreate?: (kind: string) => void) {
   const stored = new Map<string, Buffer>();
   const assets = new Map<string, Buffer>();

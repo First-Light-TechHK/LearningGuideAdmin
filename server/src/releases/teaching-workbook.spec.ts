@@ -196,7 +196,7 @@ it('preserves existing questions for legacy headers and clears them for an empty
 it('writes English headers and only the requested sheets from the teaching workspace', async () => {
   const entries = [
     { id: 'concept', draft: definition },
-    { id: 'professor_qa', draft: question },
+    { id: 'professor_qa', revision: 1, draft: question },
   ];
   const tx = {
     course: {
@@ -272,10 +272,19 @@ it('writes English headers and only the requested sheets from the teaching works
       ]);
     }
     if (selection.includes('professor_qa')) {
-      const rows = XLSX.utils.sheet_to_json<unknown[]>(
-        book.Sheets['Professor Q&A'],
-        { header: 1 },
-      );
+      const sheet = XLSX.read(bytes, { cellStyles: true }).Sheets[
+        'Professor Q&A'
+      ];
+      expect(sheet['!cols']?.slice(3).map((c) => c.hidden)).toEqual([
+        true,
+        true,
+      ]);
+      expect((sheet.D2 as XLSX.CellObject).v).toBe('No');
+      expect((sheet.E2 as XLSX.CellObject).v).toContain('professor_qa');
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        skipHidden: true,
+      });
       expect(rows.map((row) => row[0])).toEqual([
         'Student question',
         'Why model a state?',
