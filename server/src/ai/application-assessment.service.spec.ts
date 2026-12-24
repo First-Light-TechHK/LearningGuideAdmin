@@ -1,5 +1,6 @@
 import { validateSync } from 'class-validator';
 import { learnerIntents } from './tutor/question-cycle';
+import { applicationQuestionHash } from '../ks/contract/application-link';
 import { ApplicationAssessmentDto } from './dto/application-assessment.dto';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -33,6 +34,7 @@ import type { AiConfigService } from './ai-config.service';
 import type { ProviderRegistry } from './providers/provider.registry';
 import type { RateLimitService } from './rate-limit.service';
 import { loadTutorRelease } from './tutor/course-context';
+import { PrismaKnowledgeClient } from '../ks/prisma-knowledge.client';
 
 const question = 'What is the mixed equilibrium?';
 const release: KnowledgeRelease = {
@@ -110,6 +112,531 @@ const input = {
 };
 
 describe('application reference selection', () => {
+  it.each([
+    ['invalid_json', '{broken'],
+    ['invalid_field', JSON.stringify({ verdict: 'correct', analysis: {} })],
+    ['timeout', new LlmTimeoutError('stream', ['UND_ERR_BODY_TIMEOUT'])],
+    [
+      'provider_unavailable',
+      new OpenRouterTransportError('response_headers', ['ECONNRESET']),
+    ],
+  ] as const)(
+    'E02–E05 R24 preserves assistance during %s',
+    async (reason, failure) => {
+      const { service, completeStructured } = setup();
+      if (typeof failure === 'string')
+        completeStructured.mockResolvedValue({
+          content: failure,
+          finishReason: 'stop',
+        });
+      else completeStructured.mockRejectedValue(failure);
+      const prior = {
+        guidanceVersion: 1 as const,
+        key: 'basis',
+        question: 'How did you reach that result?',
+        prompted: true,
+        firstAttempt: 'My first method.',
+        hint: 'How did you check the units?',
+        completed: [],
+        returns: [],
+      };
+      const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+      try {
+        const result = await service.tutor({
+          ...input,
+          releaseId: 'live',
+          dialogueVersion: 'socratic.v2',
+          teachingVersion: 'teaching.v1',
+          message: 'This is my revised solution.',
+          state: structuredClone(prior),
+        });
+        expect(result.state).toMatchObject({ ...prior, retryable: true });
+        expect(completeStructured).toHaveBeenCalledTimes(2);
+        const trace = JSON.stringify(log.mock.calls);
+        expect(trace).toContain(reason);
+        expect(trace).not.toContain('revised solution');
+        expect(result.text).not.toMatch(/incorrect|probability|still open/iu);
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+  it('R01–R04 R12–R14 R18 R22 preserves the grade and recovers the reported conversation after a truncated judgement', async () => {
+    const { service, knowledge, completeStructured } = setup();
+    const scenario =
+      'What mixed population of hawks and doves will be a stable equilibrium?';
+    const answer = 'Two-thirds hawks and one-third doves.';
+    const referenceAnswer =
+      'Compare the payoff matrix and mean fitness. The stable mixed population has two-thirds hawks and one-third doves.';
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue({
+        scenario,
+        referenceAnswer,
+        assessmentCriteria:
+          '[Result] Verify the mixed population\n[Reason] Check stability',
+      }),
+    });
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    const args = {
+      ...input,
+      question: scenario,
+      answer,
+      courseVersionId: 'version',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      discipline: 'Science' as const,
+      releaseId: null,
+      teachingVersion: 'teaching.v1' as const,
+      feedbackVersion: 'application_feedback.v4' as const,
+      attemptId: 'attempt',
+      attempt: 1,
+      accepted: [],
+    };
+    const analysis = {
+      stance: 'assertion',
+      certainty: 'asserted',
+      intent: 'submit_answer',
+      answerForm: 'conclusion_only',
+      claim: answer,
+      reasoning: '',
+      claimedCalculation: false,
+      correctPart: answer,
+      incorrectPart: '',
+      missingPart: 'method',
+      confusionTarget: '',
+    };
+    const row = {
+      process: 'unknown',
+      result: 'correct',
+      evidence: answer,
+      reason: 'Working is missing.',
+    };
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        dimensions: {
+          c1: row,
+          c2: { ...row, result: 'unknown', evidence: '' },
+        },
+        analysis,
+        summaryDisclosure: 'safe',
+        diagnosis: 'Missing method.',
+        reviewReason: '',
+        audit: ['c1', 'c2'].map((key) => ({
+          key,
+          processEvidence: '',
+          resultEvidence: key === 'c1' ? answer : '',
+          propagatedFrom: '',
+          disclosure: 'safe',
+        })),
+        teaching: {
+          answerCondition: 'partially_correct',
+          optionalKeys: [],
+          demonstrated: [],
+          gaps: [],
+          diagnosis: {
+            result: 'correct',
+            key: 'c1',
+            quote: answer,
+            method: 'unshown',
+            methodQuote: '',
+            checks: [{ key: 'c2', anchor: 'Check stability' }],
+          },
+        },
+      }),
+    });
+    const graded = await service.step(args, undefined, ref);
+    if (!('feedback' in graded) || !graded.feedback)
+      throw new Error('No feedback');
+    expect(graded.feedback.overallBand).toBe('developing');
+    expect(graded.feedback).not.toHaveProperty('teaching');
+    expect(graded.teaching?.diagnosis?.result).toBe('correct');
+    const before = JSON.stringify(graded.feedback);
+    const request = {
+      ...args,
+      assessment: graded.feedback,
+      bindingId: graded.bindingId,
+      teaching: graded.teaching,
+      dialogueVersion: 'socratic.v2' as const,
+      message: '',
+    };
+    const opening = await service.tutor(request, ref);
+    expect(opening.text).toMatch(
+      /result is correct.*\s+Could you walk me through/iu,
+    );
+    expect(opening.text).not.toMatch(
+      /payoff|fitness|probability|stability|next,/iu,
+    );
+    expect(opening.state).toMatchObject({
+      key: 'basis',
+      guidanceVersion: 1,
+      prompted: false,
+    });
+    expect(completeStructured).toHaveBeenCalledTimes(1);
+    const message =
+      'Well, first of all I worked out the values for the payoff matrix, then I put these values into the replicator matrix to calculate the genotype mix and I solved for hawks and then for doves.';
+    completeStructured
+      .mockResolvedValueOnce({
+        finishReason: 'length',
+        content: 'not for display',
+      })
+      .mockResolvedValueOnce({
+        finishReason: 'length',
+        content: 'still truncated',
+      });
+    const stalled = await service.tutor(
+      { ...request, state: opening.state, message },
+      ref,
+    );
+    expect(stalled.state).toMatchObject({
+      key: 'basis',
+      retryable: true,
+      prompted: false,
+      completed: [],
+      recovery: 1,
+    });
+    expect(stalled.text).not.toMatch(
+      /probability|not for display|still open|event/iu,
+    );
+    const hint = 'Could you show me the payoff matrix you constructed?';
+    const quote = 'worked out the values for the payoff matrix';
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        verdict: 'partial',
+        work: 'method',
+        hint,
+        learnerQuote: quote,
+        contributions: [],
+        resolved: 'no',
+        analysis: {
+          ...analysis,
+          intent: 'explain_reasoning',
+          answerForm: 'conceptual_reasoning',
+          claim: quote,
+          reasoning: quote,
+          correctPart: quote,
+          claimedCalculation: true,
+        },
+      }),
+    });
+    const replay = await service.tutor(
+      { ...request, state: opening.state, message },
+      ref,
+    );
+    expect(replay.text).toContain(hint);
+    expect(replay.state).toMatchObject({
+      key: 'basis',
+      observation: { kind: 'method', quote },
+      question: hint,
+      completed: [],
+      prompted: false,
+    });
+    expect(replay.state?.retryable).toBeUndefined();
+    expect(replay.text).not.toMatch(/probability|which event/iu);
+    expect(JSON.stringify(graded.feedback)).toEqual(before);
+    // The last batch cannot regrade or regenerate evidence for c1.
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        dimensions: { c2: { ...row, result: 'unknown', evidence: '' } },
+        analysis,
+        summaryDisclosure: 'safe',
+        diagnosis: 'Missing method.',
+        reviewReason: '',
+        audit: [
+          {
+            key: 'c2',
+            processEvidence: '',
+            resultEvidence: '',
+            propagatedFrom: '',
+            disclosure: 'safe',
+          },
+        ],
+        teaching: graded.teaching,
+      }),
+    });
+    const repaired = await service.step(
+      {
+        ...args,
+        attempt: 3,
+        accepted: graded.accepted.slice(0, 1),
+      },
+      undefined,
+      ref,
+    );
+    expect(repaired).toMatchObject({
+      feedback: graded.feedback,
+      teaching: { diagnosis: { result: 'correct', key: 'c1', quote: answer } },
+    });
+  });
+
+  it('R16 recovers an argument across four grading attempts and retains the accepted claim', async () => {
+    const { service, knowledge, completeStructured } = setup();
+    const scenario =
+      'A reading room opened and circulation doubled. Does that prove causation?';
+    const answer = 'Suggestive, but not proof.';
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue({
+        scenario,
+        referenceAnswer:
+          'Timing alone is not proof of causation. Consider alternative causes.',
+        assessmentCriteria:
+          '[Claim] Assess the causal claim\n[Support] Explain a limitation of the evidence',
+      }),
+    });
+    const args = {
+      ...input,
+      question: scenario,
+      answer,
+      courseVersionId: 'version',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      discipline: 'European Humanities' as const,
+      releaseId: null,
+      teachingVersion: 'teaching.v1' as const,
+      feedbackVersion: 'application_feedback.v4' as const,
+      attemptId: 'history',
+    };
+    const batch = (key: string, result: string, quote: string) => ({
+      finishReason: 'stop',
+      content: JSON.stringify({
+        dimensions: {
+          [key]: {
+            result,
+            process: 'unknown',
+            evidence: quote,
+            reason: 'Support missing.',
+          },
+        },
+        analysis: {
+          stance: 'assertion',
+          certainty: 'asserted',
+          intent: 'submit_answer',
+          answerForm: 'conclusion_only',
+          claim: answer,
+          reasoning: '',
+          correctPart: answer,
+          claimedCalculation: false,
+          incorrectPart: '',
+          missingPart: 'Support',
+          confusionTarget: '',
+        },
+        audit: [
+          {
+            key,
+            processEvidence: '',
+            resultEvidence: quote,
+            propagatedFrom: '',
+            disclosure: 'safe',
+          },
+        ],
+        diagnosis: 'Explain the evidence.',
+        summaryDisclosure: 'safe',
+        reviewReason: '',
+        ...(key === 'c2' && {
+          teaching: {
+            answerCondition: 'partially_correct',
+            optionalKeys: [],
+            demonstrated: [],
+            gaps: [],
+            diagnosis: {
+              result: 'unknown',
+              key,
+              quote: '',
+              method: 'unshown',
+              methodQuote: '',
+              checks: [{ key, anchor: 'Explain a limitation of the evidence' }],
+            },
+          },
+        }),
+      }),
+    });
+    const truncated = { finishReason: 'length', content: 'incomplete' };
+    completeStructured
+      .mockResolvedValueOnce(truncated)
+      .mockResolvedValueOnce(batch('c1', 'correct', answer))
+      .mockResolvedValueOnce(truncated)
+      .mockResolvedValueOnce(batch('c2', 'unknown', ''));
+    const run = (
+      attempt: number,
+      previous?: { accepted?: unknown[]; errors: string[] },
+    ) =>
+      service.step(
+        {
+          ...args,
+          attempt,
+          accepted: previous?.accepted ?? [],
+          issues: previous?.errors,
+        },
+        undefined,
+        ref,
+      );
+    const first = await run(1);
+    expect(first.errors).toEqual(['length']);
+    const second = await run(2, first);
+    if (!('accepted' in second)) throw Error('Missing initial claim');
+    expect(second.accepted).toMatchObject([{ key: 'c1', result: 'correct' }]);
+    const third = await run(3, second);
+    if (!('accepted' in third)) throw Error('Lost the accepted claim');
+    expect(third.errors).toEqual(['length']);
+    expect(third.accepted).toEqual(second.accepted);
+    const fourth = await run(4, third);
+    if (!('feedback' in fourth) || !fourth.feedback)
+      throw Error('Missing repaired report');
+    expect(fourth.feedback.overallBand).toBe('developing');
+    expect(fourth.accepted[0]).toEqual(second.accepted[0]);
+    const contracts = completeStructured.mock.calls.map(
+      ([call]) => call.schema,
+    );
+    expect(contracts[0]).toHaveProperty(
+      'properties.teaching.properties.diagnosis.properties.checks',
+    );
+    expect(contracts[1]).not.toHaveProperty('properties.teaching');
+    for (const contract of contracts.slice(2)) {
+      expect(contract).not.toHaveProperty('properties.diagnosis');
+      expect(contract).not.toHaveProperty(
+        'properties.teaching.properties.diagnosis.properties.checks',
+      );
+      expect(contract).toHaveProperty(
+        'properties.teaching.properties.diagnosis.properties.requiredKeys',
+      );
+      expect(contract).toHaveProperty('properties.dimensions.required', ['c2']);
+    }
+    const open = await service.tutor(
+      {
+        ...args,
+        dialogueVersion: 'socratic.v2',
+        message: '',
+        bindingId: fourth.bindingId,
+        teaching: fourth.teaching,
+        assessment: fourth.feedback,
+      },
+      ref,
+    );
+    expect(open.text).toContain('this part is correct');
+    expect(open.text).not.toContain('causation');
+    expect(completeStructured).toHaveBeenCalledTimes(4);
+  });
+
+  it('pins each answer and ordered criteria before scoring even after a reorder', async () => {
+    const { service, knowledge, completeStructured } = setup();
+    const rows = [
+      {
+        id: 'a',
+        question,
+        referenceAnswer: '70%',
+        assessmentCriteria: '[Count] Seven\n[Total] Ten',
+      },
+      {
+        id: 'b',
+        question,
+        referenceAnswer: '30%',
+        assessmentCriteria:
+          '[Count] Three\r\n \r\n[Total] Ten\n[Share] Convert',
+      },
+      { id: 'c', question, referenceAnswer: 'Ratio' },
+    ];
+    const published = {
+      scenario: question,
+      referenceAnswer: '70%',
+      assessmentCriteria: 'Default',
+      questions: rows,
+    };
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue(published),
+    });
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    const args = {
+      ...input,
+      courseVersionId: 'v1',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      assessmentId: 'default',
+      attempt: 0,
+      attemptId: 'prep',
+      accepted: [],
+    };
+    const prepare = (id?: string, version = 'v1') =>
+      service.step(
+        { ...args, applicationQuestionId: id, courseVersionId: version },
+        undefined,
+        ref,
+      );
+    const b = await prepare('b');
+    expect(b).toMatchObject({
+      referenceAnswer: { contentMarkdown: '30%' },
+      dimensions: [
+        { key: 'c1', name: 'Count' },
+        { key: 'c2', name: 'Total' },
+        { key: 'c3', name: 'Share' },
+      ],
+    });
+    rows.reverse();
+    expect(await prepare('a')).toMatchObject({
+      referenceAnswer: { contentMarkdown: '70%' },
+      dimensions: [{ key: 'c1' }, { key: 'c2' }],
+    });
+    expect(await prepare('c')).toMatchObject({ dimensions: [{ key: 'c1' }] });
+    if (!('bindingId' in b) || !b.bindingId) throw new Error('Missing binding');
+    expect(await prepare('b')).toMatchObject({ bindingId: b.bindingId });
+    expect(await prepare('b', 'v2')).not.toMatchObject({
+      bindingId: b.bindingId,
+    });
+    await expect(prepare()).rejects.toMatchObject({ status: 409 });
+    const wrong = {
+      ...args,
+      applicationQuestionId: 'a',
+      bindingId: b.bindingId,
+      attempt: 1,
+    };
+    await expect(service.step(wrong, undefined, ref)).rejects.toMatchObject({
+      status: 409,
+    });
+    await expect(service.evaluate(wrong, undefined, ref)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    await expect(
+      service.tutor({ ...wrong, message: '' }, ref),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(completeStructured).not.toHaveBeenCalled();
+    const selected = { ...wrong, applicationQuestionId: 'b' };
+    await service.step(selected, undefined, ref);
+    expect(
+      JSON.parse(completeStructured.mock.calls[0][0].messages[1].content),
+    ).toMatchObject({
+      studentAnswer: input.answer,
+      referenceAnswer: '30%',
+      criteria: [
+        { key: 'c1', line: '[Count] Three' },
+        { key: 'c2', line: '[Total] Ten' },
+        { key: 'c3', line: '[Share] Convert' },
+      ],
+    });
+    completeStructured.mockClear();
+    await service.evaluate(selected, undefined, ref);
+    expect(
+      JSON.parse(completeStructured.mock.calls[0][0].messages[1].content),
+    ).toMatchObject({
+      studentAnswer: input.answer,
+      referenceAnswer: '30%',
+      assessmentCriteria: '[Count] Three\n[Total] Ten\n[Share] Convert',
+    });
+    const inherited = await prepare('c');
+    if (!('bindingId' in inherited) || !inherited.bindingId)
+      throw new Error('Missing default binding');
+    published.assessmentCriteria = 'Revised default';
+    expect(await prepare('c')).not.toMatchObject({
+      bindingId: inherited.bindingId,
+    });
+    expect(await prepare('b')).toMatchObject({ bindingId: b.bindingId });
+    rows[1].assessmentCriteria = 'Replacement';
+    await expect(service.step(selected, undefined, ref)).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
   it('selects the reference by question ID when prompts are identical', async () => {
     const { service, knowledge } = setup();
     Object.assign(knowledge, {
@@ -291,6 +818,288 @@ describe('application reference selection', () => {
       log.mockRestore();
     }
   });
+
+  it('T07 keeps grading messages and the report identical with absent, correct and wrong links', async () => {
+    const { service, knowledge, completeStructured } = setup();
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue({
+        scenario: question,
+        referenceAnswer: 'Lesson reference',
+        assessmentCriteria: 'Explain the relation',
+      }),
+    });
+    const args = {
+      ...input,
+      courseVersionId: 'v1',
+      lessonId: 'lesson',
+      contentLanguage: 'en-GB',
+      releaseId: 'live',
+      answer: '70%',
+      attemptId: 'grade',
+      attempt: 1,
+      accepted: [],
+      feedbackVersion: 'application_feedback.v4' as const,
+      teachingVersion: 'teaching.v1' as const,
+    };
+    const link = {
+      courseId: ref.key,
+      lessonId: args.lessonId,
+      language: args.contentLanguage,
+      questionHash: applicationQuestionHash(question),
+    };
+    const reports = [];
+    for (const linked of [undefined, 'win', 'other']) {
+      knowledge.getRelease.mockResolvedValue({
+        ...release,
+        socraticPackage: {
+          version: 1,
+          references: [],
+          misunderstandings: ['win', 'other'].map((id) => ({
+            id,
+            name: id,
+            description: id,
+            answerMd: 'Correction ' + id,
+            definitions: [],
+            questions: [],
+            applicationLinks: id === linked ? [link] : [],
+          })),
+        },
+      });
+      completeStructured.mockResolvedValueOnce({
+        finishReason: 'stop',
+        content: JSON.stringify({
+          dimensions: {
+            c1: {
+              process: 'unknown',
+              result: 'incorrect',
+              reason: 'You proposed a different proportion.',
+              evidence: '70%',
+            },
+          },
+        }),
+      });
+      const result = await service.step(args, undefined, ref);
+      expect(result).toHaveProperty(
+        'feedback.schemaVersion',
+        'application_feedback.v4',
+      );
+      reports.push(result);
+    }
+    expect(completeStructured).toHaveBeenCalledTimes(3);
+    for (const [request] of completeStructured.mock.calls) {
+      expect(request.messages).toEqual(
+        completeStructured.mock.calls[0][0].messages,
+      );
+      expect(JSON.parse(request.messages[1].content)).not.toHaveProperty(
+        'concepts',
+      );
+    }
+    expect(reports).toEqual([reports[0], reports[0], reports[0]]);
+  });
+
+  it('T08 T09 isolates two identical single-test lessons and restores the paused first attempt', async () => {
+    const { service, knowledge, completeStructured } = setup();
+    Object.assign(knowledge, {
+      getPublishedApplication: jest.fn().mockResolvedValue({
+        scenario: question,
+        referenceAnswer: 'Compare the proportions.',
+        assessmentCriteria: 'Explain the relation',
+      }),
+    });
+    const ref = { source: 'commerce' as const, key: 'catalogue' };
+    const args = {
+      ...input,
+      courseVersionId: 'v1',
+      lessonId: 'first',
+      contentLanguage: 'en-GB',
+      dialogueVersion: 'socratic.v2' as const,
+      teachingVersion: 'teaching.v1' as const,
+      releaseId: 'live',
+      answer: '70%',
+      message: 'pause',
+      assessment: {
+        ...feedback,
+        schemaVersion: 'application_feedback.v2' as const,
+        overallBand: 'developing' as const,
+      },
+    };
+    const report = structuredClone(args.assessment);
+    const firstAttempt = 'I divided seven by ten.';
+    const hint = 'What percentage does this give?';
+    const prior = {
+      key: 'task',
+      question: 'How did you calculate the share?',
+      hint,
+      firstAttempt,
+      prompted: true,
+      completed: [],
+      returns: [],
+    };
+    const paused = await service.tutor({ ...args, state: prior }, ref);
+    expect(paused.state?.session?.paused).toBe(true);
+    const saved = structuredClone(paused.state);
+    const switched = await service.tutor(
+      { ...args, state: saved, message: 'Please explain in English.' },
+      ref,
+    );
+    expect(switched.state?.session).toEqual(saved?.session);
+    const other = { ...args, lessonId: 'second', message: '70%' };
+    await expect(
+      service.tutor({ ...other, state: saved }, ref),
+    ).rejects.toThrow('ASSESSMENT_SOURCE_CHANGED');
+    await expect(
+      service.tutor({ ...args, evaluationId: 'another', state: saved }, ref),
+    ).rejects.toThrow('ASSESSMENT_SOURCE_CHANGED');
+    const second = await service.tutor(
+      {
+        ...other,
+        evaluationId: 'e2',
+        state: {
+          ...prior,
+          firstAttempt: undefined,
+          hint: undefined,
+          prompted: false,
+        },
+      },
+      ref,
+    );
+    expect(second.state?.firstAttempt).not.toEqual(firstAttempt);
+    expect(completeStructured.mock.calls[0][0].schema).toMatchObject({
+      properties: {
+        learnerQuote: { enum: ['70%'] },
+        analysis: {
+          properties: {
+            claim: { enum: ['70%'] },
+            reasoning: { enum: [''] },
+            correctPart: { enum: ['', '70%'] },
+            incorrectPart: { enum: ['', '70%'] },
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(completeStructured.mock.calls)).not.toContain(
+      firstAttempt,
+    );
+    const back = await service.tutor(
+      { ...args, message: 'resume', state: switched.state },
+      ref,
+    );
+    expect(back.text).toContain(hint);
+    expect(back.state).toMatchObject({ ...prior, session: { paused: false } });
+    expect(args.assessment).toEqual(report);
+  });
+
+  it.each([undefined, 'default'])(
+    'finishes the sole unlinked lesson test and starts Tutor with identity %s',
+    async (assessmentId) => {
+      const { service, knowledge, completeStructured } = setup();
+      const published = {
+        enabled: true,
+        scenario: question,
+        referenceAnswer: 'Lesson reference',
+        assessmentCriteria: 'Identify\nExplain',
+      };
+      const snapshotData = {
+        visibleStudyLessonIds: ['lesson'],
+        course: {
+          localizations: [],
+          defaultContentLanguage: 'en-GB',
+          learningLanguages: ['en-GB'],
+          lessons: [{ id: 'lesson', code: 'L1', applicationTest: published }],
+        },
+      };
+      const reader = new PrismaKnowledgeClient(
+        {
+          courseVersion: {
+            findFirst: jest.fn().mockResolvedValue({ snapshotData }),
+          },
+        } as never,
+        {} as never,
+      );
+      Object.assign(knowledge, {
+        getPublishedApplication: reader.getPublishedApplication.bind(reader),
+      });
+      const ref = { source: 'commerce' as const, key: 'catalogue' };
+      const args = {
+        ...input,
+        assessmentId,
+        courseVersionId: 'v1',
+        lessonId: 'lesson',
+        contentLanguage: 'en-GB',
+        answer: '50%',
+        attempt: 0,
+        attemptId: 'prepare',
+        accepted: [],
+      };
+      const prepared = await service.step(args, undefined, ref);
+      if (!('bindingId' in prepared) || !prepared.bindingId)
+        throw new Error('Missing binding');
+      expect(prepared.dimensions.map((d) => d.key)).toEqual(['c1', 'c2']);
+      const pinned = {
+        ...args,
+        releaseId: prepared.releaseId,
+        bindingId: prepared.bindingId,
+      };
+      const result = await service.evaluate(pinned, undefined, ref);
+      expect(result).toMatchObject({
+        bindingId: prepared.bindingId,
+        yourAnswer: args.answer,
+        referenceAnswer: { contentMarkdown: published.referenceAnswer },
+      });
+      expect(
+        JSON.parse(completeStructured.mock.calls[0][0].messages[1].content),
+      ).toMatchObject({
+        referenceAnswer: published.referenceAnswer,
+        assessmentCriteria: published.assessmentCriteria,
+      });
+      const row = {
+        process: 'unknown',
+        result: 'incorrect',
+        reason: 'You proposed a different proportion.',
+        evidence: '50%',
+      };
+      completeStructured.mockResolvedValueOnce({
+        finishReason: 'stop',
+        content: JSON.stringify({ dimensions: { c1: row, c2: row } }),
+      });
+      const graded = await service.step(
+        {
+          ...pinned,
+          attempt: 1,
+          attemptId: 'grade',
+          feedbackVersion: 'application_feedback.v4',
+          teachingVersion: 'teaching.v1',
+        },
+        undefined,
+        ref,
+      );
+      expect(graded).toMatchObject({
+        bindingId: prepared.bindingId,
+        feedback: {
+          schemaVersion: 'application_feedback.v4',
+          dimensions: [{ key: 'c1' }, { key: 'c2' }],
+        },
+      });
+      if (!('feedback' in graded) || !graded.feedback)
+        throw new Error('Missing report');
+      const original = JSON.stringify(graded.feedback);
+      const tutor = await service.tutor(
+        {
+          ...pinned,
+          assessment: graded.feedback,
+          message: '',
+          teachingVersion: 'teaching.v1',
+          dialogueVersion: 'socratic.v2',
+        },
+        ref,
+      );
+      expect(tutor.text.trim()).not.toBe('');
+      expect(tutor.state?.question).toBeTruthy();
+      expect(JSON.stringify(graded.feedback)).toBe(original);
+      expect(result.yourAnswer).toBe('50%');
+    },
+  );
 
   it('pins the published lesson and ignores the conflicting KS answer and plan', async () => {
     const { service, knowledge, completeStructured } = setup();
@@ -1056,6 +1865,32 @@ describe('application reference selection', () => {
       feedback: { overallBand: 'strong' },
       teaching: result.teaching,
     });
+    const recovery = {
+      ...batch,
+      teaching: {
+        ...teaching,
+        demonstrated: [{ key: 'c1', goal: 'stability' }],
+      },
+      dimensions: { c4: dimensions[3] },
+      audit: semantic.audit.slice(3),
+    };
+    completeStructured.mockResolvedValueOnce({
+      finishReason: 'stop',
+      content: JSON.stringify(recovery),
+    });
+    if (!('accepted' in step)) throw Error('missing audited rows');
+    const repaired = await service.step({
+      ...args,
+      attempt: 4,
+      attemptId: 'last',
+      accepted: step.accepted.slice(0, 3),
+      issues: ['c4.audit_missing'],
+    });
+    expect(repaired).toMatchObject({
+      feedback: { overallBand: 'strong' },
+      teaching: { answerCondition: 'correct', optionalKeys: ['c2'] },
+    });
+    expect(repaired).toMatchObject({ accepted: step.accepted });
     for (const [call] of completeStructured.mock.calls) {
       expect(call.messages[0].content).toContain('Science only');
       expect(call.messages[0].content).not.toContain('philosophy');

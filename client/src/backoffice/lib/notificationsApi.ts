@@ -30,7 +30,7 @@ export const notificationsApi = {
     return boRequest<TemplatesResponse>(`${BASE}/templates`)
   },
 
-  updateTemplate(id: string, input: TemplateUpdateInput): Promise<ApiResult<{ ok: true; template: unknown }>> {
+  updateTemplate(id: string, input: TemplateUpdateInput): Promise<ApiResult<{ ok: true; template: TemplatesResponse['templates'][number] }>> {
     return boRequest(`${BASE}/templates/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },

@@ -22,6 +22,26 @@ export function formatCourseCode(n: number): string {
   return `C${pad(n, 3)}`;
 }
 
+/** Excel fallback. Imported and manually assigned digits can exceed Number.MAX_SAFE_INTEGER. */
+export function nextTemporaryCode(codes: string[]): string {
+  const used = new Set<bigint>();
+  let max = 0n;
+  for (const code of codes) {
+    const digits = /^TEMP(\d{1,60})$/.exec(code)?.[1];
+    if (!digits) continue;
+    const n = BigInt(digits);
+    used.add(n);
+    if (n > max) max = n;
+  }
+  // A 61st digit would exceed the 64-character Course ID limit.
+  let next = max + 1n;
+  if (next.toString().length > 60) {
+    next = 1n;
+    while (used.has(next)) next++;
+  }
+  return 'TEMP' + next.toString().padStart(3, '0');
+}
+
 export function formatLessonCode(n: number): string {
   return `L${pad(n, 3)}`;
 }
@@ -38,7 +58,10 @@ export function lessonNumber(code: string, fallback = 0): number {
 
 /** Excel and older packages use both E1 and E001 for the same exhibit number. */
 export function exhibitCodeKey(code: string): string {
-  return code.trim().toUpperCase().replace(/^E0+(?=\d+$)/, 'E');
+  return code
+    .trim()
+    .toUpperCase()
+    .replace(/^E0+(?=\d+$)/, 'E');
 }
 
 export function formatKnowledgeCode(
@@ -67,7 +90,17 @@ export function formatLearningPointCode(
 // ===== 计数器（CourseCodeCounter）=====
 
 /** PrismaService 与事务客户端都满足；分配必须在调用方的事务里做，写入失败时编号一起回滚。 */
-type Db = Pick<Prisma.TransactionClient, '$queryRaw' | 'commerceCourse'>;
+type Db = Pick<Prisma.TransactionClient, '$queryRaw' | 'courseCodeReservation'>;
+
+export function courseCodeReservation(
+  db: Pick<Db, 'courseCodeReservation'>,
+  code: string,
+) {
+  return db.courseCodeReservation.findUnique({
+    where: { code: code.trim().toUpperCase() },
+    select: { courseId: true },
+  });
+}
 
 export const COURSE_COUNTER_KEY = 'course';
 export const lessonCounterKey = (courseId: string) => `lesson:${courseId}`;
@@ -112,18 +145,13 @@ export async function raise(
 /**
  * 下一个 Course ID：只看不占（创建对话框显示用）。已被包导入占用的编号会跳过。
  */
-export async function peekCourseCode(
-  db: Pick<Prisma.TransactionClient, '$queryRaw' | 'commerceCourse'>,
-): Promise<string> {
+export async function peekCourseCode(db: Db): Promise<string> {
   const rows = await db.$queryRaw<Array<{ next: number }>>`
     SELECT "next" FROM "CourseCodeCounter" WHERE "key" = ${COURSE_COUNTER_KEY}`;
   let n = Number(rows[0]?.next ?? 1);
   for (;;) {
     const code = formatCourseCode(n);
-    const taken = await db.commerceCourse.findUnique({
-      where: { code },
-      select: { id: true },
-    });
+    const taken = await courseCodeReservation(db, code);
     if (!taken) return code;
     n += 1;
   }
@@ -133,10 +161,7 @@ export async function peekCourseCode(
 export async function allocateCourseCode(db: Db): Promise<string> {
   for (;;) {
     const code = formatCourseCode(await allocate(db, COURSE_COUNTER_KEY));
-    const taken = await db.commerceCourse.findUnique({
-      where: { code },
-      select: { id: true },
-    });
+    const taken = await courseCodeReservation(db, code);
     if (!taken) return code;
   }
 }

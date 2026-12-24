@@ -130,6 +130,21 @@ describe('Course Information patch', () => {
 });
 
 describe('PUT information body', () => {
+  it('normalizes an explicitly edited course ID without imposing the automatic prefix', () => {
+    expect(parseInformation({})).not.toHaveProperty('code');
+    expect(parseInformation({ code: ' s001 ' })).toHaveProperty('code', 'S001');
+    expect(parseInformation({ code: 'Sci_2026-A' })).toHaveProperty('code', 'SCI_2026-A');
+    expect(parseInformation({ code: 'C016' })).toHaveProperty('code', 'C016');
+    expect(parseInformation({ code: '9'.repeat(64) })).toHaveProperty('code', '9'.repeat(64));
+  });
+
+  it.each([null, 12, {}, '', '  ', 'C 001', '../C001', 'C\n001', 'ß', '-C', 'X'.repeat(65)])(
+    'refuses an invalid course ID %p',
+    (code) => {
+      expect(codeOf(() => parseInformation({ code }))).toBe('COURSE_CODE_INVALID');
+    },
+  );
+
   it('reads category, languages and per-language patches', () => {
     expect(
       parseInformation({
@@ -210,5 +225,16 @@ describe('optional localized licensor', () => {
     expect(localizationData(parseLocalizationPatch({ licensor: '  ' }))).toEqual({ licensor: null });
     expect(localizationData(parseLocalizationPatch({ title: 'T' }))).not.toHaveProperty('licensor');
     expect(() => parseLocalizationPatch({ licensor: true })).toThrow(BadRequestException);
+  });
+});
+
+describe('optional localized professor', () => {
+  it('keeps each attribution independent and distinguishes omission from clearing', () => {
+    const fields = (raw: unknown) => localizationData(parseLocalizationPatch(raw));
+    expect(fields({ professorName: '  Dr. A & B ', licensor: 'Lab' })).toEqual({ professorName: 'Dr. A & B', licensor: 'Lab' });
+    expect(fields({ professorName: '  ' })).toEqual({ professorName: null });
+    expect(fields({ professorName: null })).toEqual({ professorName: null });
+    expect(fields({ title: 'Course' })).not.toHaveProperty('professorName');
+    expect(() => fields({ professorName: ['one'] })).toThrow(BadRequestException);
   });
 });

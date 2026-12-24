@@ -1,4 +1,4 @@
-import type { Lesson } from '../../../contracts/course';
+import type { ApplicationQuestion, Lesson } from '../../../contracts/course';
 import { keepIfDirty, mergeOrderedDraftRows } from './merge';
 
 export type UnderstandingQuestionDraft = { id?: string; code: string; question: string; referenceAnswer: string };
@@ -8,7 +8,7 @@ export type UnderstandingDraft = {
   knowledgeEnabled: boolean;
   questions: UnderstandingQuestionDraft[];
   applicationEnabled: boolean;
-  applicationQuestions?: Array<{ id: string; question: string; referenceAnswer: string }>;
+  applicationQuestions?: ApplicationQuestion[];
   applicationScenario: string;
   applicationAnswer: string;
   applicationCriteria: string;
@@ -46,7 +46,7 @@ export function mergeUnderstandingDraft(current: UnderstandingDraft, snapshot: U
   return {
     knowledgeEnabled: keepIfDirty(current.knowledgeEnabled, snapshot.knowledgeEnabled, server.knowledgeEnabled),
     questions: mergeOrderedDraftRows(current.questions, snapshot.questions, server.questions, { legacyKey: row => row.code, fields: ['question', 'referenceAnswer'], onConflict }),
-    applicationQuestions: mergeOrderedDraftRows(applicationRows(current), applicationRows(snapshot), applicationRows(server), { legacyKey: row => row.id, fields: ['question', 'referenceAnswer'], onConflict }),
+    applicationQuestions: mergeOrderedDraftRows(applicationRows(current), applicationRows(snapshot), applicationRows(server), { legacyKey: row => row.id, fields: ['question', 'referenceAnswer', 'assessmentCriteria'], onConflict }),
     applicationEnabled: keepIfDirty(current.applicationEnabled, snapshot.applicationEnabled, server.applicationEnabled),
     applicationScenario: keepIfDirty(current.applicationScenario, snapshot.applicationScenario, server.applicationScenario),
     applicationAnswer: keepIfDirty(current.applicationAnswer, snapshot.applicationAnswer, server.applicationAnswer),
@@ -68,6 +68,9 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
   if (typeof raw.knowledgeEnabled !== 'boolean' || typeof raw.applicationEnabled !== 'boolean') return null;
   if (!isString(raw.applicationScenario) || !isString(raw.applicationAnswer)) return null;
   if (raw.applicationCriteria !== undefined && !isString(raw.applicationCriteria)) return null;
+  if (raw.applicationQuestions !== undefined && (!Array.isArray(raw.applicationQuestions) ||
+    !raw.applicationQuestions.every(row => isRecord(row) && isString(row.id) && isString(row.question) &&
+      isString(row.referenceAnswer) && (row.assessmentCriteria === undefined || isString(row.assessmentCriteria))))) return null;
   if (!Array.isArray(raw.questions)) return null;
   const questions: UnderstandingQuestionDraft[] = [];
   for (const row of raw.questions) {
@@ -78,7 +81,7 @@ export function parseUnderstandingDraft(raw: unknown): UnderstandingDraft | null
     knowledgeEnabled: raw.knowledgeEnabled,
     questions,
     applicationEnabled: raw.applicationEnabled,
-    applicationQuestions: Array.isArray(raw.applicationQuestions) && raw.applicationQuestions.every(row => isRecord(row) && isString(row.id) && isString(row.question) && isString(row.referenceAnswer))
+    applicationQuestions: Array.isArray(raw.applicationQuestions)
       ? raw.applicationQuestions as UnderstandingDraft['applicationQuestions']
       : raw.applicationScenario || raw.applicationAnswer ? [{ id: 'legacy', question: raw.applicationScenario, referenceAnswer: raw.applicationAnswer }] : [],
     applicationScenario: raw.applicationScenario,

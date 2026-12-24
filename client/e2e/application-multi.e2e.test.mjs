@@ -46,6 +46,13 @@ test('edit, reorder, disable, reopen and validate application questions in Chrom
   const answers = page.getByTestId('application-answer');
   await questions.nth(1).fill('Second question');
   await answers.nth(1).fill('Second answer');
+  await page.getByRole('checkbox', { name: 'Use the default criteria for this test' }).last().uncheck();
+  const override = page.getByTestId('application-question-criteria');
+  await override.fill(' ');
+  await save.click();
+  assert.equal(await override.getAttribute('aria-invalid'), 'true');
+  assert.equal(lesson, undefined);
+  await override.fill('Count three\nDivide by ten');
   await page.getByRole('button', { name: 'Move up' }).last().click();
   assert.equal(await questions.first().inputValue(), 'Second question');
   await page.getByTestId('application-enabled').uncheck();
@@ -55,6 +62,9 @@ test('edit, reorder, disable, reopen and validate application questions in Chrom
   const secondId = lesson.applicationTest.questions[0].id;
   await page.getByTestId('application-enabled').check();
   assert.equal(await questions.first().inputValue(), 'Second question');
+  assert.equal(await override.inputValue(), 'Count three\nDivide by ten');
+  assert.equal(lesson.applicationTest.questions[0].assessmentCriteria, 'Count three\nDivide by ten');
+  assert.equal(lesson.applicationTest.questions[1].assessmentCriteria, null);
   await questions.first().fill('Edited second');
   await saveAndCheck(200);
   assert.equal(lesson.applicationTest.questions[0].question, 'Edited second');

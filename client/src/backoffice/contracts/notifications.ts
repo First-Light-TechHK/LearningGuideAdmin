@@ -45,6 +45,8 @@ export type NotificationTemplate = {
   channels: NotificationChannel[]
   locked: boolean
   enabled: boolean
+  /** Only present on templates with a separate opt-in email channel. */
+  emailEnabled?: boolean
   triggerText: string
   recipientText: string
   sendsText: string
@@ -147,6 +149,7 @@ export type SendLogDetailResponse = {
 
 export type TemplateUpdateInput = {
   enabled?: boolean
+  emailEnabled?: boolean
   en?: NotificationCopy
   zh?: NotificationCopy
   expectedUpdatedAt?: string | null

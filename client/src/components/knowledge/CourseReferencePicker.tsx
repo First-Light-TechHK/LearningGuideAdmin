@@ -52,7 +52,7 @@ export function CourseReferencePicker({ courseId, onCancel, onInsert }: {
           <OverflowText className="course-reference-name">{item.title ?? item.label}</OverflowText>
           {item.kind === 'book' ? <small>{item.author}</small>
             : item.code && !item.label.includes(item.code) && <small>{item.code}</small>}
-          <Tag>{text(item.kind === 'image' ? 'teaching.image' : item.kind === 'book' ? 'teaching.book' : 'teaching.formula')}</Tag>
+          <Tag>{text(item.kind === 'image' ? 'teaching.image' : item.kind === 'table' ? 'teaching.table' : item.kind === 'book' ? 'teaching.book' : 'teaching.formula')}</Tag>
         </label>)}
       </div>}</div>
     {selected && <section className="course-reference-preview" data-color-mode="light" aria-label={text('editor.preview')}>

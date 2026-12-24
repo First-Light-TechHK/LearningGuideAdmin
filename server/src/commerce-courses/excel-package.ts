@@ -1,9 +1,16 @@
 ﻿import { createHash, randomUUID } from 'node:crypto';
 import JSZip from 'jszip';
+import {
+  validApplicationQuestionId,
+  validQuestionCriteria,
+  type ApplicationQuestionRow,
+} from './application-questions';
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
 import { convertDocxToHtml } from './docx-to-html';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
+import { duplicateTargetColumn, lessonResolver } from './lesson-import-target';
+import { normalizeHeader } from './sheet-table';
 import { packageMediaPath } from './snapshot';
 import { mp4DurationSeconds } from './media-duration';
 import type {
@@ -254,19 +261,134 @@ function parseKnowledge(
   return map;
 }
 
-function parseApplications(rows: unknown[][]) {
-  const map = new Map<number, { scenario: string; referenceAnswer?: string; assessmentCriteria?: string; questions: Array<{ id: string; question: string; referenceAnswer: string }> }>();
-  for (const row of rows.slice(1)) {
-    const m = /Lesson\s+(\d+)/i.exec(cell(row?.[0]));
-    const question = cell(row[1]);
-    if (!m || !question) continue;
-    const lesson = Number(m[1]), existing = map.get(lesson);
-    const answer = cell(row[2]);
-    const questions = [...(existing?.questions ?? []), { id: `A-${lesson}-${(existing?.questions.length ?? 0) + 1}`, question, referenceAnswer: answer }];
-    map.set(lesson, { scenario: questions[0].question, referenceAnswer: questions[0].referenceAnswer || undefined,
-      assessmentCriteria: existing?.assessmentCriteria ?? (cell(row[3]) || undefined), questions });
+type ApplicationImportRow = {
+  rowNumber: number;
+  question: string;
+  referenceAnswer: string;
+  assessmentCriteria?: string;
+  id: string;
+  order: string;
+  override: string;
+  mode: string;
+};
+
+const applicationHeader =
+  /^(questionid|questionorder|questioncriteria|usedefault)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/;
+
+function applicationFields(headers: string[], fail: RowFailure) {
+  const columns = new Map<string, number>();
+  headers.forEach((header, index) => {
+    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const match = applicationHeader.exec(key);
+    if (!match) return;
+    const language = !match[2]
+      ? ''
+      : /^(zhcn|zh|chinese|中文)$/.test(match[2])
+        ? 'zh'
+        : 'en';
+    const name = match[1] + language;
+    if (columns.has(name)) throw fail('重复列 ' + header);
+    columns.set(name, index);
+  });
+  return (row: string[], locale: 'en' | 'zh') => {
+    const field = (name: string) =>
+      row[columns.get(name + locale) ?? -1] ||
+      row[columns.get(name) ?? -1] ||
+      '';
+    return {
+      id: field('questionid'),
+      order: field('questionorder'),
+      override: field('questioncriteria'),
+      mode: field('usedefault').toLowerCase(),
+    };
+  };
+}
+
+function readApplicationRows(rows: ApplicationImportRow[]) {
+  const questions: ApplicationQuestionRow[] = [];
+  const orders = new Map<string, number>();
+  let assessmentCriteria: string | undefined;
+  for (const row of rows) {
+    const { question, referenceAnswer, override, mode, order } = row;
+    if (!question) continue;
+    const at = 'Application test row ' + row.rowNumber;
+    const shared = row.assessmentCriteria;
+    if (shared && assessmentCriteria && shared !== assessmentCriteria)
+      throw new Error(
+        at +
+          ': conflicting Assessment criteria. Use Question criteria for each override.',
+      );
+    if (shared) assessmentCriteria = shared;
+    if (
+      !validQuestionCriteria(override || undefined) ||
+      !validQuestionCriteria(assessmentCriteria) ||
+      (mode &&
+        (override
+          ? !['no', '否'].includes(mode)
+          : !['yes', '是'].includes(mode)))
+    )
+      throw new Error(
+        at + ': invalid Question criteria or Use default selection',
+      );
+    const id = row.id || randomUUID();
+    if (!validApplicationQuestionId(id) || questions.some((q) => q.id === id))
+      throw new Error(at + ': invalid or duplicate Question ID');
+    if (order) {
+      const index = Number(order);
+      if (
+        !Number.isSafeInteger(index) ||
+        index < 1 ||
+        [...orders.values()].includes(index)
+      )
+        throw new Error(at + ': invalid or duplicate Question order');
+      orders.set(id, index);
+    }
+    questions.push({
+      id,
+      question,
+      referenceAnswer,
+      ...(override && { assessmentCriteria: override }),
+    });
   }
-  return map;
+  if (!questions.length) return;
+  if (orders.size) {
+    if (orders.size !== questions.length)
+      throw new Error('Application test: missing Question order');
+    questions.sort((a, b) => orders.get(a.id)! - orders.get(b.id)!);
+  }
+  return {
+    enabled: true,
+    scenario: questions[0].question,
+    referenceAnswer: questions[0].referenceAnswer,
+    assessmentCriteria,
+    questions,
+  };
+}
+
+function parseApplications(rows: unknown[][]) {
+  const fields = applicationFields(
+    (rows[0] ?? []).map(cell),
+    (message) => new Error(message),
+  );
+  const groups = new Map<number, ApplicationImportRow[]>();
+  for (const [index, raw] of rows.slice(1).entries()) {
+    const row = raw.map(cell);
+    const match = /Lesson\s+(\d+)/i.exec(row[0]);
+    if (!match || !row[1]) continue;
+    const lesson = Number(match[1]);
+    const group = groups.get(lesson) ?? [];
+    group.push({
+      rowNumber: index + 2,
+      question: row[1],
+      referenceAnswer: row[2] || '',
+      assessmentCriteria: row[3] || undefined,
+      ...fields(row, 'en'),
+    });
+    groups.set(lesson, group);
+  }
+  return new Map(
+    [...groups].map(([lesson, group]) => [lesson, readApplicationRows(group)]),
+  );
 }
 
 function findMedia(
@@ -631,6 +753,147 @@ function groupExhibits(rows: ExhibitRow[], lessons: NewLesson[], courseCode: str
   return groups;
 }
 
+type RowFailure = (reason: string) => Error;
+
+function readingColumns(headers: string[]) {
+  const keys = headers.map(normalizeHeader);
+  const type = keys.indexOf('type');
+  const title = keys.indexOf('title');
+  const author = keys.indexOf('author');
+  const why = keys.findIndex((key) => ['whywerecommendit', 'whywerecommend', 'why'].includes(key));
+  return (row: string[], fail: RowFailure): PackageReading => {
+    if (!row[title]) throw fail('Title 不能为空');
+    return {
+      type: mapReadingType(row[type] ?? ''),
+      title: row[title],
+      author: row[author] || undefined,
+      why: row[why] || undefined,
+    };
+  };
+}
+
+/** Bind each field to its physical column once. An optional order column must
+ * never shift a question into an answer, even if the order heading is blank.
+ * Keep language suffixes here because normalizeHeader strips Chinese text. */
+function assessmentColumns(
+  headers: string[],
+  fail: RowFailure,
+  defaultLanguage: string,
+  application = false,
+) {
+  const columns = {
+    en: { question: -1, referenceAnswer: -1, assessmentCriteria: -1 },
+    zh: { question: -1, referenceAnswer: -1, assessmentCriteria: -1 },
+  };
+  headers.forEach((header, index) => {
+    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const match =
+      /^(question|referenceanswer|answer|assessmentcriteria)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/.exec(
+        key,
+      );
+    if (!match) {
+      if (application && applicationHeader.test(key)) return;
+      if (
+        !['questionorder', 'questionid'].includes(key) &&
+        /^(question|referenceanswer|answer|assessmentcriteria)/.test(key)
+      ) {
+        throw fail(`无法确定第 ${index + 1} 列的语言或用途：${header}`);
+      }
+      return;
+    }
+    const suffix = match[2] ?? defaultLanguage;
+    const language = /^(zhcn|zh|chinese|中文|zh-CN)$/.test(suffix)
+      ? 'zh'
+      : 'en';
+    const field =
+      match[1] === 'question'
+        ? 'question'
+        : match[1] === 'assessmentcriteria'
+          ? 'assessmentCriteria'
+          : 'referenceAnswer';
+    const previous = columns[language][field];
+    if (previous !== -1) {
+      throw fail(
+        `重复列 ${headers[previous]} / ${header}（第 ${previous + 1}、${index + 1} 列）`,
+      );
+    }
+    columns[language][field] = index;
+  });
+
+  return (row: string[], failRow: RowFailure) => {
+    const read = (language: keyof typeof columns) => {
+      const indexes = columns[language];
+      return {
+        question: row[indexes.question] || '',
+        referenceAnswer: row[indexes.referenceAnswer] || '',
+        assessmentCriteria: row[indexes.assessmentCriteria] || undefined,
+      };
+    };
+    const en = read('en');
+    const zh = read('zh');
+    if (
+      (!en.question && en.referenceAnswer) ||
+      (!zh.question && zh.referenceAnswer)
+    ) {
+      throw failRow('Reference answer 缺少同语言的 Question');
+    }
+    if (!en.question && !zh.question) throw failRow('Question 不能为空');
+    return { en, zh };
+  };
+}
+
+/** Resolve references before building the manifest. A missing lesson row in a
+ * replacement package would otherwise silently delete content from the draft. */
+function groupLessonRows<T>(
+  name: 'Reading list' | 'Knowledge test' | 'Application test',
+  rows: unknown[][],
+  resolve: ReturnType<typeof lessonResolver>,
+  columns: (
+    headers: string[],
+    fail: RowFailure,
+  ) => (row: string[], fail: RowFailure, rowNumber: number) => T,
+) {
+  const groups = new Map<string, T[]>();
+  if (!rows.some((row) => row.some((value) => cell(value)))) return groups;
+  const headerIndex = rows.findIndex((row) =>
+    row.some((value) =>
+      ['lessonid', 'lesson'].includes(normalizeHeader(cell(value))),
+    ),
+  );
+  if (headerIndex < 0) throw new Error(name + ' 缺少 Lesson ID 或 Lesson 列');
+  const headers = rows[headerIndex].map(cell);
+  const failAt = (index: number) => (reason: string) =>
+    new Error(name + ' 第 ' + (index + 1) + ' 行，' + reason);
+  const duplicate = duplicateTargetColumn(headers);
+  if (duplicate) throw failAt(headerIndex)('重复列 ' + duplicate);
+  const keys = headers.map(normalizeHeader);
+  const course = keys.indexOf('courseid');
+  const id = keys.indexOf('lessonid');
+  const label = keys.indexOf('lesson');
+  const metadata = new Set([course, id, label, keys.indexOf('lessontitle')]);
+  // In older knowledge grids even an untitled first column may contain
+  // prefilled question numbers. Those rows do not contain actual questions.
+  const firstField = headers.findIndex((_, column) => !metadata.has(column));
+  if (name === 'Knowledge test' && !headers[firstField])
+    metadata.add(firstField);
+  headers.forEach((header, index) => {
+    if (header === '#' || ['order', 'questionorder'].includes(keys[index]))
+      metadata.add(index);
+  });
+  const parse = columns(headers, failAt(headerIndex));
+  for (let index = headerIndex + 1; index < rows.length; index++) {
+    const row = rows[index].map(cell);
+    if (!row.some((value, column) => value && !metadata.has(column))) continue;
+    const fail = failAt(index);
+    const target = resolve(row[course] || '', row[id] || '', row[label] || '');
+    if ('error' in target) throw fail(target.error);
+    const group = groups.get(target.code) ?? [];
+    group.push(parse(row, fail, index + 1));
+    groups.set(target.code, group);
+  }
+  return groups;
+}
+
 async function buildNewTemplatePackage(
   wb: XLSX.WorkBook,
   media: Map<string, Buffer>,
@@ -767,9 +1030,31 @@ async function buildNewTemplatePackage(
   if (!lessonDefs.length) throw new Error('Lessons 工作表没有可导入的课时');
   for (const def of lessonDefs) def.id ||= `L${String(def.no).padStart(3, '0')}`;
   const exhibitRows = groupExhibits(parseExhibitRows(sheetRows(wb, 'Exhibits')), lessonDefs, courseCode);
-  const readingRows = sheetRows(wb, 'Reading list');
-  const knowledgeRows = sheetRows(wb, 'Knowledge test');
-  const applicationRows = sheetRows(wb, 'Application test');
+  const resolve = lessonResolver(courseCode, lessonDefs.map(({ id, no }) => ({ code: id, sortOrder: no })));
+  const readingRows = groupLessonRows('Reading list', sheetRows(wb, 'Reading list'), resolve, readingColumns);
+  const assessment = (headers: string[], fail: RowFailure) => assessmentColumns(headers, fail, defaultContentLanguage);
+  const knowledgeRows = groupLessonRows('Knowledge test', sheetRows(wb, 'Knowledge test'), resolve, assessment);
+  const applicationRows = groupLessonRows(
+    'Application test',
+    sheetRows(wb, 'Application test'),
+    resolve,
+    (headers, fail) => {
+      const parse = assessmentColumns(
+        headers,
+        fail,
+        defaultContentLanguage,
+        true,
+      );
+      const fields = applicationFields(headers, fail);
+      return (row, failRow, rowNumber) => {
+        const { en, zh } = parse(row, failRow);
+        return {
+          en: { ...en, ...fields(row, 'en'), rowNumber },
+          zh: { ...zh, ...fields(row, 'zh'), rowNumber },
+        };
+      };
+    },
+  );
 
   const pkgLessons: PackageLesson[] = [];
   for (const def of lessonDefs) {
@@ -929,44 +1214,22 @@ async function buildNewTemplatePackage(
         warnings,
       );
 
-    // 推荐阅读（英文）
-    const readings: PackageReading[] = [];
-    for (const row of readingRows) {
-      if (!row) continue;
-      if (cell(row[0]).toUpperCase() !== lessonId) continue;
-      const title = cell(row[3]);
-      if (!title) continue;
-      readings.push({
-        type: mapReadingType(cell(row[2])),
-        title,
-        author: cell(row[4]) || undefined,
-        why: cell(row[5]) || undefined,
-      });
-    }
-
-    // 知识测试 / 应用测试（数据库为单语，取英文，缺则中文）
-    const questions: PackageKnowledgeQuestion[] = [];
-    for (const row of knowledgeRows) {
-      if (!row) continue;
-      if (cell(row[0]).toUpperCase() !== lessonId) continue;
-      const question = cell(row[3]) || cell(row[5]);
-      if (!question) continue;
-      questions.push({
-        code: `K-${def.no}-${questions.length + 1}`,
-        question,
-        referenceAnswer: cell(row[4]) || cell(row[6]) || undefined,
-      });
-    }
-    const appRows = applicationRows.filter(row => row && cell(row[0]).toUpperCase() === lessonId);
+    const readings = readingRows.get(lessonId) ?? [];
+    // Keep the existing single set of knowledge questions. Select a complete
+    // language pair per row rather than filling its answer from another locale.
+    const questions = (knowledgeRows.get(lessonId) ?? []).map(({ en, zh }, index) => {
+      const primary = defaultContentLanguage === 'zh-CN' ? zh : en;
+      const copy = primary.question ? primary : en.question ? en : zh;
+      return {
+        code: `K-${def.no}-${index + 1}`,
+        question: copy.question,
+        referenceAnswer: copy.referenceAnswer || undefined,
+      };
+    });
+    const appRows = applicationRows.get(lessonId) ?? [];
     const applicationFor = (language: string) => {
-      const zh = language === 'zh-CN';
-      const rows = appRows.flatMap((row, index) => {
-        const question = cell(row[zh ? 4 : 2]);
-        return question ? [{ id: `A-${def.no}-${index + 1}`, question, referenceAnswer: cell(row[zh ? 5 : 3]) }] : [];
-      });
-      if (!rows.length) return;
-      return { enabled: true, scenario: rows[0].question, referenceAnswer: rows[0].referenceAnswer,
-        assessmentCriteria: cell(appRows[0][zh ? 7 : 6]) || undefined, questions: rows };
+      const locale = language === 'zh-CN' ? 'zh' : 'en';
+      return readApplicationRows(appRows.map((row) => row[locale]));
     };
     const otherApplications = Object.fromEntries(
       languages.flatMap((language) => {

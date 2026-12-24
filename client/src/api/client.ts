@@ -45,6 +45,6 @@ http.interceptors.response.use(
       return Promise.reject(err)
     }
     // 没有信封（断网、超时、网关错误）：axios 的原文是英文，同样按当前语言显示
-    return Promise.reject(new Error(serverText(null)))
+    return Promise.reject(Object.assign(new Error(serverText(null)), { uncertain: !status || status >= 500 }))
   },
 )

@@ -4,7 +4,7 @@ import type { ColumnsType } from '../ui'
 import { knowledgeApi, type ReleaseDetail, type ReleaseSummary } from '../../api/knowledge'
 import { CourseIdentityLabel } from './CourseIdentityLabel'
 import { courseLabelText, inactiveCourse } from './courseIdentity'
-import { saveFileDownload } from '../../api/fileDownload'
+import { useFileTransfer } from './FileTransfer'
 import { KnowledgeMarkdown } from './KnowledgeMarkdown'
 import { ReleasePackageUpload } from './ReleasePackageUpload'
 import { ReleaseDownloadModal } from './ReleaseDownloadModal'
@@ -52,7 +52,7 @@ export function PublishPanel() {
   const [publishCourse, setPublishCourse] = useState<string | null>(null)
   const [notes, setNotes] = useState('')
   const [publishing, setPublishing] = useState(false)
-  const [downloadingDraft, setDownloadingDraft] = useState(false)
+  const draftTransfer = useFileTransfer(historyCourse)
   const [downloadReleaseId, setDownloadReleaseId] = useState<string | null>(null)
   const [rebuildingId, setRebuildingId] = useState<string | null>(null)
   const actions = useActionLock()
@@ -311,13 +311,12 @@ export function PublishPanel() {
           {historyIdentity.retiredReason && <> · {historyIdentity.retiredReason}</>}
         </p>}
         {historyCourse && historyInactive && <Button size="small" icon={<DownloadOutlined />}
-          loading={downloadingDraft} onClick={async () => {
-            setDownloadingDraft(true)
+          aria-label={text('publish.downloadDraft')} loading={!!draftTransfer.progress} onClick={async () => {
             try {
-              saveFileDownload(await knowledgeApi.exportKnowledgeDraft(historyCourse))
+              await draftTransfer.download(historyCourse + '_draft.lgknowledge.zip', options => knowledgeApi.exportKnowledgeDraft(historyCourse, options))
             } catch (error) { message.error((error as Error).message) }
-            finally { setDownloadingDraft(false) }
           }}>{text('publish.downloadDraft')}</Button>}
+        {draftTransfer.progress}
         {historyCourse && access.canPublish && !historyInactive && <ReleasePackageUpload key={historyCourse} courseId={historyCourse} disabled={historyBusy}
           target={historyIdentity ? courseLabelText(historyIdentity) : historyCourse}
           acquire={() => actions.acquire(historyCourse)}

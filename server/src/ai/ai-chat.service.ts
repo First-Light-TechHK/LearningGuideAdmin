@@ -11,7 +11,16 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import {
+  TUTOR_IMAGE_SOURCE,
+  type TutorImageSource,
+} from '../contracts/tutor-image';
+import {
+  recoverLectureImages,
+  type ImageRecoveryTrace,
+} from './tutor/lecture-image-recovery';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   KNOWLEDGE_CLIENT,
@@ -28,6 +37,7 @@ import { AiConfigService } from './ai-config.service';
 import { ChatHistoryItemDto, ChatStreamDto } from './dto/chat-stream.dto';
 import { DialogueTestStreamDto } from './dto/dialogue-test-stream.dto';
 import { LearnerChatStreamDto } from './dto/learner-chat-stream.dto';
+import { LearnerChatBudget } from './tutor/learner-chat-budget';
 import { LlmTimeoutError } from './providers/llm-provider.interface';
 import {
   OpenRouterHttpError,
@@ -102,6 +112,7 @@ import {
   studentAttempt,
   type GuidanceState,
 } from './tutor/socratic-guidance';
+import { tableAnswer } from './tutor/table-answer';
 import { readingListAnswer } from './tutor/reading-list';
 import {
   runSocraticTurn,
@@ -147,6 +158,9 @@ export class AiChatService {
     private readonly registry: ProviderRegistry,
     private readonly rateLimit: RateLimitService,
     private readonly chatLogger: AiChatLogger,
+    @Optional()
+    @Inject(TUTOR_IMAGE_SOURCE)
+    private readonly images?: TutorImageSource,
   ) {}
 
   /** 后台测试对话：读「测试所选 Release」（aiTestReleaseId ?? currentReleaseId） */
@@ -237,8 +251,13 @@ export class AiChatService {
     dto: LearnerChatStreamDto,
     signal?: AbortSignal,
     onComplete?: (runtime: TutorRunMetadata) => void,
+    requestId?: string,
   ): AsyncGenerator<string> {
-    yield* this.run({
+    const budget =
+      dto.channel === 'study-group' ? undefined : new LearnerChatBudget(signal);
+    const stream = this.run({
+      requestId,
+      budget,
       courseIdHint: dto.externalCourseId,
       message: dto.message,
       mode: dto.channel === 'study-group' ? 'LECTURE' : dto.mode,
@@ -259,7 +278,7 @@ export class AiChatService {
         dto.channel === 'study-group' ? dto.groupSessionId : dto.userId,
       regenerate: dto.regenerate,
       userId: dto.userId,
-      signal,
+      signal: budget?.signal ?? signal,
       onComplete,
       resolve: async () => {
         const course = await findLearnerTutor(
@@ -291,10 +310,13 @@ export class AiChatService {
         };
       },
     });
+    yield* budget ? budget.guard(stream) : stream;
   }
 
   /** 产出文本增量流；失败由控制器转 SSE 错误帧。 */
   private async *run(input: {
+    requestId?: string;
+    budget?: LearnerChatBudget;
     /** 课程解析失败时用于日志的兜底 id（后台为 UUID，学员为 externalId） */
     courseIdHint: string;
     message: string;
@@ -321,7 +343,12 @@ export class AiChatService {
     }>;
   }): AsyncGenerator<string> {
     const startedAt = Date.now();
-    const requestId = randomUUID();
+    const requestId = input.requestId ?? randomUUID();
+    const { budget } = input;
+    const isGatewayTimeout = (error: unknown): error is OpenRouterHttpError =>
+      !!budget &&
+      error instanceof OpenRouterHttpError &&
+      error.upstreamStatus === 504;
     const history = (input.history ?? [])
       .filter(
         (item) =>
@@ -359,7 +386,9 @@ export class AiChatService {
         }
       | undefined;
     const attempts: NonNullable<AiChatLogEntry['attempts']> = [];
+    let recorded = false;
     const progress = (stage: string, attempt?: number) => {
+      if (recorded) return;
       void this.chatLogger
         .writeProgress({
           requestId,
@@ -374,9 +403,54 @@ export class AiChatService {
         .catch(() => undefined);
     };
 
+    const record = () => {
+      if (recorded) return;
+      progress(status);
+      recorded = true;
+      void this.chatLogger
+        .write({
+          requestId,
+          courseId,
+          releaseId,
+          mode: input.mode,
+          channel: input.channel,
+          ...(input.userId ? { userId: input.userId } : {}),
+          provider: providerName,
+          model,
+          historyCount: history.length,
+          latencyMs: Date.now() - startedAt,
+          ...(budget ? { timingMs: budget.snapshot() } : {}),
+          ...(budget?.expired ? { deadlineExceeded: true } : {}),
+          status,
+          promptHash,
+          teaching,
+          socratic,
+          followUpRouting,
+          evidence: evidenceLog,
+          ...(retrieval.languages.length ? { retrieval } : {}),
+          error: errorText,
+          upstreamError,
+          finishReason,
+          usage,
+          attempts: attempts.slice(),
+          question: input.message,
+          answer,
+        })
+        .catch(() => {
+          /* AiChatLogger 内部已兜底；此处防未来替换实现后 unhandled rejection */
+        });
+    };
+    if (budget) {
+      budget.onInterrupted = () => {
+        status = budget.expired ? 'error' : 'aborted';
+        if (budget.expired) errorText = 'AI Tutor request deadline exceeded';
+        record();
+      };
+    }
     try {
       progress('started');
       const resolved = await input.resolve();
+      budget?.signal.throwIfAborted();
       courseId = resolved.courseId;
       releaseId = resolved.releaseId;
       // 2026-10-29：没有可用版本（aiTestReleaseId 和 currentReleaseId 都 null）时直接拒绝，
@@ -391,11 +465,30 @@ export class AiChatService {
         input.regenerate,
       );
       progress('release_resolved');
+      budget?.signal.throwIfAborted();
       const release = await loadTutorRelease(
         this.knowledge,
         courseId,
         releaseId,
       );
+      budget?.signal.throwIfAborted();
+      budget?.enter('teaching');
+      const readChunks: KnowledgeClient['retrieveChunks'] = (...args) =>
+        this.knowledge.retrieveChunks(...args);
+      const retrieveChunks =
+        budget?.timed('retrieval', readChunks) ?? readChunks;
+      const assessEvidence =
+        budget?.timed('matching', assessProfessorAnswer) ??
+        assessProfessorAnswer;
+      const translateQuery =
+        budget?.timed('translation', translateSearchText) ??
+        translateSearchText;
+      const translateBody =
+        budget?.timed('translation', translateApprovedBody) ??
+        translateApprovedBody;
+      const translateLecture =
+        budget?.timed('translation', translateLectureText) ??
+        translateLectureText;
       const usesLectureKnowledge =
         input.mode === 'LECTURE' && input.testRoute?.useKnowledge !== false;
       const { question, includeSource } = usesLectureKnowledge
@@ -511,6 +604,24 @@ export class AiChatService {
         finished = true;
         return;
       }
+      const lookup =
+        input.testRoute?.useKnowledge !== false
+          ? tableAnswer(
+              release.teachingPackage,
+              question,
+              lectureLanguage(question, previousUser?.content, input.locale),
+            )
+          : undefined;
+      if (lookup !== undefined) {
+        input.signal?.throwIfAborted();
+        socraticState = previousState ?? guidance;
+        providerName = 'local';
+        progress('table_direct_answer');
+        answer = lookup;
+        yield answer;
+        finished = true;
+        return;
+      }
       const reading =
         input.testRoute?.useKnowledge !== false
           ? readingListAnswer(
@@ -553,7 +664,7 @@ export class AiChatService {
           practiceSeed: input.conversationId,
           retrievePracticePassages: async (topic) => {
             const context = await buildTutorContext(
-              this.knowledge,
+              { retrieveChunks },
               release,
               topic,
             );
@@ -659,7 +770,7 @@ export class AiChatService {
         async (text, language) => {
           const runtime = await resolveQueryRuntime();
           if (!runtime?.apiKey) return;
-          return translateSearchText(
+          return translateQuery(
             this.registry.get(runtime.provider),
             {
               apiKey: runtime.apiKey,
@@ -697,8 +808,8 @@ export class AiChatService {
         input.signal?.throwIfAborted();
         const read = (text: string) =>
           topK === undefined
-            ? this.knowledge.retrieveChunks(id, text)
-            : this.knowledge.retrieveChunks(id, text, topK);
+            ? retrieveChunks(id, text)
+            : retrieveChunks(id, text, topK);
         const primary = await read(english).then(
           (chunks) => ({ chunks, error: undefined }),
           (error: unknown) => ({ chunks: [], error }),
@@ -715,7 +826,7 @@ export class AiChatService {
           const runtime = await resolveQueryRuntime();
           const evidence =
             runtime?.apiKey &&
-            (await assessProfessorAnswer(
+            (await assessEvidence(
               this.registry.get(runtime.provider),
               {
                 apiKey: runtime.apiKey,
@@ -749,7 +860,9 @@ export class AiChatService {
         );
         return [...ranked.values()].slice(0, topK ?? 6);
       };
-      const recallQa = this.knowledge.retrieveProfessorQa?.bind(this.knowledge);
+      const recall = this.knowledge.retrieveProfessorQa?.bind(this.knowledge);
+      const recallQa =
+        budget && recall ? budget.timed('retrieval', recall) : recall;
       const recallQaInEnglish = async (
         query: string,
         ids: string[],
@@ -936,7 +1049,7 @@ export class AiChatService {
             : undefined;
           const runtime = await resolveQueryRuntime();
           const result = runtime?.apiKey
-            ? await translateApprovedBody(
+            ? await translateBody(
                 this.registry.get(runtime.provider),
                 {
                   apiKey: runtime.apiKey,
@@ -966,7 +1079,7 @@ export class AiChatService {
             .catch(() => undefined);
           if (runtime?.apiKey) {
             text =
-              (await translateLectureText(
+              (await translateLecture(
                 this.registry.get(runtime.provider),
                 {
                   apiKey: runtime.apiKey,
@@ -1176,7 +1289,7 @@ export class AiChatService {
           async (part, candidates, requiresDefinition) => {
             const runtime = await resolveQueryRuntime();
             return runtime?.apiKey
-              ? assessProfessorAnswer(
+              ? assessEvidence(
                   this.registry.get(runtime.provider),
                   {
                     apiKey: runtime.apiKey,
@@ -1397,7 +1510,7 @@ export class AiChatService {
             requirement?: typeof assessment,
           ) =>
             runtime.apiKey
-              ? assessProfessorAnswer(
+              ? assessEvidence(
                   provider,
                   settings,
                   text,
@@ -1732,7 +1845,7 @@ export class AiChatService {
             );
             const verify = (selected: ProfessorAnswer[]) =>
               runtime.apiKey
-                ? assessProfessorAnswer(
+                ? assessEvidence(
                     this.registry.get(runtime.provider),
                     {
                       apiKey: runtime.apiKey,
@@ -2086,6 +2199,7 @@ export class AiChatService {
                 : 'uncovered_request',
         };
       }
+      budget?.enter('context');
       const [runConfig, context] = await Promise.all([
         resolveDialogueRun().catch((error: unknown) => {
           input.signal?.throwIfAborted();
@@ -2374,6 +2488,8 @@ export class AiChatService {
             )
           : undefined;
       progress('provider_start', 1);
+      budget?.signal.throwIfAborted();
+      budget?.enter('generation');
       const prefixLength = answer.length;
       try {
         const gen = provider.stream({
@@ -2387,16 +2503,43 @@ export class AiChatService {
           reasoningEnabled: compiled.reasoningEnabled,
           signal: input.signal,
           connectionTimeoutMs: 30_000,
-          firstTokenTimeoutMs: 20_000,
-          idleTimeoutMs: 15_000,
+          firstTokenTimeoutMs: budget ? 40_000 : 20_000,
+          idleTimeoutMs: budget ? 20_000 : 15_000,
           onEvent: (event) => {
             if (event.type === 'finish') finishReason = event.reason;
             else usage = event.usage;
           },
         });
+        let stream: AsyncIterable<string> = gen;
+        const images = this.images;
+        if (
+          renderer &&
+          display === 'auto' &&
+          !exhibitTurn?.focus &&
+          !exhibitTurn?.followUp &&
+          images?.hasImage &&
+          refsForAnswer.some((ref) => ref.kind === 'image')
+        ) {
+          const trace: ImageRecoveryTrace = {
+            allowedIds: [],
+            recoveredIds: [],
+            missingIds: [],
+            failedIds: [],
+          };
+          if (teaching) teaching.imageRecovery = trace;
+          const hasImage = images.hasImage.bind(images);
+          stream = recoverLectureImages(
+            gen,
+            refsForAnswer,
+            (asset) => hasImage(courseId, asset),
+            trace,
+            input.signal,
+          );
+        }
         let draft = '';
-        for await (const chunk of gen) {
+        for await (const chunk of stream) {
           input.signal?.throwIfAborted();
+          if (chunk) budget?.firstContent();
           if (input.mode === 'SOCRATIC') {
             draft += chunk;
             continue;
@@ -2506,6 +2649,11 @@ export class AiChatService {
         finished = true;
       } catch (error) {
         input.signal?.throwIfAborted();
+        if (
+          (budget && error instanceof LlmTimeoutError) ||
+          isGatewayTimeout(error)
+        )
+          throw error;
         if (!approvedPrefix || answer.length !== prefixLength) throw error;
         const missing = withTurnNotes(markWikiUnavailable(true));
         answer += missing;
@@ -2529,11 +2677,15 @@ export class AiChatService {
         status = 'error';
         if (
           err instanceof OpenRouterTransportError ||
-          err instanceof LlmTimeoutError
+          err instanceof LlmTimeoutError ||
+          isGatewayTimeout(err)
         ) {
-          const timedOut = err instanceof LlmTimeoutError;
+          const timedOut = !(err instanceof OpenRouterTransportError);
           errorText = err.message;
-          upstreamError = { stage: err.stage, codes: err.codes };
+          upstreamError =
+            err instanceof OpenRouterHttpError
+              ? { stage: 'response_headers', codes: ['HTTP_504'] }
+              : { stage: err.stage, codes: err.codes };
           throw new HttpException(
             {
               code: timedOut
@@ -2555,7 +2707,12 @@ export class AiChatService {
     } finally {
       // 未正常结束且未报错 → 客户端断开（生成器被提前 return）
       if (!finished && status === 'ok') status = 'aborted';
-      if (finished && status === 'ok' && input.onComplete) {
+      if (
+        finished &&
+        status === 'ok' &&
+        !budget?.signal.aborted &&
+        input.onComplete
+      ) {
         const lectureTrace = releaseId
           ? writeLectureTrace(turnEvidence, {
               courseId,
@@ -2580,38 +2737,7 @@ export class AiChatService {
             : {}),
         });
       }
-      progress(status);
-      // 旁路写日志（§4.4.2 第 7 步）：不 await，不影响对话主流程
-      void this.chatLogger
-        .write({
-          requestId,
-          courseId,
-          releaseId,
-          mode: input.mode,
-          channel: input.channel,
-          ...(input.userId ? { userId: input.userId } : {}),
-          provider: providerName,
-          model,
-          historyCount: history.length,
-          latencyMs: Date.now() - startedAt,
-          status,
-          promptHash,
-          teaching,
-          socratic,
-          followUpRouting,
-          evidence: evidenceLog,
-          ...(retrieval.languages.length ? { retrieval } : {}),
-          error: errorText,
-          upstreamError,
-          finishReason,
-          usage,
-          attempts,
-          question: input.message,
-          answer,
-        })
-        .catch(() => {
-          /* AiChatLogger 内部已兜底；此处防未来替换实现后 unhandled rejection */
-        });
+      record();
     }
   }
 }

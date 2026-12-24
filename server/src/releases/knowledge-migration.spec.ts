@@ -8,7 +8,71 @@ import { applicationQuestionHash } from '../ks/contract/application-link';
 import { contentOf, fileSummary, pack, unpack } from './release-package';
 import { ReleasePackagesService } from './release-packages.service';
 
+const bilingual = {
+  conceptLabel: { en: 'Velocity', zh: '' },
+  summary: { en: 'Velocity depends on direction.', zh: '' },
+  triggers: { en: [], zh: [] },
+};
+
 describe('cross-course knowledge migration', () => {
+  it.each(['knowledge-draft-v1', 'knowledge-release-v1'] as const)(
+    'rejects unreadable %s cards before preview or apply',
+    async (format) => {
+      const service = new ReleasePackagesService(
+        {} as PrismaService,
+        {} as FilesService,
+        {} as IndexingService,
+        jest.fn(),
+      );
+      const card = {
+        id: 'broken-card',
+        revision: 1,
+        createdAt: null,
+        deletedAt: null,
+        additionPosition: 0,
+        draft: {
+          type: 'misunderstanding',
+          approvedPayload: {
+            misunderstandingName: 'Velocity',
+            answerMd: 'Velocity depends on direction.',
+            definitionIds: [],
+            followUps: [],
+          },
+        },
+      };
+      for (const fields of [
+        {},
+        { bilingual: { ...bilingual, conceptLabel: null } },
+        { bilingual: { ...bilingual, summary: { en: 3 } } },
+        { bilingual: { ...bilingual, triggers: { en: [], zh: 'bad' } } },
+        { bilingual, approvedPayload: null },
+      ]) {
+        const cards = [{ ...card, draft: { ...card.draft, ...fields } }];
+        const bytes = await pack(
+          {
+            format,
+            origin: {
+              courseId: 'source',
+              releaseId: 'r1',
+              externalId: null,
+              commerceCode: null,
+            },
+            versionTag: 'test',
+            revisionNotes: '',
+            images: {},
+            content: contentOf({ editor: { version: 1, pages: [], cards } }),
+          },
+          new Map(),
+        );
+        for (const apply of [false, true]) {
+          await expect(service.import('target', bytes, apply)).rejects.toThrow(
+            /教学条目.*broken-card/,
+          );
+        }
+      }
+    },
+  );
+
   it.each(['target', 'source'])(
     'adds a version in %s without querying its source and re-exports the original bindings',
     async (courseId) => {
@@ -40,6 +104,7 @@ describe('cross-course knowledge migration', () => {
               additionPosition: 0,
               draft: {
                 type: 'misunderstanding',
+                bilingual,
                 approvedPayload: {
                   misunderstandingName: 'Velocity',
                   sourcePageId: 'page',
@@ -231,6 +296,7 @@ describe('cross-course knowledge migration', () => {
             id: 'Ref_ID',
             draft: {
               type: 'ref_obj',
+              bilingual,
               approvedPayload: { sourcePageId: 'source-page', code: 'F1' },
             },
             revision: 2,

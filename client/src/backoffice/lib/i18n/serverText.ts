@@ -99,6 +99,7 @@ export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> =
   ["未选择文件（multipart 字段名须为 file）", "No file was selected."],
   ["未选择图片", "No image was selected."],
   ["图片不存在", "The image does not exist."],
+  ["图片预览超过大小限制", "The image preview exceeds the size limit."],
   ["图片不能超过 20 MiB", "The image cannot exceed 20 MiB."],
   ["图片的像素数或动画帧数超过限制", "The image exceeds the pixel or animation frame limit."],
   ["仅支持未压缩的 24 位或 32 位 BMP/DIB 图片", "Only uncompressed 24-bit and 32-bit BMP/DIB images are supported."],
@@ -208,6 +209,14 @@ export function serverText(raw: string | null | undefined, locale: Locale = curr
 }
 
 function translate(text: string, locale: Locale): string | null {
+  // Historical import jobs persist a plain message, without API error.details.
+  const overview = /^(en-GB|zh-CN) course overview (?:must be text|has (\d+) characters\. Maximum (\d+)\. Remove (\d+))\.$/.exec(text);
+  if (overview) {
+    const language = t(locale, overview[1] === 'en-GB' ? 'course.ui.languageEnglish' : 'course.ui.languageChinese');
+    return overview[2]
+      ? t(locale, 'course.info.importOverviewExcess', { language, actual: overview[2], limit: overview[3], excess: overview[4] })
+      : t(locale, 'course.info.importOverviewInvalid', { language });
+  }
   if (Object.hasOwn(TEACHING_ERRORS, text))
     return TEACHING_ERRORS[text][locale === 'zh-CN' ? 0 : 1];
   const isZh = HAN.test(text);

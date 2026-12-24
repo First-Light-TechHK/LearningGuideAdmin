@@ -8,6 +8,25 @@ const fail = (code: string, details: Record<string, unknown> = {}, message = 'An
   ({ error: code, code, message, details, status: 409 }) as Parameters<typeof courseErrorText>[1]
 
 describe('course errors read the code and details, never the server sentence', () => {
+  test('maintenance, failed maintenance checks and overview limits are actionable in both languages', () => {
+    const reset = fail('SANDBOX_MAINTENANCE')
+    const check = { ...fail('SANDBOX_MAINTENANCE_UNAVAILABLE'), status: 503 }
+    const length = fail('COURSE_OVERVIEW_TOO_LONG', { language: 'en-GB', limit: 1000, actual: 1003, excess: 3 })
+    assert.match(courseErrorText('zh-CN', reset), /沙盒.*重置/)
+    assert.match(courseErrorText('en-GB', check), /check.*maintenance/i)
+    assert.match(courseErrorText('zh-CN', check), /无法.*维护/)
+    assert.match(courseErrorText('zh-CN', length), /英文.*概览.*1003.*1000.*3/)
+    assert.match(courseErrorText('en-GB', length), /English.*overview.*1003.*1000.*3/i)
+    assert.doesNotMatch(courseErrorText('zh-CN', fail('VALIDATION_ERROR')), /[()（）]|\{field\}/)
+  })
+
+  test('server errors do not display arbitrary diagnostics or untrusted identifiers', () => {
+    const failure = { ...fail('INTERNAL_ERROR', {}, 'db stack'), status: 500, requestId: 'invalid /path' }
+    const text = courseFailureNotice('zh-CN', '保存失败', failure)
+    assert.match(text, /保存失败.*服务器.*INTERNAL_ERROR.*HTTP 500/)
+    assert.doesNotMatch(text, /db stack|invalid \/path/)
+  })
+
   test('COURSE_STALE names who saved, in both languages', () => {
     const stale = fail('COURSE_STALE', { updatedByName: 'Wei Chen' })
     assert.match(courseErrorText('en-GB', stale), /Wei Chen/)

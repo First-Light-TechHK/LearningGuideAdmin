@@ -94,13 +94,24 @@ export async function runCourseWrite<T>(
   courseId: string,
   write: (tx: CourseTx) => Promise<T>,
   legacyRevision: LegacyRevision = draftRevision(null, null),
-  edit?: LegacyLessonEdit,
+  edit?: LegacyLessonEdit | { hasChanges: (result: T) => boolean },
 ): Promise<T> {
   const { result, onCommit } = await prisma.$transaction(
     async (tx) => {
-      // The revision check takes the course row lock before any write.
-      const onCommit = await legacyRevision(tx, courseId, edit);
+      // Imports may accept no rows. Check the condition and hold the same
+      // course lock throughout, but advance only for a non-empty import.
+      const conditional = edit !== undefined && 'hasChanges' in edit;
+      const checked = await legacyRevision(
+        tx,
+        courseId,
+        conditional ? 'check-only' : edit,
+      );
       const result = await write(tx);
+      if (conditional && !edit.hasChanges(result))
+        return { result, onCommit: checked };
+      const onCommit = conditional
+        ? await legacyRevision(tx, courseId)
+        : checked;
       await markDraftChanged(tx, courseId);
       return { result, onCommit };
     },

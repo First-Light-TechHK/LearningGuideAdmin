@@ -249,6 +249,11 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async hasImage(courseId: string, asset: string) {
+    if (!/^[0-9a-f-]{36}\.(png|jpg|gif|webp)$/i.test(asset)) return false;
+    return this.storage.hasMedia(`knowledge-pages/${courseId}/${asset}`);
+  }
+
   async getImage(courseId: string, asset: string) {
     const match = /^([0-9a-f-]{36})\.(png|jpg|gif|webp)$/i.exec(asset);
     if (!match) return null;

@@ -19,7 +19,7 @@ before(async () => {
   await server.listen()
   base = `http://127.0.0.1:${server.httpServer.address().port}`
   const executablePath = process.env.PW_CHROMIUM || undefined
-  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox'] } : {})
+  browser = await chromium.launch(executablePath ? { executablePath, args: ['--headless=new', '--no-sandbox', '--mute-audio'] } : { args: ['--mute-audio'] })
 })
 
 after(async () => {
@@ -77,10 +77,10 @@ async function rendered(page) {
   })
 }
 
-async function expectOneLanguage(page, locale, label) {
+async function expectOneLanguage(page, locale, label, fixtureData = []) {
   const texts = await rendered(page)
   assert.deepEqual(texts.filter(value => /\{\w+\}/u.test(value)), [], label + ' unresolved interpolation')
-  const found = foreign(texts, locale, DATA)
+  const found = foreign(texts, locale, [...DATA, ...fixtureData])
   assert.deepEqual(found, [], `${label} (${locale}) 出现了另一种语言的文字`)
 }
 
@@ -119,6 +119,9 @@ async function open(locale, overrides = {}) {
     if (path === '/api/backoffice/courses/categories') return route.fulfill(ok([{ id: 'cat', name: 'Science' }]))
     if (path === '/api/backoffice/courses') return route.fulfill(ok({ courses: [SUMMARY], total: 1, page: 1, pages: 1, counts: { total: 1, draft: 0, published: 1, online: 1, hidden: 0, offline: 0, notPublished: 0 } }))
     if (path === '/api/backoffice/courses/c1') return route.fulfill(ok(DETAIL))
+    if (path === '/api/backoffice/courses/c1/lessons/l1/video-segments') {
+      return route.fulfill(ok({ videoRevision: '1', segments: [{ id: 'segment-1', assetId: 'a1', durationSeconds: 60, originalName: 'x.mp4' }] }))
+    }
     if (path === '/api/backoffice/courses/c1/trial') return route.fulfill(ok(TRIAL))
     if (path === '/api/backoffice/courses/c1/versions') return route.fulfill(ok(VERSIONS))
     if (path === '/api/backoffice/courses/c1/history') return route.fulfill(ok(HISTORY))
@@ -247,6 +250,73 @@ function morePages(locale) {
   ]
 }
 
+// A real template response can contain English rules even in a Chinese session.
+// Keep learner copy separate from the operator's locale throughout the edit flow.
+for (const locale of LOCALES) {
+  test('Notification rules, bilingual preview and history ' + locale, async () => {
+    const id = 'SUB_RENEWAL_SUCCESS'
+    const route = 'settings/notification-configuration'
+    const key = 'notification.catalogue.' + id
+    const template = {
+      id, category: 'subscription', locked: true, enabled: true, emailEnabled: false,
+      channels: ['in_app', 'email'], buttonLink: '/account', variables: ['plan_name'],
+      name: 'Old name', triggerText: 'Old trigger', recipientText: 'Old recipient', sendsText: 'Old frequency',
+      en: { title: 'Notice', message: 'Confirmed', subject: 'Renewed', emailBody: '{{plan_name}}' },
+      zh: { title: '通知', message: '已确认', subject: '已续费', emailBody: '{{plan_name}}' },
+    }
+    const entry = {
+      id: 'record', templateId: id, notificationName: template.name, recipientEmail: 'qa@example.test',
+      channel: 'in_app', category: 'subscription', status: 'delivered', occurredAt: '2026-12-18T02:00:00Z',
+    }
+    const { context, page } = await open(locale, {
+      '/api/backoffice/notifications/templates': () => ok({ templates: [template] }),
+      '/api/backoffice/notifications/broadcasts': () => ok({ broadcasts: [], total: 0 }),
+      '/api/backoffice/notifications/send-log': () => ok({ items: [entry], total: 1 }),
+    })
+    try {
+      await page.goto(base + '/' + locale + '/' + route)
+      await verify(page, locale, route, 'system list', [
+        ['.notificationName', key + '.name'],
+        ['.notificationTriggerClamp', key + '.triggerText', 'title'],
+        ['.notificationStatusCell [role=switch]', key + '.name', 'aria-label'],
+      ], { opposite: true })
+      await page.getByTestId('notification-edit-' + id).click()
+      await page.getByRole('tab', { name: expected(locale, 'notification.editor.email'), exact: true }).click()
+      for (const language of [locale, ...LOCALES.filter(other => other !== locale)]) {
+        if (language !== locale) await page.locator('.notificationLangButton[aria-pressed=false]').click()
+        await verify(page, locale, route, 'email ' + language, [
+          ['.notificationBreadcrumb span:last-child', key + '.name'],
+          ['.notificationEditorTitle', key + '.name'],
+          ['.notificationSystemField:nth-child(1) .notificationSystemValue', key + '.triggerText'],
+          ['.notificationSystemField:nth-child(2) .notificationSystemValue', key + '.recipientText'],
+          ['.notificationSystemField:nth-child(3) .notificationSystemValue', key + '.sendsText'],
+          ['.notificationPreviewHead > span:first-child', 'notification.preview.title'],
+          ['.notificationMailBody', 'copy language', 'lang', {}, language],
+          ['.notificationMailSubject', 'subject', 'text', {}, template[language.split('-')[0]].subject],
+          ['.notificationMailText', 'plan', 'text', {}, expected(language, 'notification.preview.samplePlan')],
+          ['.notificationMailFooter', 'footer', 'text', {}, expected(language, 'notification.preview.emailFooter')],
+        ])
+      }
+      await page.locator('.notificationCrumbLink').click()
+      await page.getByRole('button', { name: expected(locale, 'notification.tabs.sendLog'), exact: true }).click()
+      await verify(page, locale, route, 'send log', [
+        ['.notificationLogNotificationCell > div:first-child > span:first-child', key + '.name'],
+      ])
+      for (const width of [1450, 390]) {
+        await page.setViewportSize({ width, height: 900 })
+        const overlap = await page.locator('.notificationDateTime').evaluate(cell => {
+          const range = document.createRange()
+          range.selectNodeContents(cell)
+          return range.getBoundingClientRect().right > cell.nextElementSibling.getBoundingClientRect().left
+        })
+        assert.equal(overlap, false, locale + ' date overlaps recipient at ' + width)
+      }
+    } finally {
+      await context.close()
+    }
+  })
+}
+
 for (const locale of LOCALES) {
   test('Additional routes ' + locale, async t => {
     const { context, page } = await open(locale, {
@@ -300,6 +370,7 @@ for (const locale of LOCALES) {
         if (await tab.count()) {
           await tab.click()
           if (name === '课程内容' || name === 'Course Content') {
+            await page.getByTestId('lesson-video-list').getByText('x.mp4').first().waitFor()
             const help = page.locator('details').filter({ hasText: 'Modeling Life' }).first()
             await help.locator('summary').click()
             await help.getByText(locale === 'zh-CN' ? '介绍状态空间的入门读物。' : 'An introduction to state spaces.').waitFor()
@@ -385,11 +456,12 @@ for (const [locale, message, expected] of [
     const { context, page } = await open(locale, { '/api/backoffice/courses/c1': () => fail(404, 'COURSE_NOT_FOUND', message) })
     try {
       await page.goto(`${base}/${locale}/course/c1`)
+      const diagnostic = '(COURSE_NOT_FOUND · HTTP 404)'
       await page.getByText(expected).first().waitFor()
       await verify(page, locale, 'course/:courseId', 'not-found', [
-        ['main p[role=alert]', 'legacy.course.loadFailure', 'text', {}, expected],
+        ['main p[role=alert]', 'legacy.course.loadFailure', 'text', {}, expected + ' ' + diagnostic],
       ], { path: 'course/c1', opposite: true })
-      await expectOneLanguage(page, locale, '课程加载失败')
+      await expectOneLanguage(page, locale, '课程加载失败', [diagnostic])
     } finally {
       await context.close()
     }

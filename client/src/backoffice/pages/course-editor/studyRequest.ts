@@ -67,7 +67,7 @@ export async function submitStudy(command: StudySave): Promise<ApiResult<StudyRe
   if (!result.success && (result.status === undefined || result.status < 200 || result.status >= 300)) return result;
   // A successful HTTP status without a usable receipt does not establish whether
   // the command committed. Retry its exact ID and payload to recover row IDs.
-  return { success: false, data: null, error: 'INTERNAL_ERROR' };
+  return { success: false, data: null, error: 'INTERNAL_ERROR', code: 'INVALID_RESPONSE' };
 }
 
 export function syncStudyDrafts(command: StudySave, languages: string[], patch: Partial<LessonDraft>) {

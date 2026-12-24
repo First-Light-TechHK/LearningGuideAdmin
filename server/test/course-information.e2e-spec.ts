@@ -5,6 +5,8 @@ import type TestAgent from 'supertest/lib/agent';
 
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/common/app-setup';
+import { contentHash } from '../src/commerce-courses/content-hash';
+import { applyVersionSnapshot, captureVersionSnapshot } from '../src/commerce-courses/version-snapshot';
 import { PublishingService } from '../src/commerce-courses/publishing.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { CourseFixtures } from './helpers/course-fixture';
@@ -20,6 +22,7 @@ interface CourseDetail {
     language: string;
     title: string;
     licensor?: string | null;
+    professorName?: string | null;
     shortDescription: string | null;
     overview: string | null;
     whatYouLearn: unknown;
@@ -382,6 +385,85 @@ describe('Course Information (e2e)', () => {
   });
 
   describe('PUT :id/information', () => {
+    it('publishes faculty names per language, keeps draft edits private and removes cleared credits on republish', async () => {
+      const { id } = await fixtures.createCourse(agent, { title: 'Publication credits' });
+      await fixtures.createLesson(agent, id);
+      const path = `/api/backoffice/courses/${id}`;
+      const readPublished = async () => {
+        const response: SuccessResponse<{ detailByLanguage: Record<string, { professorName?: string }> }> =
+          await agent.get(`/api/portal/v1/courses/${id}`).expect(200);
+        return response.body.data.detailByLanguage;
+      };
+      // This minimal fixture has no media. Only waive the draft completeness check.
+      const check = jest.spyOn(app.get(PublishingService), 'completenessForDraft')
+        .mockResolvedValue({ canPublish: true, publishBlockers: [], steps: { content: { lessons: [] } } } as never);
+      try {
+        await agent.put(path + '/information').send({
+          addLearningLanguages: ['zh-CN'],
+          localizations: {
+            'en-GB': { professorName: 'A. Lee', licensor: 'Institute' },
+            'zh-CN': { title: '课程' },
+          },
+        }).expect(200);
+        await agent.post(path + '/publish').send({}).expect(200);
+        await agent.post(path + '/live-status').send({ status: 'ONLINE', reason: 'QA' }).expect(200);
+        const first = await readPublished();
+        expect(first['en-GB']).toMatchObject({ professorName: 'A. Lee', licensor: 'Institute' });
+        expect(first['zh-CN']).not.toHaveProperty('professorName');
+        await agent.put(path + '/information').send({
+          localizations: { 'en-GB': { professorName: null }, 'zh-CN': { professorName: '李老师' } },
+        }).expect(200);
+        expect(await readPublished()).toEqual(first);
+        await agent.post(path + '/publish').send({}).expect(200);
+        const second = await readPublished();
+        expect(second['en-GB']).not.toHaveProperty('professorName');
+        expect(second['en-GB']).toHaveProperty('licensor', 'Institute');
+        expect(second['zh-CN']).toHaveProperty('professorName', '李老师');
+      } finally {
+        check.mockRestore();
+      }
+    });
+
+    it('keeps the professor separate by language through old clients, clearing and version rollback', async () => {
+      const course = await fixtures.createCourse(agent, { title: 'Credits' });
+      const path = `/api/backoffice/courses/${course.id}`;
+      const save = (localizations: Record<string, unknown>) =>
+        agent.put(path + '/information').send({ localizations });
+      const read = async () => {
+        const response: SuccessResponse<CourseDetail> = await agent.get(path).expect(200);
+        return Object.fromEntries(response.body.data.localizations.map(loc => [loc.language, loc]));
+      };
+      await save({ 'en-GB': { licensor: 'Institute' }, 'zh-CN': { title: '课程' } }).expect(200);
+      const original = await captureVersionSnapshot(prisma, course.id);
+      for (const loc of original.course.localizations) expect(loc).not.toHaveProperty('professorName');
+      await save({ 'en-GB': { professorName: '  A. Lee ' }, 'zh-CN': { professorName: '李老师' } }).expect(200);
+      const named = await captureVersionSnapshot(prisma, course.id);
+      expect(contentHash(named, id => id)).not.toBe(contentHash(original, id => id));
+      await save({ 'en-GB': { title: 'Edited by old client' } }).expect(200);
+      await save({ 'en-GB': { professorName: null }, 'zh-CN': { professorName: 42 } }).expect(400);
+      expect(await read()).toMatchObject({
+        'en-GB': { professorName: 'A. Lee', licensor: 'Institute', title: 'Edited by old client' },
+        'zh-CN': { professorName: '李老师' },
+      });
+      await save({ 'en-GB': { professorName: '   ' } }).expect(200);
+      expect(await read()).toMatchObject({
+        'en-GB': { professorName: null, licensor: 'Institute' },
+        'zh-CN': { professorName: '李老师' },
+      });
+      await applyVersionSnapshot(prisma, course.id, original);
+      expect(await read()).toMatchObject({
+        'en-GB': { professorName: null, licensor: 'Institute' },
+        'zh-CN': { professorName: null },
+      });
+      expect(contentHash(await captureVersionSnapshot(prisma, course.id), id => id))
+        .toBe(contentHash(original, id => id));
+      await applyVersionSnapshot(prisma, course.id, named);
+      expect(await read()).toMatchObject({
+        'en-GB': { professorName: 'A. Lee', licensor: 'Institute' },
+        'zh-CN': { professorName: '李老师' },
+      });
+    });
+
     it('round-trips both licensors and clears just one without changing credits from an old client', async () => {
       const course = await fixtures.createCourse(agent, { title: 'Licence' });
       const path = `/api/backoffice/courses/${course.id}`;

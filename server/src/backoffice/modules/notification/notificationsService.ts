@@ -22,7 +22,13 @@ import {
 /** 拼进 Portal 路径的 ID：只允许字母数字、下划线和连字符（挡住 `..`、`a/b`）。 */
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
 
-const TEMPLATE_FIELDS = ['enabled', 'en', 'zh', 'expectedUpdatedAt'] as const;
+const TEMPLATE_FIELDS = [
+  'enabled',
+  'emailEnabled',
+  'en',
+  'zh',
+  'expectedUpdatedAt',
+] as const;
 const BROADCAST_FIELDS = [
   'titleEn',
   'bodyEn',
@@ -195,7 +201,9 @@ export function createNotificationsService(deps: {
       operator: actorOf(employee),
     };
     const eventName =
-      'enabled' in body && !('en' in body) && !('zh' in body)
+      ('enabled' in body || 'emailEnabled' in body) &&
+      !('en' in body) &&
+      !('zh' in body)
         ? 'template_toggled'
         : 'template_saved';
     return audited(
@@ -260,7 +268,11 @@ export function createNotificationsService(deps: {
       payload,
       () => portal.send('POST', '/broadcasts', payload),
       undefined,
-      (result) => ({ request: payload, broadcastId: (result.broadcast as { id?: unknown } | undefined)?.id ?? null }),
+      (result) => ({
+        request: payload,
+        broadcastId:
+          (result.broadcast as { id?: unknown } | undefined)?.id ?? null,
+      }),
     );
   }
 
@@ -271,7 +283,9 @@ export function createNotificationsService(deps: {
       ...pick(body, BROADCAST_FIELDS),
       ...(body.language === undefined
         ? {}
-        : { language: oneOf(NOTIFICATION_LANGUAGES, body.language, 'language') }),
+        : {
+            language: oneOf(NOTIFICATION_LANGUAGES, body.language, 'language'),
+          }),
       operatorEmail: employee.loginEmail,
       operator: actorOf(employee),
     };
@@ -279,7 +293,12 @@ export function createNotificationsService(deps: {
       employee,
       'test_sent',
       'notification-broadcast',
-      { titleEn: body.titleEn, audience: body.audience, language: body.language, channel: 'in_app' },
+      {
+        titleEn: body.titleEn,
+        audience: body.audience,
+        language: body.language,
+        channel: 'in_app',
+      },
       () => portal.send('POST', '/broadcasts/test', payload),
     );
   }

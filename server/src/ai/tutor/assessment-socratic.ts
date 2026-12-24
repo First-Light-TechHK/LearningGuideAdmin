@@ -17,6 +17,7 @@ import type {
   ApplicationDialogueState as State,
   TutorDecision,
 } from './application-dialogue';
+import { tableAnswer } from './table-answer';
 import { exposesSolution } from './application-evidence';
 import {
   asksForDefinition,
@@ -46,6 +47,7 @@ import { withSocraticOpening } from './socratic-opening';
 
 export interface AssessmentSession {
   version: 2;
+  attemptScope?: string;
   retryOpening?: boolean;
   learning?: 'demonstrated' | 'prompted' | 'explained';
   paused?: boolean;
@@ -304,14 +306,15 @@ export function assessmentSocratic(
     session.origin = id;
     if (
       prior &&
-      [
-        'basis',
-        'task',
-        'reasoning',
-        'equilibrium',
-        'stability',
-        'synthesis',
-      ].includes(prior.key) &&
+      (prior.key.startsWith('goal:') ||
+        [
+          'basis',
+          'task',
+          'reasoning',
+          'equilibrium',
+          'stability',
+          'synthesis',
+        ].includes(prior.key)) &&
       !state.completed.some((row) => row.key === prior.key)
     ) {
       session.resumeGoal = prior.key;
@@ -417,9 +420,14 @@ export function assessmentSocratic(
       knowledge,
       state: session.guidance,
       zh,
-      history: session.recap
-        ? [{ role: 'assistant', content: session.recap }]
-        : [],
+      history: [
+        ...(session.firstAttempt
+          ? [{ role: 'user', content: session.firstAttempt }]
+          : []),
+        ...(session.recap
+          ? [{ role: 'assistant', content: session.recap }]
+          : []),
+      ],
     });
     decision.socratic = turn.log;
     decision.action = turn.log.action;
@@ -483,7 +491,10 @@ export function assessmentSocratic(
     if (!prior) return;
     const current = { ...prior, session };
     const message = input.message;
-    const intent = conversationIntent(message);
+    const intent =
+      session.paused && /^continue[.!]?$/i.test(message.trim())
+        ? 'resume'
+        : conversationIntent(message);
     if (
       input.regenerate &&
       (session.card || session.guidance || session.learning || session.paused)
@@ -579,6 +590,14 @@ export function assessmentSocratic(
         { paused: false },
       );
     }
+    if (session.learning && release && !prior.pendingAction) {
+      const lookup = tableAnswer(
+        release.teachingPackage,
+        message,
+        input.locale,
+      );
+      if (lookup) return reply(current, lookup);
+    }
     if (session.paused) {
       session.paused = false;
       prior.session = session;
@@ -586,7 +605,10 @@ export function assessmentSocratic(
     if (
       intent === 'new_topic' ||
       intent === 'practice' ||
-      chineseDefinitionTerm(message)
+      chineseDefinitionTerm(message) ||
+      (prior.guidanceVersion === 1 &&
+        englishDefinitionTerm(message) &&
+        definitionFor(message))
     ) {
       savePending(prior);
       session.guidance = undefined;
@@ -626,6 +648,7 @@ export function assessmentSocratic(
       const turn = await runSocraticTurn({
         ...base,
         state: session.card,
+        hint: prior.hint,
         firstAttempt: session.firstAttempt,
         message,
       });

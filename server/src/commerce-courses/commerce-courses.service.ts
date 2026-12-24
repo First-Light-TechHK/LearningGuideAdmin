@@ -14,6 +14,7 @@ import type { LegacyLessonEdit, LegacyRevision } from './course-write';
 import { lockCourse, runCourseWrite, type CourseTx } from './course-write';
 import {
   assertCategoryBinding,
+  changeCourseCode,
   COURSE_LANGUAGES,
   DEFAULT_LANGUAGE,
   DEFAULT_LEARNING_MODE,
@@ -30,6 +31,7 @@ import {
   type LearningMode,
   type LocalizationPatch,
 } from './course-info';
+import { overviewProblem } from './course-overview';
 import { lessonVideoDuration } from './lesson-video-segments';
 import { categoryRef } from './localized-fields';
 import {
@@ -323,6 +325,11 @@ export class CommerceCoursesService {
       ...shaped,
       lessons: shaped.lessons.map((lesson, index) => ({
         ...lesson,
+        // Keep legacy sparse drafts readable without mutating them on GET.
+        exhibits: lesson.exhibits.map((exhibit, position) => ({
+          ...exhibit,
+          sortOrder: position + 1,
+        })),
         localizations: lesson.localizations.map(({ videoSegments, ...loc }) => ({
           ...loc,
           lessonVideoDurationSeconds: lessonVideoDuration(lesson.id, loc.language, { ...loc, videoSegments }),
@@ -663,7 +670,7 @@ export class CommerceCoursesService {
         code: 'COURSE_NOT_FOUND',
         message: 'Course not found',
       });
-    // Course ID �?Learning mode 创建后不可修改（PRD §22�?
+    // The legacy PUT does not rename courses. Only an explicit Information edit can.
     if (
       body.code !== undefined &&
       body.code.trim() &&
@@ -779,9 +786,21 @@ export class CommerceCoursesService {
     language: CourseLanguage,
     patch: LocalizationPatch,
   ) {
+    const where = { courseId_language: { courseId, language } };
+    const problem = overviewProblem(patch.overview, language);
+    if (problem) {
+      // Legacy drafts are editable. Compare under the course lock and allow
+      // only the exact saved value, never a new or changed oversized one.
+      const saved = await tx.courseLocalization.findUnique({
+        where,
+        select: { overview: true },
+      });
+      if (saved?.overview !== patch.overview)
+        throw new BadRequestException(problem);
+    }
     const data = localizationData(patch);
     await tx.courseLocalization.upsert({
-      where: { courseId_language: { courseId, language } },
+      where,
       create: { courseId, language, title: '', ...data },
       update: data,
     });
@@ -816,6 +835,19 @@ export class CommerceCoursesService {
         select: { code: true, learningLanguages: true },
       });
       const existing = (current.learningLanguages as string[]) ?? [];
+      let code = current.code;
+      if (input.code !== undefined && input.code !== current.code.trim().toUpperCase()) {
+        code = input.code;
+        await changeCourseCode(tx, id, code);
+        await this.publishing.recordHistory(
+          id,
+          HISTORY_ACTIONS.CHANGE_COURSE_CODE,
+          { from: current.code, to: code },
+          actorEmployeeId,
+          undefined,
+          tx,
+        );
+      }
       const requested = [
         ...existing,
         ...input.addLearningLanguages.filter(
@@ -824,7 +856,7 @@ export class CommerceCoursesService {
       ];
       await this.setLearningLanguages(
         tx,
-        { id, code: current.code, learningLanguages: existing },
+        { id, code, learningLanguages: existing },
         requested,
         actorEmployeeId,
       );

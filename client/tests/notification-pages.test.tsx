@@ -193,6 +193,36 @@ test('turning an optional notification off asks for confirmation first (NTF-BO-0
   await waitFor(() => assert.equal(writes, 1))
 })
 
+test('the optional email switch saves both languages and leaves the locked inbox alone', async () => {
+  const item = template({ id: 'SUB_RENEWAL_SUCCESS', emailEnabled: false, zh: { subject: '更新', emailBody: '你好', emailButtonText: '查看' } })
+  const writes: Record<string, unknown>[] = []
+  globalThis.fetch = ((_url, init) => {
+    const patch = JSON.parse(String(init?.body))
+    writes.push(patch)
+    return ok({ ok: true, template: { ...item, ...patch } })
+  }) as typeof fetch
+  render(
+    <MemoryRouter>
+      <EmployeeContext.Provider value={employee}>
+        <NotificationEditor template={item} onBack={() => {}} onReload={() => {}} onSaved={() => {}} />
+      </EmployeeContext.Provider>
+    </MemoryRouter>,
+  )
+  assert.equal(screen.queryByRole('switch'), null)
+  fireEvent.click(screen.getByRole('tab', { name: 'Email' }))
+  const toggle = screen.getByRole('switch', { name: 'Send notification email' })
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  fireEvent.click(toggle)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  fireEvent.change(screen.getByDisplayValue('Renews soon'), { target: { value: 'Renewed' } })
+  assert.equal(writes.length, 0)
+  fireEvent.click(screen.getByTestId('notification-save'))
+  await waitFor(() => assert.equal(writes.length, 1))
+  assert.deepEqual(writes[0], {
+    emailEnabled: true, en: { ...item.en, subject: 'Renewed' }, zh: item.zh, expectedUpdatedAt: item.updatedAt,
+  })
+})
+
 test('editor previews sample data and blocks an unknown variable before any request (B02/B03)', async () => {
   let calls = 0
   globalThis.fetch = (() => {
@@ -411,7 +441,8 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
   assert.ok(screen.getByText('Missing subscription data'))
   assert.ok(screen.getByText('Test'))
   // name and template ID are separate elements (NTF-LOG-002); the Test tag sits on the name line
-  const nameLine = screen.getByText('Renewal reminder (D-5)').parentElement as HTMLElement
+  assert.ok(screen.getByRole('option', { name: 'Renewal reminder (D-5)' }))
+  const nameLine = within(screen.getByTestId('send-log-row-log-1')).getByText('Renewal reminder (D-5)').parentElement as HTMLElement
   assert.equal(nameLine.querySelector('.smPill'), null)
   assert.equal(nameLine.nextElementSibling?.textContent, 'SUB_RENEWAL_REMINDER')
   const testLine = screen.getByText('Renewal payment failed').parentElement as HTMLElement
@@ -493,7 +524,7 @@ test('send log drawer translates the subscription category and separates details
         })
       : ok({ ok: true, items: [entry], total: 1, page: 1, pageSize: 20 })) as typeof fetch
   for (const [locale, view, panel, section, language] of [
-    ['zh-CN', '查看', '发送日志详情', '详情', /^语言: English · 订阅 · 已读于 /],
+    ['zh-CN', '查看', '发送日志详情', '详情', /^语言: 英文 · 订阅 · 已读于 [0-9]{4}年/],
     ['en-GB', 'View', 'Send log detail', 'Details', /^Language: English · Subscription · Read /],
   ] as const) {
     render(
@@ -506,7 +537,10 @@ test('send log drawer translates the subscription category and separates details
     fireEvent.click(await screen.findByText(view))
     const drawer = await screen.findByRole('dialog', { name: panel })
     assert.ok(within(drawer).getByText(section))
-    assert.ok(within(drawer).getByText('Missing subscription data'))
+    const name = locale === 'zh-CN' ? '续费提醒（提前 5 天）' : 'Renewal reminder (D-5)'
+    assert.ok(screen.getByRole('option', { name }))
+    assert.ok(within(drawer).getByText(name))
+    assert.ok(within(drawer).getByText(locale === 'zh-CN' ? '缺少订阅数据' : 'Missing subscription data'))
     assert.ok(!within(drawer).queryByText('SMTP failure'))
     assert.ok(within(drawer).getByText(language))
     assert.equal(within(drawer).queryByText(locale === 'zh-CN' ? 'Details' : '详情'), null)
@@ -852,7 +886,7 @@ test('a delayed template response from the previous locale cannot replace a newe
     if (String(input).endsWith('/templates')) {
       calls++
       if (calls === 1) return previous
-      return ok({ templates: [template({ name: '新模板' })] })
+      return ok({ templates: [template({ id: 'SUB_RENEWAL_SUCCESS', name: 'Renewal successful' })] })
     }
     return ok({ broadcasts: [], total: 0 })
   }
@@ -870,12 +904,252 @@ test('a delayed template response from the previous locale cannot replace a newe
   )
   await waitFor(() => assert.equal(calls, 1))
   fireEvent.click(screen.getByText('Switch language'))
-  await screen.findByText('新模板')
+  await screen.findByTestId('notification-row-SUB_RENEWAL_SUCCESS')
   await act(async () => {
     resolveOld(await ok({ templates: [template({ name: 'Previous locale' })] }))
     await previous
   })
   assert.equal(calls, 2)
-  assert.ok(screen.getByText('新模板'))
+  assert.ok(screen.getByText('续费成功'))
+  assert.equal(screen.queryByTestId('notification-row-SUB_RENEWAL_REMINDER'), null)
   assert.equal(screen.queryByText('Previous locale'), null)
+})
+
+test('email preview localises subscription variables by the message language, not the operator locale', () => {
+  const copy = { subject: '{{new_scope_name}}', emailBody: '{{plan_name}} · {{new_valid_to}}' }
+  const view = render(<NotificationPreview copy={copy} channel="email" locale="en-GB" messageLocale="zh-CN" />)
+  assert.ok(screen.getByText('全部课程 · 12 个月 · 2027年11月16日'))
+  view.rerender(<NotificationPreview copy={copy} channel="email" locale="zh-CN" messageLocale="en-GB" />)
+  assert.ok(screen.getByText('Everything · 12 months · 16 Nov 2027'))
+})
+
+test('system rules follow the operator while preview and unsaved copy follow the selected language', () => {
+  const item = template({ id: 'SUB_RENEWAL_SUCCESS', name: 'Renewal successful', triggerText: 'Old server text' })
+  render(
+    <EmployeeContext.Provider value={employee}>
+      <MemoryRouter initialEntries={['/zh-CN/settings']}>
+        <Routes>
+          <Route path="/:locale/settings" element={<>
+            <Link to="/en-GB/settings">EN UI</Link>
+            <Link to="/zh-CN/settings">ZH UI</Link>
+            <NotificationEditor template={item} onBack={() => {}} onReload={() => {}} onSaved={() => {}} />
+          </>} />
+        </Routes>
+      </MemoryRouter>
+    </EmployeeContext.Provider>,
+  )
+  const heading = () => screen.getByRole('heading', { level: 1 }).textContent
+  const preview = () => within(screen.getByTestId('notification-preview'))
+  assert.equal(heading(), '续费成功')
+  assert.equal(screen.getAllByText('续费成功').length, 2)
+  assert.ok(screen.getByText('订阅学员'))
+  assert.ok(screen.getByText('每个计费周期一次'))
+  assert.ok(screen.getByText(/续费扣款成功后立即发送/))
+  assert.equal(screen.queryByText('Old server text'), null)
+  assert.ok(preview().getByText('你的订阅即将续费'))
+  fireEvent.click(screen.getByText('EN UI'))
+  assert.equal(heading(), 'Renewal successful')
+  assert.ok(preview().getByText('Your subscription renews soon'))
+  fireEvent.click(screen.getByText('ZH UI'))
+  fireEvent.click(screen.getByRole('button', { name: 'English' }))
+  fireEvent.change(screen.getByDisplayValue('Your subscription renews soon'), { target: { value: 'Unsaved title' } })
+  assert.ok(preview().getByText('Unsaved title'))
+  assert.ok(preview().getByText('Just now'))
+  assert.equal(heading(), '续费成功')
+  fireEvent.click(screen.getByText('EN UI'))
+  fireEvent.click(screen.getByText('ZH UI'))
+  assert.ok(preview().getByText('Unsaved title'))
+  assert.equal(heading(), '续费成功')
+})
+
+test('broadcast list and read-only preview use a complete language pair and preserve the original', async () => {
+  for (const chinese of [true, false]) {
+    const record = broadcast({ bodyZh: chinese ? '今晚' : null })
+    globalThis.fetch = async () => ok({
+      broadcasts: [record], total: 1, page: 1, pageSize: 20,
+      broadcast: record, timeline: [], readRate: { recipients: 1, read: 0, rate: 0 },
+    })
+    render(
+      <MemoryRouter initialEntries={['/zh-CN/broadcasts']}>
+        <Routes>
+          <Route path="/:locale/broadcasts" element={<BroadcastsTab refreshKey={0} onNew={() => {}} onEdit={() => {}} />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    const row = within(await screen.findByTestId('broadcast-row-b1'))
+    const title = chinese ? '计划维护' : record.titleEn
+    assert.ok(row.getByText(title))
+    fireEvent.click(row.getByRole('button', { name: '查看' }))
+    const drawer = within(await screen.findByRole('dialog'))
+    assert.ok(drawer.getByRole('heading', { name: title }))
+    const preview = within(drawer.getByTestId('notification-preview'))
+    assert.ok(preview.getByText(title))
+    assert.ok(preview.getByText(chinese ? '今晚' : 'Tonight'))
+    assert.ok(preview.getByText(chinese ? '刚刚' : 'Just now'))
+    cleanup()
+  }
+})
+
+/** Drive the actual page so locale changes really fetch a fresh template list. */
+async function openVersionedEditor(initial: NotificationTemplate) {
+  const writes: Record<string, unknown>[] = []
+  let persisted = initial
+  let readFailure = false
+  let reads = 0
+  globalThis.fetch = async (input, init) => {
+    if (init?.method === 'PUT') {
+      const patch = JSON.parse(String(init.body))
+      writes.push(patch)
+      if (patch.expectedUpdatedAt !== (persisted.updatedAt ?? null)) {
+        return new Response(JSON.stringify({ success: false, error: { code: 'TEMPLATE_CONFLICT' } }), { status: 409 })
+      }
+      persisted = { ...persisted, ...patch, updatedAt: '2026-12-20T01:00:00.000Z' }
+      return ok({ template: persisted })
+    }
+    if (String(input).endsWith('/templates')) {
+      reads++
+      if (readFailure) return new Response('', { status: 503 })
+      return ok({ templates: [persisted] })
+    }
+    return ok({ broadcasts: [], total: 0 })
+  }
+  render(
+    <EmployeeContext.Provider value={employee}>
+      <MemoryRouter initialEntries={['/en-GB/settings']}>
+        <Routes>
+          <Route path="/:locale/settings" element={<>
+            <Link to="/zh-CN/settings">ZH settings</Link>
+            <Link to="/en-GB/settings">EN settings</Link>
+            <NotificationConfigurationPage />
+          </>} />
+        </Routes>
+      </MemoryRouter>
+    </EmployeeContext.Provider>,
+  )
+  const open = async () => fireEvent.click(await screen.findByTestId('notification-edit-' + initial.id))
+  await open()
+  fireEvent.click(screen.getByRole('tab', { name: 'Email' }))
+  fireEvent.click(screen.getByRole('button', { name: 'English' }))
+  return {
+    writes, open,
+    reads: () => reads,
+    update: (next: NotificationTemplate) => { persisted = next },
+    failReads: (fail: boolean) => { readFailure = fail },
+    save: () => fireEvent.click(screen.getByTestId('notification-save')),
+    toggle: () => screen.getByRole('switch'),
+    reload: () => fireEvent.click(within(screen.getByTestId('notification-conflict')).getByRole('button')),
+  }
+}
+
+function renewalVersion(enabled: boolean, subject: string, updatedAt: string | null) {
+  return template({
+    id: 'SUB_RENEWAL_SUCCESS',
+    emailEnabled: enabled,
+    en: { ...template().en, subject },
+    updatedAt,
+    updatedBy: 'Operator ' + subject,
+  })
+}
+
+test('clean editor refresh cannot re-enable mail or put old copy under a new version', async () => {
+  const page = await openVersionedEditor(renewalVersion(true, 'Old', '2026-12-18T01:00:00Z'))
+  const current = renewalVersion(false, 'Current', '2026-12-19T01:00:00Z')
+  page.update(current)
+  fireEvent.click(screen.getByText('ZH settings'))
+  await screen.findByText(/Operator Current/)
+  page.save()
+  await waitFor(() => assert.equal(page.writes.length, 1))
+  assert.deepEqual(page.writes[0], {
+    en: current.en, zh: current.zh, emailEnabled: false, expectedUpdatedAt: current.updatedAt,
+  })
+})
+
+test('dirty editor keeps its original draft through a locale refresh and reloads only on request', async t => {
+  t.mock.method(window, 'confirm', () => true)
+  const initial = renewalVersion(true, 'Original', '2026-12-18T01:00:00Z')
+  const page = await openVersionedEditor(initial)
+  fireEvent.change(screen.getByDisplayValue('Original'), { target: { value: 'Unsaved' } })
+  page.update(renewalVersion(false, 'Modified elsewhere', '2026-12-19T01:00:00Z'))
+  fireEvent.click(screen.getByText('ZH settings'))
+  await screen.findByTestId('notification-conflict')
+  assert.ok(screen.getByDisplayValue('Unsaved'))
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'true')
+  page.save()
+  assert.equal(page.writes.length, 0)
+
+  page.failReads(true)
+  page.reload()
+  await waitFor(() => {
+    assert.equal(page.reads(), 3)
+    assert.equal(within(screen.getByTestId('notification-conflict')).getByRole('button').hasAttribute('disabled'), false)
+  })
+  assert.ok(screen.getByDisplayValue('Unsaved'))
+  assert.ok(screen.getByTestId('notification-conflict'))
+  page.failReads(false)
+  const latest = renewalVersion(false, 'Newest', '2026-12-19T02:00:00Z')
+  page.update(latest)
+  page.reload()
+  await screen.findByDisplayValue('Newest')
+  assert.equal(screen.queryByTestId('notification-conflict'), null)
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'false')
+  assert.ok(screen.getByRole('heading', { name: '续费成功' }))
+  fireEvent.change(screen.getByDisplayValue('Newest'), { target: { value: 'Updated safely' } })
+  page.save()
+  await waitFor(() => assert.equal(page.writes.length, 1))
+  assert.deepEqual(page.writes[0], {
+    en: { ...latest.en, subject: 'Updated safely' }, zh: latest.zh,
+    emailEnabled: false, expectedUpdatedAt: latest.updatedAt,
+  })
+})
+
+test('legacy editor sends an explicit null revision and preserves an intentional email opt-out on reopen', async t => {
+  t.mock.method(window, 'confirm', () => true)
+  const initial = renewalVersion(true, 'Legacy', null)
+  Reflect.deleteProperty(initial, 'updatedAt')
+  const page = await openVersionedEditor(initial)
+  fireEvent.click(page.toggle())
+  fireEvent.click(screen.getByText('ZH settings'))
+  await waitFor(() => {
+    assert.equal(page.reads(), 2)
+    assert.equal(screen.getByTestId('notification-save').hasAttribute('disabled'), false)
+  })
+  assert.equal(screen.queryByTestId('notification-conflict'), null)
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'false')
+  page.save()
+  await waitFor(() => assert.equal(page.writes.length, 1))
+  assert.equal(page.writes[0].expectedUpdatedAt, null)
+  assert.equal(page.writes[0].emailEnabled, false)
+  await page.open()
+  fireEvent.click(screen.getByRole('tab', { name: '邮件' }))
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'false')
+})
+
+test('legacy snapshots with equal null timestamps still detect different copy and block stale save', async t => {
+  t.mock.method(window, 'confirm', () => true)
+  const page = await openVersionedEditor(renewalVersion(true, 'Legacy', null))
+  fireEvent.click(page.toggle())
+  page.update(renewalVersion(true, 'Other', null))
+  fireEvent.click(screen.getByText('ZH settings'))
+  await screen.findByTestId('notification-conflict')
+  assert.ok(screen.getByDisplayValue('Legacy'))
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'false')
+  page.save()
+  assert.equal(page.writes.length, 0)
+})
+
+test('server conflict keeps the edited copy until a successful reload fetches the newer decision', async () => {
+  const original = renewalVersion(true, 'Original', '2026-12-18T01:00:00Z')
+  const page = await openVersionedEditor(original)
+  fireEvent.change(screen.getByDisplayValue('Original'), { target: { value: 'Local draft' } })
+  page.update(renewalVersion(false, 'Latest subject', '2026-12-19T01:00:00Z'))
+  page.save()
+  await screen.findByTestId('notification-conflict')
+  assert.equal(page.writes[0].expectedUpdatedAt, original.updatedAt)
+  assert.ok(screen.getByDisplayValue('Local draft'))
+  page.save()
+  assert.equal(page.writes.length, 1)
+  page.reload()
+  await screen.findByDisplayValue('Latest subject')
+  assert.equal(screen.queryByTestId('notification-conflict'), null)
+  assert.equal(page.toggle().getAttribute('aria-checked'), 'false')
 })

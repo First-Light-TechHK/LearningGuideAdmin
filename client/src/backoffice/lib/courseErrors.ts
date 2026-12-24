@@ -10,7 +10,7 @@ import { t } from './i18n/messages';
  * 请求层已经把它转成页面语言（英文界面是服务器的英文句子，中文界面是译文或通用提示）。
  */
 
-export type CourseFailure = Pick<ApiFailure, 'error' | 'message' | 'code' | 'details' | 'status'>;
+export type CourseFailure = Pick<ApiFailure, 'error' | 'message' | 'code' | 'details' | 'status' | 'requestId'>;
 
 const asLocale = (locale: string): Locale => (locale.startsWith('zh') ? 'zh-CN' : 'en-GB');
 
@@ -54,8 +54,24 @@ export function exhibitUsagePlaces(locale: string, usages: unknown): string {
 
 const MESSAGE_FIRST = new Set(['REQUIRED', 'TRIAL_CUTOFF_INVALID', 'PLAN_LOOKUP_KEY_DUPLICATE', 'VERSION_INCOMPLETE']);
 
+/** Only report identifiers that actually came back. INTERNAL_ERROR can be a local fallback. */
+export function courseFailureReference({ code, status, requestId }: CourseFailure): string {
+  return [
+    code && /^[A-Z][A-Z0-9_]{1,79}$/.test(code) ? code : '',
+    status && Number.isInteger(status) && status >= 100 && status < 600 ? `HTTP ${status}` : '',
+    requestId && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? `ID ${requestId}` : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function httpReason(locale: Locale, status: number): string | undefined {
+  const key = `course.http.${status}`;
+  const message = t(locale, key);
+  if (message !== key) return message;
+  return status >= 500 ? t(locale, 'course.http.500') : undefined;
+}
+
 /** 一条失败的原因，按页面语言写成一句话。 */
-export function courseErrorText(locale: string, failure: CourseFailure): string {
+export function courseErrorText(locale: string, failure: CourseFailure, employeeId?: string): string {
   const l = asLocale(locale);
   const code = failureCode(failure);
   const details = failure.details ?? {};
@@ -63,6 +79,12 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
   const key = `course.errors.${code}`;
   const known = t(l, key) !== key;
   if (!known) {
+    // Proxies may supply an HTTP status and no JSON envelope. Do not show
+    // infrastructure error text or collapse these failures into a local code.
+    if (failure.error === 'INTERNAL_ERROR' && failure.status) {
+      const reason = httpReason(l, failure.status);
+      if (reason) return reason;
+    }
     // 没有服务器错误码、只有一句话（如导出任务自己的失败原因）：直接用这句话，不套通用提示。
     if (!failure.code && failure.message?.trim()) return failure.message.trim();
     // 登录类错误码有自己的文案（NOT_AUTHORISED、RATE_LIMITED……）。
@@ -82,6 +104,7 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
         versionLabel: String(details.versionLabel ?? '?'),
       });
     case 'COURSE_STALE': {
+      if (employeeId && details.updatedBy === employeeId) return t(l, 'course.errors.COURSE_STALE_SELF');
       const name = typeof details.updatedByName === 'string' && details.updatedByName.trim() ? details.updatedByName.trim() : null;
       return name ? t(l, 'course.errors.COURSE_STALE', { name }) : t(l, 'course.errors.COURSE_STALE_UNKNOWN');
     }
@@ -93,8 +116,14 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
       const missing = Array.isArray(details.missing) ? details.missing.filter((item): item is string => typeof item === 'string') : [];
       return t(l, key, { missing: missing.join(', ') });
     }
-    case 'VALIDATION_ERROR':
-      return t(l, key, { field: typeof details.field === 'string' ? details.field : '' });
+    case 'COURSE_OVERVIEW_TOO_LONG': {
+      const { language, actual, limit } = details;
+      if ((language !== 'zh-CN' && language !== 'en-GB') ||
+          typeof actual !== 'number' || typeof limit !== 'number' || actual <= limit) {
+        return t(l, 'course.errors.OVERVIEW_LIMIT');
+      }
+      return t(l, key, { language: languageName(l, language), actual, limit, excess: actual - limit });
+    }
     case 'INVALID_TRIGGER_WINDOW':
     case 'TRIGGER_END_REQUIRED':
     case 'TRIGGER_END_WITHOUT_START':
@@ -111,8 +140,9 @@ export function courseErrorText(locale: string, failure: CourseFailure): string 
 }
 
 /** `操作名称: 原因`，页面上"保存失败: …"这类提示的统一写法。 */
-export function courseFailureNotice(locale: string, action: string, failure: CourseFailure): string {
-  return `${action}: ${courseErrorText(locale, failure)}`;
+export function courseFailureNotice(locale: string, action: string, failure: CourseFailure, employeeId?: string): string {
+  const reference = courseFailureReference(failure);
+  return `${action}: ${courseErrorText(locale, failure, employeeId)}${reference ? ` (${reference})` : ''}`;
 }
 
 /** 这些错误说明页面上的数据已经不是服务器上的了：页面要提示重新载入。 */

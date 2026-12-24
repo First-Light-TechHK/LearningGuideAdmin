@@ -373,8 +373,17 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('targets') targets: unknown,
+    @Body('version') version?: unknown,
+    @Body('correction') correction?: unknown,
   ) {
-    return this.transfers().review(id, employeeId(request), token, targets);
+    return this.transfers().review(
+      id,
+      employeeId(request),
+      token,
+      targets,
+      version,
+      correction,
+    );
   }
 
   @Post('courses/:id/teaching-cards/transfer/:token/apply')
@@ -383,6 +392,7 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('selection') selection: unknown,
+    @Body('version') version?: unknown,
   ) {
     return this.transfers().apply(
       id,
@@ -390,6 +400,7 @@ export class ReleasesController {
       token,
       selection,
       false,
+      version,
     );
   }
 
@@ -399,6 +410,7 @@ export class ReleasesController {
     @Param('token') token: string,
     @Req() request: TeachingCardRequest,
     @Body('selection') selection: unknown,
+    @Body('version') version?: unknown,
   ) {
     return this.transfers().apply(
       id,
@@ -406,6 +418,7 @@ export class ReleasesController {
       token,
       selection,
       true,
+      version,
     );
   }
 
@@ -439,6 +452,8 @@ export class ReleasesController {
         ...(await this.teachingCards.previewTeachingWorkbook(
           id,
           sheets.filter((sheet) => isTextSheet(sheet.kind)),
+          {},
+          'sheets',
         )),
         skippedSheets,
       };
@@ -552,6 +567,8 @@ export class ReleasesController {
         row: found.row,
         values: found.values,
         similarQuestionsOmitted: found.similarQuestionsOmitted,
+        origin: found.origin,
+        socraticOnly: found.socraticOnly,
         id: pick.id,
         revision: pick.revision,
         binding: pick.binding,
