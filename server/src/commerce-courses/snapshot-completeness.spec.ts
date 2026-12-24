@@ -106,7 +106,7 @@ describe('snapshotToCompletenessInput', () => {
     expect(result.issues.map((i) => i.field)).toEqual(['cover']);
   });
 
-  it('carries the Chinese Course Information of an English-only course', () => {
+  it('does not require the Chinese Course Information of an English-only course', () => {
     const result = computeCompleteness(
       snapshotToCompletenessInput(
         snapshot((course) => {
@@ -117,7 +117,9 @@ describe('snapshotToCompletenessInput', () => {
     );
     expect(
       result.issues.some((i) => i.language === 'zh-CN' && i.field === 'title'),
-    ).toBe(true);
+    ).toBe(false);
+    expect(result.issues).toEqual([]);
+    expect(result.canPublish).toBe(true);
   });
 
   it('carries learning point titles, codes and times', () => {
@@ -266,7 +268,7 @@ describe('multi-video publish validation', () => {
 });
 
 describe('published multilingual trial windows', () => {
-  it('validates each cutoff on its own complete timeline, including boundaries between clips', () => {
+  it('validates explicit cutoffs on their own timeline and falls back missing non-default cutoffs to the default', () => {
     const durations = { 'en-GB': [3, 6], 'zh-CN': [2, 4] };
     const course = snapshot((entry) => {
       entry.learningLanguages = Object.keys(durations);
@@ -293,11 +295,13 @@ describe('published multilingual trial windows', () => {
           trialRows: [{ lessonId: 'l1', videoCutoffByLanguage: byLanguage }],
         });
         const issues = computeCompleteness(input).issues.filter(issue => issue.code === 'TRIAL_VIDEO_CUTOFF');
+        const end = (language: keyof typeof durations) => durations[language].reduce((sum, seconds) => sum + seconds, 0);
+        const effectiveZh = zh ?? en;
         for (const lang of Object.keys(durations) as (keyof typeof durations)[]) {
-          const cutoff = byLanguage[lang];
-          const end = durations[lang].reduce((sum, seconds) => sum + seconds, 0);
+          const cutoff = lang === 'en-GB' ? en : effectiveZh;
+          const max = lang === 'zh-CN' && zh != null ? end('zh-CN') : end('en-GB');
           expect({ lang, cutoff, blocked: issues.some(issue => issue.language === lang) })
-            .toEqual({ lang, cutoff, blocked: cutoff === null || cutoff <= 0 || cutoff > end });
+            .toEqual({ lang, cutoff, blocked: cutoff === null || cutoff <= 0 || cutoff > max });
         }
       }
     }

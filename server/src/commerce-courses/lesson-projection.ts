@@ -49,16 +49,13 @@ class LessonProjection {
   }
 
   resources(lesson: SnapshotLesson, language: string, courseId: string) {
-    // The editor maintains one shared en-GB reading list. Prefer a localized
-    // list in older packages when present, otherwise use that shared list.
-    const allReadings = lesson.readings ?? [];
-    const readingLanguage = allReadings.some((row) => row.language === language)
-      ? language
-      : 'en-GB';
-    const readings = allReadings
+    // Recommended Reading is always English, regardless of the site language.
+    // Older translated lists are ignored when no English list exists.
+    const readingLanguage = 'en-GB';
+    const readings = (lesson.readings ?? [])
       .filter((row) => row.language === readingLanguage)
       .map((row, index) => ({
-        id: videoContentId(lesson.id, 'reading', language, String(index)),
+        id: videoContentId(lesson.id, 'reading', readingLanguage, String(index)),
         kind: row.type.toUpperCase() === 'BOOK' ? 'book' : 'article',
         title: row.title,
         author: row.author ?? '',

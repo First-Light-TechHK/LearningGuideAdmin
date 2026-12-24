@@ -8,6 +8,8 @@ import {
   isVersionSnapshot,
   snapshotCategoryId,
   snapshotUnderstanding,
+  snapshotUnderstandingCandidates,
+  type SnapshotUnderstanding,
   type VersionSnapshot,
 } from './version-snapshot';
 import { CATEGORY_FIELDS, EXHIBIT_FIELDS } from './localized-fields';
@@ -15,9 +17,23 @@ import { parseLocalized } from '../common/i18n/localized';
 import { snapshotAssetIds } from './content-hash';
 import { lessonVideoDuration } from './lesson-video-segments';
 import { lessonProjection } from './lesson-projection';
+import { parseTextStructure } from './text-structure';
 import { learnerSnapshot } from './published-applications';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
+
+function validApplicationSource(definition: SnapshotUnderstanding) {
+  const test = definition.applicationTest;
+  if (!test?.enabled) return null;
+  const rows = applicationQuestions(test);
+  if (
+    rows.length === 0 ||
+    !rows.every((row) => row.id && row.question.trim() && row.referenceAnswer.trim())
+  ) {
+    return null;
+  }
+  return { test, rows };
+}
 
 // Older imports can contain control characters that invalidate the entire
 // learner payload. Clean only the exhibit display copy, never the snapshot
@@ -654,19 +670,19 @@ export class PortalProjectionService {
             const isPublic = publicLessonIds.has(lesson.id);
             const defaultLanguage = snapshot.course.defaultContentLanguage;
             const draftPoints = row.lessons?.find((item) => item.id === lesson.id)?.learningPoints ?? [];
-            const textCutoff = (language: string) => {
-              const stable = trialRow && 'cutoffs' in trialRow
-                ? trialRow.cutoffs as Record<string, { textLpCode?: string | null }> | null : null;
-              if (stable?.[language] && Object.prototype.hasOwnProperty.call(stable[language], 'textLpCode')) {
-                const requested = isPublic ? stable[language].textLpCode ?? null : null;
+            const stableCutoffs = trialRow && 'cutoffs' in trialRow
+              ? trialRow.cutoffs as Record<string, { textLpCode?: string | null }> | null : null;
+            const configuredTextCutoffs = trialRow?.textCutoffByLanguage as Record<string, string | null> | undefined;
+            const resolveTextCutoff = (language: string) => {
+              if (stableCutoffs?.[language] && Object.prototype.hasOwnProperty.call(stableCutoffs[language], 'textLpCode')) {
+                const requested = isPublic ? stableCutoffs[language].textLpCode ?? null : null;
                 const points = lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === requested);
                 const code = points.length === 1 ? requested : null;
                 const matches = code ? draftPoints.filter(point => point.language === language && point.code === code) : [];
                 return { id: matches.length === 1 ? matches[0].id : null, code };
               }
-              const configured = trialRow?.textCutoffByLanguage as Record<string, string | null> | undefined;
-              const id = !isPublic ? null : configured && Object.prototype.hasOwnProperty.call(configured, language)
-                ? configured[language]
+              const id = !isPublic ? null : configuredTextCutoffs && Object.prototype.hasOwnProperty.call(configuredTextCutoffs, language)
+                ? configuredTextCutoffs[language]
                 : language === defaultLanguage ? trialRow?.textCutoffLearningPointId ?? null : null;
               const confirmedCode = language === defaultLanguage
                 ? trialRow?.confirmedTextCutoffCode
@@ -677,10 +693,56 @@ export class PortalProjectionService {
               const matches = lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === code);
               return { id: matches.length === 1 ? id : null, code: matches.length === 1 ? code : null };
             };
-            const defaultTextCutoff = textCutoff(lessonLoc?.language ?? defaultLanguage);
+            const missingOrNullTextCutoff = (language: string) => {
+              if (stableCutoffs?.[language] && Object.prototype.hasOwnProperty.call(stableCutoffs[language], 'textLpCode')) {
+                return !isPublic || stableCutoffs[language].textLpCode == null;
+              }
+              if (configuredTextCutoffs && Object.prototype.hasOwnProperty.call(configuredTextCutoffs, language)) {
+                return configuredTextCutoffs[language] == null;
+              }
+              return true;
+            };
+            const textPointsByLanguage = (language: string) =>
+              lesson.learningPoints
+                .map((point, index) => ({ point, index }))
+                .filter(({ point }) => point.source === 'TEXT' && point.language === language)
+                .sort((a, b) => (a.point.sortOrder ?? 0) - (b.point.sortOrder ?? 0) || a.index - b.index)
+                .map(({ point }) => point);
+            const defaultTextCutoff = resolveTextCutoff(defaultLanguage);
+            // A missing non-default cutoff falls back to the default language's
+            // boundary, but that code belongs to the default LP set. Resolve it in
+            // the target language's own LP space so previewHtml never receives a
+            // foreign code (and never becomes empty for otherwise readable text).
+            const mappedFallbackTextCutoff = (language: string) => {
+              if (!defaultTextCutoff.code) return { id: null, code: null };
+              const localized = lesson.localizations.find((entry) => entry.language === language);
+              if (!localized?.textHtml) return { id: null, code: null };
+              const targetPoints = textPointsByLanguage(language);
+              const targetHeadings = parseTextStructure(localized.textHtml);
+              const defaultIndex = textPointsByLanguage(defaultLanguage)
+                .findIndex((point) => point.code === defaultTextCutoff.code);
+              const targetPoint = targetPoints.find((point) => point.code === defaultTextCutoff.code)
+                ?? (defaultIndex >= 0 && targetPoints.length
+                  ? targetPoints[Math.min(defaultIndex, targetPoints.length - 1)]
+                  : undefined);
+              const headingCode = targetPoint || defaultIndex < 0 || !targetHeadings.length
+                ? null
+                : targetHeadings[Math.min(defaultIndex, targetHeadings.length - 1)]?.code ?? null;
+              const code = targetPoint?.code ?? headingCode
+                ?? (targetPoints.length === 0 && targetHeadings.length === 0 ? defaultTextCutoff.code : null);
+              if (!code) return { id: null, code: null };
+              const matches = draftPoints.filter((point) => point.language === language && point.code === code);
+              return { id: matches.length === 1 ? matches[0].id : null, code };
+            };
+            const textCutoff = (language: string) => {
+              if (language === defaultLanguage) return defaultTextCutoff;
+              if (missingOrNullTextCutoff(language)) return mappedFallbackTextCutoff(language);
+              return resolveTextCutoff(language);
+            };
             const requestedLanguages = snapshot.course.learningLanguages?.length
               ? new Set(snapshot.course.learningLanguages)
               : new Set(lesson.localizations.map((localized) => localized.language));
+            if (defaultLanguage) requestedLanguages.add(defaultLanguage);
             const mediaByLanguage = Object.fromEntries(
               lesson.localizations.filter((localized) => requestedLanguages.has(localized.language)).map((localized) => {
                 const language = localized.language;
@@ -703,7 +765,7 @@ export class PortalProjectionService {
                           trialRow?.videoCutoffByLanguage,
                           trialRow?.videoCutoffSeconds ?? null,
                           language,
-                          snapshot.course.defaultContentLanguage,
+                          defaultLanguage,
                         )
                       : null,
                     textCutoffLearningPointId: cutoff.id,
@@ -712,31 +774,78 @@ export class PortalProjectionService {
                 ];
               }),
             );
+            const buildAssessment = (language: string) => {
+              const candidates = snapshotUnderstandingCandidates(lesson, language, defaultLanguage);
+              const questionSource = candidates.find((candidate) => candidate.understanding.questions.length > 0);
+              let questions = (questionSource?.understanding.questions ?? [])
+                .filter((question) => question.enabled)
+                .map(({ code, question, referenceAnswer }) => ({
+                  id: code,
+                  prompt: question,
+                  referenceAnswer: referenceAnswer ?? '',
+                }));
+              let applicationSource: {
+                language: string;
+                test: NonNullable<SnapshotUnderstanding['applicationTest']>;
+                rows: ReturnType<typeof applicationQuestions>;
+              } | undefined;
+              for (const candidate of candidates) {
+                const source = validApplicationSource(candidate.understanding);
+                if (source) {
+                  applicationSource = { language: candidate.language, ...source };
+                  break;
+                }
+              }
+              // If the whole definition is absent for the requested/default/en-GB
+              // chain, prefer another language that actually authored tests over
+              // dropping the assessment field for this language.
+              if (!questionSource && !applicationSource) {
+                const otherLanguages = [...new Set([
+                  ...Object.keys(lesson.understandingByLanguage ?? {}),
+                  defaultLanguage,
+                ])].filter((candidateLanguage) =>
+                  !candidates.some((candidate) => candidate.language === candidateLanguage));
+                for (const other of otherLanguages) {
+                  const definition = snapshotUnderstanding(lesson, other, defaultLanguage);
+                  const otherQuestions = definition.questions
+                    .filter((question) => question.enabled)
+                    .map(({ code, question, referenceAnswer }) => ({
+                      id: code,
+                      prompt: question,
+                      referenceAnswer: referenceAnswer ?? '',
+                    }));
+                  const otherApplication = validApplicationSource(definition);
+                  if (otherQuestions.length || otherApplication) {
+                    questions = otherQuestions;
+                    if (otherApplication) {
+                      applicationSource = { language: other, ...otherApplication };
+                    }
+                    break;
+                  }
+                }
+              }
+              const application = applicationSource ? {
+                id: lesson.code,
+                paragraphs: [applicationSource.rows[0].question],
+                reference: [applicationSource.rows[0].referenceAnswer],
+                ...(Array.isArray(applicationSource.test.questions) ? {
+                  questions: applicationSource.rows.map((row) => ({
+                    id: row.id,
+                    paragraphs: [row.question],
+                    reference: [row.referenceAnswer],
+                  })),
+                } : {}),
+                revision: createHash('sha256').update(JSON.stringify([
+                  lesson.id,
+                  applicationSource.language,
+                  applicationSource.rows,
+                  applicationSource.test.assessmentCriteria,
+                ])).digest('hex'),
+              } : null;
+              return { knowledge: questions, application };
+            };
             const assessmentByLanguage = Object.fromEntries(
-              [...requestedLanguages].map((language) => {
-                const definition = snapshotUnderstanding(
-                  lesson,
-                  language,
-                  snapshot.course.defaultContentLanguage,
-                );
-                const questions = definition.questions
-                  .filter((question) => question.enabled)
-                  .map(({ code, question, referenceAnswer }) => ({
-                    id: code,
-                    prompt: question,
-                    referenceAnswer: referenceAnswer ?? '',
-                  }));
-                const rows = definition.applicationTest?.enabled ? applicationQuestions(definition.applicationTest) : [];
-                const valid = rows.length > 0 && rows.every(q => q.id && q.question.trim() && q.referenceAnswer.trim());
-                const application = valid ? {
-                  id: lesson.code,
-                  paragraphs: [rows[0].question],
-                  reference: [rows[0].referenceAnswer],
-                  ...(Array.isArray(definition.applicationTest?.questions) ? { questions: rows.map(q => ({ id: q.id, paragraphs: [q.question], reference: [q.referenceAnswer] })) } : {}),
-                  revision: createHash('sha256').update(JSON.stringify([lesson.id, language, rows, definition.applicationTest?.assessmentCriteria])).digest('hex'),
-                } : null;
-                return [language, { knowledge: questions, application }];
-              }),
+              [...requestedLanguages].map((language) => [language, buildAssessment(language)]),
             );
             const hasAuthoredAssessments = Object.values(assessmentByLanguage).some(definition =>
               definition.knowledge.length || definition.application);
@@ -755,8 +864,8 @@ export class PortalProjectionService {
                     videoCutoffSeconds: this.cutoffForLanguage(
                       trialRow?.videoCutoffByLanguage,
                       trialRow?.videoCutoffSeconds ?? null,
-                      lessonLoc?.language,
-                      snapshot.course.defaultContentLanguage,
+                      defaultLanguage,
+                      defaultLanguage,
                     ),
                     textCutoffLearningPointId: defaultTextCutoff.id,
                     textCutoffCode: defaultTextCutoff.code,
@@ -826,21 +935,32 @@ export class PortalProjectionService {
     return items;
   }
 
-  /** 按语言取视频截止秒数，缺省回退到单语言字段。 */
+  /** 按语言取视频截止秒数；非默认语言缺失或显式 null 回退默认语言。 */
   private cutoffForLanguage(
     byLanguage: unknown,
     fallback: number | null,
     language: string | undefined,
     defaultLanguage: string | undefined,
   ): number | null {
-    if (byLanguage && typeof byLanguage === 'object') {
-      const map = byLanguage as Record<string, unknown>;
-      const value = language ? map[language] : undefined;
-      if (typeof value === 'number') return value;
-      if (value === null) return null;
-      if (language !== defaultLanguage) return null;
-    }
-    return language === defaultLanguage ? fallback : null;
+    const map = byLanguage && typeof byLanguage === 'object'
+      ? byLanguage as Record<string, unknown>
+      : undefined;
+    const read = (target?: string): { kind: 'value' | 'null' | 'missing'; value?: number } => {
+      if (!map || !target || !Object.prototype.hasOwnProperty.call(map, target)) {
+        return { kind: 'missing' };
+      }
+      const value = map[target];
+      if (typeof value === 'number') return { kind: 'value', value };
+      if (value === null) return { kind: 'null' };
+      return { kind: 'missing' };
+    };
+    const defaultRead = read(defaultLanguage);
+    const defaultEffective = defaultRead.kind === 'value'
+      ? defaultRead.value!
+      : defaultRead.kind === 'null' ? null : fallback ?? null;
+    const requestedRead = read(language);
+    if (language === defaultLanguage) return defaultEffective;
+    return requestedRead.kind === 'value' ? requestedRead.value! : defaultEffective;
   }
 
   private pickLocalization<T extends { language: string }>(

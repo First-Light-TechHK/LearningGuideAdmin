@@ -171,27 +171,26 @@ describe('computeCompleteness', () => {
       expect(result.publishBlockers.join(' ')).toContain('Course Information');
     });
 
-    it('is Incomplete when an English-only course has an empty zh-CN title', () => {
+    it('does not require a Chinese course title for an English-only course', () => {
       const zh = { ...courseInfo('zh-CN'), title: '  ' };
       const result = computeCompleteness(
         baseInput({ localizations: [courseInfo('en-GB'), zh] }),
       );
-      expect(result.steps.courseInformation.complete).toBe(false);
-      expect(result.canPublish).toBe(false);
+      expect(result.steps.courseInformation.complete).toBe(true);
+      expect(result.canPublish).toBe(true);
       expect(
         find(result.issues, {
           step: 'COURSE_INFORMATION',
           field: 'title',
           language: 'zh-CN',
-          message: 'Required',
         }),
-      ).toBeDefined();
+      ).toBeUndefined();
       expect(
         find(result.issues, { field: 'title', language: 'en-GB' }),
       ).toBeUndefined();
     });
 
-    it('flags every field of a language that has no Course Information row at all', () => {
+    it('does not require a non-default Course Information row', () => {
       const result = computeCompleteness(
         baseInput({ localizations: [courseInfo('en-GB')] }),
       );
@@ -200,9 +199,46 @@ describe('computeCompleteness', () => {
           (i) => i.step === 'COURSE_INFORMATION' && i.language === 'zh-CN',
         )
         .map((i) => i.field);
-      expect(fields).toEqual(
-        expect.arrayContaining(['title', 'shortDescription', 'overview']),
+      expect(fields).toEqual([]);
+      expect(result.steps.courseInformation.complete).toBe(true);
+      expect(result.canPublish).toBe(true);
+    });
+
+    it('requires only the default content language metadata and still checks filled non-default copy', () => {
+      const zhOnly = baseInput({
+        defaultContentLanguage: 'zh-CN',
+        learningLanguages: ['en-GB', 'zh-CN'],
+        localizations: [courseInfo('zh-CN')],
+      });
+      const zhOnlyResult = computeCompleteness(zhOnly);
+      expect(zhOnlyResult.steps.courseInformation.complete).toBe(true);
+      expect(zhOnlyResult.issues.filter((issue) => issue.step === 'COURSE_INFORMATION')).toEqual([]);
+
+      const brokenDefault = baseInput({
+        defaultContentLanguage: 'zh-CN',
+        learningLanguages: ['en-GB', 'zh-CN'],
+        localizations: [{ ...courseInfo('zh-CN'), title: '' }, courseInfo('en-GB')],
+      });
+      expect(
+        find(computeCompleteness(brokenDefault).issues, {
+          step: 'COURSE_INFORMATION',
+          field: 'title',
+          language: 'zh-CN',
+        }),
+      ).toBeDefined();
+      expect(computeCompleteness(brokenDefault).canPublish).toBe(false);
+
+      const longZh = { ...courseInfo('zh-CN'), overview: '中'.repeat(1001) };
+      const invalidFilled = computeCompleteness(
+        baseInput({ localizations: [courseInfo('en-GB'), longZh] }),
       );
+      expect(
+        find(invalidFilled.issues, {
+          step: 'COURSE_INFORMATION',
+          code: 'COURSE_OVERVIEW_TOO_LONG',
+          language: 'zh-CN',
+        }),
+      ).toBeDefined();
     });
 
     it('is Incomplete without a cover', () => {
@@ -223,7 +259,7 @@ describe('computeCompleteness', () => {
       expect(find(result.issues, { field: 'category' })).toBeDefined();
     });
 
-    it('flags learn[3] when English has 4 items and Chinese has 3', () => {
+    it('does not require non-default lists to match the primary row count', () => {
       const zh = { ...courseInfo('zh-CN'), whatYouLearn: ['一', '二', '三'] };
       const result = computeCompleteness(
         baseInput({ localizations: [courseInfo('en-GB'), zh] }),
@@ -234,15 +270,16 @@ describe('computeCompleteness', () => {
           language: 'zh-CN',
           message: 'Required',
         }),
-      ).toBeDefined();
+      ).toBeUndefined();
       expect(
         find(result.issues, {
           field: 'learn',
           language: 'zh-CN',
           message: 'At least 4 items',
         }),
-      ).toBeDefined();
+      ).toBeUndefined();
       expect(find(result.issues, { language: 'en-GB' })).toBeUndefined();
+      expect(result.steps.courseInformation.complete).toBe(true);
     });
 
     it('flags a blank item inside a list of 4', () => {
@@ -296,7 +333,7 @@ describe('computeCompleteness', () => {
   });
 
   describe('Lesson information', () => {
-    it('is Incomplete when the Chinese lesson title is empty, even for an English-only course', () => {
+    it('does not require a Chinese lesson title for an English-only course', () => {
       const result = computeCompleteness(
         baseInput({
           lessons: withLesson((lesson) => {
@@ -310,17 +347,12 @@ describe('computeCompleteness', () => {
         field: 'title',
         language: 'zh-CN',
       });
-      expect(issue).toMatchObject({
-        lessonId: 'lesson-1',
-        lessonCode: 'L001',
-        lessonPosition: 1,
-        message: 'Required',
-      });
-      expect(result.steps.content.lessons[0].studyComplete).toBe(false);
-      expect(result.canPublish).toBe(false);
+      expect(issue).toBeUndefined();
+      expect(result.steps.content.lessons[0].studyComplete).toBe(true);
+      expect(result.canPublish).toBe(true);
     });
 
-    it('is Incomplete when the lesson has no Chinese row at all', () => {
+    it('does not require a non-default lesson localization row', () => {
       const result = computeCompleteness(
         baseInput({
           lessons: withLesson((lesson) => {
@@ -331,7 +363,29 @@ describe('computeCompleteness', () => {
       const fields = result.issues
         .filter((i) => i.part === 'LESSON_INFO' && i.language === 'zh-CN')
         .map((i) => i.field);
+      expect(fields).toEqual([]);
+      expect(result.steps.content.lessons[0].studyComplete).toBe(true);
+    });
+
+    it('still requires the default language lesson title and description', () => {
+      const result = computeCompleteness(
+        baseInput({
+          defaultContentLanguage: 'zh-CN',
+          learningLanguages: ['en-GB', 'zh-CN'],
+          localizations: [courseInfo('en-GB'), courseInfo('zh-CN')],
+          lessons: withLesson((lesson) => {
+            lesson.localizations = [
+              { language: 'en-GB', title: 'English title' },
+              { language: 'zh-CN' },
+            ];
+          }),
+        }),
+      );
+      const fields = result.issues
+        .filter((i) => i.part === 'LESSON_INFO' && i.language === 'zh-CN')
+        .map((i) => i.field);
       expect(fields.sort()).toEqual(['description', 'title']);
+      expect(result.steps.content.lessons[0].studyComplete).toBe(false);
     });
 
     it('numbers lessons by their order among the lessons that are not removed', () => {
@@ -339,7 +393,7 @@ describe('computeCompleteness', () => {
       second.id = 'lesson-2';
       second.code = 'L002';
       second.sortOrder = 2;
-      second.localizations[1].description = '';
+      second.localizations[0].description = '';
       const removed = lessonOne();
       removed.id = 'lesson-0';
       removed.code = 'L000';
@@ -356,7 +410,7 @@ describe('computeCompleteness', () => {
   });
 
   describe('Study, video', () => {
-    it('keeps video requirements language-scoped and does not reject distinct points at the same time', () => {
+    it('does not require an optional translated video when the non-default language has no video', () => {
       const result = computeCompleteness(
         baseInput({
           learningLanguages: ['en-GB', 'zh-CN'],
@@ -368,10 +422,28 @@ describe('computeCompleteness', () => {
         }),
       );
       const videoIssues = result.issues.filter((item) => item.part === 'STUDY' && item.field.startsWith('video'));
-      expect(videoIssues.filter((item) => item.language === 'en-GB')).toEqual([]);
-      expect(videoIssues.filter((item) => item.language === 'zh-CN').map((item) => item.field)).toEqual(
-        expect.arrayContaining(['video', 'videoLearningPoints']),
+      expect(videoIssues).toEqual([]);
+      expect(result.issues.filter((item) => item.field.startsWith('triggers'))).toEqual([]);
+    });
+
+    it('still validates a non-default video once that language has authored video content', () => {
+      const result = computeCompleteness(
+        baseInput({
+          learningLanguages: ['en-GB', 'zh-CN'],
+          lessons: withLesson((lesson) => {
+            lesson.localizations[1] = {
+              ...lesson.localizations[1],
+              videoAssetId: 'video-zh',
+              videoDurationSeconds: 300,
+            };
+          }),
+        }),
       );
+      const videoIssues = result.issues.filter((item) => item.part === 'STUDY' && item.field.startsWith('video'));
+      expect(videoIssues.filter((item) => item.language === 'zh-CN').map((item) => item.field)).toEqual(
+        expect.arrayContaining(['videoLearningPoints']),
+      );
+      expect(videoIssues.filter((item) => item.language === 'en-GB')).toEqual([]);
     });
 
     it('flags a missing video and a video whose length cannot be read', () => {
@@ -694,7 +766,7 @@ describe('computeCompleteness', () => {
       ).toBeDefined();
     });
 
-    it('asks for a title and a description only in the learning languages', () => {
+    it('requires exhibit copy only in the default language and tolerates missing translations', () => {
       const bare = exhibit({
         localized: { 'en-GB': { title: ' ', description: '' } },
       });
@@ -737,7 +809,42 @@ describe('computeCompleteness', () => {
           .filter((i) => i.field === 'exhibits[E001].title')
           .map((i) => i.language)
           .sort(),
-      ).toEqual(['en-GB', 'zh-CN']);
+      ).toEqual(['en-GB']);
+    });
+
+    it('still validates the format of exhibit copy that a non-default language has filled in', () => {
+      const result = computeCompleteness(
+        baseInput({
+          learningLanguages: ['en-GB', 'zh-CN'],
+          lessons: withLesson((lesson) => {
+            lesson.exhibits = [exhibit({
+              localized: {
+                'en-GB': { title: 'Map', description: 'A map' },
+                'zh-CN': { title: '地'.repeat(256), description: '图示' },
+              },
+            })];
+            for (const loc of lesson.localizations) {
+              loc.videoAssetId = 'video-1';
+              loc.videoDurationSeconds = 600;
+              loc.textHtml = '<h1 data-lp="T1">H</h1><p>b</p>';
+            }
+            lesson.learningPoints = ['en-GB', 'zh-CN'].map((language) => ({
+              language,
+              source: 'VIDEO',
+              code: `V-${language}`,
+              title: 'x',
+              timeSeconds: 1,
+            }));
+          }),
+        }),
+      );
+      expect(result.issues).toContainEqual(expect.objectContaining({
+        field: 'exhibits[E001].title',
+        language: 'zh-CN',
+        code: 'DELIVERY_TEXT_TOO_LONG',
+      }));
+      expect(result.canPublish).toBe(false);
+      expect(result.publishBlockerCodes).toContain('LESSON_DELIVERY_LIMIT');
     });
   });
 
@@ -954,7 +1061,7 @@ describe('computeCompleteness', () => {
       second.id = 'lesson-2';
       second.code = 'L002';
       second.sortOrder = 2;
-      second.localizations[1].title = '';
+      second.localizations[0].title = '';
       second.readings = [];
       const result = computeCompleteness(
         baseInput({ lessons: [lessonOne(), second] }),
@@ -1073,8 +1180,22 @@ describe('computeCompleteness', () => {
 });
 
 describe('trial publication checks across languages', () => {
-  it('uses legacy cut-offs only for the default language and reports the missing alternate language', () => {
+  it('falls back missing non-default cut-offs to the default language without blocking', () => {
     const input = baseInput({ learningLanguages: ['zh-CN', 'en-GB'] });
+    const result = computeCompleteness({ ...input, defaultContentLanguage: 'en-GB' });
+    expect(result.issues.filter(issue => issue.step === 'TRIAL')).toEqual([]);
+  });
+
+  it('still reports an explicit invalid non-default cut-off', () => {
+    const input = baseInput({ learningLanguages: ['en-GB', 'zh-CN'] });
+    Object.assign(input.trialRows[0], {
+      videoCutoffByLanguage: { 'en-GB': 60, 'zh-CN': 0 },
+      textCutoffByLanguage: { 'en-GB': 'lp-1', 'zh-CN': 'missing-lp' },
+      learningPoints: [
+        { id: 'lp-1', language: 'en-GB' },
+        { id: 'lp-zh', language: 'zh-CN' },
+      ],
+    });
     const result = computeCompleteness({ ...input, defaultContentLanguage: 'en-GB' });
     expect(result.issues.filter(issue => issue.step === 'TRIAL')).toEqual([
       expect.objectContaining({ field: 'trial.cutoff.video', language: 'zh-CN' }),
@@ -1082,7 +1203,7 @@ describe('trial publication checks across languages', () => {
     ]);
   });
 
-  it('does not count an obsolete scalar when the default-language map explicitly clears it', () => {
+  it('still reports a missing default-language cut-off', () => {
     const input = baseInput();
     Object.assign(input.trialRows[0], {
       videoCutoffByLanguage: { 'en-GB': null },

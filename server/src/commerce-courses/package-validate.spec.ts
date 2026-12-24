@@ -164,3 +164,47 @@ it('rejects a non-text professor in a course package while accepting legacy data
     code: 'COURSE_PROFESSOR_INVALID', path: 'course.localized.en-GB.professorName',
   }));
 });
+
+describe('default content language gates', () => {
+  it('allows incomplete non-default localizations to fall back instead of blocking approval', () => {
+    const payload = course(100, 30);
+    payload.learningLanguages = ['en-GB', 'zh-CN'];
+    payload.localized['zh-CN'] = { title: '', overview: '概览', whatYouLearn: ['一'] };
+    payload.lessons[0].localized['zh-CN'] = { title: '' };
+    const approved = validateCourseContent(payload, { forAction: 'approve' });
+    expect(approved.errors).toEqual([]);
+    expect(approved.warnings.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining(['COURSE_TITLE_MISSING', 'LESSON_TITLE_MISSING', 'LESSON_VIDEO_MISSING']),
+    );
+    expect(validateCourseContent(payload).errors).toEqual([]);
+  });
+
+  it('still blocks missing default metadata and study content', () => {
+    const payload = course(100, 30);
+    payload.learningLanguages = ['en-GB', 'zh-CN'];
+    payload.localized['en-GB'].title = '';
+    delete payload.lessons[0].localized['en-GB'].video;
+    const approved = validateCourseContent(payload, { forAction: 'approve' });
+    expect(approved.errors.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining(['COURSE_TITLE_MISSING', 'LESSON_VIDEO_MISSING']),
+    );
+    const imported = validateCourseContent(payload);
+    expect(imported.errors).toEqual([]);
+    expect(imported.warnings.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining(['COURSE_TITLE_MISSING', 'LESSON_VIDEO_MISSING']),
+    );
+  });
+
+  it('still blocks malformed study content a non-default language has filled in', () => {
+    const payload = course(100, 30);
+    payload.learningLanguages = ['en-GB', 'zh-CN'];
+    const localized = payload.lessons[0].localized as Record<string, PackageCourse['lessons'][number]['localized'][string]>;
+    localized['zh-CN'] = {
+      title: '第一课',
+      videoSegments: [{ id: 'one', file: 'videos/zh.mp4', durationSeconds: 20 }],
+      videoLearningPoints: [{ code: 'V1', title: '点', segmentId: 'foreign', timeSeconds: 2 }],
+    };
+    const report = validateCourseContent(payload, { forAction: 'approve' });
+    expect(report.errors.map((issue) => issue.code)).toContain('VIDEO_SEGMENT_NOT_IN_LESSON');
+  });
+});

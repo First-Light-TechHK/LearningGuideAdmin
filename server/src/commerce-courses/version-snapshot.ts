@@ -155,6 +155,40 @@ export function snapshotUnderstanding(lesson: SnapshotLesson, language: string, 
   return { questions: definition?.questions ?? [], applicationTest: definition?.applicationTest ?? null };
 }
 
+/** Definitions to try when a language omits a test or has no valid questions. */
+export function snapshotUnderstandingCandidates(
+  lesson: SnapshotLesson,
+  language: string,
+  defaultLanguage: string,
+  fallback = 'en-GB',
+): Array<{ language: string; understanding: SnapshotUnderstanding }> {
+  return [...new Set([language, defaultLanguage, fallback])].map((candidate) => ({
+    language: candidate,
+    understanding: snapshotUnderstanding(lesson, candidate, defaultLanguage),
+  }));
+}
+
+/** Raw first-authored fallback for callers that do not validate question content. */
+export function snapshotUnderstandingWithFallback(
+  lesson: SnapshotLesson,
+  language: string,
+  defaultLanguage: string,
+  fallback = 'en-GB',
+): SnapshotUnderstanding {
+  let questions: SnapshotUnderstanding['questions'] = [];
+  let applicationTest: SnapshotUnderstanding['applicationTest'] = null;
+  for (const candidate of snapshotUnderstandingCandidates(lesson, language, defaultLanguage, fallback)) {
+    if (!questions.length && candidate.understanding.questions.length) {
+      questions = candidate.understanding.questions;
+    }
+    if (!applicationTest && candidate.understanding.applicationTest) {
+      applicationTest = candidate.understanding.applicationTest;
+    }
+    if (questions.length && applicationTest) break;
+  }
+  return { questions, applicationTest };
+}
+
 export async function captureVersionSnapshot(
   prisma: PrismaService | Prisma.TransactionClient,
   courseId: string,
