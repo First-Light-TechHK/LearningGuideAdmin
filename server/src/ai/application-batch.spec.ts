@@ -1,5 +1,9 @@
 import { buildPlan } from '../ks/contract/application-plan';
 import { collectBatch, batchSchema } from './application-batch';
+import {
+  assessmentSettings,
+  assessmentPlan,
+} from './application-assessment-policy';
 
 const input = {
   question: 'Which mixed population of hawks is stable?',
@@ -33,6 +37,84 @@ const last = {
   evidence: '学生只给出比例。',
   reason: '该比例不满足平衡条件。',
 };
+
+const load = {
+  attempt: 1,
+  total: 2,
+  remaining: 2,
+  sourceLength: 120,
+  answerLength: 40,
+};
+it('A01 A02 keeps provider-specific effort out of unknown models and scales with task load', () => {
+  expect(assessmentSettings('deepseek/deepseek-v4.1-flash', 4096)).toEqual({
+    maxOutputTokens: 4096,
+    reasoningEnabled: false,
+  });
+  expect(assessmentSettings('other', 4096)).toEqual({ maxOutputTokens: 4096 });
+  expect(assessmentPlan(load)).toMatchObject({
+    mode: 'full',
+    maxOutputTokens: 4096,
+  });
+  expect(assessmentPlan({ ...load, sourceLength: 5000 }).maxOutputTokens).toBe(
+    6144,
+  );
+  expect(assessmentPlan({ ...load, answerLength: 1300 }).maxOutputTokens).toBe(
+    6144,
+  );
+});
+it('A03 A06 A07 keeps single-target repairs small even after an intermediate stop', () => {
+  expect(
+    assessmentPlan({ ...load, attempt: 2, issues: ['length'] }),
+  ).toMatchObject({ count: 1, compact: true });
+  expect(
+    assessmentPlan({ ...load, attempt: 3, remaining: 1, issues: [] }),
+  ).toMatchObject({ count: 1, mode: 'compact' });
+  expect(
+    assessmentPlan({
+      ...load,
+      attempt: 4,
+      remaining: 1,
+      issues: ['c1.result_quote_not_found'],
+    }),
+  ).toMatchObject({ count: 1, mode: 'repair' });
+  expect(batchSchema(plan.dimensions, true).properties).not.toHaveProperty(
+    'diagnosis',
+  );
+  expect(
+    batchSchema(plan.dimensions).properties.dimensions.properties.d1.properties,
+  ).not.toHaveProperty('evidence');
+});
+it.each([1, 2, 12, 13, 25, 49, 100])(
+  'A10 plans every one of %i dimensions within four leases',
+  (total) => {
+    let remaining = total;
+    for (let attempt = 1; attempt <= 4 && remaining; attempt++) {
+      const batch = assessmentPlan({ ...load, total, remaining, attempt });
+      expect(batch.count).toBeGreaterThan(0);
+      expect(batch.count).toBeLessThanOrEqual(25);
+      expect(batch.maxOutputTokens).toBeLessThanOrEqual(9000);
+      remaining -= batch.count;
+    }
+    expect(remaining).toBe(0);
+  },
+);
+
+it('A10 rebalances after a failed lease without raising the output ceiling', () => {
+  let remaining = 100;
+  for (let attempt = 2; attempt <= 4; attempt++) {
+    const batch = assessmentPlan({
+      ...load,
+      total: 100,
+      remaining,
+      attempt,
+      issues: attempt === 2 ? ['length'] : [],
+    });
+    expect(batch.compact).toBe(true);
+    expect(batch.maxOutputTokens).toBeLessThanOrEqual(9000);
+    remaining -= batch.count;
+  }
+  expect(remaining).toBe(0);
+});
 
 it('keeps valid dimensions, asks only for missing keys and validates the merged report', () => {
   const partial: Record<string, typeof row> = { ...all, d6: last };

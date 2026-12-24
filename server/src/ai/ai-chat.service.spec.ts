@@ -739,7 +739,11 @@ describe('Backoffice Lecture teaching priorities', () => {
     },
   ];
 
-  function fixture(citeWiki = false, localize?: (source: string) => string) {
+  function fixture(
+    citeWiki = false,
+    localize?: (source: string) => string,
+    generationFailure?: Error,
+  ) {
     const card = (
       cardId: string,
       type: string,
@@ -890,6 +894,7 @@ describe('Backoffice Lecture teaching priorities', () => {
           return;
         }
         prompts.push(opts.messages);
+        if (generationFailure) throw generationFailure;
         yield opts.messages[0].content.includes(
           'The same path can be travelled in 5 years or in 10 years.',
         )
@@ -1093,6 +1098,20 @@ describe('Backoffice Lecture teaching priorities', () => {
     expect(result).toContain('no available course evidence');
     expect(env.prompts).toHaveLength(0);
     expect(env.entryOf().teaching?.orderedLecture?.wiki).toBe('unavailable');
+  });
+
+  it.each([
+    new LlmTimeoutError('first_token'),
+    new OpenRouterHttpError(504, 'code=504'),
+  ])('does not mark an approved prefix as complete after %s', async (error) => {
+    const env = fixture(false, undefined, error);
+    await expect(portalAsk(env)(alias + ' ' + wikiAsk)).rejects.toMatchObject({
+      status: 504,
+      response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+    });
+    expect(env.entryOf().answer).toContain(answer);
+    expect(env.entryOf().status).toBe('error');
+    expect(env.prompts).toHaveLength(1);
   });
 
   it('keeps the approved answer when the Wiki answer runtime cannot load', async () => {
@@ -3512,7 +3531,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     });
   });
 
-  it.each([403, 404])(
+  it.each([403, 404, 504])(
     '上游 %s 拒绝不重复调用，诊断只写服务端日志',
     async (status) => {
       let calls = 0;
@@ -3569,6 +3588,170 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     locale: 'en-GB' as const,
     history: [],
     ...over,
+  });
+
+  it('logs personal Lecture timing and forwards the request ID', async () => {
+    const requestId = 'd571c915-d8f4-4e1a-bf3e-3644475b87e8';
+    const complete = jest.fn();
+    const { service, entryOf } = setup(async function* (opts) {
+      expect(opts).toMatchObject({
+        connectionTimeoutMs: 30_000,
+        firstTokenTimeoutMs: 40_000,
+        idleTimeoutMs: 20_000,
+      });
+      yield 'A model has state variables.';
+    });
+    await collect(
+      service.streamLearnerChat(learnerDto(), undefined, complete, requestId),
+    );
+    expect(complete).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId }),
+    );
+    expect(entryOf()).toMatchObject({ status: 'ok', requestId });
+    for (const key of [
+      'release',
+      'teaching',
+      'context',
+      'generation',
+      'firstContent',
+      'firstDelta',
+    ] as const) {
+      expect(entryOf().timingMs?.[key]).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('bounds stalled release lookup and ignores late completion', async () => {
+    jest.useFakeTimers();
+    try {
+      const model = jest.fn(async function* () {
+        yield 'late';
+      });
+      const { service, knowledge, entryOf, write } = setup(model);
+      let release!: () => void;
+      jest.mocked(knowledge.getCourseByExternalId).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(null);
+          }),
+      );
+      const complete = jest.fn();
+      const reply = collect(
+        service.streamLearnerChat(learnerDto(), undefined, complete),
+      );
+      const check = expect(reply).rejects.toMatchObject({
+        status: 504,
+        response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+      });
+      await jest.advanceTimersByTimeAsync(90_000);
+      await check;
+      expect(entryOf()).toMatchObject({
+        status: 'error',
+        deadlineExceeded: true,
+        timingMs: { release: 90_000 },
+      });
+      release();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(model).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('ends a live stream at the total deadline without saving its partial answer', async () => {
+    jest.useFakeTimers();
+    try {
+      const complete = jest.fn();
+      const { service, entryOf, write } = setup(async function* (opts) {
+        yield 'first';
+        await new Promise<void>((resolve) => {
+          opts.signal!.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
+        });
+      });
+      const reply = collect(
+        service.streamLearnerChat(learnerDto(), undefined, complete),
+      );
+      const check = expect(reply).rejects.toMatchObject({
+        status: 504,
+        response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+      });
+      await jest.advanceTimersByTimeAsync(89_999);
+      expect(write).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await check;
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(entryOf()).toMatchObject({
+        status: 'error',
+        deadlineExceeded: true,
+        timingMs: { generation: 90_000, firstContent: 0 },
+      });
+      expect(complete).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('distinguishes a personal chat cancellation from a timeout', async () => {
+    const client = new AbortController();
+    const complete = jest.fn();
+    const { service, entryOf } = setup(async function* () {
+      yield 'first';
+      yield 'second';
+    });
+    const stream = service.streamLearnerChat(
+      learnerDto(),
+      client.signal,
+      complete,
+    );
+    await stream.next();
+    client.abort(new Error('cancelled'));
+    await expect(stream.next()).rejects.toThrow('cancelled');
+    expect(entryOf().status).toBe('aborted');
+    expect(entryOf().deadlineExceeded).toBeUndefined();
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('maps a personal chat gateway timeout without leaking upstream details', async () => {
+    const model = jest.fn(async function* () {
+      throw new OpenRouterHttpError(504, 'code=504 provider=Google');
+    });
+    const { service, entryOf } = setup(model);
+    await expect(
+      collect(service.streamLearnerChat(learnerDto())),
+    ).rejects.toMatchObject({
+      status: 504,
+      response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+    });
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(entryOf().upstreamError).toEqual({
+      stage: 'response_headers',
+      codes: ['HTTP_504'],
+    });
+  });
+
+  it('propagates a provider idle timeout without retrying or completing the turn', async () => {
+    const complete = jest.fn();
+    const model = jest.fn(async function* () {
+      yield 'partial';
+      throw new LlmTimeoutError('stream');
+    });
+    const { service, entryOf } = setup(model);
+    await expect(
+      collect(service.streamLearnerChat(learnerDto(), undefined, complete)),
+    ).rejects.toMatchObject({
+      status: 504,
+      response: { code: 'AI_TUTOR_UPSTREAM_TIMEOUT' },
+    });
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(complete).not.toHaveBeenCalled();
+    expect(entryOf()).toMatchObject({
+      status: 'error',
+      upstreamError: { stage: 'stream' },
+    });
   });
 
   it.each(['ready', 'missing', 'empty'] as const)(
@@ -4924,6 +5107,8 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     ]);
     expect(captured[0]?.temperature).toBe(0.35);
     expect(captured[0]?.maxOutputTokens).toBe(4096);
+    expect(captured[0]?.firstTokenTimeoutMs).toBe(20_000);
+    expect(captured[0]?.idleTimeoutMs).toBe(15_000);
     expect(configs.resolveRuntime).toHaveBeenNthCalledWith(
       1,
       COURSE_ID,
@@ -4948,6 +5133,8 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     );
     expect(captured[1]?.temperature).toBe(0.55);
     expect(captured[1]?.maxOutputTokens).toBe(2048);
+    expect(captured[1]?.firstTokenTimeoutMs).toBe(40_000);
+    expect(captured[1]?.idleTimeoutMs).toBe(20_000);
   });
 
   it('后台测试对话走独立的 admin-test 限流槽位，不占学员额度（QA A2）', async () => {

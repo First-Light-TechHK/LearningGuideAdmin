@@ -193,11 +193,19 @@ export function UnderstandingPanel({
     const sentScenario = sentQuestions[0]?.question ?? '';
     const sentAnswer = sentQuestions[0]?.referenceAnswer ?? '';
     const sentCriteria = applicationCriteria;
+    if (sentQuestions.some(row => row.assessmentCriteria != null && !row.assessmentCriteria.trim())) {
+      onNotice(courseText(locale, 'course.assessment.emptyOverride'));
+      return;
+    }
+    const legacy = sentQuestions.length === 1 && sentQuestions[0].id === 'legacy' &&
+      sentQuestions[0].assessmentCriteria == null && lesson.applicationTest?.questions == null;
     setBusy(true);
     const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ language, enabled: sentEnabled, ...(sentQuestions.length === 1 && sentQuestions[0].id === 'legacy' && lesson.applicationTest?.questions == null ? {} : { questions: sentQuestions }), scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria }),
+      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria,
+        ...(!legacy && { questions: sentQuestions.map(row => ({ ...row, assessmentCriteria: row.assessmentCriteria ?? null })) }),
+      }),
     });
     setBusy(false);
     if (result.success) {
@@ -375,6 +383,10 @@ export function UnderstandingPanel({
           </label>
         </div>
         <IssueText>{applicationIssue}</IssueText>
+        {canEdit && serverDraft.applicationEnabled && <button type="button" style={buttonStyle} disabled={busy}
+          onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template?${new URLSearchParams({ lessonId: lesson.id, language })}`, '_blank')}>
+          {courseText(locale, 'course.assessment.exportQuestions')}
+        </button>}
         {applicationEnabled && (
           <>
             {applicationQuestions.map((row, index) => (
@@ -389,6 +401,22 @@ export function UnderstandingPanel({
                     onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, referenceAnswer: event.target.value } : q))}/>
                   {!row.referenceAnswer.trim() && <IssueText>{applicationAnswerIssue}</IssueText>}
                 </Field>
+                <label>
+                  <input type="checkbox" checked={row.assessmentCriteria == null}
+                    onChange={() => setApplicationQuestions(current => current.map(q => q.id !== row.id ? q : {
+                      ...q, assessmentCriteria: q.assessmentCriteria == null ? applicationCriteria : undefined,
+                    }))} />
+                  {courseText(locale, 'course.assessment.useDefault')}
+                </label>
+                {row.assessmentCriteria == null
+                  ? <p style={{ whiteSpace: 'pre-wrap' }}>{applicationCriteria.trim() || courseText(locale, 'course.assessment.generalCriteria')}</p>
+                  : <Field label={courseText(locale, 'course.assessment.questionCriteria')}>
+                    <textarea rows={3} style={inputStyle} data-testid="application-question-criteria"
+                      aria-label={`${courseText(locale, 'course.assessment.questionCriteria')} ${index + 1}`}
+                      value={row.assessmentCriteria} aria-invalid={!row.assessmentCriteria.trim()}
+                      onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, assessmentCriteria: event.target.value } : q))} />
+                    {!row.assessmentCriteria.trim() && <IssueText>{courseText(locale, 'course.assessment.emptyOverride')}</IssueText>}
+                  </Field>}
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" style={buttonStyle} disabled={index === 0} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })}>{t(locale as Locale, 'course.ui.moveUp')}</button>
                   <button type="button" style={buttonStyle} disabled={index === applicationQuestions.length - 1} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; return next; })}>{t(locale as Locale, 'course.ui.moveDown')}</button>

@@ -182,6 +182,31 @@ describe('contentHash', () => {
     expect(contentHash(filled, byId)).not.toBe(contentHash(blank, byId));
   });
 
+  it('changes the published fingerprint when only a question override changes', () => {
+    const capture = (assessmentCriteria: string) =>
+      snapshot([
+        lesson({
+          applicationTest: {
+            enabled: true,
+            scenario: 'Same',
+            referenceAnswer: '30%',
+            assessmentCriteria: 'Shared',
+            questions: [
+              {
+                id: 'b',
+                question: 'Same',
+                referenceAnswer: '30%',
+                assessmentCriteria,
+              },
+            ],
+          },
+        }),
+      ]);
+    expect(contentHash(capture('Count'), byId)).not.toBe(
+      contentHash(capture('Calculate'), byId),
+    );
+  });
+
   it('is a 64-character sha256 hex digest', () => {
     expect(contentHash(snapshot(), byId)).toMatch(/^[0-9a-f]{64}$/);
   });

@@ -10,6 +10,7 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { toggleWrap } from '../src/components/knowledge/markdownCommands'
 import { MarkdownSourceEditor } from '../src/components/knowledge/MarkdownSourceEditor'
 import { MarkdownToolbar } from '../src/components/knowledge/MarkdownToolbar'
+import { extractWikiSources } from '../src/components/knowledge/wikiSources'
 import { KnowledgeMarkdown } from '../src/components/knowledge/KnowledgeMarkdown'
 
 const originalRects = Range.prototype.getClientRects
@@ -64,6 +65,25 @@ test('only the card editor links applications, without copying question text int
   fireEvent.click(screen.getByRole('checkbox'))
   assert.deepEqual(changes, [[link], []])
   assert.equal(ui.container.textContent?.includes('hidden-id'), false)
+})
+
+test('the source summary lists web links separately from images and course references', () => {
+  const contentMd = '[Paper](https://example.org/paper) ![Image](https://example.org/image) [Book](refobj:book)'
+  const sources = extractWikiSources({ id: 'p', title: 'Application Assessment', contentMd })
+  assert.deepEqual(sources.map(item => item.linkText), ['Paper'])
+})
+
+test('same-prompt links select independent IDs and never expand an ambiguous legacy link', () => {
+  const scope = { courseId: 'c', lessonId: 'l', language: 'en-GB', questionHash: 'b'.repeat(64) }
+  const items = ['a', 'b'].map(assessmentId => ({ ...scope, assessmentId, code: 'A-' + assessmentId, title: 'Same?' }))
+  const changes: unknown[] = []
+  const props = { search: '', disabled: false, zh: false, change: (next: unknown) => changes.push(next) }
+  const ui = render(<CourseApplicationLinks {...props} items={items} links={[]} />)
+  fireEvent.click(screen.getByRole('checkbox', { name: /A-b/ }))
+  assert.deepEqual(changes, [[{ ...scope, assessmentId: 'b' }]])
+  ui.rerender(<CourseApplicationLinks {...props} items={items.map(item => ({ ...item, assessmentId: undefined }))} links={[]} />)
+  assert.ok(screen.getByRole('alert'))
+  assert.equal(screen.queryAllByRole('checkbox').length, 0)
 })
 
 test('published application links localise empty and stale results', () => {

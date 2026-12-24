@@ -104,7 +104,8 @@ export type Exhibit = {
 
 export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
-export type ApplicationTest = { questions?: Array<{ id: string; question: string; referenceAnswer: string }>; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
+export type ApplicationQuestion = { id: string; question: string; referenceAnswer: string; assessmentCriteria?: string };
+export type ApplicationTest = { questions?: ApplicationQuestion[]; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
 
 type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
 

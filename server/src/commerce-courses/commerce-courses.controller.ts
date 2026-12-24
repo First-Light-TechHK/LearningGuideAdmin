@@ -761,7 +761,30 @@ export class CommerceCoursesController {
   }
 
   @Get(':id/understanding/template')
-  async understandingTemplate(@Param('id') id: string, @Res() res: Response) {
+  async understandingTemplate(
+    @Param('id') id: string,
+    @Res() res: Response,
+    @Query('lessonId') lessonId?: string,
+    @Query('language') language?: string,
+  ) {
+    if (lessonId) {
+      const workbook = await this.authoring.downloadApplicationQuestions(
+        id,
+        lessonId,
+        language,
+      );
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="application-questions.xlsx"',
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(workbook);
+      return;
+    }
     const csv = await this.authoring.downloadUnderstandingTemplate(id);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader(

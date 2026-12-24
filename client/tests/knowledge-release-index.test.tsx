@@ -30,10 +30,19 @@ test('previews the selected package before importing into an unpublished course'
   knowledgeApi.listReleases = async () => []
   const file = new File(['zip'], 'v1.lgknowledge.zip')
   const actions: string[] = []
-  knowledgeApi.importReleasePackage = async (id, selected, action) => {
+  let uploaded!: () => void
+  let respond!: () => void
+  knowledgeApi.importReleasePackage = async (id, selected, action, options) => {
+    if (actions.length < 2) {
+      const progress = (loaded: number) => options!.onUploadProgress!({ loaded, total: 4, bytes: 2, lengthComputable: true })
+      progress(2)
+      uploaded = () => progress(4)
+      await new Promise<void>(resolve => { respond = resolve })
+    }
     assert.equal(id,'target')
     assert.equal(selected,file)
     actions.push(action)
+    if (action === 'apply' && actions.length === 2) throw new Error('Write failed')
     return {id:action==='apply'?'v1':null,versionTag:'V1',sourceCourse:'A',pages:1,cards:4,images:1,duplicate:false,draft:false,unlinkedCards:['Card 1'],conflicts:['F1'],types:[{type:'concept',count:4}]}
   }
   render(<MemoryRouter initialEntries={['/en-GB']}><Routes><Route path="/:locale" element={
@@ -45,13 +54,27 @@ test('previews the selected package before importing into an unpublished course'
   const dialog=within(await screen.findByRole('dialog'))
   assert.equal(dialog.getAllByRole('button', {name:'Choose file'}).length, 1)
   await act(async()=> fireEvent.change(dialog.getByLabelText('Upload version package'),{target:{files:[file]}}))
+  assert.equal(dialog.getByRole('progressbar', { name: /Uploading for preview/ }).getAttribute('value'), '50')
+  act(uploaded)
+  assert.equal(dialog.getByRole('progressbar', { name: /validating package/ }).hasAttribute('value'), false)
+  await act(async () => respond())
+  assert.ok(dialog.getByText('Validated, awaiting confirmation'))
   assert.deepEqual(actions,['preview'])
   assert.ok(dialog.getByText(/4 teaching entries/))
   assert.ok(dialog.getByText(/Import into B · Target/))
   assert.ok(dialog.getByText(/Relink them after importing: Card 1/))
   assert.ok(dialog.getByText(/F1/))
   await act(async()=>fireEvent.click(dialog.getByRole('button',{name:'Add this version'})))
-  assert.deepEqual(actions,['preview','apply'])
+  assert.equal(dialog.getByRole('progressbar', { name: /Uploading again to apply/ }).getAttribute('value'), '50')
+  act(uploaded)
+  assert.equal(dialog.getByRole('progressbar', { name: /Saving/ }).hasAttribute('value'), false)
+  await act(async () => respond())
+  assert.ok(dialog.getByRole('alert').textContent?.includes('Write failed'))
+  assert.equal(dialog.queryByRole('progressbar'), null)
+  await act(async()=>fireEvent.click(dialog.getByRole('button',{name:'Add this version'})))
+  assert.deepEqual(actions,['preview','apply','apply'])
+  assert.ok(dialog.getByText('Package applied'))
+  assert.ok(dialog.getByRole('listitem').textContent?.includes('Card 1'))
 })
 
 test('requires revision notes and submits only those notes for the selected course', async () => {
@@ -129,8 +152,8 @@ const releaseForDownload: ReleaseSummary = {
   isActive: true, isEditing: true, isTestSelected: true, hasEditorSnapshot: true,
 }
 
-async function openDownloadHistory(role: 'ADMIN' | 'COURSE_CREATOR') {
-  useKnowledgeStore.setState({ courses: [{ id: 'c1', title: 'Course 1', description: null, externalId: null, createdAt: '', updatedAt: '' }] })
+async function openDownloadHistory(role: 'ADMIN' | 'COURSE_CREATOR', archived = false) {
+  useKnowledgeStore.setState({ courses: [{ ...(archived && { courseStatus: 'archived' as const }), id: 'c1', title: 'Course 1', description: null, externalId: null, createdAt: '', updatedAt: '' }] })
   knowledgeApi.listReleases = async () => [releaseForDownload, {
     ...releaseForDownload, id: 'old', versionTag: 'V1', isActive: false, isEditing: false, isTestSelected: false, hasEditorSnapshot: false,
   }]
@@ -142,6 +165,26 @@ async function openDownloadHistory(role: 'ADMIN' | 'COURSE_CREATOR') {
   fireEvent.click(await screen.findByText('V2'))
   return within(await screen.findByRole('dialog', { name: 'Version history' }))
 }
+
+test('closing history aborts draft download and ignores its late completion', async (t) => {
+  let signal: AbortSignal
+  let finish!: () => void
+  t.mock.method(knowledgeApi, 'exportKnowledgeDraft', async (course, options) => {
+    assert.equal(course, 'c1')
+    signal = options.signal
+    options.progress('draft.zip', 4, 10)
+    await new Promise<void>(resolve => { finish = resolve })
+    return { blob: new Blob(['draft']), filename: 'draft.zip' }
+  })
+  const save = t.mock.method(HTMLAnchorElement.prototype, 'click', () => undefined)
+  const history = await openDownloadHistory('ADMIN', true)
+  fireEvent.click(history.getByRole('button', { name: 'Download current draft' }))
+  assert.equal(history.getByRole('progressbar').getAttribute('value'), '40')
+  fireEvent.click(history.getByRole('button', { name: 'Close' }))
+  assert.equal(signal!.aborted, true)
+  await act(async () => finish())
+  assert.equal(save.mock.callCount(), 0)
+})
 
 test('the same upload control recognises a draft and refreshes the editable workspace', async () => {
   const history = await openDownloadHistory('ADMIN')

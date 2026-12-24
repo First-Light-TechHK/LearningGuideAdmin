@@ -30,6 +30,7 @@ describe('FilesService', () => {
   let service: FilesService;
   const storage = {
     putMedia: jest.fn(),
+    hasMedia: jest.fn(),
     getMedia: jest.fn(),
     removeMedia: jest.fn(),
   };
@@ -54,6 +55,7 @@ describe('FilesService', () => {
 
   beforeEach(() => {
     storage.putMedia.mockReset().mockResolvedValue(undefined);
+    storage.hasMedia.mockReset();
     storage.getMedia.mockReset();
     storage.removeMedia.mockReset();
     prisma.course.findUnique.mockReset().mockResolvedValue({ id: 'course-1' });
@@ -64,6 +66,19 @@ describe('FilesService', () => {
     prisma.release.findMany.mockReset().mockResolvedValue([]);
     prisma.tutorTeachingCard.findMany.mockReset().mockResolvedValue([]);
     service = new FilesService(storage as never, prisma as never);
+  });
+
+  it('checks Tutor images only under their course without reading the bytes', async () => {
+    const asset = '11111111-1111-4111-8111-111111111111.png';
+    storage.hasMedia.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await service.hasImage('c1', asset)).toBe(true);
+    expect(await service.hasImage('c2', asset)).toBe(false);
+    expect(await service.hasImage('c1', '../' + asset)).toBe(false);
+    expect(storage.hasMedia.mock.calls).toEqual([
+      ['knowledge-pages/c1/' + asset],
+      ['knowledge-pages/c2/' + asset],
+    ]);
+    expect(storage.getMedia).not.toHaveBeenCalled();
   });
 
   it('md 文件应本地转换返回 title+markdown（标题=文件名去扩展名）', async () => {

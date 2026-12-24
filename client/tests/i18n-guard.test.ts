@@ -172,6 +172,8 @@ test('后端每一句中文报错都有英文译文（新增报错忘了翻译�
 test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('课程不存在', 'en-GB'), 'The course does not exist.')
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
+  assert.equal(serverText('图片预览超过大小限制', 'en-GB'), 'The image preview exceeds the size limit.')
+  assert.equal(serverText('The image preview exceeds the size limit.', 'zh-CN'), '图片预览超过大小限制')
   assert.equal(serverText('AI 服务暂时不可用，请稍后重试', 'en-GB'), 'The AI service is temporarily unavailable. Try again shortly.')
   assert.equal(serverText('请求过于频繁，请稍后再试', 'en-GB'), 'Too many requests. Please try again later.')
   assert.equal(serverText('AI 导师课程标识无效', 'en-GB'), 'The AI Tutor course identifier is invalid.')

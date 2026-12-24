@@ -11,8 +11,16 @@ import {
   type ResponseAnalysis,
 } from './student-response-analysis';
 import { bareResult } from './application-evidence';
+import {
+  diagnosisRules,
+  diagnosisSchema,
+  readDiagnosis,
+  type Diagnosis,
+  type DiagnosisSources,
+} from './application-diagnosis';
 
 type Plan = ReturnType<typeof planFor>;
+import { linkSchema } from './application-learning-goals';
 const conditions = [
   'no_attempt',
   'incorrect',
@@ -35,6 +43,7 @@ function list(properties: Record<string, unknown>) {
   };
 }
 const fields = {
+  diagnosis: diagnosisSchema,
   answerCondition: { type: 'string', enum: conditions },
   optionalKeys: { type: 'array', items: text },
   demonstrated: list(step),
@@ -51,7 +60,148 @@ export const teachingSchema = {
   required: Object.keys(fields),
   properties: fields,
 };
+// Step grading already has an exact-span audit. Point to it by key instead
+// of asking the model to reproduce the same student text in three places.
+export function batchTeaching(compact: boolean) {
+  const diagnosis = {
+    result: diagnosisSchema.properties.result,
+    key: text,
+    method: diagnosisSchema.properties.method,
+    requiredKeys: { type: 'array', items: text },
+    links: linkSchema,
+    ...(!compact && { checks: diagnosisSchema.properties.checks }),
+  };
+  const properties = {
+    ...fields,
+    diagnosis: {
+      type: 'object',
+      additionalProperties: false,
+      required: Object.keys(diagnosis),
+      properties: diagnosis,
+    },
+    demonstrated: list({ key: text, goal: text }),
+    ...(compact && {
+      gaps: list({
+        key: text,
+        goal: text,
+        kind: { type: 'string', enum: kinds },
+      }),
+    }),
+  };
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  };
+}
+
+export function batchTeachingRules(compact: boolean) {
+  return [
+    'Private teaching covers the entire original answer, including prior keys. answerCondition: correct only for fully justified work, partially_correct for meaningful progress or a correct result without justification, incorrect for no valid progress, no_attempt for no substantive answer.',
+    'optionalKeys only for unshown techniques bypassed by a valid equivalent solution. Never waive explicit requirements. Use supplied keys and teachingGoals. For conclusion_only, unclear or no_attempt leave demonstrated and gaps empty. Otherwise link demonstrated steps to audited student work by key and list only essential gaps, earliest independent error first.',
+    'In teaching.diagnosis assess requested conclusions separately from method. Use correct only for all conclusions correct, partial for some, open for defensible interpretations, unknown for missing evidence or conflicts. Use the key with the corresponding resultEvidence, including prior keys. A method name alone is unshown. The server derives quotes from audit and analysis.',
+    'requiredKeys covers every unmet explicit requirement, including the link from method to conclusion. Exclude optional techniques, proved work and downstream consequences. links is [] unless a genuine logical prerequisite relates two unmet keys. Give before and after keys plus an exact anchor from the question or criteria. Never assume the order of the reference or add a required method.',
+    compact
+      ? 'Keep arrays minimal. The server assembles the summary and remaining checks.'
+      : 'For checks list up to eight essential outstanding keys in prerequisite order with short exact anchors from criteria, reference or task. Exclude optional or proved work. For gaps use a short cause and exact student quote for errors only. Link cardId only for explicit incorrect reasoning contradicted by that correction, otherwise empty.',
+  ].join(' ');
+}
+
+export function teachingIssue(
+  raw: unknown,
+  rows: NonNullable<ApplicationFeedback['dimensions']>,
+) {
+  const value = record(raw),
+    diagnosis = record(value.diagnosis);
+  const known = new Set(rows.map((row) => row.key));
+  if (
+    !Array.isArray(value.optionalKeys) ||
+    !Array.isArray(diagnosis.requiredKeys)
+  )
+    return 'teaching_incomplete';
+  const required = diagnosis.requiredKeys as unknown[],
+    optional = value.optionalKeys as unknown[];
+  if (
+    [...required, ...optional].some(
+      (k) => typeof k !== 'string' || !known.has(k),
+    ) ||
+    required.some((k) => optional.includes(k))
+  )
+    return 'missing_required_goal';
+  if (!conditions.some((c) => c === value.answerCondition))
+    return 'teaching_incomplete';
+  return undefined;
+}
+export function hydrateTeaching(
+  raw: unknown,
+  analysis: ResponseAnalysis | undefined,
+  rows: NonNullable<ApplicationFeedback['dimensions']>,
+  compact: boolean,
+  audit: { key: string; processEvidence: string[] }[] = [],
+) {
+  const value = record(raw);
+  const diagnosis = record(value.diagnosis);
+  const addressed = rows.find(
+    (r) => r.key === diagnosis.key && r.result !== 'unknown',
+  );
+  const matching = rows.filter(
+    (r) => r.result !== 'unknown' && r.evidence === analysis?.claim,
+  );
+  const proof = addressed ?? (matching.length === 1 ? matching[0] : undefined);
+  const required = Array.isArray(diagnosis.requiredKeys)
+    ? diagnosis.requiredKeys
+    : [];
+  return {
+    ...value,
+    ...(Array.isArray(value.optionalKeys) && {
+      optionalKeys: value.optionalKeys.filter(
+        (key: unknown) => !required.includes(key),
+      ),
+    }),
+    ...(value.diagnosis !== undefined && {
+      diagnosis: {
+        quote:
+          addressed?.evidence ??
+          (diagnosis.result === 'unknown' ? '' : (proof?.evidence ?? '')),
+        methodQuote: analysis?.reasoning ?? '',
+        checks: [],
+        ...diagnosis,
+        ...(proof &&
+          !addressed &&
+          diagnosis.quote === undefined &&
+          diagnosis.result !== 'unknown' && { key: proof.key }),
+      },
+    }),
+    demonstrated: Array.isArray(value.demonstrated)
+      ? value.demonstrated.map((item: unknown) => {
+          const step = record(item);
+          const row = rows.find((r) => r.key === step.key);
+          const method = audit.find((r) => r.key === step.key)
+            ?.processEvidence[0];
+          return { quote: method ?? row?.evidence, ...step };
+        })
+      : value.demonstrated,
+    gaps:
+      compact && Array.isArray(value.gaps)
+        ? value.gaps.map((item: unknown) => {
+            const gap = record(item);
+            const row = rows.find((r) => r.key === gap.key);
+            return {
+              quote:
+                gap.kind === 'error' &&
+                row?.evidence === analysis?.incorrectPart
+                  ? row?.evidence
+                  : '',
+              ...gap,
+            };
+          })
+        : value.gaps,
+  };
+}
 export const teachingRules = [
+  'Be concise. Use empty arrays when there are no matching items. If answerForm is conclusion_only, no_attempt or unclear, leave demonstrated and gaps empty. Do not repeat the reference or the grading rubric.',
+  diagnosisRules,
   'The private teaching object covers the original submission as a whole, including prior accepted keys. Use only supplied dimension keys. No extra public dimensions.',
   'answerCondition: no_attempt for no substantive attempt, incorrect for no valid progress, partially_correct for meaningful progress or a correct result without sound justification, correct only for a complete justified answer.',
   'optionalKeys lists only unshown abilities bypassed by a valid equivalent solution. Never waive an explicitly required step. Record demonstrated steps with key, goal and exact short quote from studentAnswer.',
@@ -62,6 +212,7 @@ export const teachingRules = [
 type Step = { key: string; goal: string; quote: string };
 type Gap = Step & { kind: string; cause: string; cardId: string };
 export type Teaching = {
+  diagnosis?: Diagnosis;
   version: 'teaching.v1';
   answerForm?: string;
   scope: string;
@@ -108,6 +259,7 @@ export function readTeaching(
   restore = false,
   cards: SocraticMisunderstanding[] = [],
   analysis?: ResponseAnalysis,
+  sources?: DiagnosisSources,
 ): Teaching | undefined {
   if (
     input.teachingVersion !== 'teaching.v1' ||
@@ -243,7 +395,18 @@ export function readTeaching(
         ? 'partially_correct'
         : 'incorrect'
       : condition;
+  const diagnosis = readDiagnosis(
+    data.diagnosis,
+    input.answer,
+    input.question,
+    feedback,
+    optionalKeys,
+    sources,
+    restore,
+    analysis,
+  );
   return {
+    ...(diagnosis && { diagnosis }),
     version: 'teaching.v1',
     ...(answerForm && { answerForm }),
     scope,
