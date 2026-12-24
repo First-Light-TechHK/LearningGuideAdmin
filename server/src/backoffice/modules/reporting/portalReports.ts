@@ -12,14 +12,31 @@ export class ReportError extends Error {
   }
 }
 
+const accessDenied = () => new ReportError(503, 'REPORTING_ACCESS_DENIED');
+const timeout = () => new ReportError(504, 'REPORTING_TIMEOUT');
+const invalidResponse = () =>
+  new ReportError(502, 'REPORTING_INVALID_RESPONSE');
+
 const send = portalTransport({
-  disconnected: () => new ReportError(503, 'REPORTING_NOT_CONNECTED'),
-  unavailable: (status = 502) =>
-    new ReportError(status, 'REPORTING_UNAVAILABLE'),
-  problem(code) {
+  disconnected: (reason) =>
+    reason === 'rejected'
+      ? accessDenied()
+      : new ReportError(503, 'REPORTING_NOT_CONNECTED'),
+  unavailable: (status) =>
+    status === 504 ? timeout() : new ReportError(502, 'REPORTING_UNREACHABLE'),
+  responseFailure: (reason) =>
+    reason === 'timeout' ? timeout() : invalidResponse(),
+  problem(code, _detail, status) {
+    // Gateways can reject the request without a Portal JSON error.
+    if (status === 504) return timeout();
+    if (status === 401 || status === 403) return accessDenied();
     switch (code) {
       case 'validation_failed':
         return new ReportError(400, 'INVALID_INPUT', 'Invalid reporting query');
+      case 'analytics_query_failed':
+      case 'analytics_invalid_result':
+      case 'analytics_coverage_incomplete':
+      case 'reporting_sources_failed':
       case 'analytics_unavailable':
       case 'orders_unavailable':
       case 'students_unavailable':
@@ -30,6 +47,12 @@ const send = portalTransport({
   },
 });
 
-export function readPortalReport(report: Report, params: URLSearchParams) {
-  return send('GET', `/reporting/${report}?${params.toString()}`);
+export async function readPortalReport(
+  report: Report,
+  params: URLSearchParams,
+) {
+  const data = await send('GET', `/reporting/${report}?${params.toString()}`);
+  // Every report, including legacy and unverified periods, carries a daily series.
+  if (!Array.isArray(data.daily)) throw invalidResponse();
+  return data;
 }

@@ -558,9 +558,12 @@ for (const locale of LOCALES) {
     let scenario = 'normal'
     const { context, page } = await open(locale, {
       '/api/reporting/students': () => scenario === 'error'
-        ? fail(503, 'UNAVAILABLE', 'source unavailable')
+        ? fail(504, 'REPORTING_TIMEOUT', 'source unavailable')
         : ok({ ...studentReport, todayRegistrations: scenario === 'zero' ? 0 : 12 }),
       '/api/reporting/course-views': () => {
+        if (scenario === 'unverified') return ok({ ...reportBase, coverageStatus: 'unavailable',
+          coverageReason: 'ANALYTICS_NO_VERIFIED_DATA', totalViews: null, uniqueViewers: null, coursesViewed: null,
+          courses: [], daily: dates.map(date => ({ date, views: null })) })
         const empty = scenario === 'empty'
         return ok({ ...reportBase, totalViews: empty ? 0 : 6, uniqueViewers: empty ? 0 : 3, coursesViewed: empty ? 0 : 1,
           courses: empty ? [] : [{ courseId: 'c1', courseName: 'Modelling Life', totalViews: 6, uniqueViewers: 3 }],
@@ -616,14 +619,23 @@ for (const locale of LOCALES) {
       scenario = 'error'
       await reportButton(page, 0).click()
       await verify(page, locale, 'reporting', 'error', [
-        ['.reportPage div[role=status] p', 'reporting.unavailable'],
-        ['.reportPage div[role=status] button', 'reporting.retry'],
+        ['.reportPage .reportNotice[role=status] span', 'reporting.diagnostics.REPORTING_TIMEOUT'],
+        literal('.reportPage .reportNotice code', 'diagnostic', 'REPORTING_TIMEOUT'),
+        ['.reportPage .reportNotice + button', 'reporting.retry'],
       ])
       scenario = 'zero'
-      await page.locator('.reportPage div[role=status] button').click()
+      await page.locator('.reportPage .reportNotice + button').click()
       await verify(page, locale, 'reporting', 'retry-zero', [
         literal('.reportPage p:has(time)', 'reporting.today+todayHint', `${label('today')} · 0 · 2026-12-11 ${label('todayHint')}`),
       ])
+      scenario = 'unverified'
+      await reportButton(page, 1).click()
+      await verify(page, locale, 'reporting', 'unverified-empty', [
+        ['.reportPage .reportNotice[role=status] span', 'reporting.diagnostics.ANALYTICS_NO_VERIFIED_DATA'],
+        literal('.reportPage .reportNotice code', 'diagnostic', 'ANALYTICS_NO_VERIFIED_DATA'),
+        literal('.reportKpi:first-child dd', 'unknown-count', '—'),
+      ])
+      await expectOneLanguage(page, locale, 'reporting diagnosis')
     } finally {
       await context.close()
     }
