@@ -104,6 +104,7 @@ const VERSIONS = [{ id: 'v1', versionNo: 1, versionLabel: 'V1.0', versionSeries:
 const HISTORY = { items: [{ id: 'h1', time: WHEN, operator: 'Olive', action: 'PUBLISH', versionNo: 1, detail: { versionLabel: 'V1.0' } }], total: 1, page: 1, pages: 1 }
 const POPULAR = { items: [], publishedAt: WHEN, publishedBy: 'Olive' }
 const BANNER = { enabled: false, courseId: null, localized: null, publishedAt: WHEN, publishedBy: 'Olive', invalid: false, course: null }
+const HOMEPAGE = { enabled: false, slides: null, publishedAt: WHEN, publishedBy: 'Olive' }
 const KS_COURSE = { id: 'k1', title: 'Modelling Life', description: null, externalId: 'modelling-life', createdAt: WHEN, updatedAt: WHEN }
 
 async function open(locale, overrides = {}) {
@@ -127,6 +128,7 @@ async function open(locale, overrides = {}) {
     if (path === '/api/backoffice/courses/c1/history') return route.fulfill(ok(HISTORY))
     if (path === '/api/backoffice/operations/popular-courses') return route.fulfill(ok(POPULAR))
     if (path === '/api/backoffice/operations/discovery-banner') return route.fulfill(ok(BANNER))
+    if (path === '/api/backoffice/operations/homepage-banners') return route.fulfill(ok(HOMEPAGE))
     if (path === '/api/courses') return route.fulfill(ok([KS_COURSE]))
     if (path === '/api/courses/k1') return route.fulfill(ok({ ...KS_COURSE, pages: [] }))
     if (path === '/api/courses/k1/releases') return route.fulfill(ok([{ id: 'r1', versionTag: 'V1.0', revisionNotes: 'Modelling Life', createdAt: WHEN, isActive: true, isTestSelected: false, isEditing: false }]))
@@ -473,8 +475,9 @@ async function publishedDate(page, locale) {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai',
   }).format(new Date(WHEN))
   const label = locale === 'zh-CN' ? '最近发布' : 'Last published'
+  const operator = locale === 'zh-CN' ? '操作人' : 'Operator'
   await verify(page, locale, 'operations', 'published-date', [
-    ['.tableScroll + p', 'legacy.publishDate', 'text', {}, label + ': ' + formatted],
+    ['.tableScroll + p', 'legacy.publishDate', 'text', {}, label + ': ' + formatted + ' · ' + operator + ': Olive'],
   ], { opposite: true })
 }
 
