@@ -337,13 +337,16 @@ export class CommerceCoursesService {
       });
     // Retain the default-language fields for older BackOffice clients.
     const shaped = withDefaultLanguageTests(course);
+    const sandbox = customLessonNumberingEnabled();
     // 完成度和 Publish 门禁用同一条路径（先拍快照再算），详情里看到的就是发布时会判的。
     const completeness = await this.publishing.completenessForDraft(course.id, tx);
     return {
       ...shaped,
       lessons: shaped.lessons.map((lesson, index) => ({
         ...lesson,
-        lessonNumber: effectiveLessonNumber(lesson),
+        // Sandbox 的显示序号来自 Lesson Number；其它环境就是列表位置 sortOrder，
+        // 导入的自定义 Lesson ID（如 L009 / INTRO）不能把显示的课时序号带偏。
+        lessonNumber: sandbox ? effectiveLessonNumber(lesson) : lesson.sortOrder,
         // Keep legacy sparse drafts readable without mutating them on GET.
         exhibits: lesson.exhibits.map((exhibit, position) => ({
           ...exhibit,

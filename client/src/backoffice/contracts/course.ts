@@ -114,7 +114,7 @@ export type Lesson = {
   id: string;
   code: string;
   sortOrder: number;
-  /** 服务端按 Lesson ID 尾部数字派生的有效编号（所有环境都返回）。 */
+  /** 显示序号：非 Sandbox 取 sortOrder；Sandbox 取按 Lesson ID 派生的有效 Lesson Number。 */
   lessonNumber?: number;
   localizations: LessonLocalization[];
   exhibits: Exhibit[];

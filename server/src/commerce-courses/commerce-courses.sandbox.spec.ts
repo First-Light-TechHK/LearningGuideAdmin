@@ -1114,12 +1114,12 @@ describe('lesson reorder validation and failure handling', () => {
 });
 
 describe('detail derives lessonNumber in every environment', () => {
-  it('returns the trailing number from the lesson code or falls back to sortOrder', async () => {
-    useEnv('DEV');
-    const lessons = [
-      { id: 'l1', code: 'L003', sortOrder: 3 },
-      { id: 'l2', code: 'INTRO', sortOrder: 7 },
-    ].map((lesson) => ({
+  function detailService(
+    env: 'DEV' | 'SANDBOX',
+    lessons: Array<{ id: string; code: string; sortOrder: number }>,
+  ) {
+    useEnv(env);
+    const rows = lessons.map((lesson) => ({
       ...lesson,
       localizations: [],
       exhibits: [],
@@ -1138,7 +1138,7 @@ describe('detail derives lessonNumber in every environment', () => {
           category: null,
           defaultContentLanguage: 'en-GB',
           learningLanguages: ['en-GB'],
-          lessons,
+          lessons: rows,
         }),
       },
     };
@@ -1146,11 +1146,34 @@ describe('detail derives lessonNumber in every environment', () => {
       $transaction: jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx)),
     };
     const publishing = { completenessForDraft: jest.fn().mockResolvedValue({}) };
-    const service = new CommerceCoursesService(prisma as never, {} as never, publishing as never);
+    return new CommerceCoursesService(
+      prisma as never,
+      {} as never,
+      publishing as never,
+    );
+  }
+
+  async function detailNumbers(service: CommerceCoursesService) {
     const detail = (await service.detail('c1')) as unknown as {
       lessons: Array<{ lessonNumber: number }>;
     };
-    expect(detail.lessons.map((lesson) => lesson.lessonNumber)).toEqual([3, 7]);
+    return detail.lessons.map((lesson) => lesson.lessonNumber);
+  }
+
+  it('uses sortOrder outside Sandbox even when the Lesson ID has a custom code', async () => {
+    const service = detailService('DEV', [
+      { id: 'l1', code: 'L009', sortOrder: 2 },
+      { id: 'l2', code: 'INTRO', sortOrder: 7 },
+    ]);
+    expect(await detailNumbers(service)).toEqual([2, 7]);
+  });
+
+  it('keeps the effective Lesson Number inside Sandbox', async () => {
+    const service = detailService('SANDBOX', [
+      { id: 'l1', code: 'S001-L05', sortOrder: 2 },
+      { id: 'l2', code: 'S001-L01', sortOrder: 9 },
+    ]);
+    expect(await detailNumbers(service)).toEqual([5, 1]);
   });
 });
 
