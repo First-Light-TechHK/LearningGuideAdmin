@@ -11,6 +11,7 @@ import type {
   PopularCourses,
 } from '../contracts/course';
 import { boRequest } from '../lib/api';
+import { courseFailureNotice } from '../lib/courseErrors';
 import { localizedName } from '../lib/i18n/localized';
 import { useResizableColumns } from '../components/resizableColumns';
 import { liveStatusLabel } from './course-editor/shared-utils';
@@ -117,7 +118,7 @@ export function OperationsPage() {
       setPopular(result.data);
       setNotice(courseText(locale, 'operations.ui.popularCoursesSavedPublishMake'));
     } else {
-      setNotice(`Save failed: ${result.error}`);
+      setNotice(courseFailureNotice(locale, courseText(locale, 'operations.ui.saveFailed'), result));
     }
   }
 
@@ -133,7 +134,7 @@ export function OperationsPage() {
       setNotice(courseText(locale, 'operations.ui.publishedEffectiveImmediatelyInEnvironment'));
       await load();
     } else {
-      setNotice(`Publish failed: ${result.error}`);
+      setNotice(courseFailureNotice(locale, courseText(locale, 'operations.ui.publishFailed'), result));
     }
   }
 
@@ -150,7 +151,7 @@ export function OperationsPage() {
       setBanner(result.data);
       setNotice(courseText(locale, 'operations.ui.bannerSavedPublishMakeLive'));
     } else {
-      setNotice(`Save failed: ${result.error}`);
+      setNotice(courseFailureNotice(locale, courseText(locale, 'operations.ui.saveFailed'), result));
     }
   }
 
@@ -182,7 +183,7 @@ export function OperationsPage() {
         </div>
       </header>
 
-      {notice && <p role="status" style={{ padding: 10, background: /fail|error|invalid/i.test(notice) ? '#FDECEC' : '#F3F7FF', borderRadius: 8, marginTop: 14 }}>{notice}</p>}
+      {notice && <p role="status" style={{ padding: 10, background: /fail|error|invalid|失败|错误/i.test(notice) ? '#FDECEC' : '#F3F7FF', borderRadius: 8, marginTop: 14 }}>{notice}</p>}
 
       {tab === 'popular' && popular && (
         <div style={card}>
