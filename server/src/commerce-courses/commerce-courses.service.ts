@@ -1348,34 +1348,111 @@ export class CommerceCoursesService {
         message: 'lessonIds must be a list of distinct lesson ids',
       });
     }
-    // 只动本课程的课时：别的课程的课时 id 或不存在�?id 整批拒绝�?04），不留半截排序
-    await runCourseWrite(this.prisma, id, async (tx) => {
-      const active = await tx.lesson.findMany({
-        where: { courseId: id, archivedAt: null },
-        select: { id: true },
-      });
-      const activeIds = new Set(active.map((row) => row.id));
-      if (lessonIds.some((lessonId) => !activeIds.has(lessonId))) {
-        throw new NotFoundException({
-          code: 'LESSON_NOT_FOUND',
-          message: 'Lesson not found',
+    // 只动本课程的课时：别的课程的课时 id、不存在或已归档的 id 整批拒绝（404），
+    // 不留半截排序；同顺序且编号已对齐时不写库。
+    await runCourseWrite(
+      this.prisma,
+      id,
+      async (tx) => {
+        const lessons = await tx.lesson.findMany({
+          where: { courseId: id },
+          select: {
+            id: true,
+            code: true,
+            sortOrder: true,
+            archivedAt: true,
+            createdAt: true,
+          },
         });
-      }
-      // 要给出全部启用课时的新顺序：缺一个就 400，不留半截排序。
-      if (lessonIds.length !== activeIds.size) {
-        throw new BadRequestException({
-          code: 'LESSON_ORDER_INCOMPLETE',
-          message: 'List every lesson of the course exactly once.',
-          details: { expected: activeIds.size, received: lessonIds.length },
+        const active = lessons
+          .filter((lesson) => !lesson.archivedAt)
+          .sort(
+            (a, b) =>
+              a.sortOrder - b.sortOrder ||
+              (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) ||
+              a.id.localeCompare(b.id),
+          );
+        const activeById = new Map(
+          active.map((lesson) => [lesson.id, lesson]),
+        );
+        if (lessonIds.some((lessonId) => !activeById.has(lessonId))) {
+          throw new NotFoundException({
+            code: 'LESSON_NOT_FOUND',
+            message: 'Lesson not found',
+          });
+        }
+        // 要给出全部启用课时的新顺序：缺一个就 400，不留半截排序。
+        if (lessonIds.length !== active.length) {
+          throw new BadRequestException({
+            code: 'LESSON_ORDER_INCOMPLETE',
+            message: 'List every lesson of the course exactly once.',
+            details: { expected: active.length, received: lessonIds.length },
+          });
+        }
+        // 槽位只取启用课时：当前的 Lesson ID（含导入的自定义 code），
+        // 归档课时保留原 code 不参与、不复用。
+        const slotCodes = active.map((lesson) => lesson.code);
+        const targets = lessonIds.map((lessonId, index) => {
+          const current = activeById.get(lessonId)!;
+          return {
+            id: lessonId,
+            previousCode: current.code,
+            previousSortOrder: current.sortOrder,
+            code: slotCodes[index],
+            sortOrder: index + 1,
+          };
         });
-      }
-      for (const [index, lessonId] of lessonIds.entries()) {
-        await tx.lesson.update({
-          where: { id: lessonId },
-          data: { sortOrder: index + 1 },
-        });
-      }
-    }, revision);
+        const changed = targets.filter(
+          (target) =>
+            target.code !== target.previousCode ||
+            target.sortOrder !== target.previousSortOrder,
+        );
+        if (changed.length === 0) return false;
+        try {
+          // 两阶段写入：先给需要换号的课时写临时占位码，避开 UNIQUE(courseId, code)
+          // 在互换编号时的瞬时冲突，再统一写最终 code / sortOrder。
+          const codeChanges = changed.filter(
+            (target) => target.code !== target.previousCode,
+          );
+          if (codeChanges.length > 0) {
+            const used = new Set(lessons.map((lesson) => lesson.code));
+            for (const target of targets) used.add(target.code);
+            for (const target of codeChanges) {
+              const placeholder = temporaryLessonCode(target.id, used);
+              used.add(placeholder);
+              await tx.lesson.update({
+                where: { id: target.id },
+                data: { code: placeholder },
+              });
+            }
+          }
+          for (const target of changed) {
+            await tx.lesson.update({
+              where: { id: target.id },
+              data:
+                target.code === target.previousCode
+                  ? { sortOrder: target.sortOrder }
+                  : { code: target.code, sortOrder: target.sortOrder },
+            });
+          }
+        } catch (error) {
+          if (
+            error instanceof Prisma.PrismaClientKnownRequestError &&
+            error.code === 'P2002'
+          ) {
+            throw new ConflictException({
+              code: 'LESSON_CODE_DUPLICATE',
+              message: 'Lesson IDs conflict with existing lessons.',
+              details: { field: 'code' },
+            });
+          }
+          throw error;
+        }
+        return true;
+      },
+      revision,
+      { hasChanges: (changed: boolean) => changed },
+    );
     return this.detail(id);
   }
 

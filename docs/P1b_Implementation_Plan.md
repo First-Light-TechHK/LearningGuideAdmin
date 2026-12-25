@@ -56,7 +56,7 @@
 
 ## 2. 关键实现决策
 1. **工作区行 = 草稿**：Publish 时生成不可变快照；线上展示（Portal / 学员预览线上模式 / 导出）读快照，保证保存草稿不改变线上。
-2. **Lesson ID**：课程包以 `Lesson.code` 作为跨环境稳定 ID；导入已有课程时按 code 复用 Lesson 行 ID。
+2. **Lesson ID**：课程包以 `Lesson.code` 作为跨环境稳定 ID；导入已有课程时按 code 复用 Lesson 行 ID。**2026-12-25 拖拽重排口径**：拖拽/↑↓ 会按槽位重排 `Lesson.code`（非 Sandbox 在启用课时现有 code 槽位内轮换，归档 code 不复用），重排后需重新导出/发布才对外生效。
 3. **试看/价格不入快照**：Restore / Delete draft 只覆盖内容，不覆盖试看与价格。
 4. **History**：只记录 PRD §21 明确的操作（Publish / Delete draft / Restore / Export / Import / Change status / Operations publish / Create course）。
 5. **软删除**：Lesson 用 `archivedAt`；删除后 ID 不复用，发布后才从线上消失。

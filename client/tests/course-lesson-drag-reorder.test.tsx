@@ -1,7 +1,7 @@
-// PRD 12.2：Lesson 列表支持拖拽排序，序号按新顺序自动生成。
+// PRD 12.2：Lesson 列表支持拖拽排序；拖拽后 Lesson ID 跟着新顺序重排。
 // 这里用 CourseEditorPage + 假 BackOffice Server 模拟浏览器原生拖拽事件：
 // 拖起某行手柄放到目标行上，应把完整的新顺序提交给 PUT /lessons/reorder，
-// 重载后列表顺序与 1..N 序号都来自服务器。
+// 重载后列表顺序、列表序号、Lesson ID 与详情标题都来自服务器。
 import './support/dom'
 
 import assert from 'node:assert/strict'
@@ -29,6 +29,7 @@ function threeLessonCourse(): CourseDetail {
     lesson.id = `lesson-${index + 1}`
     lesson.code = `L00${index + 1}`
     lesson.sortOrder = index + 1
+    lesson.lessonNumber = index + 1
     for (const localization of lesson.localizations) {
       localization.lessonId = lesson.id
       localization.title = localization.language === 'zh-CN' ? title.zh : title.en
@@ -43,11 +44,13 @@ type EditorServer = {
   reorderPath: string
   current: () => CourseDetail
   restore: () => void
+  setReorderNoop: (value: boolean) => void
 }
 
-function installEditorServer(initial: CourseDetail): EditorServer {
+function installEditorServer(initial: CourseDetail, sandbox: boolean): EditorServer {
   const fake = installFakeServer()
   let current = structuredClone(initial)
+  let reorderNoop = false
   const base = `/api/backoffice/courses/${initial.id}`
   const reorderPath = `${base}/lessons/reorder`
 
@@ -62,17 +65,27 @@ function installEditorServer(initial: CourseDetail): EditorServer {
     data: { imageBytes: 20_000_000, videoBytes: 500_000_000, audioBytes: 10_000_000, pdfBytes: 20_000_000, modelBytes: 25_000_000, chunkSize: 5_000_000 },
   })
   fake.on('PUT', reorderPath, (call) => {
+    // 同顺序且编号已对齐时服务端不升 revision，直接返回当前详情。
+    if (reorderNoop) return { data: structuredClone(current) }
     const { lessonIds } = call.body as { lessonIds: string[] }
     const byId = new Map(current.lessons.map((lesson) => [lesson.id, lesson]))
+    const active = [...current.lessons].sort((a, b) => a.sortOrder - b.sortOrder)
+    const slotCodes = active.map((lesson) => lesson.code)
     const reordered = lessonIds.map((id, index) => {
       const lesson = byId.get(id)
       if (!lesson) throw new Error(`unknown lesson id ${id}`)
-      return { ...lesson, sortOrder: index + 1 }
+      return { ...lesson, code: slotCodes[index], sortOrder: index + 1, lessonNumber: index + 1 }
     })
     current = { ...current, revision: (current.revision ?? 0) + 1, lessons: reordered }
     return { data: structuredClone(current) }
   })
-  return { fake, reorderPath, current: () => current, restore: () => fake.restore() }
+  return {
+    fake,
+    reorderPath,
+    current: () => current,
+    restore: () => fake.restore(),
+    setReorderNoop: (value: boolean) => { reorderNoop = value },
+  }
 }
 
 let server: EditorServer | null = null
@@ -104,11 +117,14 @@ function renderEditor(detail: CourseDetail): EditorServer {
 const rows = () => screen.getAllByTestId('lesson-row')
 const handles = () => screen.getAllByTestId('lesson-drag-handle')
 const codes = () => rows().map((row) => row.getAttribute('data-lesson-code'))
+const ids = () => rows().map((row) => row.getAttribute('data-lesson-id'))
+const labels = () => rows().map((row) => row.querySelector('button')?.textContent ?? '')
 
-test('dragging a lesson onto another row submits the complete new order and reloads the numbering', async () => {
+test('dragging a lesson onto another row submits the complete new order and reassigns Lesson IDs outside Sandbox', async () => {
   const editor = renderEditor(threeLessonCourse())
   fireEvent.click(await screen.findByTestId('course-tab-content'))
   await waitFor(() => assert.equal(rows().length, 3))
+  assert.deepEqual(ids(), ['lesson-1', 'lesson-2', 'lesson-3'])
   assert.deepEqual(codes(), ['L001', 'L002', 'L003'])
 
   // 拖到自己身上不提交请求。
@@ -126,14 +142,19 @@ test('dragging a lesson onto another row submits the complete new order and relo
   const [reorder] = editor.fake.callsTo('PUT', editor.reorderPath)
   assert.deepEqual(reorder.body, { lessonIds: ['lesson-3', 'lesson-1', 'lesson-2'] }, 'the reorder API receives every lesson id exactly once')
 
-  await waitFor(() => assert.deepEqual(codes(), ['L003', 'L001', 'L002']), 'the list comes back in the server order')
-  const labels = rows().map((row) => row.querySelector('button')?.textContent ?? '')
-  assert.match(labels[0], /^1\. Third lesson/, 'numbering is regenerated from the new order')
-  assert.match(labels[1], /^2\. First lesson/)
-  assert.match(labels[2], /^3\. Second lesson/)
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-3', 'lesson-1', 'lesson-2']), 'the list comes back in the server order')
+  await waitFor(() => assert.deepEqual(codes(), ['L001', 'L002', 'L003']), 'Lesson IDs follow the new slot order')
+  const rowLabels = labels()
+  assert.match(rowLabels[0], /^1\. Third lesson/, 'numbering is regenerated from the new order')
+  assert.match(rowLabels[1], /^2\. First lesson/)
+  assert.match(rowLabels[2], /^3\. Second lesson/)
+
+  // 原来选中的 lesson-1 现在排第 2，详情标题与 Lesson ID 输入框同步刷新。
+  assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 2 · First lesson/)
+  assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'L002')
 })
 
-test('the up/down buttons still reorder lessons after the drag-aware refactor', async () => {
+test('the up/down buttons still reorder lessons and realign Lesson IDs after the drag-aware refactor', async () => {
   const editor = renderEditor(threeLessonCourse())
   fireEvent.click(await screen.findByTestId('course-tab-content'))
   await waitFor(() => assert.equal(rows().length, 3))
@@ -143,5 +164,41 @@ test('the up/down buttons still reorder lessons after the drag-aware refactor', 
   await waitFor(() => assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 1))
   const [reorder] = editor.fake.callsTo('PUT', editor.reorderPath)
   assert.deepEqual(reorder.body, { lessonIds: ['lesson-2', 'lesson-1', 'lesson-3'] })
-  await waitFor(() => assert.deepEqual(codes(), ['L002', 'L001', 'L003']))
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-2', 'lesson-1', 'lesson-3']))
+  await waitFor(() => assert.deepEqual(codes(), ['L001', 'L002', 'L003']))
+  assert.match(labels()[0], /^1\. Second lesson/)
+  assert.match(labels()[1], /^2\. First lesson/)
+  assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 2 · First lesson/)
+  assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'L002')
 })
+
+test('a reorder that leaves the revision unchanged does not lock the editor in review, and later moves still commit', async () => {
+  const editor = renderEditor(threeLessonCourse())
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  await waitFor(() => assert.equal(rows().length, 3))
+
+  // 服务端判定为 no-op：返回当前详情，revision 不前进。
+  editor.setReorderNoop(true)
+  fireEvent.dragStart(handles()[2])
+  fireEvent.dragOver(rows()[0])
+  fireEvent.drop(rows()[0])
+  await waitFor(() => assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 1))
+
+  // 没有 revision 前进就不该确认写入：不挂待复核态，Versions 入口保持可用。
+  await waitFor(() => assert.equal(screen.queryByTestId('course-publication-guard'), null))
+  assert.equal(screen.getByTestId('course-tab-versions').hasAttribute('disabled'), false)
+  assert.equal(screen.getByText(/Go to Versions/, { selector: 'button' }).hasAttribute('disabled'), false)
+  assert.deepEqual(ids(), ['lesson-1', 'lesson-2', 'lesson-3'])
+
+  // 之后 ↑↓ 仍能正常提交并接受新 revision 的详情。
+  editor.setReorderNoop(false)
+  fireEvent.click(screen.getByTestId('lesson-move-down'))
+  await waitFor(() => assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 2))
+  assert.deepEqual(editor.fake.callsTo('PUT', editor.reorderPath)[1].body, { lessonIds: ['lesson-2', 'lesson-1', 'lesson-3'] })
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-2', 'lesson-1', 'lesson-3']))
+  await waitFor(() => assert.deepEqual(codes(), ['L001', 'L002', 'L003']))
+  await waitFor(() => assert.equal(screen.queryByTestId('course-publication-guard'), null))
+  assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 2 · First lesson/)
+  assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'L002')
+})
+

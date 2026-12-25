@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import { CommerceCoursesService } from './commerce-courses.service';
@@ -520,6 +520,43 @@ function lessonService(options: {
   return { service, tx, prisma, state };
 }
 
+type LessonUpdateCall = {
+  where: { id: string };
+  data: Record<string, unknown>;
+};
+
+function lessonUpdateCalls(tx: ReturnType<typeof lessonService>['tx']) {
+  return tx.lesson.update.mock.calls as unknown as Array<[LessonUpdateCall]>;
+}
+
+/** Reorder may only change Lesson.code / Lesson.sortOrder, never lesson content or child rows. */
+function expectOnlyLessonOrderWrites(tx: ReturnType<typeof lessonService>['tx']) {
+  const calls = lessonUpdateCalls(tx);
+  expect(calls.length).toBeGreaterThan(0);
+  for (const [call] of calls) {
+    expect(
+      Object.keys(call.data).every(
+        (key) => key === 'code' || key === 'sortOrder',
+      ),
+    ).toBe(true);
+  }
+  expect(tx.lesson.create).not.toHaveBeenCalled();
+  expect(tx.lesson.updateMany).not.toHaveBeenCalled();
+  expect(tx.lessonLocalization.upsert).not.toHaveBeenCalled();
+  expect(tx.lessonLegacyWrite.upsert).not.toHaveBeenCalled();
+  const courseCalls = tx.commerceCourse.update.mock.calls as unknown as Array<
+    [{ data: Record<string, unknown> }]
+  >;
+  for (const [call] of courseCalls) {
+    // The generic write wrapper only stamps draft state; no course content fields.
+    expect(
+      Object.keys(call.data).every(
+        (key) => key === 'hasDraft' || key === 'lifecycleStatus',
+      ),
+    ).toBe(true);
+  }
+}
+
 describe('Sandbox lesson create rules', () => {
   it.each([undefined, null, '', 'abc', 0, 1.5, 10000])(
     'rejects missing or invalid lessonNumber %p before opening a transaction',
@@ -748,24 +785,229 @@ describe('Sandbox lesson delete and reorder rules', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
-  it('keeps reorder working outside Sandbox', async () => {
-    const { service, tx } = lessonService({
+});
+
+describe('lesson reorder outside Sandbox', () => {
+  it('moves the active Lesson ID slots with the new order and leaves no temporary code', async () => {
+    const { service, tx, state } = lessonService({
+      env: 'DEV',
+      courseCode: 'C001',
+      lessons: [
+        { id: 'l1', code: 'L001', sortOrder: 1 },
+        { id: 'l2', code: 'L002', sortOrder: 2 },
+        { id: 'l3', code: 'L003', sortOrder: 3 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l3', 'l1', 'l2'], noopRevision);
+    expect(
+      state.lessons.map((lesson) => [lesson.id, lesson.code, lesson.sortOrder]),
+    ).toEqual([
+      ['l1', 'L002', 2],
+      ['l2', 'L003', 3],
+      ['l3', 'L001', 1],
+    ]);
+    const ordered = [...state.lessons].sort(
+      (a, b) => a.sortOrder - b.sortOrder,
+    );
+    expect(ordered.map((lesson) => [lesson.id, lesson.code])).toEqual([
+      ['l3', 'L001'],
+      ['l1', 'L002'],
+      ['l2', 'L003'],
+    ]);
+    expect(state.lessons.some((lesson) => lesson.code.startsWith('~tmp-'))).toBe(
+      false,
+    );
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('assigns only the active Lesson ID slots and never touches archived lessons', async () => {
+    const archivedAt = new Date('2026-01-01T00:00:00Z');
+    const { service, tx, state } = lessonService({
+      env: 'DEV',
+      lessons: [
+        { id: 'l1', code: 'L001', sortOrder: 1 },
+        { id: 'l2', code: 'L002', sortOrder: 2, archivedAt },
+        { id: 'l3', code: 'L003', sortOrder: 2 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l3', 'l1'], noopRevision);
+    expect(state.lessons.find((lesson) => lesson.id === 'l3')).toMatchObject({
+      code: 'L001',
+      sortOrder: 1,
+    });
+    expect(state.lessons.find((lesson) => lesson.id === 'l1')).toMatchObject({
+      code: 'L003',
+      sortOrder: 2,
+    });
+    const archived = state.lessons.find((lesson) => lesson.id === 'l2');
+    expect(archived).toMatchObject({ code: 'L002', sortOrder: 2 });
+    expect(archived?.archivedAt).toBe(archivedAt);
+    const activeCodes = state.lessons
+      .filter((lesson) => !lesson.archivedAt)
+      .map((lesson) => lesson.code)
+      .sort();
+    expect(activeCodes).toEqual(['L001', 'L003']);
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('rotates imported custom Lesson IDs without adding or dropping codes', async () => {
+    const { service, tx, state } = lessonService({
+      env: 'DEV',
+      lessons: [
+        { id: 'l1', code: 'LS-3', sortOrder: 1 },
+        { id: 'l2', code: 'LS-1', sortOrder: 2 },
+        { id: 'l3', code: 'LS-2', sortOrder: 3 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l3', 'l1', 'l2'], noopRevision);
+    expect(state.lessons.find((lesson) => lesson.id === 'l3')).toMatchObject({
+      code: 'LS-3',
+      sortOrder: 1,
+    });
+    expect(state.lessons.find((lesson) => lesson.id === 'l1')).toMatchObject({
+      code: 'LS-1',
+      sortOrder: 2,
+    });
+    expect(state.lessons.find((lesson) => lesson.id === 'l2')).toMatchObject({
+      code: 'LS-2',
+      sortOrder: 3,
+    });
+    expect(new Set(state.lessons.map((lesson) => lesson.code))).toEqual(
+      new Set(['LS-3', 'LS-1', 'LS-2']),
+    );
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('is a no-op when the order is unchanged and already aligned', async () => {
+    const { service, tx, prisma } = lessonService({
       env: 'DEV',
       lessons: [
         { id: 'l1', code: 'L001', sortOrder: 1 },
         { id: 'l2', code: 'L002', sortOrder: 2 },
+        { id: 'l3', code: 'L003', sortOrder: 3 },
       ],
     });
-    await service.reorderLessons('c1', ['l2', 'l1'], noopRevision);
-    expect(tx.lesson.update).toHaveBeenCalledWith({
-      where: { id: 'l2' },
-      data: { sortOrder: 1 },
-    });
-    expect(tx.lesson.update).toHaveBeenCalledWith({
-      where: { id: 'l1' },
-      data: { sortOrder: 2 },
-    });
+    await service.reorderLessons('c1', ['l1', 'l2', 'l3'], noopRevision);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.lesson.update).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
   });
+});
+
+describe('lesson reorder validation and failure handling', () => {
+  it.each(['DEV'])(
+    'rejects malformed lesson id lists before opening a transaction (%s)',
+    async (env) => {
+      const { service, prisma } = lessonService({
+        env,
+        lessons: [{ id: 'l1', code: env === 'SANDBOX' ? 'S001-L01' : 'L001', sortOrder: 1 }],
+      });
+      await expect(
+        service.reorderLessons('c1', ['l1', 'l1'], noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_ORDER_INVALID' } });
+      await expect(
+        service.reorderLessons('c1', null as never, noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_ORDER_INVALID' } });
+      await expect(
+        service.reorderLessons('c1', ['l1', 7] as never, noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_ORDER_INVALID' } });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['DEV'])(
+    'rejects archived, foreign, missing and incomplete lists without writing (%s)',
+    async (env) => {
+      const sandbox = env === 'SANDBOX';
+      const code = (n: number) => (sandbox ? `S001-L0${n}` : `L00${n}`);
+      const archivedAt = new Date('2026-01-01T00:00:00Z');
+      const { service, tx } = lessonService({
+        env,
+        courseCode: 'S001',
+        lessons: [
+          { id: 'l1', code: code(1), sortOrder: 1 },
+          { id: 'l3', code: code(3), sortOrder: 3 },
+          { id: 'l2', code: code(2), sortOrder: 2, archivedAt },
+          { id: 'other', code: sandbox ? 'S002-L01' : 'L001', sortOrder: 1, courseId: 'c2' },
+        ],
+      });
+      await expect(
+        service.reorderLessons('c1', ['l1', 'l2'], noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_NOT_FOUND' } });
+      await expect(
+        service.reorderLessons('c1', ['l1', 'other'], noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_NOT_FOUND' } });
+      await expect(
+        service.reorderLessons('c1', ['l1', 'missing'], noopRevision),
+      ).rejects.toMatchObject({ response: { code: 'LESSON_NOT_FOUND' } });
+      await expect(
+        service.reorderLessons('c1', ['l1'], noopRevision),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'LESSON_ORDER_INCOMPLETE',
+          details: { expected: 2, received: 1 },
+        },
+      });
+      expect(tx.lesson.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['DEV'])(
+    'maps a P2002 code race during the final writes to 409 LESSON_CODE_DUPLICATE (%s)',
+    async (env) => {
+      const sandbox = env === 'SANDBOX';
+      const { service, tx } = lessonService({
+        env,
+        courseCode: 'S001',
+        lessons: [
+          { id: 'l1', code: sandbox ? 'S001-L01' : 'L001', sortOrder: 1 },
+          { id: 'l2', code: sandbox ? 'S001-L02' : 'L002', sortOrder: 2 },
+        ],
+      });
+      const original = tx.lesson.update.getMockImplementation()!;
+      let calls = 0;
+      tx.lesson.update.mockImplementation((args: Parameters<typeof original>[0]) => {
+        calls += 1;
+        // Two placeholder writes happen first; fail the first final write.
+        if (calls === 3) return Promise.reject(p2002());
+        return original(args);
+      });
+      await expect(
+        service.reorderLessons('c1', ['l2', 'l1'], noopRevision),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'LESSON_CODE_DUPLICATE',
+          details: { field: 'code' },
+        },
+      });
+      expect(calls).toBe(3);
+    },
+  );
+
+  it.each(['DEV'])(
+    'checks the course revision before any lesson read or write (%s)',
+    async (env) => {
+      const sandbox = env === 'SANDBOX';
+      const { service, tx } = lessonService({
+        env,
+        lessons: [
+          { id: 'l1', code: sandbox ? 'S001-L01' : 'L001', sortOrder: 1 },
+          { id: 'l2', code: sandbox ? 'S001-L02' : 'L002', sortOrder: 2 },
+        ],
+      });
+      const stale: LegacyRevision = jest
+        .fn()
+        .mockRejectedValue(
+          new ConflictException({ code: 'COURSE_STALE', message: 'stale' }),
+        );
+      await expect(
+        service.reorderLessons('c1', ['l2', 'l1'], stale),
+      ).rejects.toMatchObject({ response: { code: 'COURSE_STALE' } });
+      expect(stale).toHaveBeenCalledWith(tx, 'c1', 'check-only');
+      expect(tx.lesson.findMany).not.toHaveBeenCalled();
+      expect(tx.lesson.update).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('detail derives lessonNumber in every environment', () => {

@@ -650,11 +650,13 @@ export function CourseContentSection({
 
   async function submitLessonOrder(ordered: string[]) {
     // 顺序接口要的是全部课时的新顺序（缺一个就整批拒绝），所以发完整列表。
+    // 同顺序且编号已对齐时服务端不升 revision：只有 revision 前进才确认写入并重载，
+    // 否则会把编辑器卡在待复核状态。
     const result = await changeContent('lesson-order', () => boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/reorder`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(lessonOrderBody(ordered)),
-    }));
+    }), (data) => course.revision == null || (data.revision ?? 0) !== course.revision);
     if (!result.success) reportFailure(courseText(locale, 'course.content.reorderFailed'), result);
     return result;
   }
