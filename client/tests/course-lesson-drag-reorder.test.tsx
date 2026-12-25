@@ -1,4 +1,4 @@
-// PRD 12.2：Lesson 列表支持拖拽排序；拖拽后 Lesson ID 跟着新顺序重排。
+// PRD 12.2：Lesson 列表支持拖拽排序；非 Sandbox 与 Sandbox 都把 Lesson ID/编号跟着新顺序重排。
 // 这里用 CourseEditorPage + 假 BackOffice Server 模拟浏览器原生拖拽事件：
 // 拖起某行手柄放到目标行上，应把完整的新顺序提交给 PUT /lessons/reorder，
 // 重载后列表顺序、列表序号、Lesson ID 与详情标题都来自服务器。
@@ -13,6 +13,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type { CourseDetail } from '../src/backoffice/contracts/course'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
+import { rememberEnvironment } from '../src/backoffice/lib/capabilities'
 import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
 import { employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
@@ -36,6 +37,17 @@ function threeLessonCourse(): CourseDetail {
     }
     return lesson
   })
+  return detail
+}
+
+function sandboxThreeLessonCourse(): CourseDetail {
+  const detail = threeLessonCourse()
+  detail.code = 'S001'
+  for (const [index, lesson] of detail.lessons.entries()) {
+    lesson.code = `S001-L0${index + 1}`
+    lesson.sortOrder = index + 1
+    lesson.lessonNumber = index + 1
+  }
   return detail
 }
 
@@ -69,6 +81,18 @@ function installEditorServer(initial: CourseDetail, sandbox: boolean): EditorSer
     if (reorderNoop) return { data: structuredClone(current) }
     const { lessonIds } = call.body as { lessonIds: string[] }
     const byId = new Map(current.lessons.map((lesson) => [lesson.id, lesson]))
+    if (sandbox) {
+      const active = [...current.lessons].sort((a, b) => (a.lessonNumber ?? 0) - (b.lessonNumber ?? 0))
+      const slots = active.map((lesson) => lesson.lessonNumber ?? 0)
+      const reordered = lessonIds.map((id, index) => {
+        const lesson = byId.get(id)
+        if (!lesson) throw new Error(`unknown lesson id ${id}`)
+        const number = slots[index]
+        return { ...lesson, lessonNumber: number, code: `S001-L${String(number).padStart(2, '0')}`, sortOrder: number }
+      })
+      current = { ...current, revision: (current.revision ?? 0) + 1, lessons: reordered }
+      return { data: structuredClone(current) }
+    }
     const active = [...current.lessons].sort((a, b) => a.sortOrder - b.sortOrder)
     const slotCodes = active.map((lesson) => lesson.code)
     const reordered = lessonIds.map((id, index) => {
@@ -92,16 +116,18 @@ let server: EditorServer | null = null
 
 beforeEach(() => {
   window.sessionStorage.clear()
+  rememberEnvironment(null)
 })
 
 afterEach(() => {
   cleanup()
   server?.restore()
   server = null
+  rememberEnvironment(null)
 })
 
-function renderEditor(detail: CourseDetail): EditorServer {
-  server = installEditorServer(detail)
+function renderEditor(detail: CourseDetail, sandbox = false): EditorServer {
+  server = installEditorServer(detail, sandbox)
   render(
     <MemoryRouter initialEntries={[`/en-GB/course/${detail.id}`]}>
       <EmployeeContext.Provider value={employee('ADMIN')}>
@@ -202,3 +228,52 @@ test('a reorder that leaves the revision unchanged does not lock the editor in r
   assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'L002')
 })
 
+test('Sandbox exposes drag and up/down reorder, rotates Lesson Numbers and Lesson IDs, and keeps the Lesson Number editor', async () => {
+  rememberEnvironment({ customLessonNumberingEnabled: true })
+  const editor = renderEditor(sandboxThreeLessonCourse(), true)
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  await waitFor(() => assert.equal(rows().length, 3))
+  assert.equal(handles().length, 3, 'Sandbox renders a drag handle on every row')
+  assert.ok(screen.getByTestId('lesson-move-up'))
+  assert.ok(screen.getByTestId('lesson-move-down'))
+  assert.ok(screen.getByTestId('lesson-number-editor'))
+  assert.deepEqual(codes(), ['S001-L01', 'S001-L02', 'S001-L03'])
+  assert.match(labels()[0], /^1\. First lesson/)
+
+  // 拖到自己身上不提交请求。
+  fireEvent.dragStart(handles()[2])
+  fireEvent.dragOver(rows()[2])
+  fireEvent.drop(rows()[2])
+  assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 0)
+
+  // 把最后一课拖到第一行：槽位 1,2,3 按新顺序重新分配。
+  fireEvent.dragStart(handles()[2])
+  fireEvent.dragOver(rows()[0])
+  fireEvent.drop(rows()[0])
+  await waitFor(() => assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 1))
+  const [reorder] = editor.fake.callsTo('PUT', editor.reorderPath)
+  assert.deepEqual(reorder.body, { lessonIds: ['lesson-3', 'lesson-1', 'lesson-2'] })
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-3', 'lesson-1', 'lesson-2']))
+  await waitFor(() => assert.deepEqual(codes(), ['S001-L01', 'S001-L02', 'S001-L03']))
+  assert.match(labels()[0], /^1\. Third lesson/)
+  assert.match(labels()[1], /^2\. First lesson/)
+  assert.match(labels()[2], /^3\. Second lesson/)
+  assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 2 · First lesson/)
+  assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'S001-L02')
+  assert.equal(screen.getByTestId('lesson-number-input').getAttribute('value'), '2')
+  assert.ok(screen.getByTestId('lesson-number-editor'), 'Lesson Number editing remains available in Sandbox')
+
+  // ↑↓ 走同一个 reorder 接口；当前选中的 lesson-1 再往下移一位。
+  fireEvent.click(screen.getByTestId('lesson-move-down'))
+  await waitFor(() => assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 2))
+  const down = editor.fake.callsTo('PUT', editor.reorderPath)[1]
+  assert.deepEqual(down.body, { lessonIds: ['lesson-3', 'lesson-2', 'lesson-1'] })
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-3', 'lesson-2', 'lesson-1']))
+  await waitFor(() => assert.deepEqual(codes(), ['S001-L01', 'S001-L02', 'S001-L03']))
+  assert.match(labels()[0], /^1\. Third lesson/)
+  assert.match(labels()[1], /^2\. Second lesson/)
+  assert.match(labels()[2], /^3\. First lesson/)
+  assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 3 · First lesson/)
+  assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'S001-L03')
+  assert.equal(screen.getByTestId('lesson-number-input').getAttribute('value'), '3')
+})

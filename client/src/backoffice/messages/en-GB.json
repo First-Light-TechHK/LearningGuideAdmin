@@ -545,7 +545,6 @@
       "LESSON_NOT_FOUND": "This lesson no longer exists. Reload the course to see the current lessons.",
       "LESSON_ORDER_INCOMPLETE": "The new order must list every lesson once ({received} of {expected} were sent). Reload the course and try again.",
       "LESSON_ORDER_INVALID": "The lesson order is not valid. Reload the course and try again.",
-      "LESSON_REORDER_DISABLED": "Lesson order follows Lesson Number in Sandbox.",
       "LESSON_ID_IMMUTABLE": "A Lesson ID cannot be changed.",
       "LESSON_CODE_DUPLICATE": "A lesson with this ID already exists in the course.",
       "LESSON_NUMBER_DUPLICATE": "This Lesson Number is already used in this course (including deleted lessons). Choose a different number.",

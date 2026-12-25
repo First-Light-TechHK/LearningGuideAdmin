@@ -1306,8 +1306,8 @@ export class CommerceCoursesService {
       });
     }
     // 试看行不删：线上版本里这节课还在，试看设置要到 Publish 才一起变；
-    // Sandbox 的 Lesson 编号不重排，archived 行保留原编号；其它环境剩下启用课时
-    // 位置重排为 1..N，不留空档。
+    // 删除时 Sandbox 的 Lesson 编号不重排，archived 行保留原编号；其它环境剩下启用课时
+    // 位置重排为 1..N，不留空档（拖拽重排另见 reorderLessons）。
     if (customLessonNumberingEnabled()) {
       const course = await tx.commerceCourse.findUniqueOrThrow({
         where: { id },
@@ -1332,12 +1332,6 @@ export class CommerceCoursesService {
   }
 
   async reorderLessons(id: string, lessonIds: string[], revision?: LegacyRevision) {
-    if (customLessonNumberingEnabled()) {
-      throw new BadRequestException({
-        code: 'LESSON_REORDER_DISABLED',
-        message: 'Lesson order follows Lesson Number in Sandbox.',
-      });
-    }
     if (
       !Array.isArray(lessonIds) ||
       lessonIds.some((lessonId) => typeof lessonId !== 'string') ||
@@ -1348,6 +1342,7 @@ export class CommerceCoursesService {
         message: 'lessonIds must be a list of distinct lesson ids',
       });
     }
+    const sandbox = customLessonNumberingEnabled();
     // 只动本课程的课时：别的课程的课时 id、不存在或已归档的 id 整批拒绝（404），
     // 不留半截排序；同顺序且编号已对齐时不写库。
     await runCourseWrite(
@@ -1366,12 +1361,19 @@ export class CommerceCoursesService {
         });
         const active = lessons
           .filter((lesson) => !lesson.archivedAt)
-          .sort(
-            (a, b) =>
+          .sort((a, b) => {
+            if (sandbox) {
+              const byNumber =
+                effectiveLessonNumber(a) - effectiveLessonNumber(b);
+              if (byNumber !== 0) return byNumber;
+              return a.sortOrder - b.sortOrder || a.id.localeCompare(b.id);
+            }
+            return (
               a.sortOrder - b.sortOrder ||
               (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) ||
-              a.id.localeCompare(b.id),
-          );
+              a.id.localeCompare(b.id)
+            );
+          });
         const activeById = new Map(
           active.map((lesson) => [lesson.id, lesson]),
         );
@@ -1389,17 +1391,33 @@ export class CommerceCoursesService {
             details: { expected: active.length, received: lessonIds.length },
           });
         }
-        // 槽位只取启用课时：当前的 Lesson ID（含导入的自定义 code），
-        // 归档课时保留原 code 不参与、不复用。
-        const slotCodes = active.map((lesson) => lesson.code);
+        let courseCode: string | undefined;
+        if (sandbox) {
+          const course = await tx.commerceCourse.findUniqueOrThrow({
+            where: { id },
+            select: { code: true },
+          });
+          courseCode = course.code;
+        }
+        // 槽位只取启用课时：非 Sandbox 是当前的 Lesson ID（含导入的自定义 code），
+        // Sandbox 是当前的 Lesson Number（缺号/归档号不参与，不生成也不抢）。
+        const slotCodes = sandbox
+          ? undefined
+          : active.map((lesson) => lesson.code);
+        const slotNumbers = sandbox
+          ? active.map((lesson) => effectiveLessonNumber(lesson))
+          : undefined;
         const targets = lessonIds.map((lessonId, index) => {
           const current = activeById.get(lessonId)!;
+          const number = slotNumbers?.[index];
           return {
             id: lessonId,
             previousCode: current.code,
             previousSortOrder: current.sortOrder,
-            code: slotCodes[index],
-            sortOrder: index + 1,
+            code: sandbox
+              ? formatLessonId(courseCode!, number!)
+              : slotCodes![index],
+            sortOrder: sandbox ? number! : index + 1,
           };
         });
         const changed = targets.filter(

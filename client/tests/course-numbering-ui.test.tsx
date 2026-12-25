@@ -95,7 +95,7 @@ function stubPrompts(answers: Array<string | null>) {
   window.prompt = (() => answers[index++] ?? null) as typeof window.prompt
 }
 
-test('Sandbox UI sorts and labels lessons by Lesson Number, hides reorder, and creates with lessonNumber', async () => {
+test('Sandbox UI sorts and labels lessons by Lesson Number, exposes reorder controls, and creates with lessonNumber', async () => {
   rememberEnvironment({ customLessonNumberingEnabled: true })
   const detail = sandboxCourse()
   const server = renderEditor(detail)
@@ -122,8 +122,9 @@ test('Sandbox UI sorts and labels lessons by Lesson Number, hides reorder, and c
     const rows = await screen.findAllByTestId('lesson-row')
     assert.match(rows[0].textContent ?? '', /^1\. Lesson one/)
     assert.match(rows[1].textContent ?? '', /^3\. Lesson three/)
-    assert.equal(screen.queryByTestId('lesson-move-up'), null)
-    assert.equal(screen.queryByTestId('lesson-move-down'), null)
+    assert.equal(screen.getAllByTestId('lesson-drag-handle').length, rows.length)
+    assert.ok(screen.getByTestId('lesson-move-up'))
+    assert.ok(screen.getByTestId('lesson-move-down'))
     const saveLessonNumber = screen.getByTestId('save-lesson-number')
     assert.equal(saveLessonNumber.style.whiteSpace, 'nowrap', 'Save Lesson Number must stay on one line')
     assert.equal(saveLessonNumber.style.flexShrink, '0', 'Save Lesson Number must not shrink into wrapped text')

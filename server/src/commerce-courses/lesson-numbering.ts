@@ -8,8 +8,10 @@ export { formatCourseCodeForPrefix } from './code-allocator';
 export type NumberedCategoryPrefix = 'S' | 'E' | 'W';
 
 /**
- * Sandbox 允许课程专家按自己的顺序编号；其它环境保持原有自动编号/排序行为。
+ * Sandbox 允许课程专家按自己的顺序编号；其它环境保持自动分配的 Lesson ID。
  * 单测通过 APP_ENV 控制，见 backoffice/lib/env.ts。
+ * 拖拽重排后两种环境都把 Lesson ID 跟着新顺序重排：非 Sandbox 用当前启用课时的
+ * Lesson ID 槽位，Sandbox 用当前启用课时的 Lesson Number 槽位。
  */
 export function customLessonNumberingEnabled(): boolean {
   return appEnvName() === 'SANDBOX';

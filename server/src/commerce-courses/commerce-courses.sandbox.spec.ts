@@ -772,19 +772,6 @@ describe('Sandbox lesson delete and reorder rules', () => {
     expect(state.lessons.find((lesson) => lesson.id === 'l3')?.sortOrder).toBe(2);
   });
 
-  it('disables reorder in Sandbox before validation or touching the database', async () => {
-    const { service, prisma } = lessonService({ env: 'SANDBOX' });
-    await expect(
-      service.reorderLessons('c1', ['a', 'a'], noopRevision),
-    ).rejects.toMatchObject({
-      response: {
-        code: 'LESSON_REORDER_DISABLED',
-        message: 'Lesson order follows Lesson Number in Sandbox.',
-      },
-    });
-    expect(prisma.$transaction).not.toHaveBeenCalled();
-  });
-
 });
 
 describe('lesson reorder outside Sandbox', () => {
@@ -894,8 +881,124 @@ describe('lesson reorder outside Sandbox', () => {
   });
 });
 
+describe('lesson reorder inside Sandbox', () => {
+  it('reassigns the active Lesson Number slots and Lesson IDs to the new order', async () => {
+    const { service, tx, state } = lessonService({
+      env: 'SANDBOX',
+      courseCode: 'S001',
+      lessons: [
+        { id: 'l1', code: 'S001-L01', sortOrder: 1 },
+        { id: 'l2', code: 'S001-L02', sortOrder: 2 },
+        { id: 'l3', code: 'S001-L03', sortOrder: 3 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l3', 'l1', 'l2'], noopRevision);
+    expect(
+      state.lessons.map((lesson) => [lesson.id, lesson.code, lesson.sortOrder]),
+    ).toEqual([
+      ['l1', 'S001-L02', 2],
+      ['l2', 'S001-L03', 3],
+      ['l3', 'S001-L01', 1],
+    ]);
+    expect(state.lessons.some((lesson) => lesson.code.startsWith('~tmp-'))).toBe(
+      false,
+    );
+    const ordered = [...state.lessons].sort(
+      (a, b) => a.sortOrder - b.sortOrder,
+    );
+    expect(ordered.map((lesson) => [lesson.code, effectiveLessonNumber(lesson)])).toEqual([
+      ['S001-L01', 1],
+      ['S001-L02', 2],
+      ['S001-L03', 3],
+    ]);
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('keeps missing Lesson Numbers and archived rows untouched', async () => {
+    const archivedAt = new Date('2026-01-01T00:00:00Z');
+    const { service, tx, state } = lessonService({
+      env: 'SANDBOX',
+      courseCode: 'S001',
+      lessons: [
+        { id: 'l1', code: 'S001-L02', sortOrder: 2 },
+        { id: 'l2', code: 'S001-L05', sortOrder: 5 },
+        { id: 'l3', code: 'S001-L03', sortOrder: 3, archivedAt },
+        { id: 'l4', code: 'S001-L01', sortOrder: 1, archivedAt },
+      ],
+    });
+    await service.reorderLessons('c1', ['l2', 'l1'], noopRevision);
+    expect(state.lessons.find((lesson) => lesson.id === 'l2')).toMatchObject({
+      code: 'S001-L02',
+      sortOrder: 2,
+    });
+    expect(state.lessons.find((lesson) => lesson.id === 'l1')).toMatchObject({
+      code: 'S001-L05',
+      sortOrder: 5,
+    });
+    const archivedThree = state.lessons.find((lesson) => lesson.id === 'l3');
+    expect(archivedThree).toMatchObject({ code: 'S001-L03', sortOrder: 3 });
+    expect(archivedThree?.archivedAt).toBe(archivedAt);
+    const archivedOne = state.lessons.find((lesson) => lesson.id === 'l4');
+    expect(archivedOne).toMatchObject({ code: 'S001-L01', sortOrder: 1 });
+    expect(archivedOne?.archivedAt).toBe(archivedAt);
+    const activeCodes = state.lessons
+      .filter((lesson) => !lesson.archivedAt)
+      .map((lesson) => lesson.code)
+      .sort();
+    expect(activeCodes).toEqual(['S001-L02', 'S001-L05']);
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('keeps the remaining active number slots when a lesson is archived', async () => {
+    const archivedAt = new Date('2026-01-01T00:00:00Z');
+    const { service, tx, state } = lessonService({
+      env: 'SANDBOX',
+      courseCode: 'S001',
+      lessons: [
+        { id: 'l1', code: 'S001-L02', sortOrder: 2 },
+        { id: 'l2', code: 'S001-L05', sortOrder: 5, archivedAt },
+        { id: 'l3', code: 'S001-L03', sortOrder: 3 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l3', 'l1'], noopRevision);
+    expect(state.lessons.find((lesson) => lesson.id === 'l3')).toMatchObject({
+      code: 'S001-L02',
+      sortOrder: 2,
+    });
+    expect(state.lessons.find((lesson) => lesson.id === 'l1')).toMatchObject({
+      code: 'S001-L03',
+      sortOrder: 3,
+    });
+    const archived = state.lessons.find((lesson) => lesson.id === 'l2');
+    expect(archived).toMatchObject({ code: 'S001-L05', sortOrder: 5 });
+    expect(archived?.archivedAt).toBe(archivedAt);
+    const activeCodes = state.lessons
+      .filter((lesson) => !lesson.archivedAt)
+      .map((lesson) => lesson.code)
+      .sort();
+    expect(activeCodes).toEqual(['S001-L02', 'S001-L03']);
+    expectOnlyLessonOrderWrites(tx);
+  });
+
+  it('is a no-op when the order and Lesson Numbers are already aligned', async () => {
+    const { service, tx, prisma } = lessonService({
+      env: 'SANDBOX',
+      courseCode: 'S001',
+      lessons: [
+        { id: 'l1', code: 'S001-L01', sortOrder: 1 },
+        { id: 'l2', code: 'S001-L02', sortOrder: 2 },
+        { id: 'l3', code: 'S001-L03', sortOrder: 3 },
+      ],
+    });
+    await service.reorderLessons('c1', ['l1', 'l2', 'l3'], noopRevision);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.lesson.update).not.toHaveBeenCalled();
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+});
+
 describe('lesson reorder validation and failure handling', () => {
-  it.each(['DEV'])(
+  it.each(['DEV', 'SANDBOX'])(
     'rejects malformed lesson id lists before opening a transaction (%s)',
     async (env) => {
       const { service, prisma } = lessonService({
@@ -915,7 +1018,7 @@ describe('lesson reorder validation and failure handling', () => {
     },
   );
 
-  it.each(['DEV'])(
+  it.each(['DEV', 'SANDBOX'])(
     'rejects archived, foreign, missing and incomplete lists without writing (%s)',
     async (env) => {
       const sandbox = env === 'SANDBOX';
@@ -952,7 +1055,7 @@ describe('lesson reorder validation and failure handling', () => {
     },
   );
 
-  it.each(['DEV'])(
+  it.each(['DEV', 'SANDBOX'])(
     'maps a P2002 code race during the final writes to 409 LESSON_CODE_DUPLICATE (%s)',
     async (env) => {
       const sandbox = env === 'SANDBOX';
@@ -984,7 +1087,7 @@ describe('lesson reorder validation and failure handling', () => {
     },
   );
 
-  it.each(['DEV'])(
+  it.each(['DEV', 'SANDBOX'])(
     'checks the course revision before any lesson read or write (%s)',
     async (env) => {
       const sandbox = env === 'SANDBOX';

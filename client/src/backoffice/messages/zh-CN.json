@@ -545,7 +545,6 @@
       "LESSON_NOT_FOUND": "这个课时已不存在。请重新载入课程查看当前的课时。",
       "LESSON_ORDER_INCOMPLETE": "新的顺序必须列出每个课时一次（发送了 {received} 个，共 {expected} 个）。请重新载入课程后再试。",
       "LESSON_ORDER_INVALID": "课时顺序无效。请重新载入课程后再试。",
-      "LESSON_REORDER_DISABLED": "沙盒的课时顺序由课时编号决定。",
       "LESSON_ID_IMMUTABLE": "课时 ID 不能修改。",
       "LESSON_CODE_DUPLICATE": "课程里已有相同 ID 的课时。",
       "LESSON_NUMBER_DUPLICATE": "本课程已使用过这个课时编号（包括已删除的课时），请换一个编号。",

@@ -796,7 +796,7 @@ export function CourseContentSection({
   };
 
   const narrow = useNarrowLayout();
-  const lessonDragEnabled = !busy && canEdit && sortedLessons.length > 1 && !customNumbering;
+  const lessonDragEnabled = !busy && canEdit && sortedLessons.length > 1;
   /** 丢弃本地草稿：删掉存储记录，把当前 section 重置到最新服务器快照（不发任何服务器请求）。 */
   function discardDraft() {
     if (draftIdentity) removeDraft(draftIdentity);
@@ -880,42 +880,40 @@ export function CourseContentSection({
           const dropTarget = dropLessonId === lesson.id && !dragging;
           return (
             <div key={lesson.id} style={{ display: 'flex', alignItems: 'stretch', gap: 4, marginBottom: 6 }}>
-              {!customNumbering && (
-                <span
-                  data-testid="lesson-drag-handle"
-                  draggable={lessonDragEnabled}
-                  aria-hidden="true"
-                  title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
-                  onDragStart={(event) => {
-                    if (!lessonDragEnabled) {
-                      event.preventDefault();
-                      return;
-                    }
-                    dragLessonRef.current = lesson.id;
-                    if (event.dataTransfer) {
-                      event.dataTransfer.effectAllowed = 'move';
-                      event.dataTransfer.setData('text/plain', lesson.id);
-                    }
-                    setDragLessonId(lesson.id);
-                    setDropLessonId(null);
-                  }}
-                  onDragEnd={clearLessonDrag}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flex: '0 0 auto',
-                    width: 16,
-                    color: '#94A3B8',
-                    fontSize: 12,
-                    letterSpacing: -2,
-                    cursor: lessonDragEnabled ? 'grab' : 'default',
-                    userSelect: 'none',
-                  }}
-                >
-                  ⋮⋮
-                </span>
-              )}
+              <span
+                data-testid="lesson-drag-handle"
+                draggable={lessonDragEnabled}
+                aria-hidden="true"
+                title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
+                onDragStart={(event) => {
+                  if (!lessonDragEnabled) {
+                    event.preventDefault();
+                    return;
+                  }
+                  dragLessonRef.current = lesson.id;
+                  if (event.dataTransfer) {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', lesson.id);
+                  }
+                  setDragLessonId(lesson.id);
+                  setDropLessonId(null);
+                }}
+                onDragEnd={clearLessonDrag}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flex: '0 0 auto',
+                  width: 16,
+                  color: '#94A3B8',
+                  fontSize: 12,
+                  letterSpacing: -2,
+                  cursor: lessonDragEnabled ? 'grab' : 'default',
+                  userSelect: 'none',
+                }}
+              >
+                ⋮⋮
+              </span>
               <div
                 data-testid="lesson-row"
                 data-lesson-id={lesson.id}
@@ -1015,12 +1013,8 @@ export function CourseContentSection({
                 <Chip tone={activeLesson.applicationTest ? 'green' : 'grey'}>{courseText(locale, 'course.content.application')} {activeLesson.applicationTest ? '✓' : '—'}</Chip>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {!customNumbering && (
-                  <>
-                    <button type="button" data-testid="lesson-move-up" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(-1)}>↑</button>
-                    <button type="button" data-testid="lesson-move-down" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(1)}>↓</button>
-                  </>
-                )}
+                <button type="button" data-testid="lesson-move-up" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(-1)}>↑</button>
+                <button type="button" data-testid="lesson-move-down" style={{ ...buttonStyle, padding: '4px 8px' }} disabled={busy} onClick={() => void moveLesson(1)}>↓</button>
                 <button type="button" style={{ ...dangerBtn, padding: '4px 8px' }} disabled={busy} onClick={() => void deleteLesson()}>{courseText(locale, 'course.content.remove')}</button>
               </div>
             </div>
