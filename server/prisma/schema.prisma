@@ -1524,21 +1524,37 @@ model PopularCourseEntry {
 }
 
 model DiscoveryBanner {
-  id          String   @id @default("singleton")
-  enabled     Boolean  @default(false)
-  courseId    String?
-  localized   Json?
-  publishedAt DateTime?
-  publishedBy String?  @db.Uuid
-  updatedAt   DateTime @updatedAt
+  id                 String    @id @default("singleton")
+  enabled            Boolean   @default(false)
+  courseId           String?
+  localized          Json?
+  publishedEnabled   Boolean   @default(false)
+  publishedCourseId  String?
+  publishedLocalized Json?
+  publishedAt        DateTime?
+  publishedBy        String?   @db.Uuid
+  updatedAt          DateTime  @updatedAt
 }
 
 /** Popular Courses 运营位的发布状态（与 Discovery Banner 各自 Publish）。 */
 model PopularCoursesState {
-  id          String   @id @default("singleton")
-  publishedAt DateTime?
-  publishedBy String?  @db.Uuid
-  updatedAt   DateTime @updatedAt
+  id             String    @id @default("singleton")
+  publishedItems Json?
+  publishedAt    DateTime?
+  publishedBy    String?   @db.Uuid
+  updatedAt      DateTime  @updatedAt
+}
+
+/** 首页轮播 Banner 运营位（singleton）：固定 3 个槽位，working 与已发布快照分离。 */
+model HomepageBanner {
+  id               String    @id @default("singleton")
+  enabled          Boolean   @default(false)
+  slides           Json?
+  publishedEnabled Boolean   @default(false)
+  publishedSlides  Json?
+  publishedAt      DateTime?
+  publishedBy      String?   @db.Uuid
+  updatedAt        DateTime  @updatedAt
 }
 
 model CoursePackageJob {

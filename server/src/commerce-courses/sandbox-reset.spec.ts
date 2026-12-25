@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment */
+import { Prisma } from '@prisma/client';
+
 import type { CommerceCourseConfig } from './commerce.config';
 import {
   DEFAULT_SANDBOX_RESET_SCOPE,
@@ -39,6 +41,9 @@ function makePrisma(): AnyPrisma {
     },
     popularCourseEntry: {
       deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    popularCoursesState: {
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     discoveryBanner: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     coursePlan: { deleteMany: jest.fn().mockResolvedValue({ count: 2 }) },
@@ -318,6 +323,24 @@ describe('SandboxResetService.execute', () => {
     expect(prisma.coursePackageJob.deleteMany).toHaveBeenCalled();
     expect(storage.clearStagingRoot).toHaveBeenCalled();
     expect(storage.clearCourseMediaRoot).toHaveBeenCalled();
+    expect(prisma.popularCoursesState.updateMany).toHaveBeenCalledWith({
+      data: {
+        publishedItems: Prisma.DbNull,
+        publishedAt: null,
+        publishedBy: null,
+      },
+    });
+    expect(prisma.discoveryBanner.updateMany).toHaveBeenCalledWith({
+      data: {
+        courseId: null,
+        enabled: false,
+        publishedEnabled: false,
+        publishedCourseId: null,
+        publishedLocalized: Prisma.DbNull,
+        publishedAt: null,
+        publishedBy: null,
+      },
+    });
     expect(prisma.coursePlan.deleteMany).toHaveBeenCalled();
     expect(prisma.commerceCourse.deleteMany).toHaveBeenCalled();
     expect(prisma.courseCodeCounter.deleteMany).toHaveBeenCalled();
@@ -462,6 +485,51 @@ describe('SandboxResetService.execute', () => {
 
     expect(prisma.courseCodeCounter.deleteMany).not.toHaveBeenCalled();
     expect(prisma.commerceCourse.deleteMany).toHaveBeenCalled();
+  });
+
+  it('keeps published operations snapshots when courses are not in scope', async () => {
+    const prisma = makePrisma();
+    prisma.sandboxResetJob.findUnique.mockResolvedValue(
+      job({ ...DEFAULT_SANDBOX_RESET_SCOPE, courses: false }),
+    );
+    const service = new SandboxResetService(
+      prisma as never,
+      makeStorage() as never,
+      makeConfig(),
+      makeLock(prisma) as never,
+    );
+
+    await service.execute('job-1');
+
+    expect(prisma.commerceCourse.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.popularCoursesState.updateMany).not.toHaveBeenCalled();
+    expect(prisma.discoveryBanner.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('clears published Popular and Banner snapshots with courses scope and keeps report keys', async () => {
+    const prisma = makePrisma();
+    prisma.sandboxResetJob.findUnique.mockResolvedValue(
+      job(DEFAULT_SANDBOX_RESET_SCOPE),
+    );
+    const service = new SandboxResetService(
+      prisma as never,
+      makeStorage() as never,
+      makeConfig(),
+      makeLock(prisma) as never,
+    );
+
+    await service.execute('job-1');
+
+    const last = prisma.sandboxResetJob.update.mock.calls.at(-1)[0];
+    expect(last.data.status).toBe('SUCCEEDED');
+    expect(last.data.report.database).toMatchObject({
+      popularEntries: 1,
+      bannersCleared: 1,
+      coursePlans: 2,
+      courses: 1,
+    });
+    expect(prisma.popularCoursesState.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.discoveryBanner.updateMany).toHaveBeenCalledTimes(1);
   });
 
   it('records pre-existing dangling references in the report', async () => {

@@ -463,6 +463,22 @@ export type DiscoveryBanner = {
   } | null;
 };
 
+export type HomepageSlide = {
+  title: string;
+  text: string;
+  cta: string;
+  href: string;
+};
+
+export type HomepageSlides = Record<'en-GB' | 'zh-CN', HomepageSlide[]>;
+
+export type HomepageBanners = {
+  enabled: boolean;
+  slides: HomepageSlides;
+  publishedAt: string | null;
+  publishedBy: string | null;
+};
+
 export function strings(value: unknown): string[] {
   return Array.isArray(value)
     ? value

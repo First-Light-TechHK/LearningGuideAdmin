@@ -1,6 +1,8 @@
 import { NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 
 import { CommerceCoursesService } from './commerce-courses.service';
+import { OperationsService } from './operations.service';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
 import { runCourseWrite } from './course-write';
 
@@ -18,6 +20,10 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
       },
       popularCourseEntry: {
         deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      popularCoursesState: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        update: jest.fn().mockResolvedValue({}),
       },
       discoveryBanner: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -79,9 +85,21 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
     expect(tx.popularCourseEntry.deleteMany).toHaveBeenCalledWith({
       where: { courseId: 'course-1' },
     });
-    expect(tx.discoveryBanner.updateMany).toHaveBeenCalledWith({
+    expect(tx.popularCoursesState.findUnique).toHaveBeenCalledWith({
+      where: { id: 'singleton' },
+    });
+    expect(tx.popularCoursesState.update).not.toHaveBeenCalled();
+    expect(tx.discoveryBanner.updateMany).toHaveBeenNthCalledWith(1, {
       where: { courseId: 'course-1' },
       data: { courseId: null, enabled: false },
+    });
+    expect(tx.discoveryBanner.updateMany).toHaveBeenNthCalledWith(2, {
+      where: { publishedCourseId: 'course-1' },
+      data: {
+        publishedEnabled: false,
+        publishedCourseId: null,
+        publishedLocalized: Prisma.DbNull,
+      },
     });
     expect(tx.courseAuthoringActivity.create).toHaveBeenCalledWith({
       data: {
@@ -94,6 +112,269 @@ describe('CommerceCoursesService.archiveCourse (soft-delete)', () => {
           published: true,
         },
       },
+    });
+  });
+
+  it('removes the archived course from the published Popular snapshot while preserving order and publish metadata', async () => {
+    const publishedAt = new Date('2026-12-24T00:00:00.000Z');
+    const { service, tx } = makeDeps({
+      id: 'course-1',
+      code: 'C013',
+      liveStatus: 'ONLINE',
+      liveVersionId: 'ver-1',
+      archivedAt: null,
+    });
+    tx.popularCoursesState.findUnique.mockResolvedValue({
+      id: 'singleton',
+      publishedItems: [
+        { courseId: 'course-0', sortOrder: 0 },
+        { courseId: 'course-1', sortOrder: 1 },
+        { courseId: 'course-2', sortOrder: 2 },
+      ],
+      publishedAt,
+      publishedBy: 'emp-1',
+    });
+
+    await service.archiveCourse('course-1', 'emp-admin');
+
+    expect(tx.popularCoursesState.update).toHaveBeenCalledWith({
+      where: { id: 'singleton' },
+      data: {
+        publishedItems: [
+          { courseId: 'course-0', sortOrder: 0 },
+          { courseId: 'course-2', sortOrder: 2 },
+        ],
+      },
+    });
+  });
+
+  it('writes an empty published Popular snapshot when the archived course was the only published item', async () => {
+    const publishedAt = new Date('2026-12-24T00:00:00.000Z');
+    const { service, tx } = makeDeps({
+      id: 'course-1',
+      code: 'C013',
+      liveStatus: 'ONLINE',
+      liveVersionId: 'ver-1',
+      archivedAt: null,
+    });
+    tx.popularCoursesState.findUnique.mockResolvedValue({
+      id: 'singleton',
+      publishedItems: [{ courseId: 'course-1', sortOrder: 0 }],
+      publishedAt,
+      publishedBy: 'emp-1',
+    });
+
+    await service.archiveCourse('course-1', 'emp-admin');
+
+    expect(tx.popularCoursesState.update).toHaveBeenCalledWith({
+      where: { id: 'singleton' },
+      data: { publishedItems: [] },
+    });
+  });
+
+  it('does not revive the old published Popular or Banner snapshot after archive, unarchive and going Online again', async () => {
+    const publishedAt = new Date('2026-12-24T00:00:00.000Z');
+    const localized = {
+      'en-GB': {
+        headline: 'Learn with us',
+        subheading: 'Start a trial today',
+        buttonLabel: 'Start trial',
+      },
+      'zh-CN': {
+        headline: '和我们一起学习',
+        subheading: '今天开始试看',
+        buttonLabel: '开始试看',
+      },
+    };
+    const normalizeJson = (value: unknown): unknown =>
+      value === Prisma.DbNull || value === Prisma.JsonNull ? null : value;
+    const state = {
+      courses: [
+        {
+          id: 'course-1',
+          code: 'C013',
+          slug: 'course-1',
+          defaultContentLanguage: 'en-GB',
+          liveStatus: 'ONLINE',
+          trialEnabled: true,
+          liveVersionId: 'ver-1',
+          archivedAt: null as Date | null,
+          category: null,
+          localizations: [{ language: 'en-GB', title: 'Course 1' }],
+          cover: null,
+        },
+        {
+          id: 'course-2',
+          code: 'C014',
+          slug: 'course-2',
+          defaultContentLanguage: 'en-GB',
+          liveStatus: 'ONLINE',
+          trialEnabled: true,
+          liveVersionId: 'ver-2',
+          archivedAt: null as Date | null,
+          category: null,
+          localizations: [{ language: 'en-GB', title: 'Course 2' }],
+          cover: null,
+        },
+      ],
+      popular: {
+        id: 'singleton',
+        publishedItems: [
+          { courseId: 'course-1', sortOrder: 0 },
+          { courseId: 'course-2', sortOrder: 1 },
+        ] as unknown,
+        publishedAt: publishedAt as Date | null,
+        publishedBy: 'emp-1' as string | null,
+      },
+      banner: {
+        id: 'singleton',
+        enabled: true,
+        courseId: 'course-1' as string | null,
+        localized: localized as unknown,
+        publishedEnabled: true,
+        publishedCourseId: 'course-1' as string | null,
+        publishedLocalized: localized as unknown,
+        publishedAt: publishedAt as Date | null,
+        publishedBy: 'emp-1' as string | null,
+      },
+      entries: [] as Array<{ courseId: string; sortOrder: number }>,
+    };
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'course-1' }]),
+      commerceCourse: {
+        findUnique: jest.fn(({ where }: { where: { id: string } }) =>
+          Promise.resolve(
+            state.courses.find((course) => course.id === where.id) ?? null,
+          ),
+        ),
+        update: jest.fn(
+          ({
+            where,
+            data,
+          }: {
+            where: { id: string };
+            data: Record<string, unknown>;
+          }) => {
+            const course = state.courses.find((item) => item.id === where.id);
+            if (course) Object.assign(course, data);
+            return Promise.resolve(course);
+          },
+        ),
+      },
+      popularCourseEntry: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      popularCoursesState: {
+        findUnique: jest.fn(() => Promise.resolve({ ...state.popular })),
+        update: jest.fn(({ data }: { data: Record<string, unknown> }) => {
+          if (Object.prototype.hasOwnProperty.call(data, 'publishedItems')) {
+            state.popular.publishedItems = normalizeJson(data.publishedItems);
+          }
+          return Promise.resolve(state.popular);
+        }),
+      },
+      discoveryBanner: {
+        updateMany: jest.fn(
+          ({
+            where,
+            data,
+          }: {
+            where: Record<string, unknown>;
+            data: Record<string, unknown>;
+          }) => {
+            const matches = Object.entries(where).every(
+              ([key, value]) =>
+                (state.banner as Record<string, unknown>)[key] === value,
+            );
+            if (!matches) return Promise.resolve({ count: 0 });
+            for (const [key, value] of Object.entries(data)) {
+              (state.banner as Record<string, unknown>)[key] =
+                key === 'publishedLocalized' || key === 'localized'
+                  ? normalizeJson(value)
+                  : value;
+            }
+            return Promise.resolve({ count: 1 });
+          },
+        ),
+      },
+      courseAuthoringActivity: {
+        create: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const prisma = {
+      $transaction: jest.fn(
+        (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
+      ),
+      commerceCourse: {
+        findMany: jest.fn(
+          ({
+            where,
+          }: {
+            where: { id?: { in: string[] } | string; liveStatus?: string };
+          }) =>
+            Promise.resolve(
+              state.courses.filter((course) => {
+                if (where.liveStatus && course.liveStatus !== where.liveStatus) {
+                  return false;
+                }
+                if (typeof where.id === 'string') return course.id === where.id;
+                return where.id?.in.includes(course.id) ?? true;
+              }),
+            ),
+        ),
+        findUnique: jest.fn(({ where }: { where: { id: string } }) =>
+          Promise.resolve(
+            state.courses.find((course) => course.id === where.id) ?? null,
+          ),
+        ),
+      },
+      popularCourseEntry: {
+        findMany: jest.fn().mockResolvedValue(state.entries),
+      },
+      popularCoursesState: {
+        findUnique: jest.fn(() => Promise.resolve({ ...state.popular })),
+      },
+      discoveryBanner: {
+        findUnique: jest.fn(() => Promise.resolve({ ...state.banner })),
+      },
+      employee: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const service = new CommerceCoursesService(
+      prisma as never,
+      {} as never,
+      { completenessForDraft: jest.fn(), recordHistory: jest.fn() } as never,
+    );
+
+    await service.archiveCourse('course-1', 'emp-admin');
+
+    expect(state.popular.publishedItems).toEqual([
+      { courseId: 'course-2', sortOrder: 1 },
+    ]);
+    expect(state.popular.publishedAt).toBe(publishedAt);
+    expect(state.popular.publishedBy).toBe('emp-1');
+    expect(state.banner.publishedEnabled).toBe(false);
+    expect(state.banner.publishedCourseId).toBeNull();
+    expect(state.banner.publishedLocalized).toBeNull();
+    expect(state.banner.publishedAt).toBe(publishedAt);
+    expect(state.banner.publishedBy).toBe('emp-1');
+
+    const unarchived = await service.unarchiveCourse(
+      'course-1',
+      'emp-admin',
+      'Restore',
+    );
+    expect(unarchived).toMatchObject({ archivedAt: null, liveStatus: 'OFFLINE' });
+    // Simulate PublishingService.changeStatus('ONLINE') after unarchive.
+    state.courses[0].liveStatus = 'ONLINE';
+
+    const operations = new OperationsService(prisma as never);
+    await expect(operations.getPublishedPopular()).resolves.toEqual({
+      published: true,
+      courses: [{ id: 'course-2' }],
+    });
+    await expect(operations.getPublishedBanner()).resolves.toEqual({
+      published: true,
+      banner: null,
     });
   });
 

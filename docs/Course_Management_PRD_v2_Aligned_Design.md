@@ -21,7 +21,7 @@
 5. **Stripe 价格自动创建**：保存价格时按环境 Stripe 账号创建/更新 Product + Price（lookup key），导入后在目标环境重新创建；Stripe ID 不进入课程包。
 6. **History**：Versions 页底部只读列表，记录 PRD 明确写入的 6 类操作（Publish / Delete draft / Restore / Export / Import / Change status）；内容编辑、试看、价格修改不写入（§24 待确认）。
 7. **删除**：课程仅软删除（archived），课时/章节软删除，媒体仅未引用可删；硬删除需校验无订单/进度/权益引用。
-8. **Operations**：Popular Courses（1–6，仅 Online 可加入）+ Discovery Banner（单例，featured course 必须 Online 且 Trial 启用），修改后 Publish 立即生效，不生成版本。
+8. **Operations**：Popular Courses（1–6，仅 Online 可加入）+ Discovery Banner（单例，featured course 必须 Online 且 Trial 启用）+ Homepage Banner（首页轮播，固定 3 张，中英文标题/正文/按钮/链接），修改后 Publish 立即生效，不生成版本。
 9. **Portal** 沿用课程 UUID 关联同一门课，`slug` 用于路由。更改 Course ID 后，已有课程链接、授权和学习进度沿用原课程。
 10. **环境差异只在配置**，代码不按环境分支；Production 也有 Export 按钮但流程上不使用。
 
@@ -222,22 +222,37 @@
 
 ### 1.16 Operations（PRD §19）
 
-从 Course Overview 右上角 Operations 进入；两个 Tab：Popular Courses、Discovery Banner；修改后点 Publish 确认后立即在本环境网站生效；不设草稿，不生成课程版本；显示最近发布时间和操作人；运营位不在课程包中，两环境各自配置。
+从 Course Overview 右上角 Operations 进入；三个 Tab：Popular Courses、Discovery Banner、Homepage Banner（首页轮播）；修改后点 Publish 确认后立即在本环境网站生效；不设草稿，不生成课程版本；显示最近发布时间和操作人；运营位不在课程包中，两环境各自配置。
+
+**发布快照语义（已实现）**：每个运营位（Popular Courses、Discovery Banner、Homepage Banner）的 working 数据与已发布快照分开保存。`PUT` 只更新 working 数据，绝不改动 `publishedAt`/`publishedBy` 或已发布快照（不会因为 Save 撤下线上配置）；`POST publish` 才把本次内容写入 `published*` 快照并立即生效。`POST publish` 可直接携带当前表单（`popular` / `banner` / `homeBanner`），服务端先完整校验，再在同一个事务里写入 working、快照、发布时间/操作人和 `OPERATIONS_PUBLISH` History；任一校验失败则整批不落库。不携带表单时沿用已保存的 working 数据。页面已按本节对齐：移除独立 Save，每个 Tab 只有一个 Publish 按钮并带确认弹窗；最近发布显示时间与操作人显示名。
 
 **Popular Courses**（CM18）：
 - 配置 1–6 门课程，拖拽排序，同一课程不能重复。
 - 每行：位置号、封面、课程名、Course ID、分类、状态、移除按钮。
-- + Add course：搜索并选择，只列出 Online 课程，已添加的置灰。
+- + Add course：可搜索面板，只列出 Online 课程，已添加的置灰；达到 6 门时不可继续添加。
 - 卡片内容全部读取 Course Information，不单独配置。
-- 课程变为 Hidden/Offline 后，推荐项保留并标红，提供 Replace；学生端跳过。
+- 课程变为 Hidden/Offline 后，推荐项保留并标红，提供 Replace（原位替换为未添加的 Online 课程）；学生端跳过。
 
 **Discovery Banner**（CM19）：
 - 课程发现页只有一个固定 Banner，不轮播；Show banner 开关。
 - Featured course：下拉只列出 Online 且 Trial 已启用的课程。
-- 中英文并列填写，均必填：Headline（建议 40/20）、Subheading（90/45）、Button label（20/10）；超建议长度只提示。
-- 按钮固定进入所选课程的 Trial；背景图由开发控制；下方提供 Banner 预览，可切 EN/中文。
+- 中英文并列填写，均必填：Headline（建议 40/20）、Subheading（90/45）、Button label（20/10）；超建议长度只提示（显示计数与超长提示，不阻止发布）。
+- 按钮固定进入所选课程的 Trial；背景图由开发控制；表单下方提供 Banner 预览，可切 EN/中文。
 - 所选课程变为 Hidden/Offline 或 Trial 被关闭时，Banner 停止展示并在后台标出，直到运营更换课程并重新 Publish。
-- Show banner 开启时，课程和中英文文案都必须填写，否则 Publish 不可用，缺失字段标红。
+- Show banner 开启时，课程和中英文文案都必须填写，否则 Publish 不可用，缺失字段标红并加 `aria-invalid`。
+- Banner 推荐课程资格以服务端返回的 `banner.course` / `banner.courseId` 为准：即使课程不在已加载列表（或课程列表加载失败），只要 `banner.invalid` 为 false 且课程 Online + Trial 启用，Publish 仍可用；下拉会补上已保存课程选项。Popular Courses 的分页会拉全所有课程页。
+
+**Homepage Banner（首页轮播，已实现）**：
+- 第三个 Tab，数据模型 `HomepageBanner`（singleton）同时保存 working（`enabled`、`slides`）与已发布快照（`publishedEnabled`、`publishedSlides`、`publishedAt`、`publishedBy`）。
+- `slides` 统一形状为 `{ "en-GB": [3 个槽位], "zh-CN": [3 个槽位] }`，每张 `{title, text, cta, href}`；顺序固定 1–3，图片由 Portal 固定使用现有 `/portal/banner1.png`、`/portal/banner2.png`、`/portal/banner3.png`（Admin 不配置图片），eyebrow 固定为空。
+- 固定 3 张 Slide 卡片，每张中英文两列填写 Title / Text / Button label / Link；Show homepage banner 开启时任一字段 trim 为空或链接不以 `/` 或 `https://` 开头则标红并 `aria-invalid="true"`，Publish 不可用；关闭时允许空/缺失并发布为隐藏快照（`published:true, slides:null`）。
+- 表单下方提供预览：可切 EN/中文与 Slide 1/2/3，背景按 index 映射固定图片，空字段用占位文案；最近发布时间与操作人复用现有样式。
+- 图片路径为固定约定；Portal 在 store/本地模式也按同一 index 映射做本地兼容，不依赖 Admin 返回图片字段。
+
+**Portal 只读投影（已实现）**：
+- `GET /api/portal/v1/popular-courses` 只读 `PopularCoursesState.publishedItems` 快照（不读 working entries），按 `sortOrder` 升序跳过非 Online / 已归档 / 已删除课程；未发布返回 `{published:false, courses:[]}`。
+- `GET /api/portal/v1/discovery-banner` 只读 `DiscoveryBanner.published*` 快照，返回 `{published: boolean, banner: { courseId: string, localized: { 'en-GB': {headline, subheading, buttonLabel}, 'zh-CN': {headline, subheading, buttonLabel} } } | null}`；`courseId` 为 Admin `CommerceCourse` UUID。未发布返回 `{published:false, banner:null}`；已发布但关闭显示、课程失效（非 Online / Trial 关闭 / 已归档）或缺少任一必填文案时返回 `{published:true, banner:null}`。
+- `GET /api/portal/v1/home-banners` 只读 `HomepageBanner.published*` 快照，返回 `{published: boolean, slides: { 'en-GB': [...3], 'zh-CN': [...3] } | null}`；无行或未发布返回 `{published:false, slides:null}`；已发布但关闭显示、规范化后仍有缺失/非法链接时返回 `{published:true, slides:null}`；有效时只返回 `title/text/cta/href`。
 
 ### 1.17 校验规则（PRD §20）
 
@@ -314,7 +329,7 @@ Trial 变更不触发版本生成，不取消 approve（无 approve 步骤）。
 
 ### 2.8 Operations
 
-新增 `GET/PUT/POST /api/backoffice/operations/popular-courses` 与 `discovery-banner`（v2 §18 已定义），前端 Operations 页。Banner 背景图不入课程包。
+新增 `GET/PUT/POST /api/backoffice/operations/popular-courses`、`discovery-banner` 与 `homepage-banners`（v2 §18 已定义），前端 Operations 页。Banner 背景图不入课程包。
 
 ### 2.9 Portal 学员端对齐
 
@@ -382,20 +397,27 @@ Portal 课程详情页字段：category、title、shortDescription、overview、
 
 ### 4.3 Operations（`/api/backoffice/operations`）
 
-新增 Popular Courses / Discovery Banner 端点（v2 §18 已定义），RBAC 要求 Course PUBLISH。
+新增 Popular Courses / Discovery Banner / Homepage Banner 端点（v2 §18 已定义），RBAC 要求 Course PUBLISH。
 
-- `GET /backoffice/operations/popular-courses`
-- `PUT /backoffice/operations/popular-courses`（body: `{ items: [{courseId, sortOrder}] }`）
-- `GET /backoffice/operations/discovery-banner`
-- `PUT /backoffice/operations/discovery-banner`（body: `{ enabled, courseId, localized: {en, zh} }`）
-- `POST /backoffice/operations/publish`（Popular Courses / Discovery Banner 各自 Publish）
+- `GET /backoffice/operations/popular-courses`：返回 working `items`、`publishedAt` 与操作人显示名 `publishedBy`（未发布为 null）。
+- `PUT /backoffice/operations/popular-courses`（body: `{ items: [{courseId, sortOrder}] }`）：只更新 working 列表；校验 >6、重复、不存在、非 Online；不改动已发布快照。
+- `GET /backoffice/operations/discovery-banner`：返回 working 字段、`invalid`、`publishedAt` 与操作人显示名 `publishedBy`。
+- `PUT /backoffice/operations/discovery-banner`（body: `{ enabled, courseId, localized: { 'en-GB': {...}, 'zh-CN': {...} } }`）：只更新 working 内容；不改动已发布快照。
+- `GET /backoffice/operations/homepage-banners`：返回 working `{ enabled, slides }`、`publishedAt` 与操作人显示名 `publishedBy`；`slides` 恒为 `{ 'en-GB': [3], 'zh-CN': [3] }` 规范化形状（缺失补空、多余截断）。
+- `PUT /backoffice/operations/homepage-banners`（body: `{ enabled, slides }`）：只更新 working 的 `enabled`/`slides`，绝不改动 `publishedAt`/`publishedBy`/`publishedEnabled`/`publishedSlides`；返回同 GET。
+- `POST /backoffice/operations/publish`：body `{ section: 'popular' | 'banner' | 'both' | 'home-banner' (默认 both), reason?, popular?: { items: [{courseId, sortOrder?}] }, banner?: { enabled, courseId?, localized? }, homeBanner?: { enabled, slides? } }`。非法 section 返回 400；payload 形状不合法（如 `popular.items` 非数组/元素非对象、`homeBanner.slides` 非对象）返回 400；业务校验失败返回 409 `OPERATIONS_INVALID`。可携带当前表单；服务端先完整校验（Popular 1–6 门且均为 Online；Banner enabled 时课程必须存在且 Online + Trial 启用，中英文六字段齐全；Homepage Banner enabled 时中英文各恰好 3 张且 `title/text/cta/href` trim 后非空、`href` 以 `/` 或 `https://` 开头，disabled 时允许空/缺失并发布隐藏快照），再在同一事务里写 working、写 `published*` 快照、`publishedAt`/`publishedBy` 与 `OPERATIONS_PUBLISH` History（`detail.section` 为本次 section）；失败整批不落库，不写空 History。`both` 仍只包含 popular + banner。响应保持 `{publishedAt, section}`。
+
+**Portal 投影（`/api/portal/v1`）**：
+- `GET /api/portal/v1/popular-courses`：只读已发布快照 `publishedItems`，返回 `{published, courses:[{id}]}`。
+- `GET /api/portal/v1/discovery-banner`：只读已发布快照，返回 `{published, banner:{courseId, localized:{'en-GB':{headline,subheading,buttonLabel},'zh-CN':{headline,subheading,buttonLabel}}}|null}`；未发布/关闭/课程失效/缺文案时 `banner` 为 null。
+- `GET /api/portal/v1/home-banners`：只读已发布快照，返回 `{published, slides:{'en-GB':[...3],'zh-CN':[...3]}|null}`；未发布返回 `{published:false, slides:null}`；已发布但关闭/缺字段/非法链接时返回 `{published:true, slides:null}`。
 
 ---
 
 ## 5. 前端调整
 
 - `CourseEditorPage`：移除 Publish to UAT / Approve / Go Live 按钮，保留 Publish（生成版本）+ 状态切换（Online/Hidden/Offline）+ Restore + Delete draft。
-- 新增 `OperationsPage`（Popular Courses + Discovery Banner），入口 Course Overview 右上角。
+- 新增 `OperationsPage`（Popular Courses + Discovery Banner + Homepage Banner 三个 Tab），入口 Course Overview 右上角。
 - 新增 `HistoryPage`（或 Versions 页底部 History 列表）。
 - `CoursePreviewPage`：扩展为学员视角预览（对齐 portal modeling-life 详情页字段：category/title/shortDescription/overview/whatYouLearn/lessons+duration/provides/试看/价格）。
 - i18n：新增 `course.publish`、`course.status.*`、`operations.*`、`history.*`、`course.errors.*`、`course.validation.*`。
@@ -450,7 +472,7 @@ PRD 明确写入 History 的操作（§21）：
 | `EXPORT_PACKAGE` | `Exported Version X.Y · C001_3.4.zip` | Export |
 | `IMPORT_PACKAGE` | `Import package · Draft replaced · 文件名` | Import |
 | `CHANGE_STATUS` | `Offline → Online · reason` | Change status |
-| `OPERATIONS_PUBLISH` | `Popular Courses / Discovery Banner published` | Operations Publish |
+| `OPERATIONS_PUBLISH` | `Popular Courses / Discovery Banner / Homepage Banner published` | Operations Publish |
 | `CREATE_COURSE` | `Created course C001` | 新建课程（建议） |
 
 **不写入**：内容编辑（Save）、试看修改、价格修改（PRD §21 明确）；是否需要另行记录见 §15 Q1。
@@ -461,7 +483,7 @@ PRD 明确写入 History 的操作（§21）：
 
 ## 8. 删除与引用保护
 
-- **课程**：仅软删除（`liveStatus = OFFLINE` + `archivedAt`），不物理删除；Portal 历史记录仍可解析。
+- **课程**：仅软删除（`liveStatus = OFFLINE` + `archivedAt`），不物理删除；Portal 历史记录仍可解析。归档时同事务清理运营位：Popular 移除该课程并同步从 `PopularCoursesState.publishedItems` 快照移除（保留顺序与发布时间/操作人）；Discovery Banner working/published 指向该课程时清空或下架（保留发布时间/操作人）；因此归档后再 unarchive + 上线不会让旧的已发布快照复活。Sandbox 课程重置同样清空 Popular/Discovery Banner 的已发布快照（Portal 回到未发布状态）。
 - **课时/章节**：软删除（`archivedAt`），保存草稿时通过 `removedLessonIds` 标记（已有）；Publish 后才从网站移除；学员历史进度/测试结果保留。
 - **媒体**：仅允许删除未被引用的资产；被视频触发点或文本引用的展品不能删除，提示引用位置（如 "Used in Video 2.1. Remove it there first."）。
 - **题目/Reading**：删除需二次确认；有学员作答的 Knowledge Test 题目删除时确认弹窗提示作答人数，历史作答保留。
@@ -472,10 +494,14 @@ PRD 明确写入 History 的操作（§21）：
 
 ## 9. Operations 细则
 
-- **Popular Courses**：1–6 门，拖拽排序，同一课程不能重复；+ Add course 只列出 Online 课程，已添加置灰；卡片内容读取 Course Information；课程变为 Hidden/Offline 后推荐项保留并标红，提供 Replace，学生端跳过。
-- **Discovery Banner**：单例，不轮播；Show banner 开关；featured course 下拉只列出 Online 且 Trial 已启用的课程；中英文文案均必填（超建议长度只提示）；按钮固定进入所选课程 Trial；背景图由开发控制；Banner 预览可切 EN/中文；所选课程变为 Hidden/Offline 或 Trial 关闭时 Banner 停止展示并在后台标出，直到运营更换课程并重新 Publish；Show banner 开启时课程和中英文文案必须填写，否则 Publish 不可用。
-- **发布**：修改后点 Publish 确认后立即在本环境网站生效；不设草稿，不生成版本；显示最近发布时间和操作人。
+- **发布快照**：working 数据（PUT）与 published 快照分离；Save 不改变线上快照，Publish 原子写入本次内容（含可选表单 payload）、快照、发布时间/操作人和 History；失败不留下部分 working 或部分快照。
+- **Popular Courses**：1–6 门，拖拽排序（保留 ↑/↓ 按钮），同一课程不能重复；+ Add course 为可搜索面板，只列出 Online 课程，已添加置灰禁用，达到 6 门全部禁用；卡片内容读取 Course Information；课程变为 Hidden/Offline 后推荐项保留并标红，提供 Replace 原位替换，学生端跳过。空、超过 6 门或有 invalid 行时 Publish 禁用。
+- **Discovery Banner**：单例，不轮播；Show banner 开关；featured course 下拉只列出 Online 且 Trial 已启用的课程；中英文并列填写且均必填（含建议长度 40/90/20 与 20/45/10，超长只提示不阻止）；按钮固定进入所选课程 Trial；背景图由开发控制；表单下方提供 Banner 预览，可切 EN/中文；所选课程变为 Hidden/Offline 或 Trial 关闭时 Banner 停止展示并在后台标出，直到运营更换课程并重新 Publish；Show banner 开启时课程或任一文案缺失则输入框/下拉标红并加 `aria-invalid="true"`，Publish 不可用。课程下拉与资格判断同时使用服务端 `banner.course`/`banner.courseId`：已保存且有效但不在已加载列表（或课程列表加载失败）的课程会补为合成选项且不影响 Publish。
+- **Homepage Banner（首页轮播）**：第三个 Tab；固定 3 张 Slide 卡片（Slot 1–3），每张有 EN / 中文两列 Title、Text、Button label、Link；Show homepage banner 开启时任一字段 trim 空或链接不以 `/` 或 `https://` 开头则对应输入标红并 `aria-invalid="true"`，Publish 不可用；关闭时 Publish 可用并发布隐藏快照。建议长度计数只提示不阻止。预览可切 EN/中文与 Slide 1/2/3，背景按 index 映射固定 `/portal/banner1.png`～`banner3.png`，空字段显示占位文案。最近发布时间与操作人复用现有样式。Publish 确认弹窗按当前 Tab 发送 `{section:'home-banner', homeBanner:{enabled, slides}}`，成功刷新，失败用 `courseFailureNotice` 红提示。图片由 Portal 固定使用，store/本地模式也按同一 index 映射做本地兼容。
+- **发布**：修改后点 Publish 弹出确认框，确认后立即在本环境网站生效；不设草稿，不生成版本；显示最近发布时间（Last published / 最近发布）和操作人（后端解析显示名）。
+- **Portal 契约**：`GET /api/portal/v1/popular-courses`、`GET /api/portal/v1/discovery-banner` 与 `GET /api/portal/v1/home-banners` 只读已发布快照，按服务令牌鉴权；Banner 响应 `banner` 为 `{courseId, localized:{'en-GB':{headline,subheading,buttonLabel},'zh-CN':{...}}}` 或 `null`；首页轮播响应为 `{published, slides:{'en-GB':[...],'zh-CN':[...]}|null}`。
 - **运营位不在课程包中**，两环境各自配置。
+- **UI 对齐状态**：OperationsPage 已按本节实现（无独立 Save、Publish 确认弹窗、操作人显示、中英文并列与缺失标红、建议长度计数、Popular 拖拽/搜索添加/已添加置灰/Replace、预览语言切换；Popular 课程列表分页拉全；第三 Tab 首页轮播）。
 
 ---
 

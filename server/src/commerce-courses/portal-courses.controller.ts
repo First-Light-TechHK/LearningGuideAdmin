@@ -65,6 +65,18 @@ export class PortalCoursesController {
     return this.operations.getPublishedPopular();
   }
 
+  /** Portal 课程发现页 Discovery Banner：仅已发布快照，关闭/失效/缺文案时 banner 为 null。 */
+  @Get('discovery-banner')
+  discoveryBanner() {
+    return this.operations.getPublishedBanner();
+  }
+
+  /** Portal 首页轮播 Banner：仅已发布快照，未发布/隐藏/缺字段/坏链接时 slides 为 null。 */
+  @Get('home-banners')
+  homeBanners() {
+    return this.operations.getPublishedHomepageBanners();
+  }
+
   /** Portal 服务端用 preview token 取草稿/指定版本数据；仍需 X-API-Key 服务鉴权。 */
   @Get('preview/course')
   async previewCourse(@Query('token') token?: string) {

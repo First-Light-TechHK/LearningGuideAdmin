@@ -55,16 +55,45 @@ export class OperationsController {
     return this.operations.saveBanner(body);
   }
 
+  @Get('homepage-banners')
+  getHomepageBanners() {
+    return this.operations.getHomepageBanners();
+  }
+
+  @Put('homepage-banners')
+  @HttpCode(200)
+  saveHomepageBanners(
+    @Body()
+    body: {
+      enabled: boolean;
+      slides?: Record<string, unknown> | null;
+    },
+  ) {
+    return this.operations.saveHomepageBanners(body);
+  }
+
   @Post('publish')
   @HttpCode(200)
   publish(
-    @Body() body: { section?: 'popular' | 'banner' | 'both'; reason?: string },
+    @Body()
+    body: {
+      section?: string;
+      reason?: string;
+      popular?: unknown;
+      banner?: unknown;
+      homeBanner?: unknown;
+    },
     @Req() request: BackofficeRequest,
   ) {
     return this.operations.publish(
-      body?.section ?? 'both',
+      body?.section === undefined ? 'both' : body.section,
       actor(request),
       body?.reason,
+      {
+        popular: body?.popular,
+        banner: body?.banner,
+        homeBanner: body?.homeBanner,
+      },
     );
   }
 }

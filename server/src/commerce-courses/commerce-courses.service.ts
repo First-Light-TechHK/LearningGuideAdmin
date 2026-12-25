@@ -421,9 +421,36 @@ export class CommerceCoursesService {
       await tx.popularCourseEntry.deleteMany({
         where: { courseId: id },
       });
+      // working 指向课程时清空；已发布快照若指向该课程也同步下架，
+      // 避免归档后再 unarchive + 上线时旧的 Popular / Banner 快照复活。
+      const popularState = await tx.popularCoursesState.findUnique({
+        where: { id: 'singleton' },
+      });
+      if (popularState && Array.isArray(popularState.publishedItems)) {
+        const remaining = popularState.publishedItems.filter((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return true;
+          }
+          return (entry as Record<string, unknown>).courseId !== id;
+        });
+        await tx.popularCoursesState.update({
+          where: { id: 'singleton' },
+          data: {
+            publishedItems: remaining as Prisma.InputJsonValue,
+          },
+        });
+      }
       await tx.discoveryBanner.updateMany({
         where: { courseId: id },
         data: { courseId: null, enabled: false },
+      });
+      await tx.discoveryBanner.updateMany({
+        where: { publishedCourseId: id },
+        data: {
+          publishedEnabled: false,
+          publishedCourseId: null,
+          publishedLocalized: Prisma.DbNull,
+        },
       });
       await tx.courseAuthoringActivity.create({
         data: {
