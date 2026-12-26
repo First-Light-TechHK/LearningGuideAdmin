@@ -42,7 +42,8 @@ directory. It compares the two delivery contracts and follows both languages
 from the publication check through the Portal reader, including legacy rows.
 It also exercises real Admin pagination and Portal catalogue readers over
 controlled in-memory transport, covering partial pages, recovery, withdrawal
-and legacy failure. At least ten tests must pass.
+and legacy failure. A republished lesson must retain its original text anchors
+in both languages after renumbering. At least eleven tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
 Both modes run eleven Nest E2E suites in the dedicated test
@@ -109,6 +110,11 @@ To advance the pairing, review and publish the Portal commit first, then update
 the pin, use **Run workflow** on the Admin default branch with a full lowercase
 Portal SHA. Local runs always take explicit SHAs and support pre-publication
 testing. Run only trusted source from both projects.
+
+A Portal push does not change this pairing. For a change spanning both
+repositories, compare the Portal SHA in the passing paired result with
+`portal.sha` before merging the Admin change. Local unstaged files and
+unpublished test snapshots are never part of a push-triggered pairing.
 
 The Ubuntu CI provisioning script installs a checksum-verified version of
 pgvector on the disposable runner. Do not run it on a developer machine.

@@ -244,7 +244,9 @@ export function collectMediaRefs(
   for (const lesson of course.lessons ?? []) {
     for (const [, loc] of Object.entries(lesson.localized ?? {})) {
       for (const video of packageVideos(loc)) if (video.file) refs.push(['video', video.file]);
-      for (const { src } of imageSources(loc.text?.html ?? '')) {
+      // Malformed text is reported with its locale by packageTextIssues.
+      if (typeof loc.text?.html !== 'string') continue;
+      for (const { src } of imageSources(loc.text.html)) {
         if (!options.reportOnly && invalidPackageImage(src)) {
           throw new PackageError('PACKAGE_MEDIA_INVALID', 422, 'Lesson images must be included in the package.');
         }

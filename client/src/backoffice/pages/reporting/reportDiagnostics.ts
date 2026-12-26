@@ -5,7 +5,7 @@ export type Diagnostic = keyof Messages['reporting']['diagnostics']
 
 // Treat every wire code as untrusted. A hint for one source cannot explain
 // another source, and provider messages or unknown codes must never reach UI.
-const analyticsFailures = ['ANALYTICS_QUERY_FAILED', 'ANALYTICS_INVALID_RESULT', 'ANALYTICS_COVERAGE_INCOMPLETE'] as const
+const analyticsFailures = ['ANALYTICS_QUERY_TIMEOUT', 'ANALYTICS_QUERY_FAILED', 'ANALYTICS_INVALID_RESULT', 'ANALYTICS_COVERAGE_INCOMPLETE'] as const
 const allowed = {
   coverage: [...analyticsFailures, 'ANALYTICS_DISABLED', 'ANALYTICS_START_INVALID',
     'ANALYTICS_OUTSIDE_WINDOW', 'ANALYTICS_NO_VERIFIED_DATA'],

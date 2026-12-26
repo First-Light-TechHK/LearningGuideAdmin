@@ -6,6 +6,8 @@ import {
   type VersionSnapshot,
 } from './version-snapshot';
 import { effectiveLessonNumber } from './lesson-numbering';
+import { PublishingService } from './publishing.service';
+import { lessonProjection } from './lesson-projection';
 
 type LessonRow = {
   id: string;
@@ -283,6 +285,196 @@ describe('applyVersionSnapshotInTx lesson identity resolution', () => {
   beforeEach(() => {
     process.env.APP_ENV = 'DEV';
   });
+
+  it.each([
+    'restore',
+    'renumber after restore',
+    'import supersedes restore',
+    'mismatched version label',
+    'prefix in use',
+    'new UUID',
+    'ambiguous source',
+  ])(
+    'preserves only verified historical IDs after a release gap: %s',
+    async (scenario) => {
+      const missing = snapshotLesson({
+        id: 'u1',
+        code: 'S001-L03',
+        sortOrder: 3,
+      });
+      missing.contentIdPrefix = 'S001-L01';
+      missing.localizations = [
+        {
+          language: 'en-GB',
+          title: 'First',
+          description: null,
+          textHtml: '<h1>One</h1><p>Original</p>',
+          textLearningPoints: [],
+          videoAssetId: null,
+          videoDurationSeconds: null,
+        },
+      ];
+      const retained = snapshotLesson({
+        id: 'u2',
+        code: 'S001-L02',
+        sortOrder: 2,
+      });
+      if (scenario === 'ambiguous source')
+        retained.contentIdPrefix = missing.contentIdPrefix;
+      const original = snapshot('S001', [retained, missing]);
+      const historical = structuredClone(original);
+      const live = snapshot('S001', [snapshotLesson(retained)]);
+      if (scenario === 'prefix in use')
+        live.course.lessons[0].contentIdPrefix = missing.contentIdPrefix;
+      const db = fakeDb({
+        courseCode: 'S001',
+        lessons: [
+          { id: 'u1', code: 'S001-L03', sortOrder: 3, archivedAt: new Date(0) },
+          { id: 'u2', code: 'S001-L02', sortOrder: 2 },
+        ],
+      });
+      const draft = {
+        liveVersionId: 'live',
+        liveStatus: 'OFFLINE',
+        hasDraft: false,
+        revision: 2,
+      };
+      const restored = {
+        courseId: 'c1',
+        versionNo: 1,
+        versionLabel: '1.1',
+        snapshotData: original,
+      };
+      const written = new Map<string, SnapshotLesson['localizations']>();
+      db.tx.lessonLocalization.create.mockImplementation(
+        ({
+          data,
+        }: {
+          data: SnapshotLesson['localizations'][number] & { lessonId: string };
+        }) => {
+          written.set(data.lessonId, [data]);
+          return Promise.resolve(data);
+        },
+      );
+      db.tx.commerceCourse.update.mockImplementation(
+        ({ data }: { data: Partial<typeof draft> }) =>
+          Promise.resolve(Object.assign(draft, data)),
+      );
+      db.tx.commerceCourse.findUnique.mockImplementation(() =>
+        Promise.resolve({
+          ...live.course,
+          ...draft,
+          id: 'c1',
+          lessons: db.lessons
+            .filter((row) => !row.archivedAt)
+            .map((row) => ({
+              ...snapshotLesson(row),
+              localizations: written.get(row.id) ?? [],
+              applicationTests: [],
+            })),
+        }),
+      );
+      const activities: Array<{ action: string; versionNo: number }> = [];
+      const tx = {
+        ...db.tx,
+        $queryRaw: jest.fn().mockResolvedValue([draft]),
+        courseVersion: {
+          findUnique: jest.fn(
+            ({
+              where,
+            }: {
+              where: {
+                id?: string;
+                courseId_versionNo?: { courseId: string; versionNo: number };
+              };
+            }) => {
+              if (where.id === 'live')
+                return {
+                  courseId: 'c1',
+                  contentHash: 'live-hash',
+                  snapshotData: live,
+                };
+              const key = where.courseId_versionNo;
+              return where.id === 'old' ||
+                (key?.courseId === 'c1' && key.versionNo === 1)
+                ? restored
+                : null;
+            },
+          ),
+          findFirst: jest.fn(),
+          create: jest.fn(
+            ({ data }: { data: { snapshotData: VersionSnapshot } }) => ({
+              ...data,
+              id: 'next',
+            }),
+          ),
+        },
+        courseAuthoringActivity: {
+          create: jest.fn(
+            ({ data }: { data: { action: string; versionNo: number } }) =>
+              activities.push(data),
+          ),
+          findFirst: jest.fn(() =>
+            activities.find((activity) => activity.action === 'RESTORE'),
+          ),
+        },
+      };
+      const service = new PublishingService(
+        {
+          ...tx,
+          $transaction: (run: (client: typeof tx) => unknown) => run(tx),
+        } as never,
+        {} as never,
+        {} as never,
+      );
+      const revision = () => Promise.resolve(() => undefined);
+      jest.spyOn(service, 'completenessForDraft').mockResolvedValue({
+        canPublish: true,
+        steps: { content: { lessons: [] } },
+      } as never);
+      await service.restore('c1', 'old', null, revision);
+      expect(draft).toMatchObject({
+        liveVersionId: 'live',
+        draftSourceType: 'RESTORE',
+      });
+      expect(db.lessons[0].archivedAt).toBeNull();
+      if (scenario === 'renumber after restore')
+        db.lessons[0].code = 'S001-L04';
+      if (scenario === 'import supersedes restore')
+        Object.assign(draft, { draftSourceType: 'IMPORT' });
+      if (scenario === 'mismatched version label')
+        Object.assign(draft, { draftSourceVersionLabel: '1.2' });
+      if (scenario === 'new UUID') {
+        db.lessons[0].id = 'replacement';
+        written.set('replacement', written.get(missing.id)!);
+      }
+      await service.publish('c1', null, {}, revision);
+      const released =
+        tx.courseVersion.create.mock.calls[0][0].data.snapshotData;
+      const lesson = released.course.lessons.find(
+        (row) => row.id === db.lessons[0].id,
+      )!;
+      if (scenario === 'restore' || scenario === 'renumber after restore') {
+        expect(
+          lessonProjection.rebuildContents(lesson, released, 'c1'),
+        ).toEqual(lessonProjection.rebuildContents(missing, original, 'c1'));
+      } else {
+        expect(lesson.contentIdPrefix).toBe(`lesson-${db.lessons[0].id}`);
+      }
+      expect(original).toEqual(historical);
+      if (scenario === 'import supersedes restore') {
+        expect(tx.courseAuthoringActivity.findFirst).not.toHaveBeenCalled();
+        expect(tx.courseVersion.findUnique).toHaveBeenCalledTimes(2);
+      } else {
+        expect(tx.courseAuthoringActivity.findFirst).toHaveBeenCalledWith({
+          where: { courseId: 'c1', action: 'RESTORE' },
+          orderBy: { id: 'desc' },
+          select: { versionNo: true },
+        });
+        expect(tx.courseVersion.findUnique).toHaveBeenCalledTimes(3);
+      }
+    },
+  );
 
   it('keeps the existing no-op path when snapshot ids and codes all match', async () => {
     const db = fakeDb({

@@ -1,3 +1,5 @@
+import { PublishingService } from './publishing.service';
+import { bindImportedHeadings } from './text-structure';
 import { lessonProjection } from './lesson-projection';
 import { PortalProjectionService } from './portal-projection.service';
 import type { VersionSnapshot } from './version-snapshot';
@@ -451,4 +453,250 @@ describe('text learning point projection (BUG-0471)', () => {
     const withoutCutoff = project({ textHtml: html });
     expect(withoutCutoff.every((item) => !('previewHtml' in item))).toBe(true);
   });
+});
+
+describe('published lesson identity across renumbering', () => {
+  async function publish(previous: VersionSnapshot, lessons: SnapshotLesson[]) {
+    const row = {
+      liveVersionId: 'previous',
+      hasDraft: true,
+      revision: 2,
+      liveStatus: 'OFFLINE',
+    };
+    let captured!: VersionSnapshot;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([row]),
+      commerceCourse: {
+        findUnique: jest.fn().mockResolvedValue({
+          ...previous.course,
+          ...row,
+          lessons: lessons.map((lesson) => ({
+            ...lesson,
+            applicationTests: [],
+          })),
+        }),
+        update: jest.fn(),
+      },
+      courseVersion: {
+        findUnique: jest.fn().mockResolvedValue({
+          courseId: 'course-1',
+          contentHash: 'previous-hash',
+          snapshotData: previous,
+        }),
+        findFirst: jest.fn(),
+        create: ({ data }: { data: { snapshotData: VersionSnapshot } }) => {
+          captured = data.snapshotData;
+          return Promise.resolve({ id: 'next', versionNo: 2 });
+        },
+      },
+      courseMediaAsset: { findMany: jest.fn().mockResolvedValue([]) },
+      courseAuthoringActivity: { create: jest.fn() },
+    };
+    const service = new PublishingService(
+      {
+        ...tx,
+        $transaction: (run: (client: typeof tx) => unknown) => run(tx),
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, 'completenessForDraft').mockResolvedValue({
+      canPublish: true,
+      steps: {
+        content: {
+          lessons: lessons.map(({ id }) => ({
+            lessonId: id,
+            studyComplete: true,
+          })),
+        },
+      },
+    } as never);
+    await service.publish('course-1', null, {}, () =>
+      Promise.resolve(() => undefined),
+    );
+    expect(tx.courseVersion.findUnique).toHaveBeenCalledTimes(1);
+    return captured;
+  }
+
+  const ids = (snapshot: VersionSnapshot) =>
+    snapshot.course.lessons.map((lesson) =>
+      (
+        lessonProjection.rebuildContents(
+          lesson,
+          snapshot,
+          'course-1',
+        ) as ProjectedContent[]
+      ).map((item) => item.id),
+    );
+
+  it('does not recycle content IDs after a lesson has been absent for a full release', async () => {
+    const { snapshot, lesson } = makeSnapshot({
+      textHtml: fiveHtml,
+      learningPoints: fivePoints,
+    });
+    const other = { ...lesson, id: 'lesson-2', code: 'L002', sortOrder: 2 };
+    snapshot.course.lessons.push(other);
+    const [first, second] = ids(snapshot);
+    const shortened = await publish(snapshot, [other]);
+    const replaced = await publish(shortened, [
+      { ...lesson, id: 'new-after-removal' },
+      other,
+    ]);
+    expect(ids(replaced)[1]).toEqual(second);
+    expect(ids(replaced)[0].some((id) => first.includes(id))).toBe(false);
+  });
+
+  it('keeps the same content IDs by lesson row through swaps, later changes and a reused display number', async () => {
+    const { snapshot, lesson } = makeSnapshot({
+      textHtml: fiveHtml,
+      learningPoints: fivePoints,
+    });
+    lesson.localizations[0].videoAssetId = 'video-1';
+    const other = structuredClone(lesson);
+    Object.assign(other, { id: 'lesson-2', code: 'L002', sortOrder: 2 });
+    other.localizations[0].videoSegments = [
+      { id: 'legacy:loc-en', assetId: 'video-2', durationSeconds: 20 },
+    ];
+    other.learningPoints.push(
+      textPoint('V1', 'Clip', 0, {
+        source: 'VIDEO',
+        timeSeconds: 5,
+        videoSegmentId: 'legacy:loc-en',
+      }),
+    );
+    snapshot.course.lessons.push(other);
+    const original = structuredClone(snapshot);
+    const [first, second] = ids(snapshot);
+    expect(first[0]).toBe('L001-video');
+    expect(second.slice(0, 2)).toEqual(['L002-video', 'L002-video-V1']);
+    const swapped = await publish(snapshot, [
+      { ...other, code: 'L001', sortOrder: 1 },
+      { ...lesson, code: 'L002', sortOrder: 2 },
+    ]);
+    expect(ids(swapped)).toEqual([second, first]);
+    expect(swapped.course.lessons.map((row) => row.code)).toEqual([
+      'L001',
+      'L002',
+    ]);
+    expect(snapshot).toEqual(original);
+    const restored = await publish(swapped, [lesson, other]);
+    expect(ids(restored)).toEqual([first, second]);
+    const renamed = await publish(swapped, [
+      { ...lesson, id: 'new', code: 'L001' },
+      { ...other, code: 'S123-L03' },
+      { ...lesson, code: 'S123-L07', sortOrder: 7 },
+    ]);
+    const [added, b, a] = ids(renamed);
+    expect([a, b]).toEqual([first, second]);
+    expect(added.some((id) => first.includes(id) || second.includes(id))).toBe(
+      false,
+    );
+    const preview = lessonProjection.rebuildContents(
+      renamed.course.lessons[2],
+      renamed,
+      'course-1',
+      'en-GB',
+      'T1',
+    ) as ProjectedContent[];
+    expect(
+      preview
+        .filter((item) => item.type === 'text')
+        .map((item) => item.previewHtml),
+    ).toEqual([segmentOne, '', '', '', '']);
+  });
+});
+
+describe('numbered Word headings without data-lp stamps', () => {
+  it('keeps the historical ordinal key of a published unstamped numbered heading', () => {
+    const html = '<h1>1.1 Intro</h1><p>Original</p>';
+    const items = project(
+      { textHtml: html, learningPoints: [textPoint('T-1.1', 'Intro', 0)] },
+      'T-1.1',
+    );
+    expect(items[0].previewHtml).toEqual(html);
+    expect(items[0].id).toEqual('L001-text-1');
+  });
+
+  it('keeps the imported LP IDs and unlocks only through the configured bilingual heading', () => {
+    const one = '<h1><span>1.1 Cafe\u0301</span>&nbsp;&amp; tea</h1><p>A</p>';
+    const two = '<h1>2、 第二节</h1><p>B</p>';
+    const late = '<h1>3. Next</h1><p>Private text</p>';
+    const learningPoints = [
+      textPoint('T-A', 'Café & tea', 0),
+      textPoint('T-B', '第二节', 1),
+      textPoint('T-C', 'Next', 2),
+    ];
+    const textHtml = bindImportedHeadings(
+      one + two + late,
+      learningPoints.map(({ code, title }) => ({ code, heading: title })),
+    );
+    const legacy = project({ textHtml: one + two + late, learningPoints }, 'T-B');
+    expect(legacy.map((item) => item.previewHtml)).toEqual([one, two, '']);
+    const contents = project({ textHtml, learningPoints }, 'T-B');
+    expect(contents.map((item) => item.previewHtml)).toEqual([
+      one.replace('<h1>', '<h1 data-lp="T-A">'),
+      two.replace('<h1>', '<h1 data-lp="T-B">'),
+      '',
+    ]);
+    expect(contents.map((item) => item.id)).toEqual([
+      'L001-text-T-A',
+      'L001-text-T-B',
+      'L001-text-T-C',
+    ]);
+  });
+
+  it('retains distinct exact numbered titles used by older packages', () => {
+    const first = '<h1>1. Intro</h1><p>One</p>';
+    const second = '<h1>2. Intro</h1><p>Two</p>';
+    const contents = project(
+      {
+        textHtml: first + second,
+        learningPoints: [
+          textPoint('T-A', '1. Intro', 0),
+          textPoint('T-B', '2. Intro', 1),
+        ],
+      },
+      'T-A',
+    );
+    expect(contents.map((item) => item.previewHtml)).toEqual([first, '']);
+  });
+
+  it.each([
+    [
+      'duplicate stripped title',
+      '<h1>1. Same</h1><h1>2. Same</h1>',
+      'Same',
+      'Same',
+    ],
+    [
+      'one unnumbered duplicate',
+      '<h1>1. Same</h1><h1>Same</h1>',
+      'Same',
+      'Same',
+    ],
+    ['different number', '<h1>1. One</h1><h1>2. Two</h1>', '2. One', 'Two'],
+    ['wrong order', '<h1>2. Two</h1><h1>1. One</h1>', 'One', 'Two'],
+    ['mismatched sibling', '<h1>1. One</h1><h1>2. Other</h1>', 'One', 'Two'],
+    [
+      'contradictory stamp',
+      '<h1 data-lp="T-B">1. One</h1><h1>2. Two</h1>',
+      'One',
+      'Two',
+    ],
+  ])(
+    'keeps an uncertain boundary closed for %s',
+    (_, textHtml, first, second) => {
+      const contents = project(
+        {
+          textHtml,
+          learningPoints: [
+            textPoint('T-A', first, 0),
+            textPoint('T-B', second, 1),
+          ],
+        },
+        'T-A',
+      );
+      expect(contents.map((item) => item.previewHtml)).toEqual(['', '']);
+    },
+  );
 });

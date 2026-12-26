@@ -86,6 +86,8 @@ export function snapshotCategoryId(
 export interface SnapshotLesson {
   id: string;
   code: string;
+  /** Retain the original learner content IDs when a display code changes. */
+  contentIdPrefix?: string;
   sortOrder: number;
   localizations: Array<{
     language: string;
@@ -197,6 +199,67 @@ export function snapshotUnderstandingWithFallback(
     if (questions.length && applicationTest) break;
   }
   return { questions, applicationTest };
+}
+
+/** A restored identity must identify exactly one lesson and one prefix. */
+function restoredLessonPrefixes(snapshot: VersionSnapshot) {
+  const byId = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const lesson of snapshot.course.lessons) {
+    const prefix = lesson?.contentIdPrefix || lesson?.code;
+    if (
+      !lesson?.id ||
+      typeof prefix !== 'string' ||
+      !prefix ||
+      byId.has(lesson.id) ||
+      seen.has(prefix)
+    )
+      return;
+    byId.set(lesson.id, prefix);
+    seen.add(prefix);
+  }
+  return byId;
+}
+
+/**
+ * Pin existing content IDs to the same lesson row, not its position. Older
+ * releases used the display code directly. Only the new snapshot is updated,
+ * leaving the draft, content fingerprint and previous releases untouched.
+ */
+export function retainPublishedContentIds(
+  next: VersionSnapshot,
+  previous: VersionSnapshot,
+  restored?: VersionSnapshot,
+) {
+  const prefixes = new Map<string, string>();
+  for (const lesson of previous.course.lessons) {
+    if (!lesson?.id || !lesson.code) continue;
+    prefixes.set(lesson.id, lesson.contentIdPrefix || lesson.code);
+  }
+  const reserved = new Set(prefixes.values());
+  // A lesson may have been archived for an entire release. Existing live
+  // identities always have priority over any older restored display code.
+  const historical = restored && restoredLessonPrefixes(restored);
+  if (historical) {
+    for (const { id } of next.course.lessons) {
+      const prefix = historical.get(id);
+      if (!prefix || prefixes.has(id) || reserved.has(prefix)) continue;
+      prefixes.set(id, prefix);
+      reserved.add(prefix);
+    }
+  }
+  for (const lesson of next.course.lessons) {
+    let prefix = prefixes.get(lesson.id);
+    if (!prefix) {
+      // Once there is a release, a number may have belonged to a lesson
+      // removed several versions ago. Never give new rows that old identity.
+      prefix = `lesson-${lesson.id}`;
+      let suffix = 0;
+      while (reserved.has(prefix)) prefix = `lesson-${lesson.id}-${++suffix}`;
+    }
+    reserved.add(prefix);
+    if (prefix !== lesson.code) lesson.contentIdPrefix = prefix;
+  }
 }
 
 export async function captureVersionSnapshot(

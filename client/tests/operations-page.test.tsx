@@ -14,7 +14,7 @@ import type {
   PopularCourses,
 } from '../src/backoffice/contracts/course'
 import { OperationsPage } from '../src/backoffice/pages/OperationsPage'
-import { installFakeServer, type FakeServer } from './support/helpdesk-fake'
+import { deferred, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
 let fake: FakeServer | null = null
 
@@ -276,6 +276,103 @@ test('publish requires confirmation and sends the current Popular Courses form',
       ],
     },
   })
+})
+
+test('publishing Popular Courses keeps unsubmitted Discovery and Homepage Banner edits', async () => {
+  const popular = { items: [popularItem('course-a')], publishedAt: null, publishedBy: null }
+  renderPage({
+    popular,
+    courses: [course('course-a')],
+    home: homepageBanners({ enabled: true, slides: HOMEPAGE_COPY }),
+    publish: () => {
+      Object.assign(popular, { publishedBy: 'alice', publishedAt: '2026-12-25T00:00:00.000Z' })
+      return { data: { section: 'popular' } }
+    },
+  })
+  await screen.findByTestId('popular-row-course-a')
+  const openTab = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+  openTab('Homepage Banner')
+  const title = () => within(screen.getByTestId('home-slide-1')).getByLabelText('Title (English)') as HTMLInputElement
+  fireEvent.change(title(), { target: { value: 'Unpublished slide' } })
+  openTab('Discovery Banner')
+  const headline = () => screen.getByLabelText('Headline (English)') as HTMLInputElement
+  fireEvent.change(headline(), { target: { value: 'Unpublished headline' } })
+  openTab('Popular Courses')
+  fireEvent.click(screen.getByRole('button', { name: 'Publish' }))
+  const dialog = await screen.findByRole('dialog')
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm publish' }))
+  await screen.findByText(/alice/)
+  openTab('Discovery Banner')
+  const savedHeadline = headline().value
+  openTab('Homepage Banner')
+  assert.deepEqual([savedHeadline, title().value], ['Unpublished headline', 'Unpublished slide'])
+})
+
+const published = { publishedBy: 'alice', publishedAt: '2026-12-25T00:00:00.000Z' }
+
+async function confirmCurrentPublish() {
+  fireEvent.click(screen.getByRole('button', { name: 'Publish' }))
+  const dialog = await screen.findByRole('dialog')
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm publish' }))
+}
+
+test('Discovery keeps edits typed during the publish request and updates its publication details', async () => {
+  const { fake: server } = renderPage({ banner: banner() })
+  fireEvent.click(screen.getByRole('button', { name: 'Discovery Banner' }))
+  const headline = await screen.findByLabelText('Headline (English)') as HTMLInputElement
+  const pending = deferred<{ data: { section: string } }>()
+  server.on('POST', '/api/backoffice/operations/publish', () => pending.promise)
+  server.on('GET', '/api/backoffice/operations/discovery-banner', {
+    data: banner({ ...published, localized: { 'en-GB': { headline: 'Submitted' } } }),
+  })
+  fireEvent.change(headline, { target: { value: 'Submitted' } })
+  await confirmCurrentPublish()
+  fireEvent.change(headline, { target: { value: 'Next draft' } })
+  pending.resolve({ data: { section: 'banner' } })
+  await screen.findByText(/alice/)
+  assert.equal(headline.value, 'Next draft')
+})
+
+test('Homepage keeps edits made during readback and leaves Popular Courses draggable', async () => {
+  const { fake: server } = renderPage({
+    popular: { items: [popularItem('course-a')], publishedAt: null, publishedBy: null },
+    home: homepageBanners({ enabled: true, slides: HOMEPAGE_COPY }),
+  })
+  await screen.findByTestId('popular-row-course-a')
+  const openTab = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+  openTab('Homepage Banner')
+  const title = () => within(screen.getByTestId('home-slide-1')).getByLabelText('Title (English)') as HTMLInputElement
+  const pending = deferred<{ data: HomepageBanners }>()
+  server.on('GET', '/api/backoffice/operations/homepage-banners', () => pending.promise)
+  await confirmCurrentPublish()
+  await screen.findByRole('status')
+  fireEvent.change(title(), { target: { value: 'Next slide' } })
+  openTab('Popular Courses')
+  const canDrag = screen.getByTestId('popular-row-course-a').draggable
+  openTab('Homepage Banner')
+  pending.resolve({ data: homepageBanners({ ...published, enabled: true, slides: HOMEPAGE_COPY }) })
+  await screen.findByText(/alice/)
+  assert.deepEqual([title().value, canDrag], ['Next slide', true])
+})
+
+test('Popular Courses keeps the new drag order when the previous publication returns', async () => {
+  const items = [popularItem('course-a'), popularItem('course-b', { sortOrder: 1 })]
+  const { fake: server } = renderPage({ popular: { items, publishedAt: null, publishedBy: null } })
+  const first = await screen.findByTestId('popular-row-course-a')
+  const pending = deferred<{ data: PopularCourses }>()
+  server.on('GET', '/api/backoffice/operations/popular-courses', () => pending.promise)
+  await confirmCurrentPublish()
+  await screen.findByRole('status')
+  const second = screen.getByTestId('popular-row-course-b')
+  const canDrag = second.draggable
+  fireEvent.dragStart(second)
+  fireEvent.dragOver(first)
+  fireEvent.drop(first)
+  pending.resolve({ data: { ...published, items } })
+  await screen.findByText(/alice/)
+  assert.equal(canDrag, true)
+  assert.deepEqual(screen.getAllByTestId(/^popular-row-/).map(row => row.dataset.testid),
+    ['popular-row-course-b', 'popular-row-course-a'])
 })
 
 test('Banner renders EN and Chinese side by side, marks missing fields, and only warns on suggested length', async () => {
@@ -670,6 +767,53 @@ test('Banner Publish stays available when the course list request fails', async 
   })
   assert.equal(courseSelect.value, 'course-101')
   assert.equal(courseSelect.querySelector('option[value="course-101"]')?.textContent, 'C101 · Course 101')
+})
+
+test('Discovery distinguishes an enabled draft from the hidden published banner after course recovery', async () => {
+  const { fake: server } = renderPage({
+    banner: banner({ ...published, publishedEnabled: false, enabled: true, courseId: 'course-a',
+      localized: { 'en-GB': BANNER_COPY.en, 'zh-CN': BANNER_COPY.zh } }),
+    courses: [course('course-a', { trialEnabled: true })],
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Discovery Banner' }))
+  await screen.findByLabelText('Show banner')
+  const hidden = /hidden from learners/
+  assert.ok(screen.getByText(hidden))
+  server.on('POST', '/api/backoffice/operations/publish', { data: { section: 'banner' } })
+  server.on('GET', '/api/backoffice/operations/discovery-banner', {
+    data: banner({ ...published, publishedEnabled: true, enabled: true, courseId: 'course-a',
+      localized: { 'en-GB': BANNER_COPY.en, 'zh-CN': BANNER_COPY.zh } }),
+  })
+  await confirmCurrentPublish()
+  await waitFor(() => assert.equal(screen.queryAllByText(hidden).length, 0))
+})
+
+test('publishing a replacement while editing removes the previous course warning', async () => {
+  const { fake: server } = renderPage({
+    banner: banner({
+      enabled: true, courseId: 'course-a', invalid: true, publishedEnabled: false,
+      course: { ...BANNER_SERVER_COURSE, id: 'course-a', trialEnabled: false },
+      localized: { 'en-GB': BANNER_COPY.en, 'zh-CN': BANNER_COPY.zh },
+    }),
+    courses: [course('course-b')],
+  })
+  const pending = deferred<{ data: { section: string } }>()
+  fireEvent.click(screen.getByRole('button', { name: 'Discovery Banner' }))
+  const select = await screen.findByLabelText('Featured course (Online + Trial)')
+  assert.ok(screen.getByText(/currently hidden/))
+  fireEvent.change(select, { target: { value: 'course-b' } })
+  server.on('POST', '/api/backoffice/operations/publish', () => pending.promise)
+  server.on('GET', '/api/backoffice/operations/discovery-banner', {
+    data: banner({ ...published, publishedEnabled: true, enabled: true, courseId: 'course-b',
+      course: { ...BANNER_SERVER_COURSE, id: 'course-b' } }),
+  })
+  await confirmCurrentPublish()
+  const headline = screen.getByLabelText('Headline (English)') as HTMLInputElement
+  fireEvent.change(headline, { target: { value: 'New draft' } })
+  pending.resolve({ data: { section: 'banner' } })
+  await screen.findByText(/alice/)
+  assert.equal(headline.value, 'New draft')
+  assert.equal(screen.queryAllByText(/currently hidden|hidden from learners/).length, 0)
 })
 
 test('Banner invalid warning is only rendered while Show banner is enabled', async () => {

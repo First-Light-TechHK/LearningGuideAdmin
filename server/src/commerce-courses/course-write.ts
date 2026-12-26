@@ -14,6 +14,15 @@ import { draftContentHash, versionContentHash } from './content-hash';
 
 export type CourseTx = Prisma.TransactionClient;
 
+/** Called with the course locked. Preserve the working form and publication history.
+ * Restoring eligibility must not re-enable a previous Discovery Banner. */
+export async function disablePublishedDiscoveryBanner(tx: CourseTx, courseId: string) {
+  await tx.discoveryBanner.updateMany({
+    where: { publishedCourseId: courseId, publishedEnabled: true },
+    data: { publishedEnabled: false },
+  });
+}
+
 /** 草稿和线上版本内容一致时的状态：No draft，来源（导入/恢复）也一并清掉。 */
 export const CLEARED_DRAFT = {
   hasDraft: false,

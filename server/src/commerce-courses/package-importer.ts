@@ -1,5 +1,7 @@
 import { professorCredit, localizedProfessorName } from './course-credits';
 import { overviewProblem } from './course-overview';
+import { bindImportedHeadings } from './text-structure';
+import { packageTextIssues } from './package-text';
 import { Injectable, Inject } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
@@ -29,6 +31,7 @@ import { probeVideoDurationSeconds } from './media-duration';
 export { probeVideoDurationSeconds } from './media-duration';
 import { applyVersionSnapshotInTx, type SnapshotUnderstanding, type VersionSnapshot } from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
+import { disablePublishedDiscoveryBanner } from './course-write';
 
 export interface ImportOptions {
   onConflict: 'ABORT' | 'CREATE_NEW_COURSE' | 'NEW_VERSION';
@@ -257,11 +260,15 @@ function importedVideoFields(loc: PackageLessonLocalization, media: ReadonlyMap<
 }
 
 
-/** Staged packages can be confirmed after a deployment changed the limit. */
-function assertOverviewLimits(manifest: PackageManifest) {
+/** Recheck staged packages before either write path, even after a deployment. */
+function assertPackageContent(manifest: PackageManifest) {
   for (const [language, copy] of Object.entries(manifest.course.localized)) {
     const problem = overviewProblem(copy?.overview, language);
     if (problem) throw new ImportError(problem.code, 422, problem.message);
+  }
+  for (const lesson of manifest.course.lessons ?? []) {
+    const issue = packageTextIssues(lesson).find((item) => item.level === 'error');
+    if (issue) throw new ImportError(issue.code, 422, issue.message);
   }
 }
 
@@ -288,7 +295,7 @@ export class PackageImporter {
     files: Map<string, Buffer>,
     options: ImportOptions,
   ): Promise<PackageImportResult> {
-    assertOverviewLimits(manifest);
+    assertPackageContent(manifest);
     const { course } = manifest;
 
     // 冲突检测：Course ID（课程身份）与 slug（URL 标识）要分开判断。
@@ -385,7 +392,7 @@ export class PackageImporter {
     sourceFileName?: string | null,
     recoverInvalidLive = false,
   ): Promise<PackageImportResult> {
-    assertOverviewLimits(manifest);
+    assertPackageContent(manifest);
     const existing = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { id: true, code: true, archivedAt: true },
@@ -416,9 +423,9 @@ export class PackageImporter {
       await this.prisma.$transaction(
         async (tx) => {
           const lockedCourse = await tx.$queryRaw<
-            Array<{ archivedAt: Date | null; code: string }>
+            Array<{ archivedAt: Date | null; code: string; trialEnabled: boolean }>
           >`
-          SELECT "archivedAt", code FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+          SELECT "archivedAt", code, "trialEnabled" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
         `;
           if (!lockedCourse[0] || lockedCourse[0].archivedAt)
             throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
@@ -452,6 +459,9 @@ export class PackageImporter {
               draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
             },
           });
+          if (recoverInvalidLive || !manifest.course.trial?.enabled || !lockedCourse[0].trialEnabled) {
+            await disablePublishedDiscoveryBanner(tx, courseId);
+          }
 
           // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
           const actualLessons = await tx.lesson.findMany({
@@ -639,7 +649,9 @@ export class PackageImporter {
                   title: loc.title,
                   description: loc.description ?? null,
                   ...importedVideoFields(loc, mediaKeyMap),
-                  textHtml: loc.text?.html ?? null,
+                  textHtml: loc.text
+                    ? bindImportedHeadings(loc.text.html, loc.text.learningPoints ?? [])
+                    : null,
                   textLearningPoints: loc.text?.learningPoints ?? [],
                 }),
               ),
@@ -1017,7 +1029,9 @@ export class PackageImporter {
                 ...(videoSegments ? {
                   videoSegments: { create: videoSegments.map((segment, sortOrder) => ({ ...segment, sortOrder })) },
                 } : {}),
-                textHtml: loc.text?.html ?? null,
+                textHtml: loc.text
+                  ? bindImportedHeadings(loc.text.html, loc.text.learningPoints ?? [])
+                  : null,
                 textLearningPoints: (loc.text?.learningPoints ?? []) as unknown as Prisma.InputJsonValue,
               };
             }),

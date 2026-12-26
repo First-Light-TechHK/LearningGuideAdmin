@@ -216,6 +216,7 @@ describe('Reporting HTTP envelopes', () => {
   }
 
   it.each([
+    ['analytics_query_timeout', 'ANALYTICS_QUERY_TIMEOUT'],
     ['analytics_query_failed', 'ANALYTICS_QUERY_FAILED'],
     ['analytics_invalid_result', 'ANALYTICS_INVALID_RESULT'],
     ['analytics_coverage_incomplete', 'ANALYTICS_COVERAGE_INCOMPLETE'],

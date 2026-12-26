@@ -1,5 +1,6 @@
 import { exhibitWindowIssues } from './exhibit-windows';
 import { overviewProblem } from './course-overview';
+import { packageTextIssues } from './package-text';
 import {
   validApplicationQuestionId,
   validQuestionCriteria,
@@ -162,6 +163,8 @@ export function validateCourseContent(
 
 /** Design §17.4：这些错误在 Import 阶段就阻断（而不是等到发布）。 */
 const IMPORT_BLOCKING_CODES = new Set([
+  'TEXT_LP_HEADING_MISMATCH',
+  'LEARNING_POINT_CODE_INVALID',
   'LEARNING_POINT_TIME_BEYOND_VIDEO',
   'COURSE_OVERVIEW_TOO_LONG',
   'COURSE_OVERVIEW_INVALID',
@@ -191,7 +194,10 @@ function validateLesson(
     structureErrors: PackageValidationIssue[];
   },
 ) {
-  const seenLp = new Map<string, Set<string>>();
+  for (const issue of packageTextIssues(lesson)) {
+    const report = issue.level === 'error' ? out.err : out.warn;
+    report(issue.code, issue.message, issue.path);
+  }
   const exhibits = lesson.exhibits ?? [];
   const exhibitCodes = new Set(exhibits.map((e) => e.code));
   for (const ex of exhibits) {
@@ -321,25 +327,12 @@ function validateLesson(
       }
     }
 
-    if (needsText) {
-      if (!loc.text?.html?.trim()) {
-        const message = `lesson ${lesson.code} requires text (${lang})`;
-        const path = `lessons.${lesson.code}.localized.${lang}.text`;
-        if (isDefault) out.err('LESSON_TEXT_MISSING', message, path);
-        else out.warn('LESSON_TEXT_MISSING', message, path);
-      } else if (
-        !loc.text.learningPoints ||
-        loc.text.learningPoints.length === 0
-      ) {
-        out.warn(
-          'LESSON_TEXT_NO_LP',
-          `lesson ${lesson.code} text has no learning points (${lang})`,
-          `lessons.${lesson.code}.localized.${lang}.text`,
-        );
-      }
+    if (needsText && (typeof loc.text?.html !== 'string' || !loc.text.html.trim())) {
+      const message = `lesson ${lesson.code} requires text (${lang})`;
+      const path = `lessons.${lesson.code}.localized.${lang}.text`;
+      if (isDefault) out.err('LESSON_TEXT_MISSING', message, path);
+      else out.warn('LESSON_TEXT_MISSING', message, path);
     }
-
-    seenLp.set(lang, new Set());
   }
 
   if (

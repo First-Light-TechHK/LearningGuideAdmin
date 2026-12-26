@@ -21,6 +21,7 @@ import {
 import {
   applyVersionSnapshotInTx,
   captureVersionSnapshot,
+  retainPublishedContentIds,
   isVersionSnapshot,
   snapshotCategoryId,
   completenessTrial,
@@ -29,11 +30,15 @@ import {
   type VersionSnapshot,
 } from './version-snapshot';
 import { TrialService } from './trial.service';
-import { snapshotContentHash, versionContentHash } from './content-hash';
+import { snapshotContentHash, versionWithContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
 import { checkPublishedIdentity } from './published-title';
-import { lockCourse, type LegacyRevision } from './course-write';
+import {
+  disablePublishedDiscoveryBanner,
+  lockCourse,
+  type LegacyRevision,
+} from './course-write';
 import { draftRevision } from './draft-revision';
 
 export interface VersionLabelResult {
@@ -159,6 +164,36 @@ export function parseChangeStatusBody(body: unknown): ChangeStatusInput {
     });
   }
   return { status, reason };
+}
+
+/** Restore records the source version number under the same course lock as
+ * publication. Labels are display values and may repeat across releases. */
+async function restoreSourceForMissingLessons(
+  tx: Prisma.TransactionClient,
+  courseId: string,
+  label: string | null,
+  next: VersionSnapshot,
+  live: VersionSnapshot,
+): Promise<VersionSnapshot | undefined> {
+  if (label === null) return;
+  const currentIds = new Set(live.course.lessons.map((lesson) => lesson?.id));
+  if (next.course.lessons.every((lesson) => currentIds.has(lesson.id))) return;
+  const restore = await tx.courseAuthoringActivity.findFirst({
+    where: { courseId, action: HISTORY_ACTIONS.RESTORE },
+    orderBy: { id: 'desc' },
+    select: { versionNo: true },
+  });
+  if (!restore?.versionNo) return;
+  const source = await tx.courseVersion.findUnique({
+    where: { courseId_versionNo: { courseId, versionNo: restore.versionNo } },
+    select: { versionLabel: true, snapshotData: true },
+  });
+  if (
+    source?.versionLabel === label &&
+    isVersionSnapshot(source.snapshotData)
+  ) {
+    return source.snapshotData;
+  }
 }
 
 @Injectable()
@@ -299,10 +334,10 @@ export class PublishingService {
         const source = this.resolveSource(locked);
         const contentHash = await snapshotContentHash(tx, snapshot, courseId);
         // 草稿改回了线上内容（PRD §15.1）：清掉草稿标记，不生成重复版本。
-        if (
-          locked.liveVersionId &&
-          (await versionContentHash(tx, locked.liveVersionId)) === contentHash
-        ) {
+        const live = locked.liveVersionId
+          ? await versionWithContentHash(tx, locked.liveVersionId)
+          : null;
+        if (live?.contentHash === contentHash) {
           // This path only reconciles metadata and returns NO_DRAFT.
           // Check the condition but never issue or consume a new revision.
           await revision(tx, courseId, 'check-only');
@@ -321,6 +356,22 @@ export class PublishingService {
         const onCommit = await revision(tx, courseId);
         if (locked.liveStatus === 'ONLINE' && locked.liveVersionId) {
           await checkPublishedIdentity(tx, courseId, options?.confirmDuplicateTitle, snapshot.course);
+        }
+        if (
+          live?.courseId === courseId &&
+          isVersionSnapshot(live.snapshotData)
+        ) {
+          const restored =
+            locked.draftSourceType === 'RESTORE'
+              ? await restoreSourceForMissingLessons(
+                  tx,
+                  courseId,
+                  locked.draftSourceVersionLabel,
+                  snapshot,
+                  live.snapshotData,
+                )
+              : undefined;
+          retainPublishedContentIds(snapshot, live.snapshotData, restored);
         }
         const last = await tx.courseVersion.findFirst({
           where: { courseId },
@@ -647,6 +698,10 @@ export class PublishingService {
         where: { id: courseId },
         data: { liveStatus: status },
       });
+      // Also cover courses already hidden/offline when this rule was introduced.
+      if (status !== 'ONLINE' || from !== 'ONLINE') {
+        await disablePublishedDiscoveryBanner(tx, courseId);
+      }
       await tx.courseAuthoringActivity.create({
         data: {
           courseId,

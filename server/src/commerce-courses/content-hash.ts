@@ -254,15 +254,22 @@ export async function versionContentHash(
   db: Db,
   versionId: string,
 ): Promise<string | null> {
+  return (await versionWithContentHash(db, versionId))?.contentHash ?? null;
+}
+
+/** Publication also needs the prior lesson identities from this very same read. */
+export async function versionWithContentHash(db: Db, versionId: string) {
   const version = await db.courseVersion.findUnique({
     where: { id: versionId },
     select: { courseId: true, contentHash: true, snapshotData: true },
   });
   if (!version) return null;
-  if (version.contentHash) return version.contentHash;
-  return snapshotContentHash(
-    db,
-    version.snapshotData as unknown as VersionSnapshot,
-    version.courseId,
-  );
+  const contentHash =
+    version.contentHash ||
+    (await snapshotContentHash(
+      db,
+      version.snapshotData as unknown as VersionSnapshot,
+      version.courseId,
+    ));
+  return { ...version, contentHash };
 }

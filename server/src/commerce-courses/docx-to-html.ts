@@ -27,6 +27,8 @@ export interface DocxHeading {
 export interface DocxHtmlResult {
   html: string;
   headings: DocxHeading[];
+  /** 原始素材校验使用的完整标题。升格时去掉的编号不参与投影或学习点 ID。 */
+  sourceHeadingTitles?: string[];
   warnings: string[];
   imageFailed?: boolean;
 }
@@ -35,8 +37,8 @@ const NUMBERED_HEADING = /^\s*(\d+(?:\.\d+)*)[.、]?\s+(\S[\s\S]*)$/;
 const EMPTY_PARAGRAPH = /<p>\s*<\/p>/gi;
 const SINGLE_CELL_TABLE =
   /<table>\s*<tr>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>\s*<\/table>/gi;
-const BOLD_ONLY_PARAGRAPH =
-  /<p>\s*(?:<span data-font="([^"]+)">\s*)?<strong>([\s\S]*?)<\/strong>\s*(?:<\/span>\s*)?<\/p>/gi;
+const HEADING_OR_BOLD_PARAGRAPH =
+  /<h1\b[^>]*>([\s\S]*?)<\/h1>|<p>\s*(?:<span data-font="([^"]+)">\s*)?<strong>([\s\S]*?)<\/strong>\s*(?:<\/span>\s*)?<\/p>/gi;
 
 /**
  * Word 字体名 → 课程正文字体 id（与 Portal/Admin 的 data-font 白名单一致）。
@@ -142,11 +144,21 @@ export function normalizeDocxHtml(
   html: string,
   options: DocxConvertOptions = {},
 ): string {
+  return normalizeDocxContent(html, options).html;
+}
+
+function normalizeDocxContent(html: string, options: DocxConvertOptions) {
   let out = html.replace(SINGLE_CELL_TABLE, '$1');
+  const sourceHeadingTitles: string[] = [];
 
   if (options.promoteBoldNumbered) {
     const seenNumbers = new Set<string>();
-    out = out.replace(BOLD_ONLY_PARAGRAPH, (full, fontId: string | undefined, inner: string) => {
+    // Collect in document order, even when native and promoted H1s share a title.
+    out = out.replace(HEADING_OR_BOLD_PARAGRAPH, (full, heading: string | undefined, fontId: string | undefined, inner: string) => {
+      if (heading !== undefined) {
+        sourceHeadingTitles.push(stripTags(heading));
+        return full;
+      }
       const text = stripTags(inner);
       const match = NUMBERED_HEADING.exec(text);
       if (!match) return full;
@@ -155,6 +167,7 @@ export function normalizeDocxHtml(
       seenNumbers.add(code);
       const title = match[2].trim();
       if (!title) return full;
+      sourceHeadingTitles.push(text);
       const escaped = escapeHtml(title);
       return fontId && COURSE_FONT_IDS.has(fontId)
         ? `<h1><span data-font="${fontId}">${escaped}</span></h1>`
@@ -163,7 +176,10 @@ export function normalizeDocxHtml(
   }
 
   out = out.replace(EMPTY_PARAGRAPH, '').trim();
-  return out || '<p></p>';
+  return {
+    html: out || '<p></p>',
+    ...(options.promoteBoldNumbered ? { sourceHeadingTitles } : {}),
+  };
 }
 
 /** 从正文 HTML 提取 H1（正文 H1 即 Learning Point，见 PRD 12.5.2）。 */
@@ -186,7 +202,7 @@ export async function convertDocxToHtml(
   bytes: Buffer,
   options: DocxConvertOptions = {},
 ): Promise<DocxHtmlResult> {
-  let html: string;
+  let content: ReturnType<typeof normalizeDocxContent>;
   const warnings: string[] = [];
   let imageFailed = false;
   try {
@@ -211,7 +227,7 @@ export async function convertDocxToHtml(
     if (imageFailed || result.messages.some(message => message.type === 'error')) {
       throw new Error('Word document conversion failed.');
     }
-    html = normalizeDocxHtml(result.value, options);
+    content = normalizeDocxContent(result.value, options);
     for (const message of result.messages) {
       if (message.type === 'warning') warnings.push(message.message);
     }
@@ -224,5 +240,5 @@ export async function convertDocxToHtml(
       warnings: [`文本课件 DOCX 解析失败：${detail}`],
     };
   }
-  return { html, headings: extractDocxHeadings(html), warnings };
+  return { ...content, headings: extractDocxHeadings(content.html), warnings };
 }

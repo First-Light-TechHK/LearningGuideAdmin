@@ -29,6 +29,7 @@ function buildService(fake: Fake): PublishingService {
     categoryId: fake.publishedCategoryId === undefined ? 'live-category' : fake.publishedCategoryId,
   };
   const tx = {
+    discoveryBanner: { updateMany: jest.fn() },
     $queryRaw: jest.fn()
       .mockResolvedValueOnce([{ id: COURSE_ID }]) // Target row lock.
       .mockResolvedValueOnce([published])

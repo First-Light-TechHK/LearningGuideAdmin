@@ -52,9 +52,13 @@ function fakePrisma(occupiedSlugs: Set<string>) {
   };
   const prisma = {
     commerceCourse: { findFirst },
+    lesson: { create: jest.fn() },
+    learningPoint: { create: jest.fn().mockResolvedValue({ id: 'lp' }) },
     courseCodeReservation: { findUnique: jest.fn().mockResolvedValue(null) },
     $transaction: (cb: (tx: unknown) => Promise<unknown>) =>
       cb({
+        lesson: prisma.lesson,
+        learningPoint: prisma.learningPoint,
         commerceCourse: {
           create: ({ data }: { data: { code: string; slug: string } }) => {
             createdCourses.push({ code: data.code, slug: data.slug });
@@ -78,6 +82,42 @@ const options = {
   reassignCodes: false,
   actorEmployeeId: null,
 };
+
+describe('Discovery Banner eligibility on existing-course imports', () => {
+  it.each([
+    { before: true, after: false, revoke: true },
+    { before: false, after: true, revoke: true },
+    { before: true, after: true, revoke: false },
+  ])('handles Trial $before → $after within the import transaction', async ({ before, after, revoke }) => {
+    const manifest = manifestWith('SCI001', 'modeling-life');
+    manifest.course.trial = { enabled: after, lessons: [] };
+    const existing = { id: 'course-a', code: 'SCI001', archivedAt: null, trialEnabled: before };
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([existing]),
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue(existing), update: jest.fn() },
+      lesson: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+      learningPoint: { findMany: jest.fn().mockResolvedValue([]) },
+      trialSetting: { findMany: jest.fn().mockResolvedValue([]), deleteMany: jest.fn() },
+      courseLocalization: { upsert: jest.fn() },
+      coursePlan: { updateMany: jest.fn() },
+      courseAuthoringActivity: { create: jest.fn() },
+      discoveryBanner: { updateMany: jest.fn() },
+    };
+    const target = importer({
+      commerceCourse: tx.commerceCourse,
+      $transaction: (run: (db: typeof tx) => Promise<void>) => run(tx),
+    });
+    await target.importIntoExistingCourse(existing.id, manifest, new Map(), null);
+    if (revoke) {
+      expect(tx.discoveryBanner.updateMany).toHaveBeenCalledWith({
+        where: { publishedCourseId: existing.id, publishedEnabled: true },
+        data: { publishedEnabled: false },
+      });
+    } else {
+      expect(tx.discoveryBanner.updateMany).not.toHaveBeenCalled();
+    }
+  });
+});
 
 describe('PackageImporter.importPackage — Course ID vs slug 冲突', () => {
   it('rechecks manifests staged before the overview limit changed on both write routes', async () => {
@@ -321,5 +361,69 @@ describe('resolvePackageTrialCutoffs — package language compatibility', () => 
       'zh-CN': 'zh-id',
       'en-GB': 'en-id',
     });
+  });
+});
+
+describe('staged text package confirmation', () => {
+  it('records the verified point code of a newly imported numbered Word heading', async () => {
+    const manifest = manifestWith('SCI001', 'modeling-life');
+    manifest.course.learningMode = 'TEXT_ONLY';
+    manifest.course.lessons = [{
+      code: 'L1', order: 1,
+      localized: { 'en-GB': { title: 'Lesson', text: {
+        html: '<h1>1.1 Intro</h1><p>Body</p>',
+        learningPoints: [{ code: 'T-1.1', heading: 'Intro' }],
+      } } },
+    }];
+    const prisma = fakePrisma(new Set());
+    await importer(prisma).importPackage(manifest, new Map(), options);
+    expect(prisma.lesson.create.mock.calls[0][0].data.localizations.create[0].textHtml)
+      .toEqual('<h1 data-lp="T-1.1">1.1 Intro</h1><p>Body</p>');
+  });
+
+  it.each([true, false])('saves localized article and text rows together (translated: %s)', async (translated) => {
+    const manifest = manifestWith('SCI001', 'modeling-life');
+    manifest.course.learningMode = 'TEXT_ONLY';
+    manifest.course.learningLanguages.push('zh-CN');
+    const article = (heading: string) => ({
+      html: '<h1>' + heading + '</h1><p>Body</p>',
+      learningPoints: [{ code: '1.1', heading }],
+    });
+    const en = article('First');
+    const zh = translated ? article('第一') : null;
+    manifest.course.lessons = [{
+      code: 'L1', order: 1,
+      localized: {
+        'en-GB': { title: 'Lesson', text: en },
+        'zh-CN': { title: '课程', text: zh },
+      },
+    }];
+    const prisma = fakePrisma(new Set());
+    await importer(prisma).importPackage(manifest, new Map(), options);
+    expect(prisma.lesson.create.mock.calls[0][0].data.localizations.create).toMatchObject([
+      { language: 'en-GB', textHtml: en.html, textLearningPoints: en.learningPoints },
+      { language: 'zh-CN', textHtml: zh?.html ?? null, textLearningPoints: zh?.learningPoints ?? [] },
+    ]);
+    expect(prisma.learningPoint.create.mock.calls.map(([{ data }]) => data)).toMatchObject([
+      { language: 'en-GB', code: '1.1', title: 'First', source: 'TEXT' },
+      ...(translated ? [{ language: 'zh-CN', code: '1.1', title: '第一', source: 'TEXT' }] : []),
+    ]);
+  });
+
+  it.each(['new', 'existing'])('rejects stale mismatched rows before touching the %s course', async (route) => {
+    const manifest = manifestWith('SCI001', 'modeling-life');
+    manifest.course.learningMode = 'TEXT_ONLY';
+    manifest.course.lessons = [{
+      code: 'L1', order: 1,
+      localized: { 'en-GB': {
+        title: 'Lesson',
+        text: { html: '<h1>One</h1>', learningPoints: [{ code: 'T1', heading: 'Two' }] },
+      } },
+    }];
+    const target = importer({});
+    const pending = route === 'new'
+      ? target.importPackage(manifest, new Map(), options)
+      : target.importIntoExistingCourse('c', manifest, new Map(), null);
+    await expect(pending).rejects.toMatchObject({ status: 422, code: 'TEXT_LP_HEADING_MISMATCH' });
   });
 });

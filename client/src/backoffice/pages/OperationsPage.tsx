@@ -25,6 +25,7 @@ type BannerLanguage = 'en-GB' | 'zh-CN';
 type BannerField = keyof BannerLocalizedEntry;
 type OperationsTab = 'popular' | 'banner' | 'home';
 type PublishSection = 'popular' | 'banner' | 'home-banner';
+type OperationsForm = PopularCourses | DiscoveryBanner | HomepageBanners;
 type HomepageSlideField = keyof HomepageSlide;
 
 const BANNER_LANGUAGES: BannerLanguage[] = ['en-GB', 'zh-CN'];
@@ -66,6 +67,24 @@ const tabStyle = (active: boolean): React.CSSProperties => ({
   borderColor: active ? '#2B58C8' : '#d9e0ea',
   color: active ? '#2B58C8' : '#25314C',
 });
+
+// Each edit replaces the form object. If it changed during POST or readback,
+// only the publication details belong to the newer, still unpublished form.
+function refreshedForm<T extends OperationsForm>(current: T | null, submitted: OperationsForm | null, saved: T): T {
+  if (!current || current === submitted) return saved;
+  return {
+    ...current,
+    publishedAt: saved.publishedAt,
+    publishedBy: saved.publishedBy,
+    // The selected ID and copy are editable. Eligibility and the published
+    // switch come from the readback, even if typing continued during publish.
+    ...('course' in saved && 'invalid' in saved ? {
+      course: saved.course,
+      invalid: saved.invalid,
+      publishedEnabled: saved.publishedEnabled,
+    } : {}),
+  };
+}
 
 function normalizeHomepageSlides(slides: unknown): HomepageSlides {
   const record = typeof slides === 'object' && slides !== null ? (slides as Record<string, unknown>) : {};
@@ -175,34 +194,37 @@ export function OperationsPage() {
     defaultWidths: [60, 320, 150, 120, 270],
   });
 
-  const fetchLoad = useCallback(() => {
+  // The three forms are independent. Refreshing one must not reset unsent edits in another.
+  const fetchLoad = useCallback((section: PublishSection | 'courses' | 'all', submitted: OperationsForm | null = null) => {
     return Promise.all([
-      boRequest<PopularCourses>('/api/backoffice/operations/popular-courses'),
-      boRequest<DiscoveryBanner>('/api/backoffice/operations/discovery-banner'),
-      boRequest<HomepageBanners>('/api/backoffice/operations/homepage-banners'),
-      fetchAllCourses(),
+      section === 'all' || section === 'popular' ? boRequest<PopularCourses>('/api/backoffice/operations/popular-courses') : null,
+      section === 'all' || section === 'banner' ? boRequest<DiscoveryBanner>('/api/backoffice/operations/discovery-banner') : null,
+      section === 'all' || section === 'home-banner' ? boRequest<HomepageBanners>('/api/backoffice/operations/homepage-banners') : null,
+      section === 'all' || section === 'courses' ? fetchAllCourses() : null,
     ]).then(([popularResult, bannerResult, homeResult, coursesResult]) => {
       setBusy(false);
-      if (popularResult.success) setPopular(popularResult.data);
-      if (bannerResult.success) setBanner(bannerResult.data);
-      if (homeResult.success) {
-        setHome({
+      if (popularResult?.success) setPopular(current => refreshedForm(current, submitted, popularResult.data));
+      if (bannerResult?.success) setBanner(current => refreshedForm(current, submitted, bannerResult.data));
+      if (homeResult?.success) {
+        setHome(current => refreshedForm(current, submitted, {
           ...homeResult.data,
           slides: normalizeHomepageSlides(homeResult.data.slides),
-        });
+        }));
       }
-      setCourses(coursesResult.courses);
-      setCoursesLoadFailed(!coursesResult.success);
+      if (coursesResult) {
+        setCourses(coursesResult.courses);
+        setCoursesLoadFailed(!coursesResult.success);
+      }
     });
   }, []);
 
-  const load = useCallback(() => {
+  const retryCourses = useCallback(() => {
     setBusy(true);
-    return fetchLoad();
+    return fetchLoad('courses');
   }, [fetchLoad]);
 
   useEffect(() => {
-    void fetchLoad();
+    void fetchLoad('all');
   }, [fetchLoad]);
 
   const onlineCourses = useMemo(() => courses.filter((course) => course.liveStatus === 'ONLINE'), [courses]);
@@ -326,11 +348,11 @@ export function OperationsPage() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
-    setBusy(false);
     if (result.success) {
       setNotice(courseText(locale, 'operations.ui.publishedEffectiveImmediatelyInEnvironment'));
-      await load();
+      await fetchLoad(section, section === 'popular' ? popular : section === 'banner' ? banner : home);
     } else {
+      setBusy(false);
       setNotice(courseFailureNotice(locale, courseText(locale, 'operations.ui.publishFailed'), result));
     }
   }
@@ -443,7 +465,7 @@ export function OperationsPage() {
       {coursesLoadFailed && (
         <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: 10, background: '#FDECEC', color: '#b42318', borderRadius: 8, marginTop: 12, fontSize: 13 }}>
           <span>{courseText(locale, 'operations.ui.coursesLoadFailed')}</span>
-          <button type="button" style={buttonStyle} onClick={() => void load()}>{courseText(locale, 'common.retry')}</button>
+          <button type="button" style={buttonStyle} disabled={busy} onClick={() => void retryCourses()}>{courseText(locale, 'common.retry')}</button>
         </div>
       )}
 
@@ -461,7 +483,7 @@ export function OperationsPage() {
                 type="button"
                 style={buttonStyle}
                 aria-expanded={addPanelOpen}
-                disabled={busy || coursesLoadFailed || popular.items.length >= POPULAR_LIMIT}
+                disabled={coursesLoadFailed || popular.items.length >= POPULAR_LIMIT}
                 onClick={() => {
                   setAddPanelOpen((open) => !open);
                   setCourseQuery('');
@@ -499,7 +521,7 @@ export function OperationsPage() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflow: 'auto' }}>
                   {filteredAddCourses.map((course) => {
                     const added = addedCourseIds.has(course.id);
-                    const disabled = added || popular.items.length >= POPULAR_LIMIT || busy;
+                    const disabled = added || popular.items.length >= POPULAR_LIMIT;
                     return (
                       <button
                         key={course.id}
@@ -539,7 +561,7 @@ export function OperationsPage() {
                 <tr
                   key={item.courseId}
                   data-testid={`popular-row-${item.courseId}`}
-                  draggable={!busy}
+                  draggable
                   onDragStart={(event) => {
                     event.dataTransfer?.setData('text/plain', String(index));
                     setDragFrom(index);
@@ -627,9 +649,11 @@ export function OperationsPage() {
               </button>
             </div>
           </div>
-          {banner.enabled && banner.invalid && (
+          {banner.enabled && (banner.invalid || banner.publishedEnabled === false) && (
             <p style={{ color: '#b42318', background: '#FDECEC', padding: '8px 12px', borderRadius: 8, fontSize: 13 }}>
-              {courseText(locale, 'operations.ui.bannerCurrentlyHiddenCourseNot')}
+              {banner.invalid && matchesServerBannerCourse
+                ? courseText(locale, 'operations.ui.bannerCurrentlyHiddenCourseNot')
+                : courseText(locale, 'operations.ui.bannerPublishRequired')}
             </p>
           )}
 

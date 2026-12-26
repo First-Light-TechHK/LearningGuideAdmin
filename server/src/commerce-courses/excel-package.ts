@@ -8,6 +8,7 @@ import {
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
 import { convertDocxToHtml } from './docx-to-html';
+import { sameTextHeading, stripHtml } from './text-structure';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { duplicateTargetColumn, lessonResolver } from './lesson-import-target';
 import { normalizeHeader } from './sheet-table';
@@ -558,6 +559,7 @@ interface NewLesson {
   titleZh: string;
   descEn: string;
   descZh: string;
+  textColumns: Set<string>;
   points: NewLessonRow[];
 }
 
@@ -576,6 +578,7 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
         titleZh: '',
         descEn: '',
         descZh: '',
+        textColumns: new Set(),
         points: [],
       };
       out.push(cur);
@@ -603,8 +606,15 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
       continue;
     }
     // 学习点表头：["#","Text mode title – EN", ...]
-    if (first === '#' && cell(row[1]).toLowerCase().includes('text mode'))
+    if (first === '#' && cell(row[1]).toLowerCase().includes('text mode')) {
+      // Only explicit text columns describe Word headings. Rows may also
+      // contain video-only markers, independent of the document structure.
+      if (/^text mode title\s*[-–—]\s*(en|english)$/i.test(cell(row[1])))
+        cur.textColumns.add('en-GB');
+      if (/^text mode title\s*[-–—]\s*(中文|zh|zh-cn|chinese)$/i.test(cell(row[2])))
+        cur.textColumns.add('zh-CN');
       continue;
+    }
     if (/^\d+(\.\d+)?$/.test(first)) {
       cur.points.push({
         code: first,
@@ -894,6 +904,15 @@ function groupLessonRows<T>(
   return groups;
 }
 
+/** In Lesson N a relative section k can also be written as N.k. Never
+ * shorten two fully qualified numbers to their last component. */
+function sameWorkbookHeading(word: string, excel: string, lessonNo: number) {
+  if (sameTextHeading(word, excel)) return true;
+  const qualify = (title: string) =>
+    title.replace(/^\d+(?=\s|[.、](?!\d))/, `${lessonNo}.$&`);
+  return sameTextHeading(qualify(word), qualify(stripHtml(excel)));
+}
+
 async function buildNewTemplatePackage(
   wb: XLSX.WorkBook,
   media: Map<string, Buffer>,
@@ -1061,25 +1080,38 @@ async function buildNewTemplatePackage(
     const lessonId = def.id;
     const localized: Record<string, PackageLesson['localized'][string]> = {};
 
-    // 文本正文：优先同目录 docx
-    const docx = findMedia(
-      media,
-      (n) =>
-        isDocxName(n) &&
-        lessonNameMatch(n, lessonId, def.no) &&
-        isZhName(n) === false,
-    );
-    const converted = docx
-      ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
-      : null;
-    const html = converted?.html ?? '';
-    if (!docx) warnings.push(`Lesson ${def.no} 缺少文本课件 DOCX`);
-    if (converted)
-      for (const message of converted.warnings)
-        warnings.push(`Lesson ${def.no} 文本课件：${message}`);
-
     for (const lang of languages) {
       const isZh = lang === 'zh-CN';
+      const docx = findMedia(
+        media,
+        (name) => isDocxName(name) && lessonNameMatch(name, lessonId, def.no) &&
+          isZhName(name) === isZh,
+      );
+      const converted = docx
+        ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
+        : null;
+      if (!docx && lang === defaultContentLanguage && learningMode !== 'VIDEO_ONLY')
+        warnings.push(`Lesson ${def.no} 缺少文本课件 DOCX (${lang})`);
+      for (const message of converted?.warnings ?? [])
+        warnings.push(`Lesson ${def.no} ${lang} 文本课件：${message}`);
+
+      if (converted && learningMode !== 'VIDEO_ONLY' && def.textColumns.has(lang)) {
+        const expected = def.points.map((p) => isZh ? p.textZh : p.textEn).filter(Boolean);
+        if (expected.length) {
+          // Only the original Word titles retain numbers on promoted paragraphs.
+          const headings = converted.sourceHeadingTitles ?? [];
+          const count = Math.max(expected.length, headings.length);
+          for (let index = 0; index < count; index++) {
+            const title = headings[index];
+            if (!title || !expected[index] || !sameWorkbookHeading(title, expected[index], def.no)) {
+              throw new Error(
+                `Lesson ${def.no} ${lang} 第 ${index + 1} 个文本学习点不一致：Excel「${expected[index] ?? '缺失'}」，DOCX「${title ?? '缺失'}」`,
+              );
+            }
+          }
+        }
+      }
+
       const title =
         (isZh ? def.titleZh || def.titleEn : def.titleEn) || `Lesson ${def.no}`;
       if (isZh && !def.titleZh)
@@ -1115,24 +1147,23 @@ async function buildNewTemplatePackage(
         warnings.push(`Lesson ${def.no} 缺少 ${lang} 视频文件`);
       }
 
-      const textLps: PackageTextLearningPoint[] = converted?.headings.length
-        ? converted.headings.map((heading, index) => ({
-            code: `T-${heading.code || index + 1}`,
-            heading: heading.title,
-            level: 1,
-          }))
-        : defsTextPoints(def.points, isZh).map((p) => ({
-            code: `T-${p.code}`,
-            heading: p.title,
-            level: 1,
-          }));
+      // A missing translation must remain missing: the Portal uses the
+      // effective material language to decide where progress is recorded.
+      const text = converted?.html ? {
+        html: converted.html,
+        learningPoints: converted.headings.map((heading, index) => ({
+          code: `T-${heading.code || index + 1}`,
+          heading: heading.title,
+          level: 1,
+        })),
+      } : null;
 
       localized[lang] = {
         title,
         description:
           (isZh ? def.descZh || def.descEn : def.descEn) || undefined,
         video,
-        text: html ? { html, learningPoints: textLps } : null,
+        text,
       };
     }
 
@@ -1301,19 +1332,6 @@ function defsVideoPoints(
     const title = isZh ? p.videoZh || p.videoEn : p.videoEn;
     if (!title) continue;
     out.push({ code: p.code, title, start: isZh ? p.startZh : p.startEn });
-  }
-  return out;
-}
-
-function defsTextPoints(
-  points: NewLessonRow[],
-  isZh: boolean,
-): { code: string; title: string }[] {
-  const out: { code: string; title: string }[] = [];
-  for (const p of points) {
-    const title = isZh ? p.textZh || p.textEn : p.textEn;
-    if (!title) continue;
-    out.push({ code: p.code, title });
   }
   return out;
 }

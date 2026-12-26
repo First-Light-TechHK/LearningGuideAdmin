@@ -114,6 +114,7 @@ test('only fixed report codes reach the screen, including transport, legacy and 
       [{ status: 503, error: 'REPORTING_NOT_CONNECTED' }, 'REPORTING_NOT_CONNECTED'],
       [{ status: 502, error: 'REPORTING_UNREACHABLE' }, 'REPORTING_UNREACHABLE'],
       [{ status: 502, error: 'REPORTING_INVALID_RESPONSE' }, 'REPORTING_INVALID_RESPONSE'],
+      [{ status: 503, error: 'ANALYTICS_QUERY_TIMEOUT' }, 'ANALYTICS_QUERY_TIMEOUT'],
       [{ status: 503, error: 'ANALYTICS_INVALID_RESULT' }, 'ANALYTICS_INVALID_RESULT'],
       [{ status: 503, error: 'ANALYTICS_COVERAGE_INCOMPLETE' }, 'ANALYTICS_COVERAGE_INCOMPLETE'],
       [{ status: 503, error: 'ANALYTICS_UNAVAILABLE' }, 'ANALYTICS_UNAVAILABLE'],

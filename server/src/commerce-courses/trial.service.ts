@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { lockCourse } from './course-write';
+import { disablePublishedDiscoveryBanner, lockCourse } from './course-write';
 import { trialCutoffFor } from './trial-cutoffs';
 import { lessonVideoDuration, lessonVideoRevision, readLessonVideoSegments } from './lesson-video-segments';
 import { createHash } from 'node:crypto';
@@ -206,6 +206,7 @@ export class TrialService {
         where: { id: courseId },
         select: {
           id: true,
+          trialEnabled: true,
           learningMode: true,
           defaultContentLanguage: true,
           learningLanguages: true,
@@ -269,6 +270,9 @@ export class TrialService {
         where: { id: courseId },
         data: { trialEnabled: Boolean(body.enabled) },
       });
+      if (!body.enabled || !course.trialEnabled) {
+        await disablePublishedDiscoveryBanner(tx, courseId);
+      }
       if (!body.enabled) return;
       for (const row of rows) {
         const lesson = lessonById.get(row.lessonId);

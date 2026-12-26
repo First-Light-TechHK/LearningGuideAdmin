@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { OperationsService } from './operations.service';
+import { PublishingService } from './publishing.service';
+import { TrialService } from './trial.service';
 
 type PopularEntry = { courseId: string; sortOrder: number };
 
@@ -168,6 +170,8 @@ function makeService(
     });
 
   const prisma = {
+    $queryRaw: jest.fn((sql: TemplateStringsArray, id: string) =>
+      Promise.resolve(sql.join('').includes('FOR UPDATE') ? filterCourses({ id }) : [])),
     popularCourseEntry: {
       findMany: jest.fn(
         ({ orderBy }: { orderBy: { sortOrder: 'asc' | 'desc' } }) =>
@@ -238,6 +242,17 @@ function makeService(
     },
     discoveryBanner: {
       findUnique: jest.fn(() => Promise.resolve(banner ? { ...banner } : null)),
+      updateMany: jest.fn(({ where, data }: {
+        where: Partial<BannerRow>;
+        data: Partial<BannerRow>;
+      }) => {
+        const row = banner;
+        if (!row || Object.entries(where).some(([key, value]) => row[key as keyof BannerRow] !== value)) {
+          return Promise.resolve({ count: 0 });
+        }
+        Object.assign(row, data);
+        return Promise.resolve({ count: 1 });
+      }),
       upsert: jest.fn(
         ({
           create,
@@ -355,6 +370,70 @@ function makeService(
     homepageBanner: () => (homepageBanner ? { ...homepageBanner } : null),
   };
 }
+
+describe('Discovery Banner eligibility changes', () => {
+  it.each(['HIDDEN', 'OFFLINE', 'trial disabled'])(
+    'keeps the snapshot hidden after %s until another explicit publish',
+    async (reason) => {
+      const featured = { ...course('course-a'), liveVersionId: 'live', lessons: [], trialRows: [] };
+      const { service, prisma, banner } = makeService({ courses: [featured, course('course-b')] });
+      const localized = fullBannerLocalized();
+      await service.publish('banner', 'emp-1', undefined, {
+        banner: { enabled: true, courseId: featured.id, localized },
+      });
+      await service.saveBanner({ enabled: true, courseId: 'course-b', localized });
+      const before = banner();
+      const trial = new TrialService(prisma as never);
+      const publishing = new PublishingService(prisma as never, trial, {} as never);
+      Object.assign(prisma.commerceCourse, {
+        update: jest.fn(({ data }: { data: Partial<PopularCourse> }) =>
+          Promise.resolve(Object.assign(featured, data))),
+      });
+      Object.assign(prisma, { trialSetting: { deleteMany: jest.fn() } });
+      Object.assign(prisma.courseAuthoringActivity, { count: jest.fn().mockResolvedValue(1) });
+      const change = async (eligible: boolean) => {
+        if (reason === 'trial disabled') {
+          await trial.save(featured.id, { enabled: eligible });
+        } else {
+          await publishing.changeStatus(featured.id, {
+            status: eligible ? 'ONLINE' : reason, reason: 'Visibility change',
+          }, null);
+        }
+      };
+      await change(false);
+      await expect(service.getPublishedBanner()).resolves.toEqual({ published: true, banner: null });
+      expect(banner()).toEqual({ ...before, publishedEnabled: false });
+      await change(true);
+      await expect(service.getPublishedBanner()).resolves.toEqual({ published: true, banner: null });
+      expect(banner()).toEqual({ ...before, publishedEnabled: false });
+      await expect(service.getBanner()).resolves.toMatchObject({
+        enabled: true, courseId: 'course-b', invalid: false, publishedEnabled: false,
+      });
+      await service.publish('banner', 'emp-2');
+      await expect(service.getBanner()).resolves.toMatchObject({ publishedEnabled: true });
+      await expect(service.getPublishedBanner()).resolves.toEqual({
+        published: true, banner: { courseId: 'course-b', localized },
+      });
+    },
+  );
+
+  it('rejects a banner that loses eligibility between validation and the publish transaction', async () => {
+    const featured = course('course-a');
+    const { service, prisma } = makeService({ courses: [featured] });
+    prisma.$transaction.mockImplementationOnce((run: (tx: typeof prisma) => Promise<unknown>) => {
+      featured.trialEnabled = false;
+      return run(prisma);
+    });
+    await expect(service.publish('banner', 'emp-1', undefined, {
+      banner: { enabled: true, courseId: featured.id, localized: fullBannerLocalized() },
+    })).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.$queryRaw).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.stringContaining('FOR UPDATE')]), featured.id,
+    );
+    expect(prisma.discoveryBanner.upsert).not.toHaveBeenCalled();
+    expect(prisma.courseAuthoringActivity.create).not.toHaveBeenCalled();
+  });
+});
 
 describe('OperationsService.getPublishedPopular (Portal v1 运营位投影)', () => {
   it('returns the unpublished empty payload before Popular Courses is published', async () => {
@@ -1160,7 +1239,9 @@ describe('OperationsService Homepage Banner', () => {
       published: true,
       slides: oldSlides,
     });
-    const upsert = prisma.homepageBanner.upsert.mock.calls.at(-1)[0];
+    const lastCall = prisma.homepageBanner.upsert.mock.calls.at(-1);
+    if (!lastCall) throw new Error('Expected homepage banner upsert');
+    const [upsert] = lastCall;
     expect(upsert.update).not.toHaveProperty('publishedEnabled');
     expect(upsert.update).not.toHaveProperty('publishedSlides');
     expect(upsert.update).not.toHaveProperty('publishedAt');

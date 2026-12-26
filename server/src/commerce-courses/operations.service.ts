@@ -7,6 +7,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { HISTORY_ACTIONS } from './publishing.service';
+import { lockCourse } from './course-write';
 import { summaryTitle } from './course-summary';
 import { BANNER_FIELDS, categoryRef } from './localized-fields';
 import {
@@ -448,6 +449,8 @@ export class OperationsService {
     const publishedAt = banner?.publishedAt ?? null;
     return {
       enabled: banner?.enabled ?? false,
+      // A recovered course may be eligible again while the published slot is still off.
+      publishedEnabled: publishedAt ? Boolean(banner?.publishedEnabled) : null,
       courseId: banner?.courseId ?? null,
       localized: banner?.localized
         ? parseLocalized(banner.localized, BANNER_FIELDS)
@@ -686,7 +689,10 @@ export class OperationsService {
     return { enabled, slides };
   }
 
-  private async resolveBannerForPublish(input: BannerSnapshot): Promise<BannerSnapshot> {
+  private async resolveBannerForPublish(
+    input: BannerSnapshot,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<BannerSnapshot> {
     const enabled = Boolean(input.enabled);
     const courseId = input.courseId ?? null;
     if (enabled) {
@@ -696,7 +702,7 @@ export class OperationsService {
           message: 'The featured course must be Online with Trial enabled.',
         });
       }
-      const course = await this.prisma.commerceCourse.findUnique({
+      const course = await db.commerceCourse.findUnique({
         where: { id: courseId },
         select: {
           id: true,
@@ -728,7 +734,7 @@ export class OperationsService {
         });
       }
     } else if (courseId) {
-      const course = await this.prisma.commerceCourse.findUnique({
+      const course = await db.commerceCourse.findUnique({
         where: { id: courseId },
         select: {
           id: true,
@@ -849,6 +855,11 @@ export class OperationsService {
 
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
+      // Status and Trial changes take this same lock. Recheck before any snapshot writes.
+      if (bannerSnapshot?.enabled && bannerSnapshot.courseId) {
+        await lockCourse(tx, bannerSnapshot.courseId);
+        await this.resolveBannerForPublish(bannerSnapshot, tx);
+      }
       if (sections.includes('popular') && popularSnapshot) {
         if (popularWorking) {
           await tx.popularCourseEntry.deleteMany({});

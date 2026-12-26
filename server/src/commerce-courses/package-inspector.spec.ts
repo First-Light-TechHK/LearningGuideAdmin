@@ -132,6 +132,25 @@ describe('PackageInspector', () => {
     await expect(inspect('media/inline/unknown.png')).rejects.toMatchObject({ code: 'PACKAGE_MEDIA_INVALID' });
   });
 
+  it.each([
+    '<h1>Different</h1><p>Body</p>',
+    '<h1>Hello</h1><p>Body</p><h1>Extra</h1>',
+    42,
+  ])('reports an invalid article in the ZIP before confirmation (%s)', async (html) => {
+    const manifest = validManifest();
+    Object.assign(manifest.course.lessons[0].localized['en-GB'].text, { html });
+    const zip = await buildZip({
+      'manifest.json': JSON.stringify(manifest),
+      'media/cover.png': PNG,
+      'media/video/L001/en-GB.mp4': MP4,
+    });
+    const result = await inspector().inspect(zip);
+    expect(result.report.errors).toContainEqual(expect.objectContaining({
+      code: 'TEXT_LP_HEADING_MISMATCH',
+      path: expect.stringContaining('lessons.L001.localized.en-GB.text'),
+    }));
+  });
+
   it('accepts a valid package', async () => {
     const zip = await buildZip({
       'manifest.json': JSON.stringify(validManifest()),

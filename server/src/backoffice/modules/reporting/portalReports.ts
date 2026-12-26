@@ -33,6 +33,7 @@ const send = portalTransport({
     switch (code) {
       case 'validation_failed':
         return new ReportError(400, 'INVALID_INPUT', 'Invalid reporting query');
+      case 'analytics_query_timeout':
       case 'analytics_query_failed':
       case 'analytics_invalid_result':
       case 'analytics_coverage_incomplete':

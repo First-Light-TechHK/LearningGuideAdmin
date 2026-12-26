@@ -208,3 +208,80 @@ describe('default content language gates', () => {
     expect(report.errors.map((issue) => issue.code)).toContain('VIDEO_SEGMENT_NOT_IN_LESSON');
   });
 });
+
+describe('package text learning point identity', () => {
+  function textCourse(html: string, titles: string[]) {
+    const payload = course(100, 30);
+    payload.learningMode = 'VIDEO_AND_TEXT';
+    payload.lessons[0].localized['en-GB'].text = {
+      html,
+      learningPoints: titles.map((heading, i) => ({ code: 'T-' + (i + 1), heading })),
+    };
+    return payload;
+  }
+
+  it.each([
+    ['missing row', '<h1>One</h1><p>Body</p>', []],
+    ['extra row', '<h1>One</h1>', ['One', 'Two']],
+    ['out of order', '<h1>One</h1><h1>Two</h1>', ['Two', 'One']],
+    ['different case', '<h1>One</h1>', ['one']],
+    ['no boundaries for multiple rows', '<p>Whole lesson</p>', ['One', 'Two']],
+    ['contradictory stamp', '<h1 data-lp="T-2">One</h1>', ['One']],
+  ] as const)('blocks %s before import', (_, html, titles) => {
+    const payload = textCourse(html, [...titles]);
+    const report = validateCourseContent(payload);
+    expect(report.errors).toContainEqual(expect.objectContaining({
+      code: 'TEXT_LP_HEADING_MISMATCH',
+      path: expect.stringContaining('lessons.L1.localized.en-GB.text'),
+    }));
+  });
+
+  it('preserves matching numbered and formatted headings, stable source-scoped codes and absent translations', () => {
+    const payload = textCourse(
+      '<h1 data-lp="LP1"><span>1.1 Cafe\u0301</span>&nbsp;&amp; tea</h1><p>Body</p><h1>2、 第二节</h1><p>正文</p>',
+      ['Café  & tea', '第二节'],
+    );
+    payload.lessons[0].localized['en-GB'].text!.learningPoints[0].code = 'LP1';
+    payload.learningLanguages.push('zh-CN');
+    payload.lessons[0].localized['zh-CN'] = { title: '第一课', text: null };
+    const original = structuredClone(payload);
+    expect(validateCourseContent(payload).errors).toEqual([]);
+    expect(payload).toEqual(original);
+  });
+
+  it('warns on a legacy unsegmented article without discarding its single placeholder', () => {
+    const payload = textCourse('<p>Legacy article</p>', ['Whole lesson']);
+    const report = validateCourseContent(payload);
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toContainEqual(expect.objectContaining({ code: 'LESSON_TEXT_NO_LP' }));
+    expect(payload.lessons[0].localized['en-GB'].text!.learningPoints).toHaveLength(1);
+  });
+
+  it('checks supplied text even outside the advertised language and mode', () => {
+    const payload = course(100, 30);
+    payload.lessons[0].localized['zh-CN'] = {
+      title: '第一课',
+      text: { html: '<h1>真实标题</h1>', learningPoints: [{ code: 'T1', heading: '其他标题' }] },
+    };
+    expect(validateCourseContent(payload).errors).toContainEqual(expect.objectContaining({
+      code: 'TEXT_LP_HEADING_MISMATCH',
+      path: expect.stringContaining('localized.zh-CN.text'),
+    }));
+  });
+
+  it.each(['', '   '])('rejects invalid text code "%s"', (code) => {
+    const payload = textCourse('<h1>One</h1>', ['One']);
+    payload.lessons[0].localized['en-GB'].text!.learningPoints[0].code = code;
+    expect(validateCourseContent(payload).errors).toContainEqual(expect.objectContaining({
+      code: 'LEARNING_POINT_CODE_INVALID',
+    }));
+  });
+
+  it('blocks duplicate text codes case-insensitively within a language', () => {
+    const payload = textCourse('<h1>A</h1><h1>B</h1>', ['A', 'B']);
+    payload.lessons[0].localized['en-GB'].text!.learningPoints[1].code = 't-1';
+    expect(validateCourseContent(payload).errors).toContainEqual(expect.objectContaining({
+      code: 'LEARNING_POINT_DUPLICATE',
+    }));
+  });
+});

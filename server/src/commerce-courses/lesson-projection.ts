@@ -130,6 +130,7 @@ class LessonProjection {
   ) {
     const loc = this.pickLocalization(lesson.localizations, language);
     const contents: unknown[] = [];
+    const contentIdPrefix = lesson.contentIdPrefix || lesson.code;
     if (loc?.videoSegments?.length) {
       let offsetSeconds = 0;
       const firstSegmentId = loc.videoSegments[0].id;
@@ -142,7 +143,7 @@ class LessonProjection {
         const legacySegment =
           isLegacyDefault && segment.id.startsWith('legacy:');
         const rootId = legacySegment
-          ? `${lesson.code}-video`
+          ? `${contentIdPrefix}-video`
           : videoContentId(lesson.id, language, segment.id);
         const nodes = legacySegment
           ? this.buildVideoNodes(
@@ -226,7 +227,7 @@ class LessonProjection {
             const codePart =
               point.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${pointIndex + 1}`;
             const pointId = legacySegment
-              ? `${lesson.code}-video-${codePart}`
+              ? `${contentIdPrefix}-video-${codePart}`
               : videoContentId(rootId, point.code);
             let id = pointId;
             let suffix = 2;
@@ -272,10 +273,10 @@ class LessonProjection {
         for (const [index, lp] of videoPoints.entries()) {
           const codePart =
             lp.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${index + 1}`;
-          let id = `${lesson.code}-video-${codePart}`;
+          let id = `${contentIdPrefix}-video-${codePart}`;
           let suffix = 2;
           while (usedIds.has(id)) {
-            id = `${lesson.code}-video-${codePart}-${suffix++}`;
+            id = `${contentIdPrefix}-video-${codePart}-${suffix++}`;
           }
           usedIds.add(id);
           contents.push({
@@ -290,7 +291,7 @@ class LessonProjection {
         }
       } else {
         contents.push({
-          id: `${lesson.code}-video`,
+          id: `${contentIdPrefix}-video`,
           title: loc.title || lesson.code,
           type: 'video',
           mode: 'lecture',
@@ -313,7 +314,7 @@ class LessonProjection {
           loc.textHtml,
         );
         contents.push({
-          id: `${lesson.code}-text`,
+          id: `${contentIdPrefix}-text`,
           title: loc.title || lesson.code,
           type: 'text',
           mode: 'lecture',
@@ -350,9 +351,13 @@ class LessonProjection {
         const usedIds = new Set<string>();
         for (const [position, heading] of headings.entries()) {
           const point = matches[position]?.point;
+          // Relaxed Word-title matching may recover the preview cutoff and
+          // title, but must never rename an existing unstamped content key.
+          const identityCode =
+            heading.code || point?.title === heading.title ? point?.code : null;
           const codePart =
-            point?.code.replace(/[^A-Za-z0-9_-]/g, '') || String(position + 1);
-          const baseId = `${lesson.code}-text-${codePart}`;
+            identityCode?.replace(/[^A-Za-z0-9_-]/g, '') || String(position + 1);
+          const baseId = `${contentIdPrefix}-text-${codePart}`;
           let id = baseId;
           let suffix = 2;
           while (usedIds.has(id)) id = `${baseId}-${suffix++}`;

@@ -448,6 +448,8 @@ export type BannerLocalizedEntry = {
 
 export type DiscoveryBanner = {
   enabled: boolean;
+  /** Null until first publication, absent on older servers. */
+  publishedEnabled?: boolean | null;
   courseId: string | null;
   localized: Record<string, BannerLocalizedEntry> | null;
   publishedAt: string | null;

@@ -78,6 +78,81 @@ export function splitTextPointSegments(html: string): string[] {
   });
 }
 
+const SECTION_NUMBER = /^(\d+(?:\.\d+)*)(?:[.、](?!\d)\s*|\s+)(?=\S)/;
+
+function headingParts(value: string) {
+  const title = value.normalize('NFC').trim().replace(/\s+/g, ' ');
+  const prefix = SECTION_NUMBER.exec(title);
+  return { number: prefix?.[1], title: title.slice(prefix?.[0].length ?? 0) };
+}
+
+/** Word can retain a section number in the H1 but omit it in the LP row.
+ * Two different explicit numbers are never interchangeable. */
+export function sameTextHeading(title: string, expected: string): boolean {
+  const actual = headingParts(title);
+  if (!actual.title) return false;
+  return [expected, stripHtml(expected)].some((candidate) => {
+    const other = headingParts(candidate);
+    return (
+      actual.title === other.title &&
+      (!actual.number || !other.number || actual.number === other.number)
+    );
+  });
+}
+
+/**
+ * Only use the importer's relaxed comparison for a fully aligned document.
+ * Require a unique title on both sides, no conflicting stamp or number and
+ * no duplicate LP codes. An isolated resemblance is not a preview boundary.
+ */
+function alignedTextRows<Row extends { code: string; title: string }>(
+  headings: ReadonlyArray<Pick<TextHeading, 'code' | 'title'>>,
+  rows: ReadonlyArray<Row>,
+): Array<Row | null> {
+  if (headings.length !== rows.length) return [];
+  const codes = new Set<string>();
+  const titles = new Set<string>();
+  const duplicates = new Set<string>();
+  const names: string[] = [];
+  for (const [index, heading] of headings.entries()) {
+    const row = rows[index];
+    if (typeof row?.code !== 'string' || typeof row.title !== 'string')
+      return [];
+    const code = row.code.trim().toLowerCase();
+    if (!code || codes.has(code) || (heading.code && heading.code !== row.code))
+      return [];
+    codes.add(code);
+    if (!sameTextHeading(heading.title, row.title)) return [];
+    const name = headingParts(heading.title).title;
+    if (titles.has(name)) duplicates.add(name);
+    titles.add(name);
+    names.push(name);
+  }
+  return rows.map((row, index) => (duplicates.has(names[index]) ? null : row));
+}
+
+/** Bind a validated import's numbered headings at write time. Historical
+ * snapshots are read-only and keep their original ordinal content IDs. */
+export function bindImportedHeadings(
+  html: string,
+  points: ReadonlyArray<{ code: string; heading: string }>,
+): string {
+  const headings = parseTextStructure(html);
+  const aligned = alignedTextRows(
+    headings,
+    points.map(({ code, heading }) => ({ code, title: heading })),
+  );
+  let changed = false;
+  const codes = headings.map((heading, index) => {
+    const row = aligned[index];
+    if (heading.code || !row || row.title === heading.title || !SAFE_CODE.test(row.code))
+      return heading.code;
+    changed = true;
+    return row.code;
+  });
+  return changed ? stampLearningPoints(html, codes) : html;
+}
+
 /**
  * 试看截止点所在的 H1 位置（从 0 起，与 parseTextStructure 的 index 一致）。
  * 带 data-lp 章的 H1 优先且必须唯一；否则按学习点标题唯一匹配无章 H1。
@@ -92,11 +167,20 @@ export function previewCutoffHeading(
   const stamped = headings.filter((heading) => heading.code === code);
   if (stamped.length > 1) return null;
   if (stamped.length === 1) return stamped[0].index;
-  const point = points.find((row) => row.code === code);
+  const candidates = points.filter((row) => row.code === code);
+  if (candidates.length !== 1 || typeof candidates[0].title !== 'string')
+    return null;
+  const point = candidates[0];
   const named = headings.filter(
-    (heading) => !heading.code && heading.title === point?.title,
+    (heading) => !heading.code && sameTextHeading(heading.title, point.title),
   );
-  return named.length === 1 ? named[0].index : null;
+  if (named.length !== 1) return null;
+  const target = named[0];
+  if (target.title === point.title) return target.index;
+  const position = headings.indexOf(target);
+  return alignedTextRows(headings, points)[position] === point
+    ? target.index
+    : null;
 }
 
 /**
@@ -160,7 +244,7 @@ export function exhibitCards(html: string | null | undefined) {
  * 把这次保存的每个 H1 对到库里已有的 TEXT 学习点行（D2 的认人顺序）：
  * 1) 先按章：H1 带着某一行的 code 就是那一行，改了标题也一样；一行只认一次；
  * 2) 没有章的 H1 再按标题：从前往后认第一条还没被认走、标题相同的行（标题重复也能一一对上）；
- * 3) 都认不出的得到 null，由调用方分配新编号。
+ * 3) 导入的标题只差编号或格式时，整篇顺序一致且匹配唯一才复用；其余得到 null。
  * 带了章但这一章已被别的 H1 用掉（复制粘贴出来的标题）或库里没有这一行的，按新标题处理，
  * 不去按标题抢别人的行。返回值与 headings 一一对应。
  */
@@ -191,6 +275,14 @@ export function matchTextPoints<
     if (row) {
       used.add(row.id);
       result[position] = row;
+    }
+  }
+  if (result.some((row, index) => !row && !headings[index].code)) {
+    for (const [index, row] of alignedTextRows(headings, rows).entries()) {
+      if (!row || result[index] || headings[index].code || used.has(row.id))
+        continue;
+      result[index] = row;
+      used.add(row.id);
     }
   }
   return result;

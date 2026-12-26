@@ -753,3 +753,104 @@ describe('buildPackageFromRawZip text courseware (.docx)', () => {
     expect(html).not.toMatch(/Comic Sans/i);
   });
 });
+
+describe('localized DOCX lesson text in the bilingual workbook', () => {
+  async function build(
+    language: string,
+    english: boolean,
+    chinese: boolean,
+    firstZh = '标题甲',
+    wordZh = '标题甲',
+    secondZh = '标题乙',
+  ) {
+    const workbook = XLSX.read(newTemplateWorkbook('C001'), { type: 'buffer' });
+    workbook.Sheets.Checklist.B3.v = language;
+    workbook.Sheets.Checklist.B4.v = 'Text';
+    XLSX.utils.sheet_add_aoa(workbook.Sheets.Lessons, [
+      ['1.1', '1.1 Real heading', firstZh],
+      ['1.2', 'Bold numbered line', secondZh],
+    ], { origin: 'A7' });
+    const archive = new JSZip();
+    archive.file('course.xlsx', XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    if (english) archive.file('Lesson 1 English.docx', await docxWithBoldNumbered());
+    if (chinese) {
+      const doc = await JSZip.loadAsync(await docxWithBoldNumbered());
+      const xml = await doc.file('word/document.xml')!.async('string');
+      doc.file('word/document.xml', xml.replace('Real heading', wordZh).replace('Body text.', '中文正文').replace('Bold numbered line', '标题乙'));
+      archive.file('Lesson 1 中文.docx', await doc.generateAsync({ type: 'nodebuffer' }));
+    }
+    const raw = await archive.generateAsync({ type: 'nodebuffer' });
+    const result = await buildPackageFromRawZip(raw);
+    const { course } = await readManifest(result.bytes);
+    expect(validateCourseContent(course).errors).toEqual([]);
+    return course.lessons[0].localized;
+  }
+
+  it('leaves Chinese text absent for English fallback when only an English document exists', async () => {
+    const loc = await build('English & Chinese', true, false);
+    expect(loc['en-GB'].text?.html).toContain('Body text.');
+    expect(loc['zh-CN'].text).toBeNull();
+  });
+
+  it('converts both documents independently, including the Chinese heading list', async () => {
+    const loc = await build('English & Chinese', true, true);
+    expect(loc['en-GB'].text?.html).toContain('Body text.');
+    expect(loc['zh-CN'].text?.html).toContain('中文正文');
+    expect(loc['zh-CN'].text?.html).not.toContain('Body text.');
+    expect(loc['zh-CN'].text?.learningPoints.map((p) => p.heading)).toEqual(['标题甲', '标题乙']);
+    expect(loc['en-GB'].text?.learningPoints.map((p) => p.heading)).toEqual(['Real heading', 'Bold numbered line']);
+  });
+
+  it('does not silently replace a supplied Chinese checklist with unrelated Word headings', async () => {
+    await expect(build('English & Chinese', true, true, '不同标题')).rejects.toThrow(
+      /Lesson 1.*zh-CN.*1.*不同标题.*标题甲/,
+    );
+  });
+
+  it('checks the original number of a bold paragraph promoted after a native heading', async () => {
+    await expect(
+      build('English & Chinese', true, true, '标题甲', '标题甲', '1.2 标题乙'),
+    ).rejects.toThrow(/Lesson 1 zh-CN 第 2.*1\.2 标题乙.*1\.1 标题乙/);
+  });
+
+  it.each(['标题乙', '1.1 标题乙', '1、标题乙'])(
+    'keeps the promoted heading HTML and point ID with checklist title "%s"',
+    async (title) => {
+      const loc = await build('Chinese', false, true, '标题甲', '标题甲', title);
+      const text = loc['zh-CN'].text;
+      expect(text?.html).toContain('<h1>标题乙</h1>');
+      expect(text?.learningPoints[1]).toEqual({
+        code: 'T-2',
+        heading: '标题乙',
+        level: 1,
+      });
+    },
+  );
+
+  it.each([
+    ['1.1 标题甲', '2.1 标题甲'],
+    ['1.1 标题甲', '1.2 标题甲'],
+    ['1.1 标题甲', '3、 标题甲'],
+    ['1、 标题甲', '2.1 标题甲'],
+  ])('rejects conflicting explicit section numbers in Excel "%s" and Word "%s"', async (excel, word) => {
+    await expect(build('English & Chinese', true, true, excel, word)).rejects.toThrow(
+      `Lesson 1 zh-CN 第 1 个文本学习点不一致：Excel「${excel}」，DOCX「${word}」`,
+    );
+  });
+
+  it.each([
+    ['标题甲', '1.1 标题甲', 'T-1.1'],
+    ['1.1 标题甲', '1、 标题甲', 'T-1'],
+    ['1、 标题甲', '1.1 标题甲', 'T-1.1'],
+    ['1.1 标题甲', '1.1 标题甲', 'T-1.1'],
+  ])('preserves the Word point when Excel "%s" agrees with Word "%s"', async (excel, word, code) => {
+    const loc = await build('Chinese', false, true, excel, word);
+    expect(loc['zh-CN'].text?.learningPoints[0]).toMatchObject({ code, heading: '标题甲' });
+  });
+
+  it('reads the Chinese document on a Chinese-only course', async () => {
+    const loc = await build('Chinese', false, true);
+    expect(loc['zh-CN'].text?.html).toContain('中文正文');
+    expect(loc['en-GB']).toBeUndefined();
+  });
+});

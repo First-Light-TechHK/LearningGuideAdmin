@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const server = path.resolve(__dirname, '../server/src/commerce-courses');
 const portal = process.cwd();
 const { computeCompleteness } = require(path.join(server, 'completeness.ts'));
-const { snapshotToCompletenessInput } = require(path.join(server, 'version-snapshot.ts'));
+const { snapshotToCompletenessInput, retainPublishedContentIds } = require(path.join(server, 'version-snapshot.ts'));
 const { PortalProjectionService } = require(path.join(server, 'portal-projection.service.ts'));
 const { EXHIBIT_COPY_LIMITS, invalidExhibitCopy } = require('../client/src/backoffice/contracts/exhibitCopy.ts');
 const { LESSON_COPY_LIMITS, deliveryIssue, lessonCopyIssue } = require(path.join(portal, 'contracts/lesson-delivery.ts'));
@@ -84,6 +84,16 @@ async function readPublished(snapshot, language) {
     cards: [contents[0].nodes[0], contents[1].nodes[0], firstText.nodes[0], courseExploration(course, language).exhibits[0].node],
   };
 }
+
+test('republishing a renumbered lesson preserves both languages’ text anchors in Portal', async () => {
+  const live = fixture();
+  const edited = fixture();
+  edited.course.lessons[0].code = 'L002';
+  retainPublishedContentIds(edited, live);
+  assert.equal(edited.course.lessons[0].code, 'L002');
+  for (const language of languages) await readPublished(edited, language);
+  assert.equal(live.course.lessons[0].code, 'L001');
+});
 
 test('Admin and Portal use matching field, image and delivery contracts', () => {
   const read = file => fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
