@@ -25,6 +25,18 @@ const url = process.env.PROFESSOR_QA_TEST_DATABASE_URL;
       db,
       embedding as unknown as EmbeddingService,
     );
+    // nextAttempt is TIMESTAMP(3). An immediate poll can precede the rounded
+    // time by up to 0.5 ms. Advance only this fixture's queued job, not the
+    // worker clock, and assert that every expected poll acquired its lease.
+    const buildDue = async (releaseId: string, expectedFailures = 0) => {
+      const updated = await db.$executeRaw`
+        UPDATE "ProfessorQaIndex" SET "nextAttempt" = now() - interval '1 second'
+        WHERE "releaseId" = ${releaseId} AND lease IS NULL AND "activeGeneration" IS NULL
+          AND failures = ${expectedFailures}
+          AND (failures > 0 OR "nextAttempt" <= now() + interval '1 millisecond')`;
+      expect(updated).toBe(1);
+      await expect(worker.buildNext(releaseId)).resolves.toBe(true);
+    };
     const allowed = ['pendulum', 'other'];
     const add = (course: string, suffix: string) =>
       db.release.create({
@@ -100,7 +112,13 @@ const url = process.env.PROFESSOR_QA_TEST_DATABASE_URL;
         ).status,
       ).toBe('missing');
       embedding.embedTexts.mockRejectedValueOnce(new Error('fixture outage'));
-      await worker.buildNext(a.id);
+      await buildDue(a.id);
+      const backoff = await db.$queryRaw<
+        { failures: number; delayed: boolean }[]
+      >`
+        SELECT failures, "nextAttempt" > now() AS delayed
+        FROM "ProfessorQaIndex" WHERE "releaseId" = ${a.id}`;
+      expect(backoff).toEqual([{ failures: 1, delayed: true }]);
       expect(
         (
           await searchProfessorQa(
@@ -113,10 +131,14 @@ const url = process.env.PROFESSOR_QA_TEST_DATABASE_URL;
           )
         ).status,
       ).toBe('missing');
-      await db.$executeRaw`UPDATE "ProfessorQaIndex" SET "nextAttempt"=now() WHERE "releaseId"=${a.id}`;
-      await worker.buildNext(a.id);
+      await buildDue(a.id, 1);
+      const active = await db.$queryRaw<{ parts: number }[]>`
+        SELECT count(*)::int AS parts
+        FROM "ProfessorQaPart" p JOIN "ProfessorQaIndex" j USING ("releaseId")
+        WHERE j."releaseId" = ${a.id} AND p.generation = j."activeGeneration"`;
+      expect(active).toEqual([{ parts: 5 }]);
       const b = await add(courseId, 'two');
-      await worker.buildNext(b.id);
+      await buildDue(b.id);
       expect(embedding.embedTexts.mock.lastCall?.[0]).toEqual([
         'pendulum period\nSmall oscillations are approximately isochronous. two',
       ]);
