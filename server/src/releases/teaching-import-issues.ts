@@ -20,3 +20,9 @@ export class TeachingImportError extends BadRequestException {
     super({ code: message, message, details: { issues } });
   }
 }
+
+export class WorkbookCommitUnconfirmed extends TeachingImportError {
+  constructor() {
+    super([{ code: 'workbookSaveUnconfirmed' }]);
+  }
+}

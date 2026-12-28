@@ -47,7 +47,10 @@ import {
   type SheetOutput,
 } from './teaching-import-files';
 import { FilesService } from '../files/files.service';
-import { TeachingImportError } from './teaching-import-issues';
+import {
+  TeachingImportError,
+  WorkbookCommitUnconfirmed,
+} from './teaching-import-issues';
 import {
   referenceImageBytes,
   referenceTransferLimits,
@@ -1515,7 +1518,8 @@ export class TeachingCardsService {
       throw new BadRequestException('TEACHING_SHEET_INVALID');
     if (updatesOnly && picks.some((pick) => !pick.id))
       throw new ForbiddenException();
-    return this.prisma.$transaction(
+    let readyToCommit = false;
+    const transaction = this.prisma.$transaction(
       async (tx) => {
         await this.lockExistingCourse(tx, courseId, stamp);
         const picked = new Map(
@@ -1658,10 +1662,16 @@ export class TeachingCardsService {
             employeeId,
             submittedHashes,
           );
+        readyToCommit = true;
         return { saved, usedAssets };
       },
       { timeout: 60000 },
     );
+    return transaction.catch((error: unknown) => {
+      // After the callback returns, losing the commit reply does not imply rollback.
+      if (readyToCommit) throw new WorkbookCommitUnconfirmed();
+      throw error;
+    });
   }
 
   async importTeachingSheet(

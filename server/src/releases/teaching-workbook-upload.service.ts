@@ -23,6 +23,7 @@ import {
 import {
   TeachingImportError,
   type TeachingImportIssue,
+  WorkbookCommitUnconfirmed,
 } from './teaching-import-issues';
 import { transferHash } from './teaching-sheet-rows';
 
@@ -66,6 +67,7 @@ type Upload = {
   overrides?: Record<string, string>;
   issues?: TeachingImportIssue[];
   saved?: number;
+  unconfirmed?: { assets: Set<string>; signatures: Set<string> };
   signature?: string;
 };
 
@@ -295,6 +297,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       review: session.review,
       issues: session.issues,
       saved: session.saved,
+      saveUnconfirmed: session.unconfirmed ? true : undefined,
     };
   }
 
@@ -446,22 +449,6 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       selection.length > TEACHING_WORKBOOK_ROW_LIMIT
     )
       throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
-    const signature = transferHash(
-      JSON.stringify([updatesOnly, selection, version ?? 0]),
-    );
-    if (session.state === 'saved' && signature === session.signature)
-      return { saved: session.saved };
-    if (session.state !== 'ready' || !session.sheets || !session.review)
-      throw new ConflictException('TEACHING_SHEET_CHANGED');
-    if ((version ?? 0) !== session.review.version)
-      throw new ConflictException('TEACHING_SHEET_CHANGED');
-    const reviewed = new Map(
-      session.review.sheets.flatMap((sheet) =>
-        sheet.rows.map(
-          (row) => [sheet.kind + ':' + row.row, { row, sheet }] as const,
-        ),
-      ),
-    );
     const picks = (selection as unknown[]).map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item))
         throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
@@ -479,6 +466,25 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         (binding !== undefined && typeof binding !== 'string')
       )
         throw new BadRequestException('TEACHING_TRANSFER_SELECTION');
+      return { kind: kind as WorkbookKind, row, id, revision, binding };
+    });
+    const signature = transferHash(
+      JSON.stringify([updatesOnly, picks, version ?? 0]),
+    );
+    if (session.state === 'saved' && signature === session.signature)
+      return { saved: session.saved };
+    if (session.state !== 'ready' || !session.sheets || !session.review)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    if ((version ?? 0) !== session.review.version)
+      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    const reviewed = new Map(
+      session.review.sheets.flatMap((sheet) =>
+        sheet.rows.map(
+          (row) => [sheet.kind + ':' + row.row, { row, sheet }] as const,
+        ),
+      ),
+    );
+    for (const { kind, row, id, binding } of picks) {
       const expected = reviewed.get(kind + ':' + row);
       if (
         !expected ||
@@ -487,17 +493,13 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         )
       )
         throw new ConflictException('TEACHING_SHEET_CHANGED');
-      if (
-        !isTextSheet(kind as WorkbookKind) &&
-        (expected.row.targetId ?? undefined) !== id
-      )
+      if (!isTextSheet(kind) && (expected.row.targetId ?? undefined) !== id)
         throw new ConflictException('TEACHING_SHEET_CHANGED');
       const planned =
         'binding' in expected.row ? expected.row.binding : undefined;
       if (planned !== binding)
         throw new ConflictException('TEACHING_SHEET_CHANGED');
-      return { kind: kind as WorkbookKind, row, id, revision, binding };
-    });
+    }
     const selected = new Set(picks.map((pick) => pick.kind + ':' + pick.row));
     const ids = picks.flatMap((pick) => (pick.id ? [pick.id] : []));
     if (
@@ -521,6 +523,9 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     }
     session.state = 'saving';
     const assets: string[] = [];
+    let result: Awaited<
+      ReturnType<TeachingCardsService['applyTransferWorkbook']>
+    >;
     try {
       const images =
         session.sheets.find((sheet) => sheet.kind === 'image')?.rows ?? [];
@@ -531,6 +536,13 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
           !row.image.asset
         )
           continue;
+        // A preview binds the image name. Never replace an object that may have committed.
+        if (session.unconfirmed?.assets.has(row.image.asset)) {
+          const stored = await this.files.getImage(courseId, row.image.asset);
+          if (!stored || transferHash(stored.bytes) !== row.image.hash)
+            throw new WorkbookCommitUnconfirmed();
+          continue;
+        }
         const data = await this.storage.getStaging(row.image.staged);
         if (transferHash(data) !== row.image.hash)
           throw new TeachingImportError([
@@ -543,7 +555,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         await this.files.stageReleaseImage(courseId, row.image.asset, data);
         assets.push(row.image.asset);
       }
-      const { saved, usedAssets } = await this.cards.applyTransferWorkbook(
+      result = await this.cards.applyTransferWorkbook(
         courseId,
         session.sheets,
         picks,
@@ -552,23 +564,42 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         session.review.stamp,
         session.overrides,
       );
-      session.saved = saved;
-      session.signature = signature;
-      session.state = 'saved';
-      session.sheets = undefined;
-      session.originalFormulas = undefined;
-      session.review = undefined;
-      for (const asset of assets)
-        if (!usedAssets.includes(asset))
-          await this.files.discardReleaseImage(courseId, asset);
-      await this.clean(session);
-      return { saved };
     } catch (error) {
-      session.state = 'ready';
-      for (const asset of assets)
-        await this.files.discardReleaseImage(courseId, asset);
-      if (error instanceof HttpException) throw error;
-      throw new TeachingImportError([{ code: 'workbookSaveFailed' }]);
+      try {
+        // A later reference sweep can reclaim orphans once the transaction settles.
+        if (error instanceof WorkbookCommitUnconfirmed) {
+          const pending = (session.unconfirmed ??= {
+            assets: new Set<string>(),
+            signatures: new Set<string>(),
+          });
+          pending.signatures.add(signature);
+          for (const asset of assets) pending.assets.add(asset);
+          throw error;
+        }
+        for (const asset of assets)
+          await this.files.discardReleaseImage(courseId, asset);
+        if (error instanceof HttpException) throw error;
+        if (session.unconfirmed?.signatures.has(signature))
+          throw new WorkbookCommitUnconfirmed();
+        throw new TeachingImportError([{ code: 'workbookSaveFailed' }]);
+      } finally {
+        // A retry shares the reserved image names with this attempt.
+        session.state = 'ready';
+      }
     }
+    const { saved, usedAssets } = result;
+    session.unconfirmed = undefined;
+    session.saved = saved;
+    session.signature = signature;
+    session.state = 'saved';
+    session.sheets = undefined;
+    session.originalFormulas = undefined;
+    session.review = undefined;
+    const retained = new Set(usedAssets);
+    for (const asset of assets)
+      if (!retained.has(asset))
+        await this.files.discardReleaseImage(courseId, asset);
+    await this.clean(session);
+    return { saved };
   }
 }

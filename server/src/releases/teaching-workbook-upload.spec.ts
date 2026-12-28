@@ -512,7 +512,10 @@ it('F04 F05 F07 rechecks a formula concurrently and updates only the formula lin
   }
 });
 
-function workbookFixture(onCreate?: (kind: string) => void) {
+function workbookFixture(
+  onCreate?: (kind: string) => void,
+  afterCommit?: () => void,
+) {
   const stored = new Map<string, Buffer>();
   const assets = new Map<string, Buffer>();
   const storage = {
@@ -601,6 +604,7 @@ function workbookFixture(onCreate?: (kind: string) => void) {
       };
       const result = await work(tx);
       committed.splice(0, committed.length, ...data);
+      if (data.length) afterCommit?.();
       return result;
     },
   );
@@ -903,6 +907,15 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     await expect(
       uploads.apply('course', 'author', upload.id, selection, false),
     ).resolves.toEqual({ saved: 4 });
+    const reorderedKeys = selection.map((pick) =>
+      Object.fromEntries(Object.entries(pick).reverse()),
+    );
+    await expect(
+      uploads.apply('course', 'author', upload.id, reorderedKeys, false),
+    ).resolves.toEqual({ saved: 4 });
+    await expect(
+      uploads.apply('course', 'author', upload.id, reorderedKeys, true),
+    ).rejects.toThrow('TEACHING_SHEET_CHANGED');
     expect(committed.map((row) => row.draft.type)).toEqual([
       'ref_obj',
       'ref_obj',
@@ -954,6 +967,62 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       'same',
       'same',
     ]);
+  } finally {
+    uploads.onModuleDestroy();
+  }
+});
+
+it('keeps committed workbook images when the database acknowledgement is lost and the selection is retried', async () => {
+  const { cards, uploads, committed, assets } = workbookFixture(
+    undefined,
+    () => {
+      throw new Error('commit acknowledgement lost');
+    },
+  );
+  try {
+    const bytes = await teachingWorkbookExample(['image']);
+    const { id } = uploads.start('course', 'author', 'one.xlsx', bytes.length, [
+      'image',
+    ]);
+    const session = ['course', 'author', id] as const;
+    await uploads.append(...session, 0, bytes);
+    uploads.finish(...session);
+    for (
+      let i = 0;
+      i < 60 && uploads.status(...session).state === 'reading';
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(uploads.status(...session).state).toBe('ready');
+    const apply = () =>
+      uploads.apply(...session, [{ kind: 'image', row: 2 }], false);
+    const first = await apply().catch((error: unknown) => error);
+    expect(committed).toHaveLength(1);
+    const payload = committed[0].draft.approvedPayload as { value: string };
+    const original = assets.get(payload.value);
+    expect(original?.length).toBeGreaterThan(0);
+    expect(first).toMatchObject({
+      issues: [{ code: 'workbookSaveUnconfirmed' }],
+    });
+    expect(uploads.status(...session).saveUnconfirmed).toBe(true);
+    expect(uploads.status(...session).saved).toBeUndefined();
+    jest
+      .spyOn(cards, 'applyTransferWorkbook')
+      .mockRejectedValueOnce(new Error('retry unavailable'));
+    await expect(apply()).rejects.toMatchObject({
+      issues: [{ code: 'workbookSaveUnconfirmed' }],
+    });
+    jest
+      .spyOn(cards, 'applyTransferWorkbook')
+      .mockRejectedValueOnce(new Error('retry unavailable'));
+    await expect(
+      uploads.apply(...session, [{ row: 2, kind: 'image' }], false),
+    ).rejects.toMatchObject({
+      issues: [{ code: 'workbookSaveUnconfirmed' }],
+    });
+    await expect(apply()).rejects.toThrow('TEACHING_SHEET_CHANGED');
+    expect(committed).toHaveLength(1);
+    expect(assets.get(payload.value)).toEqual(original);
   } finally {
     uploads.onModuleDestroy();
   }
