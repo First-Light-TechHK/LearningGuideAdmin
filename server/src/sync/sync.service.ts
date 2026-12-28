@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { lockCourseRow } from '../prisma/course-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogueSourceService } from './catalogue-source.service';
 import type { CatalogueCourse } from './course-registry';
@@ -215,16 +216,20 @@ export class SyncService {
         unchanged: true,
       };
     }
-    const local = await this.prisma.course.findFirst({
-      where: { externalId },
-      select: { id: true, title: true },
-    });
-
     let created = 0;
     let courseCreated = 0;
     let updated = 0;
 
     await this.prisma.$transaction(async (tx) => {
+      // Historical external IDs have no unique constraint. Serialize first
+      // import and replay by source before looking up its local course.
+      await tx.$executeRaw`
+        SELECT pg_advisory_xact_lock(hashtextextended('ks-structure:' || ${externalId}, 0))
+      `;
+      const local = await tx.course.findFirst({
+        where: { externalId },
+        select: { id: true },
+      });
       let courseId: string;
       if (!local) {
         const course = await tx.course.create({
@@ -235,13 +240,12 @@ export class SyncService {
         courseCreated += 1;
       } else {
         courseId = local.id;
-        if (local.title !== ext.title) {
-          await tx.course.update({
-            where: { id: local.id },
-            data: { title: ext.title },
-          });
-          updated += 1;
-        }
+        await lockCourseRow(tx, courseId);
+        const renamed = await tx.course.updateMany({
+          where: { id: courseId, title: { not: ext.title } },
+          data: { title: ext.title },
+        });
+        updated += renamed.count;
       }
 
       const pages = await tx.page.findMany({

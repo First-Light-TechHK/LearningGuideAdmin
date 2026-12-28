@@ -111,6 +111,7 @@ export interface KnowledgeRelease extends KnowledgeReleaseMeta {
 
 /** RAG 检索结果（2026-10-26 新增） */
 export interface RetrievedChunk {
+  pageId?: string | null;
   pageTitle: string;
   heading: string | null;
   content: string;

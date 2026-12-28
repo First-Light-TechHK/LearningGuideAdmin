@@ -26,6 +26,19 @@ import {
 const RETRIEVAL_TOP_K = 6;
 const RETRIEVAL_SCORE_THRESHOLD = 0.35;
 
+function searchableRelease(parameter: '$1' | '$2'): string {
+  return `EXISTS (
+    SELECT 1
+    FROM "Release" r
+    JOIN "Course" c ON c.id = r."courseId"
+    LEFT JOIN "CommerceCourse" source ON source.id = c."commerceCourseId"
+    WHERE r.id = ${parameter}
+      AND NULLIF(c."retiredSource", 'null'::jsonb) IS NULL
+      AND (c."commerceCourseId" IS NULL OR
+          (source.id IS NOT NULL AND source."archivedAt" IS NULL))
+  )`;
+}
+
 const COURSE_FIELDS = {
   id: true,
   title: true,
@@ -292,7 +305,7 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
 
   /**
    * RAG 混合检索：向量召回（topK=6，阈值=0.35）与课程关键词召回按排名融合。
-   * 两路均限定当前 Release；KS 侧持有向量数据，Agent 只拿结果。
+   * 两路均限定指定 Release，并复查所属课程是否仍然可用。
    */
   async retrieveChunks(
     releaseId: string,
@@ -301,33 +314,31 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
   ): Promise<RetrievedChunk[]> {
     if (!query?.trim()) return [];
 
-    const semantic = async () => {
-      const vector = await this.embedding
-        .embedQuery(query)
-        .catch(() => undefined);
-      if (!vector) return [];
-      return this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
-        `SELECT "pageTitle", "heading", "content",
+    const vector = await this.embedding.embedQuery(query).catch(() => undefined);
+    const readSemantic = (queryVector: number[]) =>
+      this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
+        `SELECT "pageId", "pageTitle", "heading", "content",
              1 - (embedding <=> $1::vector(1536)) AS score, "tokenCount"
          FROM "KnowledgeChunk" WHERE "releaseId" = $2
            AND lower(btrim("pageTitle")) <> $4
-         ORDER BY embedding <=> $1::vector(1536) LIMIT $3`,
-        JSON.stringify(vector),
+           AND ${searchableRelease('$2')}
+         ORDER BY embedding <=> $1::vector(1536), "sortOrder", id LIMIT $3`,
+        JSON.stringify(queryVector),
         releaseId,
         topK,
         APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
-    };
     const terms = retrievalTerms(query);
     const readLexical = (includeEnglish: boolean) =>
       this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
         `
-        SELECT "pageTitle", "heading", "content",
+        SELECT "pageId", "pageTitle", "heading", "content",
                0::double precision AS score,
                "tokenCount"
         FROM "KnowledgeChunk"
         WHERE "releaseId" = $1
           AND lower(btrim("pageTitle")) <> $4
+          AND ${searchableRelease('$1')}
           AND EXISTS (
             SELECT 1 FROM unnest($2::text[]) AS term
             WHERE strpos(lower("content"), term) > 0
@@ -348,24 +359,36 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         topK,
         APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
-    const lexicalLookup = async () => {
-      if (!terms.length) return [];
-      const includeEnglish = Date.now() >= this.englishProjectionRetryAt;
-      try {
-        return await readLexical(includeEnglish);
-      } catch (err) {
-        if (
-          !includeEnglish ||
-          !(err instanceof Prisma.PrismaClientKnownRequestError) ||
-          err.code !== 'P2010' ||
-          err.meta?.code !== '42703'
-        )
-          throw err;
-        this.englishProjectionRetryAt = Date.now() + 30_000;
-        return readLexical(false);
+    const read = (includeEnglish: boolean) => {
+      if (!terms.length) {
+        return Promise.all([vector ? readSemantic(vector) : [], []]);
       }
+      if (!vector) {
+        return Promise.all([[], readLexical(includeEnglish)]);
+      }
+      // A concurrent rebuild must not mix lexical and vector rows from two snapshots.
+      return this.prisma.$transaction(
+        [readSemantic(vector), readLexical(includeEnglish)],
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
     };
-    const [rows, lexical] = await Promise.all([semantic(), lexicalLookup()]);
+    const includeEnglish = Date.now() >= this.englishProjectionRetryAt;
+    let results: RetrievedChunk[][];
+    try {
+      results = await read(includeEnglish);
+    } catch (err) {
+      if (
+        !terms.length ||
+        !includeEnglish ||
+        !(err instanceof Prisma.PrismaClientKnownRequestError) ||
+        err.code !== 'P2010' ||
+        err.meta?.code !== '42703'
+      )
+        throw err;
+      this.englishProjectionRetryAt = Date.now() + 30_000;
+      results = await read(false);
+    }
+    const [rows, lexical] = results;
 
     return mergeRetrievedChunks(
       rows.filter((r) => r.score >= RETRIEVAL_SCORE_THRESHOLD),

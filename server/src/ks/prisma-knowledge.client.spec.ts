@@ -42,17 +42,34 @@ it('keeps the UUID identity and projects the Portal slug for a newly synced cour
   ]);
 });
 
+function retrievalDb(query: jest.Mock): PrismaService {
+  return {
+    $queryRawUnsafe: query,
+    $transaction: (reads: Promise<RetrievedChunk[]>[]) => Promise.all(reads),
+  } as unknown as PrismaService;
+}
+
 describe('KS 混合检索', () => {
+  it('merges both search paths without losing distinct pages with identical text', async () => {
+    const first = { ...evidence('Same body', 0.9), pageId: 'first' };
+    const second = { ...first, pageId: 'second' };
+    const query = jest.fn().mockResolvedValueOnce([first, second]).mockResolvedValueOnce([first, second]);
+    const client = new PrismaKnowledgeClient(retrievalDb(query), {
+      embedQuery: jest.fn().mockResolvedValue([1, 0]),
+    });
+    await expect(client.retrieveChunks('live', 'Same body')).resolves.toEqual([first, second]);
+  });
+
   it('定义未进入向量候选时仍从同一 Release 召回关键词证据', async () => {
     const vectors = evidence('Vector addition.', 0.39);
     const integral = evidence('积分是把小块累积起来。', 0.2);
     const query = jest
       .fn()
-      .mockResolvedValueOnce([integral])
-      .mockResolvedValueOnce([vectors]);
+      .mockResolvedValueOnce([vectors])
+      .mockResolvedValueOnce([integral]);
     const embedQuery = jest.fn().mockResolvedValue([1, 0]);
     const client = new PrismaKnowledgeClient(
-      { $queryRawUnsafe: query } as unknown as PrismaService,
+      retrievalDb(query),
       { embedQuery },
     );
 
@@ -61,7 +78,7 @@ describe('KS 混合检索', () => {
     );
     expect(embedQuery).toHaveBeenCalledWith('什么是积分？');
     expect(query).toHaveBeenNthCalledWith(
-      1,
+      2,
       expect.stringContaining(
         'WHERE "releaseId" = $1\n          AND lower(btrim("pageTitle")) <> $4',
       ),
@@ -89,7 +106,7 @@ describe('KS 混合检索', () => {
       .fn()
       .mockResolvedValue([relevant, evidence('Irrelevant.', 0.1)]);
     const client = new PrismaKnowledgeClient(
-      { $queryRawUnsafe: query } as unknown as PrismaService,
+      retrievalDb(query),
       { embedQuery: jest.fn().mockResolvedValue([1, 0]) },
     );
     expect(
@@ -111,7 +128,7 @@ describe('KS 混合检索', () => {
     const query = jest.fn().mockRejectedValue(new Error('KS unavailable'));
     const embedQuery = jest.fn().mockResolvedValue([1, 0]);
     const client = new PrismaKnowledgeClient(
-      { $queryRawUnsafe: query } as unknown as PrismaService,
+      retrievalDb(query),
       { embedQuery },
     );
     expect(await client.retrieveChunks('r1', '  ')).toEqual([]);
