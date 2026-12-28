@@ -712,11 +712,15 @@ describe('ReleasesService', () => {
       putMedia: jest.fn().mockResolvedValue(undefined),
       removeMedia: jest.fn(),
     };
-    const prisma = {
+    const imageDb = {
       course: { findUnique: jest.fn().mockResolvedValue({ id: 'c1' }) },
       knowledgeImageAsset: { create: jest.fn().mockResolvedValue(undefined) },
+      $executeRaw: jest.fn().mockResolvedValue(1),
     };
-    const converter = new FilesService(storage as never, prisma as never);
+    const converter = new FilesService(storage as never, {
+      ...imageDb,
+      $transaction: <T>(run: (tx: typeof imageDb) => Promise<T>) => run(imageDb),
+    } as never);
     const word = await zip.file('图文.docx')!.async('nodebuffer');
     const imported = await converter.convertFile(
       {

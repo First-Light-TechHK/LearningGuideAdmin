@@ -76,7 +76,7 @@ const url = process.env.RELEASE_WORKSPACE_TEST_DATABASE_URL;
               .png()
               .toBuffer();
             const asset = randomUUID() + '.png';
-            a.bytes.set('knowledge-pages/' + source.id + '/' + asset, png);
+            await a.files.stageReleaseImage(source.id, asset, png);
             const ref = await cards.save(
               source.id,
               undefined,
@@ -96,7 +96,10 @@ const url = process.env.RELEASE_WORKSPACE_TEST_DATABASE_URL;
             );
             const passage = 'A state describes a system.';
             const draftOnly = randomUUID() + '.png';
-            a.bytes.set('knowledge-pages/' + source.id + '/' + draftOnly, png);
+            await a.files.stageReleaseImage(source.id, draftOnly, png);
+            expect(await tx.knowledgeImageAsset.count({
+              where: { courseId: source.id },
+            })).toBe(2);
             const imageDraft = ref.draft as Prisma.JsonObject;
             const imagePayload =
               imageDraft.approvedPayload as Prisma.JsonObject;
