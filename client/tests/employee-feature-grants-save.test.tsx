@@ -4,11 +4,11 @@ import './support/dom'
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 
 import { EmployeeAccountClient } from '../src/backoffice/pages/EmployeeAccountPage'
 import type { EmployeeFeatures, EmployeeListItem } from '../src/backoffice/contracts/employee'
-import { installFakeServer } from './support/helpdesk-fake'
+import { deferred, installFakeServer, type Reply } from './support/helpdesk-fake'
 
 afterEach(cleanup)
 
@@ -112,6 +112,104 @@ test('功能目录读取失败：走既有错误提示，账号仍可单独保�
     assert.ok(screen.getAllByText('Something went wrong. Please try again.').length >= 1)
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() => assert.equal(server.callsTo('PATCH', '/api/admin/employees/emp-1').length, 1))
+    assert.equal(server.callsTo('PUT', '/api/admin/employees/emp-1/features').length, 0)
+  } finally {
+    server.restore()
+  }
+})
+
+test('迟到的授权读取不能覆盖另一个员工的抽屉或保存草稿', async () => {
+  const server = installFakeServer()
+  const earlier = deferred<Reply>()
+  const second = { ...rowEmployee, employeeId: 'emp-2', loginEmail: 'other@example.com' }
+  const secondFeatures = { ...featuresView(), employeeId: 'emp-2', grants: [] }
+  server.on('GET', '/api/admin/employees', {
+    data: { items: [rowEmployee, second], total: 2, page: 1, pageSize: 10 },
+  })
+  server.on('GET', '/api/admin/employees/emp-1/features', () => earlier.promise)
+  server.on('GET', '/api/admin/employees/emp-2/features', { data: secondFeatures })
+  server.on('PATCH', '/api/admin/employees/emp-2', { data: { employee: second } })
+  server.on('PUT', '/api/admin/employees/emp-2/features', { data: secondFeatures })
+  try {
+    render(<EmployeeAccountClient locale="en-GB" />)
+    await screen.findByText('other@example.com')
+    fireEvent.click(screen.getAllByRole('button', { name: 'Actions' })[0])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    await screen.findByTestId('employee-feature-grants-loading')
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Actions' })[1])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+
+    const editRow = await screen.findByTestId('feature-row-course.edit')
+    fireEvent.click(within(editRow).getByRole('radio', { name: 'Deny' }))
+    await act(async () => { earlier.resolve({ data: featuresView() }) })
+    assert.equal(within(editRow).getByRole('radio', { name: 'Deny' }).getAttribute('aria-checked'), 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => assert.equal(server.callsTo('PUT', '/api/admin/employees/emp-2/features').length, 1))
+    assert.deepEqual(server.callsTo('PUT', '/api/admin/employees/emp-2/features')[0].body, {
+      grants: [{ feature: 'course.edit', allowed: false }],
+    })
+    assert.equal(server.callsTo('PUT', '/api/admin/employees/emp-1/features').length, 0)
+    await waitFor(() => assert.ok(!screen.queryByTestId('feature-row-course.edit'), '保存成功后应关闭编辑抽屉'))
+  } finally {
+    server.restore()
+  }
+})
+
+test('授权保存失败保留草稿，重试仍发送原授权变更', async () => {
+  const server = installFakeServer()
+  server.on('GET', '/api/admin/employees', {
+    data: { items: [rowEmployee], total: 1, page: 1, pageSize: 10 },
+  })
+  server.on('GET', '/api/admin/employees/emp-1/features', { data: featuresView() })
+  server.on('PATCH', '/api/admin/employees/emp-1', { data: { employee: rowEmployee } })
+  server.on('PUT', '/api/admin/employees/emp-1/features', { status: 503, error: 'INTERNAL_ERROR' })
+  try {
+    render(<EmployeeAccountClient locale="en-GB" />)
+    await screen.findByText(rowEmployee.loginEmail)
+    fireEvent.click(screen.getByRole('button', { name: 'Actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    const editRow = await screen.findByTestId('feature-row-course.edit')
+    fireEvent.click(within(editRow).getByRole('radio', { name: 'Deny' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await screen.findByRole('button', { name: 'Save Changes' })
+    const draftRow = screen.getByTestId('feature-row-course.edit')
+    assert.equal(within(draftRow).getByRole('radio', { name: 'Deny' }).getAttribute('aria-checked'), 'true')
+
+    server.on('PUT', '/api/admin/employees/emp-1/features', { data: featuresView() })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => assert.ok(!screen.queryByTestId('feature-row-course.edit'), '保存成功后应关闭编辑抽屉'))
+    assert.deepEqual(server.callsTo('PUT', '/api/admin/employees/emp-1/features').map((call) => call.body), [
+      { grants: [{ feature: 'course.edit', allowed: false }] },
+      { grants: [{ feature: 'course.edit', allowed: false }] },
+    ])
+  } finally {
+    server.restore()
+  }
+})
+
+test('只改员工状态时不覆盖已经加载的显式授权', async () => {
+  const server = installFakeServer()
+  server.on('GET', '/api/admin/employees', {
+    data: { items: [rowEmployee], total: 1, page: 1, pageSize: 10 },
+  })
+  server.on('GET', '/api/admin/employees/emp-1/features', { data: featuresView() })
+  server.on('PATCH', '/api/admin/employees/emp-1', { data: { employee: rowEmployee } })
+  server.on('PUT', '/api/admin/employees/emp-1/features', { data: featuresView() })
+  try {
+    render(<EmployeeAccountClient locale="en-GB" />)
+    await screen.findByText(rowEmployee.loginEmail)
+    fireEvent.click(screen.getByRole('button', { name: 'Actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    await screen.findByTestId('feature-row-course.edit')
+    fireEvent.click(screen.getByRole('radio', { name: 'Inactive' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => assert.ok(!screen.queryByTestId('feature-row-course.edit'), '保存成功后应关闭编辑抽屉'))
+
+    const patch = server.callsTo('PATCH', '/api/admin/employees/emp-1')
+    assert.equal(patch.length, 1)
+    assert.equal((patch[0].body as { accountStatus: string }).accountStatus, 'INACTIVE')
     assert.equal(server.callsTo('PUT', '/api/admin/employees/emp-1/features').length, 0)
   } finally {
     server.restore()

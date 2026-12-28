@@ -1,13 +1,18 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 
 import { parseEnabledCapabilities } from '../../common/capabilities';
+import { ADMIN_GUARD_LOCK_KEY } from '../lib/adminGuard';
 import * as db from '../lib/db';
+import { generateSecret, usePersistedSessionSecret } from '../lib/env';
 import {
   getEmployeeFeatures,
   saveEmployeeFeatures,
 } from '../modules/rbac/employeeFeatures';
+import { resolveSession } from '../modules/user-authentication/services/session';
+import { hashPassword } from '../modules/user-authentication/services/password';
+import { signIn } from '../modules/user-authentication/services/signIn';
 import { updateEmployee } from '../modules/employee-account/services/employeeAccount';
 import {
   effectiveModuleLevel,
@@ -34,6 +39,18 @@ const ADMIN_A = '0192cccc-0000-7000-8000-000000000001';
 const ADMIN_B = '0192cccc-0000-7000-8000-000000000002';
 const FINANCE_C = '0192cccc-0000-7000-8000-000000000003';
 
+async function waitForBlockedWriter(client: PoolClient): Promise<void> {
+  const deadline = Date.now() + 4000;
+  for (;;) {
+    const blockers = await client.query(
+      'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))',
+    );
+    if (blockers.rows.length) return;
+    if (Date.now() > deadline) throw new Error('未观测到预期的事务交错');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 describeDb('employee feature grants (PostgreSQL)', () => {
   const schema = `effeatures_${process.pid}_${Date.now()}`;
   const saved = { url: process.env.DATABASE_URL };
@@ -53,6 +70,18 @@ describeDb('employee feature grants (PostgreSQL)', () => {
        VALUES ($1, $2, $3, $4, $5, now(), 'scrypt$x')`,
       [employeeId, email, role, status, verification],
     );
+  }
+
+  async function setGrants(
+    employeeId: string,
+    grants: Array<{ feature: FeatureKey; allowed: boolean }>,
+    actorEmployeeId: string,
+  ) {
+    const result = await saveEmployeeFeatures({
+      employeeId, grants, actorEmployeeId, ipAddress: null, enabledCapabilities: ALL,
+    });
+    if (!result.ok) throw new Error(result.code);
+    return result.view;
   }
 
   async function grantRows(): Promise<
@@ -128,9 +157,128 @@ describeDb('employee feature grants (PostgreSQL)', () => {
     await insertEmployee(FINANCE_C, 'finance.c@example.com', 'FINANCE');
   });
 
+  describe('停用与会话边界', () => {
+    beforeAll(() => usePersistedSessionSecret(generateSecret()));
+
+    const edit = (accountStatus: string) =>
+      updateEmployee({
+        employeeId: FINANCE_C,
+        accountStatus,
+        actorEmployeeId: ADMIN_B,
+        locale: 'en-GB',
+        appUrl: 'https://example.invalid',
+        ipAddress: null,
+      });
+    const credentials = {
+      rawEmail: 'finance.c@example.com',
+      password: 'Synthetic-employee-42',
+      ipAddress: null,
+      userAgent: null,
+    };
+
+    beforeEach(async () => {
+      await db.query(
+        'UPDATE employees SET password_hash=$1 WHERE employee_id=$2',
+        [await hashPassword(credentials.password), FINANCE_C],
+      );
+    });
+
+    async function login() {
+      const outcome = await signIn(credentials);
+      if (!outcome.ok) throw new Error(outcome.code);
+      return outcome.token;
+    }
+
+    it('吊销失败不提交状态或审计，重试停用再启用只允许新登录', async () => {
+      const first = await login();
+      const second = await login();
+      await db.query(`CREATE FUNCTION deny_session_update() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'synthetic revoke failure'; END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER deny_session_update BEFORE UPDATE OF revoked_at ON employee_sessions
+         FOR EACH ROW EXECUTE FUNCTION deny_session_update();`);
+      try {
+        await expect(edit('INACTIVE')).rejects.toThrow(
+          'synthetic revoke failure',
+        );
+      } finally {
+        await db.query('DROP TRIGGER deny_session_update ON employee_sessions');
+      }
+      expect(
+        await db.query(
+          'SELECT account_status FROM employees WHERE employee_id=$1',
+          [FINANCE_C],
+        ),
+      ).toEqual([{ account_status: 'ACTIVE' }]);
+      expect(
+        await db.query(
+          "SELECT 1 FROM audit_events WHERE event_name='employee_status_changed'",
+        ),
+      ).toHaveLength(0);
+      expect((await resolveSession(first))?.employeeId).toBe(FINANCE_C);
+      expect((await resolveSession(second))?.employeeId).toBe(FINANCE_C);
+      expect((await edit('INACTIVE')).ok).toBe(true);
+      expect((await edit('ACTIVE')).ok).toBe(true);
+      expect(await resolveSession(first)).toBeNull();
+      expect(await resolveSession(second)).toBeNull();
+      expect((await resolveSession(await login()))?.employeeId).toBe(FINANCE_C);
+    });
+
+    it.each(['ACTIVE', 'INACTIVE'])(
+      '遗留未吊销会话不会因 %s 操作复活',
+      async (status) => {
+        const token = await login();
+        expect((await edit('ACTIVE')).ok).toBe(true);
+        expect((await resolveSession(token))?.employeeId).toBe(FINANCE_C);
+        await db.query(
+          "UPDATE employees SET account_status='INACTIVE' WHERE employee_id=$1",
+          [FINANCE_C],
+        );
+        expect((await edit(status)).ok).toBe(true);
+        expect(
+          await db.query(
+            'SELECT 1 FROM employee_sessions WHERE revoked_at IS NULL',
+          ),
+        ).toHaveLength(0);
+        if (status === 'INACTIVE') expect((await edit('ACTIVE')).ok).toBe(true);
+        expect(await resolveSession(token)).toBeNull();
+      },
+    );
+
+    it('停用写入已持有员工行时，先前读到可登录的请求不能在停用后签发会话', async () => {
+      const writer = await db.pool().connect();
+      let attempt: ReturnType<typeof signIn> | undefined;
+      try {
+        await writer.query('BEGIN');
+        await writer.query(
+          "UPDATE employees SET account_status='INACTIVE' WHERE employee_id=$1",
+          [FINANCE_C],
+        );
+        attempt = signIn(credentials);
+        // 等待真实锁交错，避免用 sleep 猜密码计算用时。
+        await waitForBlockedWriter(writer);
+        await writer.query('COMMIT');
+        expect((await attempt).ok).toBe(false);
+        expect(await db.query('SELECT 1 FROM employee_sessions')).toHaveLength(
+          0,
+        );
+        expect(
+          await db.query(
+            'SELECT last_login_at FROM employees WHERE employee_id=$1',
+            [FINANCE_C],
+          ),
+        ).toEqual([{ last_login_at: null }]);
+      } finally {
+        await writer.query('ROLLBACK');
+        writer.release();
+        await attempt;
+      }
+    }, 10000);
+  });
+
   describe('repository', () => {
     it('reads, replaces and clears the explicit switches', async () => {
-      await featureGrantRepository.replaceForEmployee(
+      await setGrants(
         ADMIN_A,
         [
           { feature: 'module.knowledge', allowed: true },
@@ -151,7 +299,7 @@ describeDb('employee feature grants (PostgreSQL)', () => {
       expect(rows.every((row) => row.updated_by === ADMIN_B)).toBe(true);
 
       // PUT 是全量语义：第二次只提交发布开关，此前的 knowledge 行被清掉
-      await featureGrantRepository.replaceForEmployee(
+      await setGrants(
         ADMIN_A,
         [{ feature: 'course.publish', allowed: true }],
         ADMIN_A,
@@ -162,45 +310,34 @@ describeDb('employee feature grants (PostgreSQL)', () => {
       expect(map.get('course.publish')).toBe(true);
 
       // 幂等：同样内容再写一次结果不变
-      await featureGrantRepository.replaceForEmployee(
+      await setGrants(
         ADMIN_A,
         [{ feature: 'course.publish', allowed: true }],
         ADMIN_A,
       );
       expect((await grantRows()).length).toBe(1);
 
-      await featureGrantRepository.clearForEmployee(ADMIN_A);
+      await setGrants(ADMIN_A, [], ADMIN_A);
       expect(await grantRows()).toEqual([]);
     });
 
-    it('counts only other usable Admins whose accounts switch is not off', async () => {
-      expect(
-        await featureGrantRepository.countOtherAccountsCapableAdmins(ADMIN_A),
-      ).toBe(1);
-      await featureGrantRepository.replaceForEmployee(
-        ADMIN_B,
-        [{ feature: 'module.accounts', allowed: false }],
-        ADMIN_A,
+    it('checks for another usable Admin who has account management', async () => {
+      const hasOther = () => db.withTransaction((client) =>
+        featureGrantRepository.hasOtherAccountsCapableAdmin(client, ADMIN_A),
       );
-      expect(
-        await featureGrantRepository.countOtherAccountsCapableAdmins(ADMIN_A),
-      ).toBe(0);
-      // 非 Admin 不算
-      await featureGrantRepository.clearForEmployee(ADMIN_B);
-      await featureGrantRepository.replaceForEmployee(
-        FINANCE_C,
-        [{ feature: 'module.accounts', allowed: true }],
-        ADMIN_A,
-      );
-      expect(
-        await featureGrantRepository.countOtherAccountsCapableAdmins(ADMIN_A),
-      ).toBe(1);
+      expect(await hasOther()).toBe(true);
+      await setGrants(ADMIN_B, [{ feature: 'module.accounts', allowed: false }], ADMIN_A);
+      expect(await hasOther()).toBe(false);
+      await setGrants(FINANCE_C, [{ feature: 'module.accounts', allowed: true }], ADMIN_A);
+      expect(await hasOther()).toBe(false);
+      await setGrants(ADMIN_B, [], ADMIN_A);
+      expect(await hasOther()).toBe(true);
     });
   });
 
   describe('service', () => {
     it('returns the full catalogue plus explicit grants and effective result', async () => {
-      await featureGrantRepository.replaceForEmployee(
+      await setGrants(
         FINANCE_C,
         [
           { feature: 'module.knowledge', allowed: true },
@@ -400,7 +537,7 @@ describeDb('employee feature grants (PostgreSQL)', () => {
     });
 
     it('does not count Admins who already have accounts switched off', async () => {
-      await featureGrantRepository.replaceForEmployee(
+      await setGrants(
         ADMIN_B,
         [{ feature: 'module.accounts', allowed: false }],
         ADMIN_A,
@@ -499,6 +636,46 @@ describeDb('employee feature grants (PostgreSQL)', () => {
       });
       expect(outcome.ok).toBe(true);
     });
+
+    it('rechecks the promoted sole Admin after a role and status transaction', async () => {
+      const writer = await db.pool().connect();
+      let save: ReturnType<typeof saveEmployeeFeatures> | undefined;
+      try {
+        await writer.query('BEGIN');
+        await writer.query('SELECT pg_advisory_xact_lock($1)', [
+          ADMIN_GUARD_LOCK_KEY,
+        ]);
+        await writer.query("UPDATE employees SET role='ADMIN' WHERE employee_id=$1", [
+          FINANCE_C,
+        ]);
+        await writer.query(
+          "UPDATE employees SET account_status='INACTIVE' WHERE employee_id IN ($1, $2)",
+          [ADMIN_A, ADMIN_B],
+        );
+        save = saveEmployeeFeatures({
+          employeeId: FINANCE_C,
+          grants: [{ feature: 'module.accounts', allowed: false }],
+          actorEmployeeId: ADMIN_B,
+          ipAddress: null,
+          enabledCapabilities: ALL,
+        });
+        await waitForBlockedWriter(writer);
+        await writer.query('COMMIT');
+        expect(await save).toEqual({
+          ok: false,
+          code: 'PROTECTED_ADMIN_ACCOUNT',
+        });
+        expect((await getEmployeeFeatures(FINANCE_C, ALL))?.effective).toEqual(
+          expect.arrayContaining([expect.objectContaining({ key: 'module.accounts', level: 'FULL' })]),
+        );
+        expect(await db.query('SELECT 1 FROM employee_feature_grants')).toHaveLength(0);
+        expect(await db.query("SELECT 1 FROM audit_events WHERE event_name='EMPLOYEE_FEATURES_CHANGED'")).toHaveLength(0);
+      } finally {
+        await writer.query('ROLLBACK');
+        writer.release();
+        await save;
+      }
+    }, 10000);
 
     it('serializes concurrent account-management shutoffs (no 0-admin outcome)', async () => {
       const [a, b] = await Promise.all([

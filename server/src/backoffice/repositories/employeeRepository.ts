@@ -6,8 +6,8 @@ import type {
   EmailVerification,
   EmployeeRole,
 } from '../contracts/employee';
-import { withAdminGuard } from '../lib/adminGuard';
 import { query } from '../lib/db';
+import { revokeAllForEmployee } from './sessionRepository';
 
 export type EmployeeRecord = {
   employeeId: string;
@@ -35,20 +35,30 @@ type EmployeeRow = {
   created_at: Date;
 };
 
-const COLUMNS = `employee_id, login_email, role, account_status, email_verification,
-                 email_verified_at, password_hash, last_login_at, is_bootstrap_admin, created_at`;
+export type EmployeeListRecord = Omit<EmployeeRecord, 'emailVerifiedAt' | 'passwordHash' | 'createdAt'>;
+type EmployeeListRow = Omit<EmployeeRow, 'email_verified_at' | 'password_hash' | 'created_at'>;
 
-function toRecord(row: EmployeeRow): EmployeeRecord {
+const LIST_COLUMNS = `employee_id, login_email, role, account_status, email_verification,
+                      last_login_at, is_bootstrap_admin`;
+const COLUMNS = `${LIST_COLUMNS}, email_verified_at, password_hash, created_at`;
+
+function toListRecord(row: EmployeeListRow): EmployeeListRecord {
   return {
     employeeId: row.employee_id,
     loginEmail: row.login_email,
     role: row.role,
     accountStatus: row.account_status,
     emailVerification: row.email_verification,
-    emailVerifiedAt: row.email_verified_at,
-    passwordHash: row.password_hash,
     lastLoginAt: row.last_login_at,
     isBootstrapAdmin: row.is_bootstrap_admin,
+  };
+}
+
+function toRecord(row: EmployeeRow): EmployeeRecord {
+  return {
+    ...toListRecord(row),
+    emailVerifiedAt: row.email_verified_at,
+    passwordHash: row.password_hash,
     createdAt: row.created_at,
   };
 }
@@ -74,8 +84,11 @@ export async function findById(
 }
 
 /** PRD PORT-LOG-004：仅认证成功才更新 last_login_at。 */
-export async function touchLastLogin(employeeId: string): Promise<void> {
-  await query(
+export async function touchLastLogin(
+  client: PoolClient,
+  employeeId: string,
+): Promise<void> {
+  await client.query(
     `UPDATE employees SET last_login_at = now(), updated_at = now() WHERE employee_id = $1`,
     [employeeId],
   );
@@ -111,64 +124,28 @@ export async function createEmployee(input: {
   return toRecord(row);
 }
 
-export async function updateEmployee(
-  employeeId: string,
-  patch: {
-    loginEmail?: string;
-    role?: EmployeeRole;
-    accountStatus?: AccountStatus;
-  },
-): Promise<EmployeeRecord> {
-  const sets: string[] = [];
-  const params: unknown[] = [];
-
-  if (patch.loginEmail !== undefined) {
-    params.push(patch.loginEmail);
-    sets.push(`login_email = $${params.length}`);
-  }
-  if (patch.role !== undefined) {
-    params.push(patch.role);
-    sets.push(`role = $${params.length}`);
-  }
-  if (patch.accountStatus !== undefined) {
-    params.push(patch.accountStatus);
-    sets.push(`account_status = $${params.length}`);
-  }
-
-  sets.push('updated_at = now()');
-  params.push(employeeId);
-
-  const rows = await query<EmployeeRow>(
-    `UPDATE employees SET ${sets.join(', ')} WHERE employee_id = $${params.length}
-     RETURNING ${COLUMNS}`,
-    params,
-  );
-  const row = rows[0];
-  if (!row) throw new Error('Employee not found');
-  return toRecord(row);
-}
-
-/** 事务内读取员工（最后管理员校验用）。 */
+/** 先锁员工行再写会话，使登录签发与停用吊销按同一员工串行。 */
 export async function findByIdWithin(
   client: PoolClient,
   employeeId: string,
 ): Promise<EmployeeRecord | null> {
   const result = await client.query<EmployeeRow>(
-    `SELECT ${COLUMNS} FROM employees WHERE employee_id = $1`,
+    `SELECT ${COLUMNS} FROM employees WHERE employee_id = $1 FOR UPDATE`,
     [employeeId],
   );
   return result.rows[0] ? toRecord(result.rows[0]) : null;
 }
 
-async function updateWithin(
+/** 在持有该员工行锁的事务内更新账号与会话。 */
+export async function updateEmployeeWithin(
   client: PoolClient,
-  employeeId: string,
+  previous: EmployeeRecord,
   patch: {
     loginEmail?: string;
     role?: EmployeeRole;
     accountStatus?: AccountStatus;
   },
-): Promise<EmployeeRecord> {
+): Promise<{ updated: EmployeeRecord; revoked: number }> {
   const sets: string[] = [];
   const params: unknown[] = [];
 
@@ -186,7 +163,7 @@ async function updateWithin(
   }
 
   sets.push('updated_at = now()');
-  params.push(employeeId);
+  params.push(previous.employeeId);
 
   const result = await client.query<EmployeeRow>(
     `UPDATE employees SET ${sets.join(', ')} WHERE employee_id = $${params.length}
@@ -195,31 +172,13 @@ async function updateWithin(
   );
   const row = result.rows[0];
   if (!row) throw new Error('Employee not found');
-  return toRecord(row);
-}
-
-/**
- * 角色/状态变更与「最后可用管理员」校验在同一事务内完成。
- * allow 在 advisory lock 内基于最新行重新计算；返回 null 表示拒绝（调用方给 PROTECTED_ADMIN_ACCOUNT）。
- */
-export async function updateEmployeeGuardingLastAdmin(input: {
-  employeeId: string;
-  patch: {
-    loginEmail?: string;
-    role?: EmployeeRole;
-    accountStatus?: AccountStatus;
-  };
-  allow: (
-    client: PoolClient,
-    current: EmployeeRecord | null,
-  ) => Promise<boolean>;
-}): Promise<EmployeeRecord | null> {
-  return withAdminGuard(async (client) => {
-    const current = await findByIdWithin(client, input.employeeId);
-    if (!current) return null;
-    if (!(await input.allow(client, current))) return null;
-    return updateWithin(client, input.employeeId, input.patch);
-  });
+  const updated = toRecord(row);
+  // 重复停用和重新启用也清除历史上未及时吊销的会话。
+  const revoked =
+    updated.accountStatus === 'INACTIVE' || previous.accountStatus === 'INACTIVE'
+      ? await revokeAllForEmployee(updated.employeeId, client)
+      : 0;
+  return { updated, revoked };
 }
 
 /** 设置密码同时完成邮箱验证（PRD PORT-ACT-002 / PORT-PWD-004）。 */
@@ -283,22 +242,28 @@ function filterClause(filter: EmployeeFilter): {
 
 export async function listEmployees(
   filter: EmployeeFilter,
-): Promise<{ rows: EmployeeRecord[]; total: number }> {
+): Promise<{ rows: EmployeeListRecord[]; total: number }> {
   const { where, params } = filterClause(filter);
+  const limitParameter = params.length + 1;
+  const offsetParameter = params.length + 2;
 
-  const countRows = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total FROM employees ${where}`,
-    params,
+  // 总数和页内行共用同一条语句的快照。左连接保留空页的总数。
+  const result = await query<
+    { total: string } & (EmployeeListRow | { employee_id: null })
+  >(
+    `SELECT totals.total, page.*
+       FROM (SELECT COUNT(*)::text AS total FROM employees ${where}) AS totals
+       LEFT JOIN (
+         SELECT ${LIST_COLUMNS}, created_at FROM employees ${where}
+          ORDER BY created_at DESC, login_email ASC
+          LIMIT $${limitParameter} OFFSET $${offsetParameter}
+       ) AS page ON TRUE
+      ORDER BY page.created_at DESC, page.login_email ASC`,
+    [...params, filter.limit, filter.offset],
   );
-  const total = Number(countRows[0]?.total ?? '0');
 
-  const pageParams = [...params, filter.limit, filter.offset];
-  const rows = await query<EmployeeRow>(
-    `SELECT ${COLUMNS} FROM employees ${where}
-      ORDER BY created_at DESC, login_email ASC
-      LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
-    pageParams,
-  );
-
-  return { rows: rows.map(toRecord), total };
+  return {
+    rows: result.flatMap(row => row.employee_id === null ? [] : [toListRecord(row)]),
+    total: Number(result[0]?.total ?? '0'),
+  };
 }

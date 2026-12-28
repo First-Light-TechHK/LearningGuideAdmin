@@ -1,5 +1,7 @@
 import type { CapabilityId } from '../../../common/capabilities';
+import type { EmployeeRole } from '../../contracts/employee';
 import type { ErrorCode } from '../../contracts/envelope';
+import { withAdminGuard } from '../../lib/adminGuard';
 import { tryRecordAuditEvent } from '../../repositories/auditRepository';
 import * as employeeRepository from '../../repositories/employeeRepository';
 import * as featureGrantRepository from '../../repositories/featureGrantRepository';
@@ -57,11 +59,11 @@ function sortGrants<T extends { feature: FeatureKey }>(grants: T[]): T[] {
   );
 }
 
-async function buildView(
-  employee: employeeRepository.EmployeeRecord,
+function buildView(
+  employee: { employeeId: string; role: EmployeeRole },
+  rows: readonly featureGrantRepository.EmployeeFeatureGrantRow[],
   enabledCapabilities: ReadonlySet<CapabilityId>,
-): Promise<EmployeeFeaturesView> {
-  const rows = await featureGrantRepository.listByEmployee(employee.employeeId);
+): EmployeeFeaturesView {
   const grants: FeatureGrantView[] = [];
   const map = new Map<FeatureKey, boolean>();
   for (const row of rows) {
@@ -70,10 +72,7 @@ async function buildView(
     grants.push({
       feature: row.feature,
       allowed: row.allowed,
-      updatedAt:
-        row.updatedAt instanceof Date
-          ? row.updatedAt.toISOString()
-          : new Date(row.updatedAt).toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
       updatedBy: row.updatedBy,
     });
   }
@@ -123,9 +122,8 @@ export async function getEmployeeFeatures(
   employeeId: string,
   enabledCapabilities: ReadonlySet<CapabilityId>,
 ): Promise<EmployeeFeaturesView | null> {
-  const employee = await employeeRepository.findById(employeeId);
-  if (!employee) return null;
-  return buildView(employee, enabledCapabilities);
+  const employee = await featureGrantRepository.readEmployeeGrants(employeeId);
+  return employee ? buildView(employee, employee.grants, enabledCapabilities) : null;
 }
 
 export async function saveEmployeeFeatures(input: {
@@ -136,74 +134,47 @@ export async function saveEmployeeFeatures(input: {
   ipAddress: string | null;
   enabledCapabilities: ReadonlySet<CapabilityId>;
 }): Promise<SaveEmployeeFeaturesOutcome> {
-  const employee = await employeeRepository.findById(input.employeeId);
-  if (!employee) return { ok: false, code: 'INVALID_INPUT' };
-
   const parsed = parseGrantInput(input.grants);
   if (!parsed) return { ok: false, code: 'INVALID_INPUT' };
-
-  const afterMap: FeatureGrantMap = new Map(
-    parsed.map((grant) => [grant.feature, grant.allowed]),
+  const after: FeatureGrantMap = new Map(
+    parsed.map(({ feature, allowed }) => [feature, allowed]),
   );
 
-  const usable =
-    employee.accountStatus === 'ACTIVE' &&
-    employee.emailVerification === 'VERIFIED';
+  return withAdminGuard<SaveEmployeeFeaturesOutcome>(async (client) => {
+    const employee = await employeeRepository.findByIdWithin(client, input.employeeId);
+    if (!employee) return { ok: false, code: 'INVALID_INPUT' };
 
-  // 最后一个可用 Admin：在 advisory lock 内读取 before、判定并替换，
-  // 并发保存时串行执行，不会两个请求都看到「对方仍可用」而一起关掉账号管理。
-  const guarded = await featureGrantRepository.replaceForEmployeeGuarded({
-    employeeId: employee.employeeId,
-    grants: parsed,
-    updatedBy: input.actorEmployeeId,
-    decide: async (beforeMap, client) => {
-      const beforeAccounts = effectiveModuleLevel(
-        employee.role,
-        'module.accounts',
-        beforeMap,
-        input.enabledCapabilities,
-      );
-      const afterAccounts = effectiveModuleLevel(
-        employee.role,
-        'module.accounts',
-        afterMap,
-        input.enabledCapabilities,
-      );
-      if (
-        !usable ||
-        employee.role !== 'ADMIN' ||
-        beforeAccounts !== 'FULL' ||
-        afterAccounts === 'FULL'
-      )
-        return true;
-      const others =
-        await featureGrantRepository.countOtherAccountsCapableAdminsWithin(
-          client,
-          employee.employeeId,
-        );
-      return others > 0;
-    },
+    const rows = await featureGrantRepository.listByEmployee(employee.employeeId, client);
+    const before = featureGrantRepository.toGrantMap(rows);
+    const accountsLevel = (grants: FeatureGrantMap) =>
+      effectiveModuleLevel(employee.role, 'module.accounts', grants, input.enabledCapabilities);
+    if (
+      employee.role === 'ADMIN' &&
+      employee.accountStatus === 'ACTIVE' &&
+      employee.emailVerification === 'VERIFIED' &&
+      accountsLevel(before) === 'FULL' &&
+      accountsLevel(after) !== 'FULL' &&
+      !(await featureGrantRepository.hasOtherAccountsCapableAdmin(client, employee.employeeId))
+    ) {
+      return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
+    }
+
+    const persisted = await featureGrantRepository.replaceForEmployeeWithin(
+      client, employee.employeeId, parsed, input.actorEmployeeId, rows,
+    );
+    await tryRecordAuditEvent({
+      eventName: 'EMPLOYEE_FEATURES_CHANGED',
+      actorEmployeeId: input.actorEmployeeId,
+      targetEmployeeId: employee.employeeId,
+      action: 'UPDATE_EMPLOYEE',
+      oldValue: serializeGrantMap(before),
+      newValue: serializeGrantMap(after),
+      result: 'SUCCESS',
+      ipAddress: input.ipAddress,
+    }, client);
+
+    return { ok: true, view: buildView(employee, persisted, input.enabledCapabilities) };
   });
-  if (!guarded.applied) {
-    return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
-  }
-  const beforeMap = guarded.before;
-
-  await tryRecordAuditEvent({
-    eventName: 'EMPLOYEE_FEATURES_CHANGED',
-    actorEmployeeId: input.actorEmployeeId,
-    targetEmployeeId: employee.employeeId,
-    action: 'UPDATE_EMPLOYEE',
-    oldValue: serializeGrantMap(beforeMap),
-    newValue: serializeGrantMap(afterMap),
-    result: 'SUCCESS',
-    ipAddress: input.ipAddress,
-  });
-
-  return {
-    ok: true,
-    view: await buildView(employee, input.enabledCapabilities),
-  };
 }
 
 const requestGrantsCache = new WeakMap<object, Promise<FeatureGrantMap>>();

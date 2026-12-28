@@ -10,6 +10,7 @@ import {
   type DisplayStatus,
   type EmployeeRole,
 } from '../../../contracts/employee';
+import { withAdminGuard } from '../../../lib/adminGuard';
 import {
   EMPLOYEE_PAGE_MAX,
   EMPLOYEE_PAGE_SIZE_DEFAULT,
@@ -18,7 +19,6 @@ import {
 import { tryRecordAuditEvent } from '../../../repositories/auditRepository';
 import * as employeeRepository from '../../../repositories/employeeRepository';
 import * as featureGrantRepository from '../../../repositories/featureGrantRepository';
-import * as sessionRepository from '../../../repositories/sessionRepository';
 import {
   manualLinkFor,
   sendActivationEmail as sendActivationEmailTo,
@@ -53,7 +53,7 @@ export type EmployeeListResult = {
 };
 
 function toListItem(
-  record: employeeRepository.EmployeeRecord,
+  record: employeeRepository.EmployeeListRecord,
 ): EmployeeListItem {
   return {
     employeeId: record.employeeId,
@@ -219,9 +219,6 @@ export async function updateEmployee(input: {
   appUrl: string;
   ipAddress: string | null;
 }): Promise<UpdateEmployeeOutcome> {
-  const existing = await employeeRepository.findById(input.employeeId);
-  if (!existing) return { ok: false, code: 'INVALID_INPUT' };
-
   const patch: {
     loginEmail?: string;
     role?: EmployeeRole;
@@ -239,95 +236,89 @@ export async function updateEmployee(input: {
     patch.accountStatus = input.accountStatus;
   }
 
-  const emailChanged =
-    input.rawEmail !== undefined &&
-    normaliseEmail(input.rawEmail) !== existing.loginEmail;
+  const requestedEmail = input.rawEmail === undefined
+    ? undefined
+    : normaliseEmail(input.rawEmail);
 
-  if (emailChanged) {
-    // PRD BR-PORT-008：已验证邮箱不可修改，即使账号已停用
-    if (existing.emailVerification === 'VERIFIED') {
-      return { ok: false, code: 'INVALID_INPUT' };
-    }
-    const nextEmail = normaliseEmail(input.rawEmail ?? '');
-    if (!isValidEmail(nextEmail)) return { ok: false, code: 'INVALID_INPUT' };
-    patch.loginEmail = nextEmail;
-  }
-
-  // PRD PORT-EDT-006：受保护管理员的角色与状态不可变更
-  if (existing.isBootstrapAdmin) {
-    if (patch.role !== undefined && patch.role !== 'ADMIN') {
-      return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
-    }
-    if (patch.accountStatus !== undefined && patch.accountStatus !== 'ACTIVE') {
-      return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
-    }
-  }
-
-  let updated: employeeRepository.EmployeeRecord;
+  let result:
+    | { ok: false; code: ErrorCode }
+    | {
+        ok: true;
+        previous: employeeRepository.EmployeeRecord;
+        updated: employeeRepository.EmployeeRecord;
+      };
   try {
-    // 角色/状态变更与最后管理员校验同事务 + advisory lock：
-    // 非 bootstrap 的最后一个可用 Admin 不能把自己降级/停用，并发互降也只会成功一个。
-    const guarded = await employeeRepository.updateEmployeeGuardingLastAdmin({
-      employeeId: existing.employeeId,
-      patch,
-      allow: async (client, current) => {
-        if (!current) return false;
-        if (!removesUsableAdmin(current, patch)) return true;
-        return (
-          (await featureGrantRepository.countOtherAccountsCapableAdminsWithin(
-            client,
-            current.employeeId,
-          )) > 0
-        );
-      },
+    result = await withAdminGuard(async (client) => {
+      const previous = await employeeRepository.findByIdWithin(client, input.employeeId);
+      if (!previous) return { ok: false, code: 'INVALID_INPUT' };
+
+      if (requestedEmail !== undefined && requestedEmail !== previous.loginEmail) {
+        // BR-PORT-008：已验证邮箱不可修改，即使账号已停用。
+        if (previous.emailVerification === 'VERIFIED' || !isValidEmail(requestedEmail)) {
+          return { ok: false, code: 'INVALID_INPUT' };
+        }
+        patch.loginEmail = requestedEmail;
+      }
+
+      // PORT-EDT-006：bootstrap 管理员的角色和状态受到单独保护。
+      if (
+        previous.isBootstrapAdmin &&
+        ((patch.role !== undefined && patch.role !== 'ADMIN') ||
+          (patch.accountStatus !== undefined && patch.accountStatus !== 'ACTIVE'))
+      ) {
+        return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
+      }
+      if (
+        removesUsableAdmin(previous, patch) &&
+        !(await featureGrantRepository.hasOtherAccountsCapableAdmin(client, previous.employeeId))
+      ) {
+        return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
+      }
+
+      const { updated, revoked } = await employeeRepository.updateEmployeeWithin(
+        client, previous, patch,
+      );
+      const audit = {
+        actorEmployeeId: input.actorEmployeeId,
+        targetEmployeeId: updated.employeeId,
+        action: 'UPDATE_EMPLOYEE',
+        result: 'SUCCESS' as const,
+        ipAddress: input.ipAddress,
+      };
+      if (previous.role !== updated.role) {
+        await tryRecordAuditEvent({
+          ...audit,
+          eventName: 'employee_role_changed',
+          oldValue: previous.role,
+          newValue: updated.role,
+        }, client);
+      }
+      if (previous.accountStatus !== updated.accountStatus) {
+        await tryRecordAuditEvent({
+          ...audit,
+          eventName: 'employee_status_changed',
+          oldValue: previous.accountStatus,
+          newValue: `${updated.accountStatus}:revoked=${revoked}`,
+        }, client);
+      }
+      return { ok: true, previous, updated };
     });
-    if (!guarded) return { ok: false, code: 'PROTECTED_ADMIN_ACCOUNT' };
-    updated = guarded;
   } catch (error) {
     if (isUniqueViolation(error)) return { ok: false, code: 'DUPLICATE_EMAIL' };
     throw error;
   }
-
-  if (existing.role !== updated.role) {
-    await tryRecordAuditEvent({
-      eventName: 'employee_role_changed',
-      actorEmployeeId: input.actorEmployeeId,
-      targetEmployeeId: updated.employeeId,
-      action: 'UPDATE_EMPLOYEE',
-      oldValue: existing.role,
-      newValue: updated.role,
-      result: 'SUCCESS',
-      ipAddress: input.ipAddress,
-    });
-  }
-
-  if (existing.accountStatus !== updated.accountStatus) {
-    // PRD BR-PORT-013：停用立即吊销会话
-    const revoked =
-      updated.accountStatus === 'INACTIVE'
-        ? await sessionRepository.revokeAllForEmployee(updated.employeeId)
-        : 0;
-    await tryRecordAuditEvent({
-      eventName: 'employee_status_changed',
-      actorEmployeeId: input.actorEmployeeId,
-      targetEmployeeId: updated.employeeId,
-      action: 'UPDATE_EMPLOYEE',
-      oldValue: existing.accountStatus,
-      newValue: `${updated.accountStatus}:revoked=${revoked}`,
-      result: 'SUCCESS',
-      ipAddress: input.ipAddress,
-    });
-  }
+  if (!result.ok) return result;
+  const { previous, updated } = result;
 
   let delivery: EmailDeliveryResult | undefined;
 
-  if (emailChanged && patch.loginEmail) {
+  if (previous.loginEmail !== updated.loginEmail) {
     // PRD PORT-ACT-005 / BR-PORT-009：旧链接作废，向新地址重发激活邮件
     await revokeTokensForEmployee(updated.employeeId);
     const rawToken = await issueActivationToken(updated.employeeId);
     const link = activationLink(input.appUrl, input.locale, rawToken);
     delivery = await sendActivationEmailTo({
-      to: patch.loginEmail,
+      to: updated.loginEmail,
       link,
       locale: input.locale,
     });
@@ -337,8 +328,8 @@ export async function updateEmployee(input: {
       actorEmployeeId: input.actorEmployeeId,
       targetEmployeeId: updated.employeeId,
       action: 'UPDATE_EMPLOYEE',
-      oldValue: existing.loginEmail,
-      newValue: patch.loginEmail,
+      oldValue: previous.loginEmail,
+      newValue: updated.loginEmail,
       result: delivery === 'SENT' ? 'SUCCESS' : 'FAILURE',
       ipAddress: input.ipAddress,
     });

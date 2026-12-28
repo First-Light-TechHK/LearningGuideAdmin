@@ -1,6 +1,8 @@
 import { clearWorkspaceSessions } from "../../stores/workspaceSession";
 import { useAiStore } from "../../stores/aiStore";
 import { useKnowledgeStore } from "../../stores/knowledgeStore";
+import { rememberAccountFeatures } from "./capabilities";
+import { clearEmployeeKnowledgeDrafts } from "../../stores/knowledgeDraftStorage";
 import { clearEditorDrafts } from "./editorDraftStore";
 
 /**
@@ -8,7 +10,9 @@ import { clearEditorDrafts } from "./editorDraftStore";
  * AI Tutor 测试会话（localStorage `aitutor.chat.*`）、课程编辑器的本地草稿（sessionStorage / localStorage）
  * 以及内存里的 AI / Knowledge 状态，同一浏览器换人登录时不会看到前一个人的内容。
  */
-export function clearEmployeeWorkspace(): void {
+export function clearEmployeeWorkspace(employeeId: string): void {
+  clearEmployeeKnowledgeDrafts(employeeId);
+  rememberAccountFeatures({ features: [] });
   clearWorkspaceSessions();
   try {
     const keys: string[] = [];

@@ -1,4 +1,5 @@
-import { query } from '../lib/db';
+import type { PoolClient } from 'pg';
+import { pool, query } from '../lib/db';
 
 export type SessionRecord = {
   sessionId: string;
@@ -13,14 +14,17 @@ type SessionRow = {
   revoked_at: Date | null;
 };
 
-export async function createSession(input: {
-  employeeId: string;
-  tokenHash: string;
-  expiresAt: Date;
-  ipAddress: string | null;
-  userAgent: string | null;
-}): Promise<SessionRecord> {
-  const rows = await query<SessionRow>(
+export async function createSession(
+  client: PoolClient,
+  input: {
+    employeeId: string;
+    tokenHash: string;
+    expiresAt: Date;
+    ipAddress: string | null;
+    userAgent: string | null;
+  },
+): Promise<SessionRecord> {
+  const { rows } = await client.query<SessionRow>(
     `INSERT INTO employee_sessions (employee_id, token_hash, expires_at, ip_address, user_agent)
      VALUES ($1, $2, $3, $4, $5)
      RETURNING session_id, employee_id, expires_at, revoked_at`,
@@ -85,8 +89,9 @@ export async function revokeByTokenHash(tokenHash: string): Promise<void> {
 /** PRD BR-PORT-013：停用员工立即吊销全部会话。 */
 export async function revokeAllForEmployee(
   employeeId: string,
+  client?: PoolClient,
 ): Promise<number> {
-  const rows = await query<{ session_id: string }>(
+  const { rows } = await (client ?? pool()).query<{ session_id: string }>(
     `UPDATE employee_sessions
         SET revoked_at = now()
       WHERE employee_id = $1 AND revoked_at IS NULL

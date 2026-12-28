@@ -164,8 +164,9 @@ let accountFeaturesCache: AccountFeatures = null
 
 export function rememberAccountFeatures(
   payload: { features?: unknown } | null | undefined,
-): void {
+): AccountFeatures {
   accountFeaturesCache = accountFeaturesFromSession(payload)
+  return accountFeaturesCache
 }
 
 export function cachedAccountFeatures(): AccountFeatures {
