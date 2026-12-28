@@ -906,8 +906,9 @@ describe('Course package QA fixes 2026-11-20 (e2e)', () => {
     }, 60_000);
 
     it.each([false, true])('keeps chunk validation pending until the manifest is durable (write fails: %s)', async fail => {
+      const code = randomUUID();
       const zip = await zipPackage(packageManifest({
-        code: randomUUID(), slug: randomUUID(), includeDuration: true,
+        code, slug: randomUUID(), includeDuration: true,
       }));
       const session: SuccessResponse<{ jobId: string }> = await agent
         .post('/api/backoffice/courses/import/package/session')
@@ -920,13 +921,32 @@ describe('Course package QA fixes 2026-11-20 (e2e)', () => {
       const storage = app.get(CourseStorageService);
       const put = storage.putStaging.bind(storage);
       const observations: string[] = [];
-      const staging = jest.spyOn(storage, 'putStaging').mockImplementation(async (key, data) => {
-        if (key === storage.stagingKey(jobId, '__manifest.json')) {
+      const expectBlocked = async (status: 'VALIDATING' | 'FAILED') => {
+        const result = await confirm(jobId, { onConflict: 'ABORT' });
+        expect(result.status).toBe(409);
+        expect(result.body.error?.code).toBe('PACKAGE_CONFLICT');
+        const job = await prisma.coursePackageJob.findUniqueOrThrow({ where: { id: jobId } });
+        expect(job).toMatchObject({ status, courseId: null, manifest: null });
+        expect(await prisma.commerceCourse.count({ where: { code } })).toBe(0);
+        expect(await prisma.courseVersion.count({ where: { course: { code } } })).toBe(0);
+      };
+      let manifestKey: string | undefined;
+      let manifestBytes: Buffer | undefined;
+      const staging = jest.spyOn(storage, 'putStaging').mockImplementation(async (key, data, createOnly) => {
+        if (key.startsWith(storage.stagingKey(jobId, 'validation/')) && key.endsWith('/__manifest.json')) {
           const row = await prisma.coursePackageJob.findUniqueOrThrow({ where: { id: jobId } });
+          expect(row.lockedBy).toBeTruthy();
+          expect(key).toBe(storage.stagingKey(jobId, `validation/${row.lockedBy}/__manifest.json`));
+          expect(row.storageKey).not.toBe(key);
+          // Confirm through the real route while the storage call is still pending.
+          expect(await storage.hasStaging(key)).toBe(false);
+          await expectBlocked('VALIDATING');
           observations.push(row.status);
+          manifestKey = key;
+          manifestBytes = Buffer.from(data);
           if (fail) throw new Error('Test manifest write failure');
         }
-        await put(key, data);
+        await put(key, data, createOnly);
       });
       try {
         await agent.post(root + '/complete').expect(200);
@@ -939,8 +959,23 @@ describe('Course package QA fixes 2026-11-20 (e2e)', () => {
         }
         expect(observations).toEqual(['VALIDATING']);
         expect(state?.status).toBe(fail ? 'FAILED' : 'AWAITING_CONFIRM');
-        if (fail) expect(state?.error).toContain('Test manifest write failure');
-        else expect(await storage.getStaging(storage.stagingKey(jobId, '__manifest.json'))).toBeInstanceOf(Buffer);
+        const final = await prisma.coursePackageJob.findUniqueOrThrow({ where: { id: jobId } });
+        expect(final.status).toBe(state?.status);
+        expect(manifestKey).toBeDefined();
+        expect(manifestKey).not.toBe(storage.stagingKey(jobId, '__manifest.json'));
+        if (fail) {
+          expect(state?.error).toContain('Test manifest write failure');
+          expect(final.error).toBe('Test manifest write failure');
+          await expectBlocked('FAILED');
+          expect(final.storageKey).not.toBe(manifestKey);
+          expect(await storage.hasStaging(manifestKey!)).toBe(false);
+        } else {
+          expect(final.storageKey).toBe(manifestKey);
+          const stored = await storage.getStaging(manifestKey!);
+          expect(stored).toBeInstanceOf(Buffer);
+          expect(stored.equals(manifestBytes!)).toBe(true);
+          expect(JSON.parse(stored.toString('utf8'))).toEqual(final.manifest);
+        }
       } finally {
         staging.mockRestore();
       }
