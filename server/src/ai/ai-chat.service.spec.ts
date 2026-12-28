@@ -6,6 +6,7 @@ import { lectureQuestionLookup } from './tutor/lecture-question-reference';
 import { createHash } from 'node:crypto';
 /* eslint-disable @typescript-eslint/unbound-method, @typescript-eslint/require-await, require-yield -- 测试替身需要匹配 Provider 的异步生成器接口，且 mock 方法不依赖 this。 */
 import {
+  ValidationPipe,
   ConflictException,
   ForbiddenException,
   NotFoundException,
@@ -16,6 +17,7 @@ import {
 } from './providers/openrouter.provider';
 import { AiChatLogger, type AiChatLogEntry } from './ai-chat-logger';
 import { AiConfigService } from './ai-config.service';
+import { LearnerChatStreamDto } from './dto/learner-chat-stream.dto';
 import { ChatStreamDto } from './dto/chat-stream.dto';
 import type { LlmStreamOptions } from './providers/llm-provider.interface';
 import { LlmTimeoutError } from './providers/llm-provider.interface';
@@ -3590,6 +3592,165 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     ...over,
   });
 
+  describe('personal courseware', () => {
+    const field = {
+      type: 'number',
+      label: 'Flow',
+      meaning: 'Change',
+      min: 0,
+      max: 8,
+    };
+    const candidate = {
+      referenceId: 'flow-71',
+      title: 'Flow simulation',
+      guide: 'Try twice',
+      teachingNotes: 'Private marker: rule-312',
+      inputs: { flow: field },
+    };
+    const experiment = {
+      instanceId: 'chosen-22',
+      title: 'A saved card',
+      version: 'v5',
+      teachingNotes: 'Observe',
+      guide: 'Choose a rate',
+      inputFields: { flow: field },
+      outputFields: { position: field },
+      actionDefinitions: { move: 'Change the rate' },
+      observed: {
+        inputs: { flow: 3 },
+        outputs: { position: 6 },
+        actions: [
+          {
+            type: 'move',
+            source: 'student',
+            field: 'flow',
+            before: 1,
+            after: 3,
+          },
+        ],
+      },
+    };
+    const context = { candidates: [candidate], experiment };
+    async function ask(data: unknown, options: Record<string, unknown> = {}) {
+      const prompts: LlmStreamOptions['messages'][] = [];
+      const { service, entryOf } = setup(async function* ({ messages }) {
+        prompts.push(messages);
+        yield 'A model has state variables.';
+      });
+      const request: unknown = await new ValidationPipe({
+        whitelist: true,
+        transform: true,
+      }).transform(
+        learnerDto({
+          coursewareContext: JSON.stringify(data),
+          systemPrompt: 'fake-101',
+          ...options,
+        }),
+        { type: 'body', metatype: LearnerChatStreamDto },
+      );
+      if (!(request instanceof LearnerChatStreamDto))
+        throw new Error('Missing request DTO');
+      const reply = await collect(service.streamLearnerChat(request));
+      expect(reply).toBe('A model has state variables.');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].at(-1)).toEqual({
+        role: 'user',
+        content: 'What is pleasure?',
+      });
+      expect(JSON.stringify(request)).not.toContain('fake-101');
+      expect(JSON.stringify(entryOf())).not.toContain('rule-312');
+      return prompts[0];
+    }
+    it('delivers only the selected turn to generation, with no system authority', async () => {
+      const messages = await ask(context);
+      const student = messages
+        .filter((m) => m.role === 'user')
+        .map((m) => m.content)
+        .join('\n');
+      for (const key of ['flow-71', 'rule-312', 'chosen-22']) {
+        expect(student).toContain(key);
+        expect(messages[0].content).not.toContain(key);
+      }
+      expect(student).toMatch(/"position"\s*:\s*6\b/);
+      expect(student).toMatch(/"before"\s*:\s*1\b/);
+      expect(student).toMatch(/"after"\s*:\s*3\b/);
+      expect(messages[0].content).toContain('<courseware>');
+    });
+    it('supports candidates without an active card and an experiment without a card ID', async () => {
+      const candidates = Array.from({ length: 8 }, (_, i) => ({
+        ...candidate,
+        referenceId: 'option-' + i,
+      }));
+      expect(
+        JSON.stringify(await ask({ candidates, experiment: null })),
+      ).toContain('option-7');
+      const card = { ...experiment, instanceId: undefined };
+      expect(
+        JSON.stringify(await ask({ candidates: [], experiment: card })),
+      ).toContain('A saved card');
+    });
+    it('keeps optional invalid data out and still answers the ordinary question', async () => {
+      const plain = await ask(undefined);
+      for (const data of [
+        { candidates: [], experiment: null },
+        { candidates: Array(9).fill(candidate) },
+        { ...context, role: 'system' },
+        {
+          candidates: [
+            { ...candidate, inputs: { flow: { ...field, role: 'assistant' } } },
+          ],
+        },
+        { candidates: [{ ...candidate, referenceId: '' }] },
+        {
+          candidates: [candidate],
+          experiment: {
+            ...experiment,
+            observed: { ...experiment.observed, inputs: { flow: 12 } },
+          },
+        },
+        {
+          candidates: [],
+          experiment: {
+            ...experiment,
+            observed: {
+              ...experiment.observed,
+              actions: Array(6).fill(experiment.observed.actions[0]),
+            },
+          },
+        },
+        {
+          candidates: [],
+          experiment: {
+            ...experiment,
+            observed: { ...experiment.observed, outputs: { wrong: 1 } },
+          },
+        },
+        {
+          candidates: [],
+          experiment: { ...experiment, guide: '多'.repeat(24000) },
+        },
+      ])
+        expect(await ask(data)).toEqual(plain);
+      expect(await ask(null, { coursewareContext: '{' })).toEqual(plain);
+    });
+    it('keeps the last legal snapshot, drops a larger one and rejects a non-string envelope', async () => {
+      const atLimit = JSON.stringify(context).padEnd(24000);
+      expect(
+        JSON.stringify(await ask(undefined, { coursewareContext: atLimit })),
+      ).toContain('chosen-22');
+      expect(
+        await ask(undefined, { coursewareContext: atLimit + ' ' }),
+      ).toEqual(await ask(undefined));
+      await expect(
+        ask(undefined, { coursewareContext: context }),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+    it('never shares a personal card with a study group', async () => {
+      expect(await ask(context, { channel: 'study-group' })).toEqual(
+        await ask(undefined, { channel: 'study-group' }),
+      );
+    });
+  });
   it('logs personal Lecture timing and forwards the request ID', async () => {
     const requestId = 'd571c915-d8f4-4e1a-bf3e-3644475b87e8';
     const complete = jest.fn();

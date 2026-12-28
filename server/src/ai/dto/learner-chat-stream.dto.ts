@@ -63,6 +63,11 @@ export class LearnerChatStreamDto {
   @IsIn(['en-GB', 'zh-CN'])
   locale!: 'en-GB' | 'zh-CN';
 
+  /** JSON snapshot sent by Portal for this turn only. */
+  @IsOptional()
+  @IsString()
+  coursewareContext?: string;
+
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })

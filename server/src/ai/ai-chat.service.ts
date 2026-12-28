@@ -259,6 +259,8 @@ export class AiChatService {
       requestId,
       budget,
       courseIdHint: dto.externalCourseId,
+      coursewareContext:
+        dto.channel === 'study-group' ? undefined : dto.coursewareContext,
       message: dto.message,
       mode: dto.channel === 'study-group' ? 'LECTURE' : dto.mode,
       history: dto.history,
@@ -319,6 +321,7 @@ export class AiChatService {
     budget?: LearnerChatBudget;
     /** 课程解析失败时用于日志的兜底 id（后台为 UUID，学员为 externalId） */
     courseIdHint: string;
+    coursewareContext?: string;
     message: string;
     mode: 'LECTURE' | 'SOCRATIC';
     history?: ChatHistoryItemDto[];
@@ -2415,6 +2418,7 @@ export class AiChatService {
         ]
           .filter(Boolean)
           .join('\n\n'),
+        coursewareContext: input.coursewareContext,
         knowledgeMarkdown: withLearnerImagePaths(knowledgeText),
         mode: input.mode,
         exhibits: exhibitTurn

@@ -712,6 +712,8 @@ AI Tutor 是一个独立的功能板块，提供 AI 对话能力。其知识库�
 }
 ```
 
+**Portal 互动课件补充（个人 Lecture）**　可选 `coursewareContext` 沿用 Portal 发送的 JSON 字符串，最多 24,000 个 UTF-16 单元、8 个课程候选和一个实验快照，快照可含至多 5 次操作。普通模型讲解只把当前有效的实验数据作为学员输入，原问题、检索、历史、语言和已发布知识均保持独立。上下文不可指定权限、系统规则或知识版本。可选字段传入对象等错误类型时由入口拒绝。字符串内无有效信息或超长时继续普通对话。后台、学习小组和苏格拉底引导不借此发送卡片。讲解可按 Portal 协议附一条推荐或指定卡片建议，由 Portal 复核候选、归属与输入，并由学员确认参数改变。确定性直答保持原有路径。
+
 > 与后台 `/api/ai/chat-stream` 完全隔离：`externalCourseId` 按 `Course.externalId` 解析；**必须** `aiTutorOnline=true`；知识库只读 `Course.currentReleaseId`，**禁止**使用 `aiTestReleaseId`；不接受客户端传入 `releaseId`、`systemPrompt`、`knowledgePack` 等字段。
 
 响应：Stream（Server-Sent Events 格式，帧格式与后台接口一致：`{delta}` / `{done}` / `{error}`）
