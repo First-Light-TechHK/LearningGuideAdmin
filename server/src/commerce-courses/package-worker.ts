@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   Inject,
   Injectable,
@@ -8,8 +9,19 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
-import { buildCoursePackage, buildCoursePackageFromSnapshot } from './exporter';
+import { buildCoursePackageFromSnapshot } from './exporter';
 import { PublishingService } from './publishing.service';
+import { PackageJobsService } from './package-jobs.service';
+
+type ExportClaim = {
+  id: string;
+  courseId: string | null;
+  sourceVersionId: string | null;
+  actorEmployeeId: string | null;
+  attempts: number;
+  lockedBy: string;
+  storageKey: string | null;
+};
 
 /**
  * 导出作业 worker（DB 队列 + FOR UPDATE SKIP LOCKED，见设计文档 §20）。
@@ -21,13 +33,14 @@ export class PackageWorker implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private stopped = false;
-  private readonly instanceId = `w-${process.pid}-${Date.now().toString(36)}`;
+  private nextReconcileAt = 0;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: CourseStorageService,
     private readonly publishing: PublishingService,
     @Inject(COMMERCE_CONFIG) private readonly config: CommerceCourseConfig,
+    private readonly jobs: PackageJobsService,
   ) {}
 
   onModuleInit(): void {
@@ -46,149 +59,216 @@ export class PackageWorker implements OnModuleInit, OnModuleDestroy {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
-      await this.reclaimStale();
-      for (let i = 0; i < this.config.jobConcurrency; i++) {
-        const claimed = await this.claimExport();
-        if (!claimed) break;
-        await this.runExport(claimed);
+      const now = Date.now();
+      if (now >= this.nextReconcileAt) {
+        this.nextReconcileAt = now + Math.max(1000, this.config.jobHeartbeatMs);
+        await this.jobs.reconcilePackageJobs().catch(() => {
+          this.logger.warn('Course package recovery scan failed');
+        });
       }
-    } catch (error) {
+      for (let i = 0; i < this.config.jobConcurrency && !this.stopped; i++) {
+        const imported = await this.jobs.runQueuedImport().catch(() => {
+          this.logger.warn('Course package validation will be retried');
+          return false;
+        });
+        const claimed = await this.claimExport();
+        if (claimed) await this.runExport(claimed);
+        if (!imported && !claimed) break;
+      }
+    } catch {
       this.logger.warn(
-        `worker tick failed: ${error instanceof Error ? error.message : String(error)}`,
+        'Export worker tick failed; check job and storage receipts.',
       );
     } finally {
       this.running = false;
     }
   }
 
-  private async reclaimStale(): Promise<void> {
-    const staleBefore = new Date(Date.now() - this.config.jobStaleMs);
-    await this.prisma.coursePackageJob.updateMany({
-      where: {
-        status: 'EXPORTING',
-        OR: [{ heartbeatAt: null }, { heartbeatAt: { lt: staleBefore } }],
-      },
-      data: { status: 'EXPORTING', lockedBy: null, lockedAt: null },
-    });
-  }
-
   private async claimExport() {
-    const rows = await this.prisma.$queryRaw<
-      Array<{
-        id: string;
-        courseId: string | null;
-        sourceVersionId: string | null;
-        actorEmployeeId: string | null;
-      }>
-    >`
+    // A claim leases an attempt, not a process. A delayed heartbeat, success
+    // or failure from an earlier attempt must not win after a reclaim.
+    const owner = randomUUID();
+    const rows = await this.prisma.$queryRaw<ExportClaim[]>`
       UPDATE "CoursePackageJob"
-      SET "lockedBy" = ${this.instanceId}, "lockedAt" = now(), "heartbeatAt" = now(),
+      SET "lockedBy" = ${owner}, "lockedAt" = statement_timestamp() AT TIME ZONE 'UTC',
+          "heartbeatAt" = statement_timestamp() AT TIME ZONE 'UTC',
+          "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC',
           "attempts" = "attempts" + 1
       WHERE "id" = (
         SELECT "id" FROM "CoursePackageJob"
-        WHERE "kind" = 'EXPORT' AND "status" = 'EXPORTING' AND "lockedBy" IS NULL
-          AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= now())
-        ORDER BY "createdAt"
+        WHERE "kind" = 'EXPORT' AND "status" = 'EXPORTING' AND NOT "cancelRequested"
+          AND ("lockedBy" IS NULL OR "heartbeatAt" IS NULL OR
+            "heartbeatAt" < (statement_timestamp() AT TIME ZONE 'UTC') -
+              ${this.config.jobStaleMs}::double precision * interval '1 millisecond')
+          AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= statement_timestamp() AT TIME ZONE 'UTC')
+        ORDER BY "createdAt", "id"
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       )
-      RETURNING "id", "courseId", "sourceVersionId", "actorEmployeeId";
+      RETURNING "id", "courseId", "sourceVersionId", "actorEmployeeId", "attempts", "lockedBy", "storageKey";
     `;
     return rows[0] ?? null;
   }
 
-  private async runExport(job: {
-    id: string;
-    courseId: string | null;
-    sourceVersionId: string | null;
-    actorEmployeeId: string | null;
-  }): Promise<void> {
-    if (!job.courseId) {
-      await this.prisma.coursePackageJob.update({
-        where: { id: job.id },
-        data: { status: 'FAILED', error: 'Missing courseId for export' },
-      });
-      return;
-    }
+  private keepAlive(job: ExportClaim) {
+    let busy = false;
+    const timer = setInterval(
+      () => {
+        if (busy) return;
+        busy = true;
+        void this.prisma.$executeRaw`
+        UPDATE "CoursePackageJob" SET "heartbeatAt" = statement_timestamp() AT TIME ZONE 'UTC'
+        WHERE id=${job.id} AND "kind"='EXPORT' AND "status"='EXPORTING'
+          AND "attempts"=${job.attempts} AND "lockedBy"=${job.lockedBy} AND NOT "cancelRequested"
+      `
+          .then((count) => {
+            if (count === 0) clearInterval(timer);
+          })
+          .catch(() =>
+            this.logger.warn(`Export ${job.id} lease refresh failed`),
+          )
+          .finally(() => {
+            busy = false;
+          });
+      },
+      Math.max(1, Math.floor(this.config.jobStaleMs / 3)),
+    );
+    timer.unref?.();
+    return timer;
+  }
+
+  private async runExport(job: ExportClaim): Promise<void> {
+    const { id, attempts, lockedBy, courseId, sourceVersionId } = job;
+    const where = {
+      id,
+      attempts,
+      lockedBy,
+      courseId,
+      sourceVersionId,
+      status: 'EXPORTING',
+      kind: 'EXPORT',
+      cancelRequested: false,
+    } as const;
+    const release = { lockedBy: null, lockedAt: null, heartbeatAt: null };
+    let staged: string | undefined;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await this.prisma.coursePackageJob.update({
-        where: { id: job.id },
+      if (!courseId || !sourceVersionId)
+        throw new Error(
+          'Export failed: a published course version is required.',
+        );
+      const active = await this.prisma.coursePackageJob.updateMany({
+        where,
         data: { progress: 30, stage: 'PACKING' },
       });
-      // sourceVersionId 为空 = 导出当前草稿（不产生版本、不标记 Exported）
-      const built = job.sourceVersionId
-        ? await buildCoursePackageFromSnapshot(
-            this.prisma,
-            this.storage,
-            job.courseId,
-            {
-              versionId: job.sourceVersionId,
-              environment: this.config.environmentLabel,
-            },
-          )
-        : await this.buildDraftPackage(job.courseId);
-      const storageKey = this.storage.stagingKey(job.id, 'export.zip');
-      await this.storage.putStaging(storageKey, built.bytes);
-      await this.prisma.coursePackageJob.update({
-        where: { id: job.id },
-        data: {
-          status: 'READY',
-          progress: 100,
-          stage: 'READY',
-          storageKey,
-          bytesTotal: built.bytes.length,
-          fileLabel: built.fileName,
+      if (!active.count) return;
+      timer = this.keepAlive(job);
+      if (job.storageKey) {
+        try {
+          await this.storage.removeStaging(job.storageKey);
+        } catch {
+          // Keep the inherited key discoverable. A later lease can retry cleanup.
+          this.logger.warn(`Export ${id} could not clean up its abandoned package`);
+          return;
+        }
+      }
+      const built = await buildCoursePackageFromSnapshot(
+        this.prisma,
+        this.storage,
+        courseId,
+        {
+          versionId: sourceVersionId,
+          environment: this.config.environmentLabel,
         },
+      );
+      // Never overwrite another attempt's bytes, even if the upload commits
+      // late. Record ownership before starting a possibly ambiguous upload.
+      const storageKey = this.storage.stagingKey(
+        id,
+        `export-${attempts}-${randomUUID()}.zip`,
+      );
+      const reserved = await this.prisma.coursePackageJob.updateMany({
+        where,
+        data: { storageKey },
       });
-      // 导出后该版本标记 Exported；下一次 Sandbox 发布进入下一整数系列。
-      // 草稿导出没有版本，跳过标记。
-      if (job.sourceVersionId) {
+      if (!reserved.count) return;
+      staged = storageKey;
+      await this.storage.putStaging(storageKey, built.bytes);
+      const committed = await this.prisma.$transaction(async (tx) => {
+        const winner = await tx.coursePackageJob.updateMany({
+          where,
+          data: {
+            ...release,
+            status: 'READY',
+            progress: 100,
+            stage: 'READY',
+            storageKey,
+            bytesTotal: built.bytes.length,
+            fileLabel: built.fileName,
+            error: null,
+          },
+        });
+        if (!winner.count) return false;
+        // The transition above is invisible until this same transaction
+        // validates the current release and commits its marker and history.
         await this.publishing.markExported(
-          job.sourceVersionId,
+          tx,
+          courseId,
+          sourceVersionId,
           job.actorEmployeeId,
         );
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Export failed';
-      this.logger.error(
-        `Export job ${job.id} failed: ${message}`,
-        error instanceof Error ? error.stack : undefined,
-      );
-      await this.prisma.coursePackageJob.update({
-        where: { id: job.id },
-        data: { status: 'FAILED', error: message },
+        return true;
       });
+      if (committed) return;
+    } catch (error) {
+      // COMMIT may have succeeded even if its response was lost. A guarded
+      // write cannot turn READY, CANCELLED or a later attempt into FAILED.
+      const message =
+        error instanceof Error && error.message.startsWith('Export failed:')
+          ? error.message
+          : 'Export failed. Check the current published version and retry.';
+      await this.prisma.coursePackageJob.updateMany({
+        where,
+        data: { ...release, status: 'FAILED', stage: 'FAILED', error: message },
+      });
+    } finally {
+      if (timer) clearInterval(timer);
+    }
+    if (!staged) return;
+    // An unhealthy database or an indeterminate receipt must never cost a
+    // published package its bytes. Only clean our own unreferenced key.
+    const receipt = await this.prisma.coursePackageJob.findUnique({
+      where: { id },
+      select: { storageKey: true, status: true },
+    });
+    if (!receipt) return;
+    const terminalFailure = receipt.status === 'FAILED' || receipt.status === 'CANCELLED';
+    if (receipt.storageKey === staged && !terminalFailure) return;
+    try {
+      await this.storage.removeStaging(staged);
+      if (receipt.storageKey === staged) {
+        await this.prisma.coursePackageJob.updateMany({
+          where: { id, kind: 'EXPORT', storageKey: staged, status: receipt.status },
+          data: { storageKey: null },
+        });
+      }
+    } catch {
+      this.logger.warn(`Export ${id} attempt ${attempts} needs staging cleanup`);
     }
   }
 
-  /** 草稿导出：从当前工作区聚合直接打包（未发布的课程也能导出）。 */
-  private async buildDraftPackage(
-    courseId: string,
-  ): Promise<{ bytes: Buffer; fileName: string; versionLabel: string }> {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { code: true },
-    });
-    if (!course) throw new Error('Course not found');
-    const bytes = await buildCoursePackage(
-      this.prisma,
-      this.storage,
-      courseId,
-      'draft',
-    );
-    return {
-      bytes,
-      fileName: `${course.code}_draft.zip`,
-      versionLabel: 'draft',
-    };
-  }
-
-  /** 导出下载：读 staging 的 export.zip。 */
+  /** 导出下载：按已提交的对象键读取，也支持历史 export.zip。 */
   async readExport(jobId: string): Promise<Buffer | null> {
     const job = await this.prisma.coursePackageJob.findUnique({
       where: { id: jobId },
     });
-    if (!job || job.status !== 'READY' || !job.storageKey) return null;
+    if (
+      !job ||
+      job.kind !== 'EXPORT' ||
+      job.status !== 'READY' ||
+      !job.storageKey
+    )
+      return null;
     return this.storage.getStaging(job.storageKey);
   }
 }

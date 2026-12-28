@@ -794,8 +794,11 @@ export class PublishingService {
   }
 
   /** 导出前检查：线上版本必须存在且 3 步完成（PRD §16.2）。 */
-  async assertExportable(courseId: string) {
-    const course = await this.prisma.commerceCourse.findUnique({
+  async assertExportable(
+    courseId: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+  ) {
+    const course = await db.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
         id: true,
@@ -814,7 +817,7 @@ export class PublishingService {
         message: 'Publish the course before exporting.',
       });
     }
-    const live = await this.prisma.courseVersion.findUnique({
+    const live = await db.courseVersion.findUnique({
       where: { id: course.liveVersionId },
       select: { id: true, courseId: true, versionLabel: true, snapshotData: true },
     });
@@ -823,12 +826,12 @@ export class PublishingService {
         code: 'LIVE_VERSION_INTEGRITY_ERROR',
         message: 'The current live version is missing or belongs to another course. Restore the correct version from a verified backup, or follow the Sandbox recovery procedure; do not export until repaired.',
       });
-    const trial = await this.trial.get(courseId);
+    const trial = await this.trial.get(courseId, db);
     const completeness = computeCompleteness(
       snapshotToCompletenessInput(
         live.snapshotData as unknown as VersionSnapshot,
         completenessTrial(trial),
-        { brokenAssetIds: await loadBrokenAssetIds(this.prisma, courseId) },
+        { brokenAssetIds: await loadBrokenAssetIds(db, courseId) },
       ),
     );
     if (!canExport(completeness)) {
@@ -850,13 +853,27 @@ export class PublishingService {
     };
   }
 
-  async markExported(versionId: string, actorEmployeeId: string | null) {
-    const version = await this.prisma.courseVersion.update({
-      where: { id: versionId },
+  async markExported(
+    tx: Prisma.TransactionClient,
+    courseId: string,
+    versionId: string,
+    actorEmployeeId: string | null,
+  ) {
+    // Publish takes this lock before deciding which series to use. An
+    // already-published Offline course is valid. A different release is not.
+    await lockCourse(tx, courseId);
+    const current = await this.assertExportable(courseId, tx);
+    if (current.versionId !== versionId) {
+      throw new ConflictException(
+        'Export failed: the published version changed. Retry with the current version.',
+      );
+    }
+    const version = await tx.courseVersion.update({
+      where: { id: versionId, courseId },
       data: { exportedAt: new Date(), exportedBy: actorEmployeeId },
       select: { id: true, courseId: true, versionNo: true, versionLabel: true },
     });
-    await this.prisma.courseAuthoringActivity.create({
+    await tx.courseAuthoringActivity.create({
       data: {
         courseId: version.courseId,
         versionNo: version.versionNo,
