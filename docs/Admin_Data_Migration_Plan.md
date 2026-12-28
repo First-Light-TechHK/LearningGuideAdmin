@@ -178,8 +178,9 @@ The December 26–27 Prisma migrations store upload ownership and expiry in
 `MediaUploadSession`. Its staging write count and deadline keep cleanup
 aware of in-flight chunks. `CoursePackageStagingWrite` tracks pending package
 writes by job. Object bytes remain in shared storage. Before switching from a
-legacy uploader, drain active uploads and confirm the maintenance fence for
-the release. The DEV workflow checks both origins before deployment.
+legacy uploader, finish active uploads or arrange to restart them. The old
+process keeps unfinished session data in memory. Confirm the cutover separately
+from the DEV workflow and verify shared storage with the new service.
 
 `KnowledgeImageReference` associates a storage key with its owner and restricts
 deletion of referenced assets. `KnowledgeImageAsset.objectKey` is unique
