@@ -95,8 +95,8 @@ async function fixture() {
   });
   return { id, lessonId, exhibitId, videoAssetId };
 }
-function read({ id }) {
-  return db.commerceCourse.findUniqueOrThrow({
+function read({ id }, connection = db) {
+  return connection.commerceCourse.findUniqueOrThrow({
     where: { id },
     include: {
       lessons: {
@@ -214,6 +214,141 @@ test('last reading check rolls back text, video, trigger, author, revision and r
   );
   assert.deepEqual(await read(c), latest);
 });
+test('lost response after commit replays the exact receipt after another editor saves', async () => {
+  const c = await fixture();
+  const foreign = await fixture();
+  const unrelatedBefore = await read(foreign, other);
+  const editorB = randomUUID();
+  const first = {
+    ...command({
+      titleEn: 'first editor',
+      textHtml: '<h1>recovered heading</h1>',
+      readings: [{ type: 'Book', title: 'recovered reading' }],
+    }),
+    expectedVersion: lessonListVersion(c.lessonId, []),
+  };
+  const lostResponse = new Error('response lost after PostgreSQL commit');
+  let committed;
+  const disconnectAfterCommit = {
+    async $transaction(write, options) {
+      committed = await db.$transaction(write, options);
+      throw lostResponse;
+    },
+  };
+  await assert.rejects(run(disconnectAfterCommit, c, first), (error) => error === lostResponse);
+  const afterCommit = await read(c, other);
+  const committedLesson = afterCommit.lessons[0];
+  assert.equal(afterCommit.revision, 8);
+  assert.equal(afterCommit.revisionBy, actor);
+  assert.equal(afterCommit.hasDraft, true);
+  assert.equal(committedLesson.studyReceipts.length, 1);
+  assert.equal(committedLesson.studyReceipts[0].requestId, first.requestId);
+  assert.equal(committedLesson.readings[0].id, committed.accepted.readings[0].id);
+
+  const next = await run(other, c, command({ descEn: 'second editor' }), 8, editorB);
+  assert.equal(next.revision, 9);
+  const latest = await read(c, other);
+  assert.equal(latest.revisionBy, editorB);
+  const latestLesson = latest.lessons[0];
+  assert.equal(latestLesson.localizations[0].description, 'second editor');
+  assert.equal(latestLesson.localizations[0].title, 'first editor');
+  assert.equal(latestLesson.localizations[0].textHtml, committed.accepted.textHtml);
+  assert.deepEqual(latestLesson.readings, committedLesson.readings);
+
+  await assert.rejects(run(other, c, first, 7, editorB), rejects(412, 'COURSE_STALE'));
+  await assert.rejects(
+    run(other, c, { ...first, patch: { ...first.patch, titleEn: 'altered retry' } }),
+    rejects(409, 'REQUEST_ID_REUSED'),
+  );
+  await assert.rejects(
+    run(other, { id: c.id, lessonId: foreign.lessonId }, first, 9),
+    rejects(404, 'LESSON_NOT_FOUND'),
+  );
+  assert.deepEqual(await run(other, c, first), committed);
+  assert.deepEqual(await read(c, other), latest);
+  assert.deepEqual(await read(foreign, other), unrelatedBefore);
+});
+
+test('title-only save reads no exhibit or video relations', async () => {
+  const c = await fixture();
+  const traced = new PrismaService({
+    datasourceUrl: url,
+    log: [{ level: 'query', emit: 'event' }],
+  });
+  const queries = [];
+  traced.$on('query', ({ query }) => queries.push(query));
+  try {
+    const result = await run(traced, c, command({ titleEn: 'patched title' }));
+    assert.equal(result.revision, 8);
+    const saved = await read(c, other);
+    const location = saved.lessons[0].localizations[0];
+    assert.equal(location.title, 'patched title');
+    assert.equal(location.description, 'retain');
+    assert.equal(location.videoAssetId, c.videoAssetId);
+    assert.ok(queries.some((query) => query.includes('"LessonStudyReceipt"')));
+    const exhibitReads = queries.filter((query) => /\b(?:FROM|JOIN)\s+"public"\."Exhibit"/i.test(query));
+    const videoReads = queries.filter((query) => /\b(?:FROM|JOIN)\s+"public"\."(?:LessonVideoSegment|CourseMediaAsset)"/i.test(query));
+    assert.deepEqual(
+      [exhibitReads.length, videoReads.length],
+      [0, 0],
+      'title-only patch touched exhibit/video relations',
+    );
+  } finally {
+    await traced.$disconnect();
+  }
+});
+
+test('reading patch retains unchanged row version and advances the persisted list token', async () => {
+  const c = await fixture();
+  for (const [sortOrder, title] of ['retain', 'edit'].entries()) {
+    await db.recommendedReading.create({
+      data: {
+        lessonId: c.lessonId,
+        language: 'en-GB',
+        type: 'BOOK',
+        title,
+        author: '',
+        whyRecommended: '',
+        sortOrder,
+      },
+    });
+  }
+  const readList = () => other.recommendedReading.findMany({
+    where: { lessonId: c.lessonId },
+    orderBy: { sortOrder: 'asc' },
+  });
+  const rowVersion = async (id) => {
+    const [row] = await other.$queryRaw
+      `SELECT xmin::text AS version FROM "RecommendedReading" WHERE id = ${id}`;
+    return row.version;
+  };
+  const before = await readList();
+  const retainedVersion = await rowVersion(before[0].id);
+  const editedVersion = await rowVersion(before[1].id);
+  const expectedVersion = lessonListVersion(c.lessonId, before);
+  const request = {
+    ...command({
+      readings: before.map(({ id, title }, i) => ({
+        id,
+        type: 'Book',
+        title: i === 1 ? 'edited' : title,
+      })),
+    }),
+    expectedVersion,
+  };
+  const result = await run(db, c, request);
+  const after = await readList();
+  assert.equal(result.revision, 8);
+  assert.equal(result.readingVersion, lessonListVersion(c.lessonId, after));
+  assert.notEqual(result.readingVersion, expectedVersion);
+  assert.deepEqual(after.map(({ id }) => id), before.map(({ id }) => id));
+  assert.deepEqual(after[0], before[0]);
+  assert.equal(after[1].title, 'edited');
+  assert.notEqual(await rowVersion(before[1].id), editedVersion);
+  assert.deepEqual(await run(other, c, request), result);
+  assert.equal(await rowVersion(before[0].id), retainedVersion, 'unchanged reading was rewritten');
+});
+
 test('foreign references, duplicate and out-of-scope row IDs cannot change data', async () => {
   const c = await fixture(),
     foreign = await fixture();
@@ -517,6 +652,59 @@ async function duringWrite(app, c, request, fail) {
     writer.$transaction = transaction;
   }
 }
+
+test('restored draft rejects a stale edit and replays an old receipt without rewriting it', async () => {
+  const { PublishingService } = require('../dist/commerce-courses/publishing.service');
+  const { TrialService } = require('../dist/commerce-courses/trial.service');
+  const { draftRevision } = require('../dist/commerce-courses/draft-revision');
+  const c = await snapshotFixture();
+  const first = command({ titleEn: 'old working draft' });
+  const accepted = await run(db, c, first);
+  const editorB = randomUUID();
+  const beforeRestore = await read(c, other);
+  assert.deepEqual(pair(beforeRestore), [8, 'old working draft']);
+  const uncommitted = new Error('restore interrupted before commit');
+  let visibleDuringRestore;
+  const failRestore = {
+    courseVersion: db.courseVersion,
+    $transaction(write, options) {
+      return db.$transaction(async (tx) => {
+        await write(tx);
+        visibleDuringRestore = pair(await read(c, other));
+        throw uncommitted;
+      }, options);
+    },
+  };
+  const writeHistory = () => other.courseAuthoringActivity.count({ where: { courseId: c.id } });
+  const beforeHistory = await writeHistory();
+  const original = new PublishingService(failRestore, new TrialService(db), {});
+  await assert.rejects(
+    original.restore(c.id, c.versionId, editorB, draftRevision(editorB, 8)),
+    (error) => error === uncommitted,
+  );
+  assert.deepEqual(visibleDuringRestore, [8, 'old working draft']);
+  assert.deepEqual(await read(c, other), beforeRestore);
+  assert.equal(await writeHistory(), beforeHistory);
+
+  const publisher = new PublishingService(db, new TrialService(db), {});
+  let revision;
+  const result = await publisher.restore(
+    c.id, c.versionId, editorB, draftRevision(editorB, 8, (committed) => { revision = committed; }),
+  );
+  assert.deepEqual(result, { restoredFrom: 'V1', hasDraft: true });
+  assert.equal(revision, 9);
+  const restored = await read(c, other);
+  assert.deepEqual(pair(restored), [9, 'restored']);
+  assert.equal(restored.revisionBy, editorB);
+  assert.equal(restored.liveVersionId, c.versionId);
+  assert.equal(await writeHistory(), beforeHistory + 1);
+  await assert.rejects(
+    run(other, c, command({ titleEn: 'stale after restore' }), 8),
+    rejects(412, 'COURSE_STALE'),
+  );
+  assert.deepEqual(await run(other, c, first), accepted);
+  assert.deepEqual(await read(c, other), restored);
+});
 
 test('a detail read during restore cannot authorize stale Study content against the restored version', async () => {
   await withEditor(async (agent, app) => {

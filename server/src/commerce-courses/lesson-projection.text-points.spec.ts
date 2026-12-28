@@ -388,6 +388,102 @@ describe('text learning point projection (BUG-0471)', () => {
     expect(duplicateStamps.map((item) => item.previewHtml)).toEqual(['', '']);
   });
 
+  it('resolves text links and figure cards by the exhibit row ID captured in this lesson', () => {
+    const first = '<h1 data-lp="T1">Introduction</h1>' +
+      '<p><span data-exhibit-id="saved-g">Map</span></p>' +
+      "<figure data-exhibit-id = 'saved-g'><figcaption>Map</figcaption></figure>" +
+      '<p><span data-exhibit-code="E007">Map by code</span></p>' +
+      '<p><span data-exhibit-id="other-lesson">Foreign</span></p>' +
+      '<p><span data-exhibit-code="E999" data-exhibit-id="saved-g">Wrong code</span></p>';
+    const second = '<h1 data-lp="T2">Next</h1><p>After the cutoff</p>';
+    const { snapshot, lesson } = makeSnapshot({
+      textHtml: first + second,
+      learningPoints: [textPoint('T1', 'Introduction', 0), textPoint('T2', 'Next', 1)],
+    });
+    lesson.exhibits = [{
+      id: 'saved-g', code: 'E007', type: 'IMAGE', mediaAssetId: 'asset-g',
+      thumbnailAssetId: null, sourceText: null, localized: {},
+    }];
+    const { exhibits: [expected] } = lessonProjection.resources(lesson, 'en-GB', 'course-1');
+    const contents = lessonProjection.rebuildContents(
+      lesson, snapshot, 'course-1', 'en-GB', 'T1',
+    ) as ProjectedContent[];
+
+    expect(contents[0].nodes).toEqual([expected]);
+    expect(contents[0].html?.split(`data-exhibit-card="${expected.id}"`)).toHaveLength(4);
+    expect(contents[0].html).toContain(`<div data-exhibit-card="${expected.id}"></div>`);
+    expect(contents[0].html).toContain('<span>Foreign</span>');
+    expect(contents[0].html).toContain('<span>Wrong code</span>');
+    expect(contents[0].previewHtml).toBe(contents[0].html);
+    expect(contents[1].previewHtml).toBe('');
+  });
+
+  it('keeps published IDs and the HTML of unmatched figures in old snapshots without row IDs', () => {
+    const { snapshot, lesson } = makeSnapshot({ textHtml: '<h1>First</h1>' });
+    lesson.exhibits = [{
+      code: 'E007', type: 'IMAGE', mediaAssetId: 'asset-g',
+      thumbnailAssetId: null, sourceText: null, localized: {},
+    }];
+    const { exhibits: [exhibit] } = lessonProjection.resources(lesson, 'en-GB', 'course-1');
+    lesson.localizations[0].textHtml +=
+      '<figure data-exhibit-code="E999"><span data-exhibit-id="' + exhibit.id + '">Legacy map</span></figure>';
+    const [point] = lessonProjection.rebuildContents(lesson, snapshot, 'course-1') as ProjectedContent[];
+    expect(point.nodes).toEqual([exhibit]);
+    expect(point.html).toContain('<figure data-exhibit-code="E999"><span data-exhibit-card="' + exhibit.id + '">Legacy map</span></figure>');
+  });
+
+
+  it('projects same-lesson row IDs and preserves code links for exhibits with the same title', () => {
+    const first = '<h1 data-lp="T1">Introduction</h1>' +
+      '<p><span data-exhibit-id="saved-g">Saved ID</span></p>' +
+      "<figure data-exhibit-id = 'saved-g'><figcaption>Map card</figcaption></figure>" +
+      '<p><span data-exhibit-code="E007">Legacy code</span></p>' +
+      '<p><span data-exhibit-id="other-lesson">Foreign</span></p>' +
+      '<p><span data-exhibit-code="E999" data-exhibit-id="saved-g">Wrong code</span></p>';
+    const second = '<h1 data-lp="T2">Next</h1><p>After the cutoff</p>';
+    const { snapshot, lesson } = makeSnapshot({
+      textHtml: first + second,
+      learningPoints: [textPoint('T1', 'Introduction', 0), textPoint('T2', 'Next', 1)],
+    });
+    const map = {
+      id: 'saved-g', code: 'E007', type: 'IMAGE', mediaAssetId: 'asset-g',
+      thumbnailAssetId: null, sourceText: null, localized: { 'en-GB': { title: 'Map' } },
+    };
+    lesson.exhibits = [map, { ...map, id: 'same-name', code: 'E008', mediaAssetId: 'asset-h' }];
+    snapshot.course.lessons.push({
+      ...lesson, id: 'lesson-2', code: 'L002',
+      exhibits: [{ ...map, id: 'other-lesson', code: 'E009', mediaAssetId: 'asset-z' }],
+    });
+    const { exhibits: [expected] } = lessonProjection.resources(lesson, 'en-GB', 'course-1');
+    const [opening, following] = lessonProjection.rebuildContents(
+      lesson, snapshot, 'course-1', 'en-GB', 'T1',
+    ) as ProjectedContent[];
+
+    const card = 'data-exhibit-card="' + expected.id + '"';
+    expect(opening.nodes).toEqual([expected]);
+    expect(opening.html).toContain('<span ' + card + '>Saved ID</span>');
+    expect(opening.html).toContain('<div ' + card + '></div>');
+    expect(opening.html).toContain('<span ' + card + '>Legacy code</span>');
+    expect(opening.html).toContain('<span>Foreign</span>');
+    expect(opening.html).toContain('<span>Wrong code</span>');
+    expect(opening.previewHtml).toBe(opening.html);
+    expect(following.previewHtml).toBe('');
+  });
+
+  it('keeps the published node ID in old snapshots without exhibit row IDs', () => {
+    const { snapshot, lesson } = makeSnapshot({ textHtml: '<h1>First</h1>' });
+    lesson.exhibits = [{
+      code: 'E007', type: 'IMAGE', mediaAssetId: 'asset-g',
+      thumbnailAssetId: null, sourceText: null, localized: {},
+    }];
+    const { exhibits: [exhibit] } = lessonProjection.resources(lesson, 'en-GB', 'course-1');
+    lesson.localizations[0].textHtml +=
+      '<figure data-exhibit-code="E999"><span data-exhibit-id="' + exhibit.id + '">Legacy map</span></figure>';
+    const [point] = lessonProjection.rebuildContents(lesson, snapshot, 'course-1') as ProjectedContent[];
+    expect(point.nodes).toEqual([exhibit]);
+    expect(point.html).toContain('<figure data-exhibit-code="E999"><span data-exhibit-card="' + exhibit.id + '">Legacy map</span></figure>');
+  });
+
   it('falls back to one text content when textHtml has no H1', () => {
     const html = '<p>Only paragraph</p><h2>Subheading</h2>';
     const contents = project({
@@ -645,6 +741,22 @@ describe('numbered Word headings without data-lp stamps', () => {
     ]);
   });
 
+  it('keeps the stored key and cutoff of a legacy inline title while showing its H1 text', () => {
+    const textHtml = '<h1><b>Intro</b>duction</h1><p>Body</p>' +
+      '<h1>中<em>文</em>标题</h1><p>Private</p>';
+    const contents = project({
+      textHtml,
+      learningPoints: [
+        textPoint('T7', 'Intro duction', 0),
+        textPoint('T9', '中 文 标题', 1),
+      ],
+    }, 'T7');
+    expect(contents.map(({ id, title, previewHtml }) => [id, title, previewHtml])).toEqual([
+      ['L001-text-T7', 'Introduction', '<h1><b>Intro</b>duction</h1><p>Body</p>'],
+      ['L001-text-T9', '中文标题', ''],
+    ]);
+  });
+
   it('retains distinct exact numbered titles used by older packages', () => {
     const first = '<h1>1. Intro</h1><p>One</p>';
     const second = '<h1>2. Intro</h1><p>Two</p>';
@@ -699,4 +811,30 @@ describe('numbered Word headings without data-lp stamps', () => {
       expect(contents.map((item) => item.previewHtml)).toEqual(['', '']);
     },
   );
+});
+
+describe('legacy unstamped and newly bound preview surfaces', () => {
+  const old = ['Now here', 'Now h ere'];
+  const one = '<h1>Now<b>here</b></h1><p>Public</p>';
+  const two = '<h1>Now h<b>ere</b></h1><p>Private</p>';
+  const points = (titles: string[]) => titles.map((title, i) => textPoint('T' + (7 + i), title, i));
+  it.each([
+    [one, two, old, true],
+    ['<h1>H<sub>2</sub>O</h1><p>Public</p>', two, ['H 2 O', old[1]], true],
+    ['<h1>&amp;lt;</h1><p>Public</p>', '<h1>&lt;</h1><p>Private</p>', ['<', '<'], false],
+  ] as const)('preserves the original key and read permission of %s', (first, second, titles, readable) => {
+    const textHtml = first + second;
+    const body = project({ textHtml, learningPoints: points([...titles]) }, 'T7');
+    expect(body.map(c => c.id)).toEqual(['L001-text-T7', 'L001-text-T8']);
+    expect(body.map(c => c.previewHtml)).toEqual([readable ? first : '', '']);
+    expect(body.map(c => c.html)).toEqual([first, second]);
+  });
+  it('binds canonical titles at import and never exposes the next section', () => {
+    const learningPoints = points(['Nowhere', 'Now here']);
+    const textHtml = bindImportedHeadings(one + two, learningPoints.map(p => ({ code: p.code, heading: p.title })));
+    const body = project({ textHtml, learningPoints }, 'T7');
+    expect(body.map(c => c.id)).toEqual(['L001-text-T7', 'L001-text-T8']);
+    expect(body[0].previewHtml).toContain('Public');
+    expect(body[1].previewHtml).toBe('');
+  });
 });

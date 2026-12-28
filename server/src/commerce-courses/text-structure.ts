@@ -1,3 +1,5 @@
+import { decodeHTML } from 'entities';
+
 /**
  * 文本模式的结构（PRD 12.5.2）：只有 Heading 1 是学习点（LP），H1 文字即 LP 标题，
  * H2 及以下是正文里的小标题。
@@ -13,6 +15,8 @@ export interface TextHeading {
   code: string | null;
   /** H1 的文字；空标题保留为空字符串，由调用方决定怎么提示。 */
   title: string;
+  /** Unstamped snapshots used stripHtml for identity before inline display normalization. */
+  legacyTitle?: string;
   /** 这个 H1 到下一个 H1（或文末）之间有没有文字；展品卡片里的字不算。 */
   hasBody: boolean;
   /** 在所有 H1 里的位置，从 0 起，空标题也占位。 */
@@ -24,7 +28,7 @@ const STAMP = /\sdata-lp\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
 const SAFE_CODE = /^[\w.-]+$/;
 /** 编辑器插入的展品卡片（TextEditor.tsx）；卡片里的标题和说明不是正文。 */
 const EXHIBIT_CARD =
-  /<figure\b[^>]*\bdata-exhibit-code\b[^>]*>[\s\S]*?<\/figure>/gi;
+  /<figure\b[^>]*\sdata-exhibit-(?:code|id)\s*=[^>]*>[\s\S]*?<\/figure>/gi;
 
 export function stripHtml(value: string): string {
   return value
@@ -35,6 +39,26 @@ export function stripHtml(value: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const HEADING_NON_TEXT =
+  /<!--[\s\S]*?-->|<(script|style)\b(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi;
+const HEADING_TAG = /<\/?([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+
+// Inline formatting may split a single word across runs. Only a line
+// break separates their text; decode escaped text exactly once.
+export function headingText(html: string): string {
+  const source = html.replace(HEADING_NON_TEXT, '');
+  let start = 0;
+  let title = '';
+  for (const tag of source.matchAll(HEADING_TAG)) {
+    title += decodeHTML(source.slice(start, tag.index));
+    if (tag[1].toLowerCase() === 'br') title += ' ';
+    start = tag.index! + tag[0].length;
+  }
+  return (title + decodeHTML(source.slice(start)))
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -52,9 +76,12 @@ export function parseTextStructure(
         ? (matches[index + 1].index ?? html.length)
         : html.length;
     const body = stripHtml(html.slice(start, end).replace(EXHIBIT_CARD, ' '));
+    const title = headingText(match[2] ?? '');
+    const legacyTitle = stripHtml(match[2] ?? '');
     return {
       code: (stamp?.[1] ?? stamp?.[2] ?? '').trim() || null,
-      title: stripHtml(match[2] ?? ''),
+      title,
+      ...(legacyTitle !== title ? { legacyTitle } : {}),
       hasBody: body.length > 0,
       index,
     };
@@ -78,12 +105,29 @@ export function splitTextPointSegments(html: string): string[] {
   });
 }
 
+// A title change cannot move a bookmark ID or the last public section.
+// Apply the old comparison to the entire document, including its ambiguities.
+type HeadingKey = Pick<TextHeading, 'code' | 'title' | 'legacyTitle'>;
+function identityHeading<T extends HeadingKey>(heading: T): T {
+  return heading.legacyTitle === undefined ? heading : { ...heading, title: heading.legacyTitle };
+}
+
 const SECTION_NUMBER = /^(\d+(?:\.\d+)*)(?:[.、](?!\d)\s*|\s+)(?=\S)/;
+
+// Compare every explicit section number, including "12.Intro" and "12、研究".
+// Only whitespace-separated prefixes historically generated DOCX point IDs.
+export function sectionPrefix(title: string) {
+  const prefix = SECTION_NUMBER.exec(title);
+  return prefix && {
+    number: prefix[1],
+    title: title.slice(prefix[0].length),
+    docxCode: prefix[0].endsWith(' ') ? prefix[1] : undefined,
+  };
+}
 
 function headingParts(value: string) {
   const title = value.normalize('NFC').trim().replace(/\s+/g, ' ');
-  const prefix = SECTION_NUMBER.exec(title);
-  return { number: prefix?.[1], title: title.slice(prefix?.[0].length ?? 0) };
+  return sectionPrefix(title) ?? { number: undefined, title };
 }
 
 /** Word can retain a section number in the H1 but omit it in the LP row.
@@ -131,6 +175,25 @@ function alignedTextRows<Row extends { code: string; title: string }>(
   return rows.map((row, index) => (duplicates.has(names[index]) ? null : row));
 }
 
+// Validate and bind against exactly the same document. An unstampable
+// display-only match is unsafe: it could claim a later legacy heading.
+export function importedHeadingCodes(
+  headings: ReadonlyArray<TextHeading>,
+  points: ReadonlyArray<{ code: string; heading: string }>,
+): Array<string | null> {
+  const rows = points.map(point => ({ code: point?.code, title: point?.heading }));
+  const current = alignedTextRows(headings, rows);
+  const aligned = current.length
+    ? current
+    : alignedTextRows(headings.map(identityHeading), rows);
+  return headings.map((heading, index) => {
+    const row = aligned[index];
+    if (heading.code || !row || row.title === identityHeading(heading).title || !SAFE_CODE.test(row.code))
+      return heading.code;
+    return row.code;
+  });
+}
+
 /** Bind a validated import's numbered headings at write time. Historical
  * snapshots are read-only and keep their original ordinal content IDs. */
 export function bindImportedHeadings(
@@ -138,19 +201,10 @@ export function bindImportedHeadings(
   points: ReadonlyArray<{ code: string; heading: string }>,
 ): string {
   const headings = parseTextStructure(html);
-  const aligned = alignedTextRows(
-    headings,
-    points.map(({ code, heading }) => ({ code, title: heading })),
-  );
-  let changed = false;
-  const codes = headings.map((heading, index) => {
-    const row = aligned[index];
-    if (heading.code || !row || row.title === heading.title || !SAFE_CODE.test(row.code))
-      return heading.code;
-    changed = true;
-    return row.code;
-  });
-  return changed ? stampLearningPoints(html, codes) : html;
+  const codes = importedHeadingCodes(headings, points);
+  return codes.some((code, i) => code !== headings[i].code)
+    ? stampLearningPoints(html, codes)
+    : html;
 }
 
 /**
@@ -159,11 +213,12 @@ export function bindImportedHeadings(
  * 没有截止点、匹配不到或有歧义时返回 null——绝不把整篇文章当作试看。
  */
 export function previewCutoffHeading(
-  headings: ReadonlyArray<Pick<TextHeading, 'code' | 'title' | 'index'>>,
+  source: ReadonlyArray<HeadingKey & Pick<TextHeading, 'index'>>,
   code: string | null | undefined,
   points: ReadonlyArray<{ code: string; title: string }>,
 ): number | null {
   if (!code) return null;
+  const headings = source.map(identityHeading);
   const stamped = headings.filter((heading) => heading.code === code);
   if (stamped.length > 1) return null;
   if (stamped.length === 1) return stamped[0].index;
@@ -207,6 +262,15 @@ const exhibitAttribute = (name: 'code' | 'id') =>
 const EXHIBIT_CODE_ATTRIBUTE = exhibitAttribute('code');
 const EXHIBIT_ID_ATTRIBUTE = exhibitAttribute('id');
 
+export function textExhibitReference(tag: string): { id: string; code: string } {
+  const id = EXHIBIT_ID_ATTRIBUTE.exec(tag);
+  const code = EXHIBIT_CODE_ATTRIBUTE.exec(tag);
+  return {
+    id: (id?.[1] ?? id?.[2] ?? '').trim(),
+    code: (code?.[1] ?? code?.[2] ?? '').trim(),
+  };
+}
+
 /**
  * 正文里这个展品的每张卡片在第几个 H1 之下（从 1 起；在第一个 H1 之前是 0），按出现顺序，
  * 同一展品出现几次就有几项。卡片按它的 `data-exhibit-id` 或 `data-exhibit-code` 认。
@@ -231,11 +295,7 @@ export function exhibitCards(html: string | null | undefined) {
       headings += 1;
       continue;
     }
-    const id = EXHIBIT_ID_ATTRIBUTE.exec(tag);
-    const code = EXHIBIT_CODE_ATTRIBUTE.exec(tag);
-    const cardId = (id?.[1] ?? id?.[2] ?? '').trim();
-    const cardCode = (code?.[1] ?? code?.[2] ?? '').trim();
-    cards.push({ id: cardId, code: cardCode, position: headings });
+    cards.push({ ...textExhibitReference(tag), position: headings });
   }
   return cards;
 }
@@ -251,9 +311,10 @@ export function exhibitCards(html: string | null | undefined) {
 export function matchTextPoints<
   Row extends { id: string; code: string; title: string },
 >(
-  headings: ReadonlyArray<{ code: string | null; title: string }>,
+  source: ReadonlyArray<HeadingKey>,
   rows: ReadonlyArray<Row>,
 ): Array<Row | null> {
+  const headings = source.map(identityHeading);
   const byCode = new Map(rows.map((row) => [row.code, row]));
   const used = new Set<string>();
   const result: Array<Row | null> = headings.map(() => null);

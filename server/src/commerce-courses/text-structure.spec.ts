@@ -10,6 +10,17 @@ import {
 import { writeLessonFields } from './study-write';
 
 describe('parseTextStructure', () => {
+  it('preserves text across inline runs and decodes heading entities once', () => {
+    const rows = parseTextStructure(
+      '<h1 data-lp="T7"><b>Intro</b><i>duc</i>tion<br>研究<span>方法</span> &amp; R&#x26;D &amp;lt;</h1><p><br></p>' +
+        '<h1>First <em>part</em>!&nbsp;Next</h1><p>Content.</p>',
+    );
+    expect(rows).toEqual([
+      { code: 'T7', title: 'Introduction 研究方法 & R&D &lt;', legacyTitle: 'Intro duc tion 研究 方法 & R&#x26;D <', hasBody: false, index: 0 },
+      { code: null, title: 'First part! Next', legacyTitle: 'First part ! Next', hasBody: true, index: 1 },
+    ]);
+  });
+
   it('reads the learning point code the server stamped on a heading', () => {
     const points = parseTextStructure(
       '<h1 data-lp="T3">Why it matters</h1><p>Because.</p>',
@@ -50,6 +61,9 @@ describe('parseTextStructure', () => {
     const onlyCard = parseTextStructure(`<h1>A</h1>${card}<h1>B</h1><p>t</p>`);
     expect(onlyCard.map((p) => p.hasBody)).toEqual([false, true]);
 
+    const oldCard = '<figure data-exhibit-id = "saved-map"><figcaption>Map</figcaption></figure>';
+    expect(parseTextStructure('<h1>A</h1>' + oldCard)[0].hasBody).toBe(false);
+
     const cardAndText = parseTextStructure(`<h1>A</h1>${card}<p>Words</p>`);
     expect(cardAndText[0].hasBody).toBe(true);
   });
@@ -63,6 +77,21 @@ describe('parseTextStructure', () => {
   it('returns nothing for empty or heading-less text', () => {
     expect(parseTextStructure('')).toEqual([]);
     expect(parseTextStructure('<p>Just a paragraph</p>')).toEqual([]);
+  });
+
+  it('joins inline H1 runs while keeping real spaces and breaks', () => {
+    const headings = parseTextStructure(
+      '<h1 data-lp="T7"><b>Intro</b>duction</h1>' +
+      '<h1>中<em>文</em>标题</h1>' +
+      '<h1>3.14 <span title="A > B">real</span> words<br/>A&amp;B &#x4E00;</h1>' +
+      '<h1>One<!-- ignored --><script>hidden</script><style>hidden</style>Two &amp;lt;</h1>',
+    );
+    expect(headings.map(({ code, title }) => [code, title])).toEqual([
+      ['T7', 'Introduction'],
+      [null, '中文标题'],
+      [null, '3.14 real words A&B 一'],
+      [null, 'OneTwo &lt;'],
+    ]);
   });
 
   it('decodes the usual entities in a title', () => {
@@ -394,19 +423,45 @@ describe('course fonts in saved text and preview slices', () => {
       learningPoint: { findMany, create, deleteMany },
       $queryRaw: jest.fn().mockResolvedValue([{ n: 1 }]),
     };
-    await writeLessonFields(tx as never, 'lesson-1', 'en-GB', { textHtml: html });
+    await expect(writeLessonFields(tx as never, 'lesson-1', 'en-GB', { textHtml: html }))
+      .resolves.toBe(stamped);
+    const text = {
+      textHtml: stamped,
+      textLearningPoints: [{ code: 'T1', heading: 'Opening', level: 1 }],
+    };
+    expect(upsert).toHaveBeenCalledTimes(1);
     expect(upsert).toHaveBeenCalledWith({
       where: { lessonId_language: { lessonId: 'lesson-1', language: 'en-GB' } },
-      create: { lessonId: 'lesson-1', language: 'en-GB', title: '', description: null, textHtml: html },
-      update: { textHtml: html },
+      create: { lessonId: 'lesson-1', language: 'en-GB', title: '', description: null, ...text },
+      update: text,
     });
     expect(create).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({
-      where: { lessonId_language: { lessonId: 'lesson-1', language: 'en-GB' } },
-      data: {
-        textHtml: stamped,
-        textLearningPoints: [{ code: 'T1', heading: 'Opening', level: 1 }],
-      },
-    });
+    expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe('boundaries on previously published text', () => {
+  const points = [
+    { id: 'a', code: 'T7', title: 'Now here' },
+    { id: 'b', code: 'T8', title: 'Now h ere' },
+  ];
+  const one = '<h1>Now<b>here</b></h1><p>Public</p>';
+  const two = '<h1>Now h<b>ere</b></h1><p>Private</p>';
+  it('keeps unstamped identity for preview, save and future renames', () => {
+    const headings = parseTextStructure(one + two);
+    expect(headings.map(h => h.title)).toEqual(['Nowhere', 'Now here']);
+    expect(matchTextPoints(headings, points)).toEqual(points);
+    expect(previewTextThroughPoint(one + two, 'T7', points)).toBe(one);
+    expect(previewTextThroughPoint(one + two, 'T8', points)).toBe(one + two);
+  });
+  it('does not use a newly unique display title to resolve a legacy ambiguity', () => {
+    const html = '<h1>&amp;lt;</h1><p>A</p><h1>&lt;</h1><p>B</p>';
+    const rows = points.map(row => ({ ...row, title: '<' }));
+    expect(previewTextThroughPoint(html, 'T7', rows)).toBe('');
+    expect(previewTextThroughPoint(html, 'T8', rows)).toBe('');
+  });
+  it('decodes each text run without joining entities through an inline boundary', () => {
+    const html = '<h1>R&cop<b>y;</b> &amp;lt; &lt; &#x4<i>1;</i></h1>';
+    expect(parseTextStructure(html)[0].title).toBe('R&copy; &lt; < ' + String.fromCharCode(4) + '1;');
   });
 });

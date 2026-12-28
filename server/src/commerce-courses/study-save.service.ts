@@ -66,25 +66,6 @@ async function applyStudy(
   command: StudyCommand,
 ) {
   const { language, patch } = command;
-  const lesson = await tx.lesson.findFirst({
-    where: { id: lessonId, courseId, archivedAt: null },
-    select: {
-      exhibits: { where: { courseId }, select: { id: true, code: true } },
-      localizations: {
-        where: { language },
-        select: {
-          videoAssetId: true,
-          videoDurationSeconds: true,
-          videoSegments: { orderBy: { sortOrder: 'asc' } },
-        },
-      },
-    },
-  });
-  if (!lesson)
-    throw new NotFoundException({
-      code: 'LESSON_NOT_FOUND',
-      message: 'Lesson not found.',
-    });
   for (const field of ['points', 'readings'] as const) {
     const ids = (patch[field] ?? []).flatMap((row) => (row.id ? [row.id] : []));
     if (!ids.length) continue;
@@ -102,11 +83,21 @@ async function applyStudy(
         details: { studyField: field },
       });
   }
-  const segments = readLessonVideoSegments(
-    lessonId,
-    language,
-    lesson.localizations[0],
-  );
+  const localization =
+    patch.points?.length || patch.triggers?.length
+      ? await tx.lessonLocalization.findUnique({
+          where: { lessonId_language: { lessonId, language } },
+          select: {
+            videoAssetId: true,
+            videoDurationSeconds: true,
+            videoSegments: {
+              orderBy: { sortOrder: 'asc' },
+              select: { id: true, assetId: true, durationSeconds: true },
+            },
+          },
+        })
+      : null;
+  const segments = readLessonVideoSegments(lessonId, language, localization);
   const assets = new Set<string>();
   for (const field of ['points', 'triggers'] as const) {
     for (const row of patch[field] ?? []) {
@@ -137,9 +128,17 @@ async function applyStudy(
         message: 'Invalid lesson video reference.',
       });
   }
-  for (const card of exhibitCards(patch.textHtml)) {
+  const cards = exhibitCards(patch.textHtml);
+  const exhibits =
+    cards.length || patch.triggers?.some((row) => row.exhibitId !== null)
+      ? await tx.exhibit.findMany({
+          where: { courseId, lessonId },
+          select: { id: true, code: true },
+        })
+      : [];
+  for (const card of cards) {
     if (
-      !lesson.exhibits.some((e) =>
+      !exhibits.some((e) =>
         card.id
           ? e.id === card.id && (!card.code || card.code === e.code)
           : e.code === card.code,
@@ -178,7 +177,7 @@ async function applyStudy(
         lessonId,
         language,
         patch.triggers,
-        new Set(lesson.exhibits.map((e) => e.id)),
+        new Set(exhibits.map((e) => e.id)),
         segments,
       );
     } catch (error) {

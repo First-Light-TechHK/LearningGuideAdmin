@@ -8,6 +8,7 @@ import {
   previewCutoffHeading,
   previewTextThroughPoint,
   splitTextPointSegments,
+  textExhibitReference,
 } from './text-structure';
 import type { VersionSnapshot } from './version-snapshot';
 
@@ -81,43 +82,61 @@ class LessonProjection {
     return { readings, exhibits };
   }
 
-  private textContent(
+  private textProjector(
     lesson: SnapshotLesson,
     language: string,
     courseId: string,
-    html: string,
   ) {
     const { exhibits } = this.resources(lesson, language, courseId);
     const byCode = new Map(exhibits.map((item) => [item.code, item]));
-    const references = new Set<string>();
-    const linked = html.replace(/<[a-z][^>]*\bdata-exhibit-(?:id|code)=["'][^>]*>/gi, (tag) => {
-      if (/^<figure\b/i.test(tag)) return tag;
-      const id = /\bdata-exhibit-id=["']([^"']+)["']/i.exec(tag)?.[1];
-      const code = /\bdata-exhibit-code=["']([^"']+)["']/i.exec(tag)?.[1];
-      const exhibit = code ? byCode.get(code) : exhibits.find(item => item.id === id);
-      if (!exhibit) return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '');
-      references.add(exhibit.id);
-      return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '').replace(/\s*\/?>$/, ' data-exhibit-card="' + exhibit.id + '">');
-    });
-    const output = linked.replace(
-      /<figure\b[^>]*?\bdata-exhibit-code=["']([^"']+)["'][^>]*>[\s\S]*?<\/figure>/gi,
-      (figure, code: string) => {
-        const exhibit = byCode.get(code);
-        if (!exhibit) return figure;
-        references.add(exhibit.id);
-        return '<div data-exhibit-card="' + exhibit.id + '"></div>';
-      },
+    const byPublishedId = new Map(exhibits.map((item) => [item.id, item]));
+    const codeByRowId = new Map(
+      (lesson.exhibits ?? []).flatMap((entry) =>
+        entry.id ? [[entry.id, entry.code] as const] : [],
+      ),
     );
-    const images = inlineImageIds(output, courseId).map((id) => ({
-      id: 'inline-' + id,
-      title: 'Image',
-      type: 'image',
-      triggerTime: 0,
-      url: this.mediaUrl(courseId, id),
-    }));
-    return {
-      html: output,
-      nodes: [...exhibits.filter((item) => references.has(item.id)), ...images],
+    // The saved row ID and the published node ID are different identifiers.
+    // Codes remain authoritative for old snapshots and package references.
+    const resolve = (tag: string) => {
+      const { id, code } = textExhibitReference(tag);
+      if (code) return byCode.get(code);
+      const savedCode = codeByRowId.get(id);
+      return savedCode ? byCode.get(savedCode) : byPublishedId.get(id);
+    };
+
+    return (html: string) => {
+      const references = new Set<string>();
+      const cards = html.replace(
+        /(<figure\b[^>]*\sdata-exhibit-(?:id|code)\s*=[^>]*>)[\s\S]*?<\/figure>/gi,
+        (markup, startTag: string) => {
+          const exhibit = resolve(startTag);
+          if (!exhibit) return markup;
+          references.add(exhibit.id);
+          return '<div data-exhibit-card="' + exhibit.id + '"></div>';
+        },
+      );
+      const output = cards.replace(
+        /<[a-z][^>]*\sdata-exhibit-(?:id|code)\s*=[^>]*>/gi,
+        (tag) => {
+          if (/^<figure\b/i.test(tag)) return tag;
+          const exhibit = resolve(tag);
+          const markup = tag.replace(/\sdata-exhibit-(?:id|code)\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
+          if (!exhibit) return markup;
+          references.add(exhibit.id);
+          return markup.replace(/\s*(\/?)>$/, ' data-exhibit-card="' + exhibit.id + '"$1>');
+        },
+      );
+      const images = inlineImageIds(output, courseId).map((id) => ({
+        id: 'inline-' + id,
+        title: 'Image',
+        type: 'image',
+        triggerTime: 0,
+        url: this.mediaUrl(courseId, id),
+      }));
+      return {
+        html: output,
+        nodes: [...exhibits.filter((item) => references.has(item.id)), ...images],
+      };
     };
   }
 
@@ -306,13 +325,9 @@ class LessonProjection {
           point.source === 'TEXT' && point.language === loc.language,
       );
       const headings = parseTextStructure(loc.textHtml);
+      const projectText = this.textProjector(lesson, loc.language, courseId);
       if (headings.length === 0) {
-        const text = this.textContent(
-          lesson,
-          loc.language,
-          courseId,
-          loc.textHtml,
-        );
+        const text = projectText(loc.textHtml);
         contents.push({
           id: `${contentIdPrefix}-text`,
           title: loc.title || lesson.code,
@@ -353,8 +368,11 @@ class LessonProjection {
           const point = matches[position]?.point;
           // Relaxed Word-title matching may recover the preview cutoff and
           // title, but must never rename an existing unstamped content key.
+          const matchesLegacyTitle = heading.legacyTitle !== undefined && point?.title === heading.legacyTitle;
           const identityCode =
-            heading.code || point?.title === heading.title ? point?.code : null;
+            heading.code || point?.title === heading.title || matchesLegacyTitle
+              ? point?.code
+              : null;
           const codePart =
             identityCode?.replace(/[^A-Za-z0-9_-]/g, '') || String(position + 1);
           const baseId = `${contentIdPrefix}-text-${codePart}`;
@@ -362,16 +380,11 @@ class LessonProjection {
           let suffix = 2;
           while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
           usedIds.add(id);
-          const text = this.textContent(
-            lesson,
-            loc.language,
-            courseId,
-            segments[position] ?? '',
-          );
+          const text = projectText(segments[position] ?? '');
           contents.push({
             id,
             title:
-              point?.title?.trim() ||
+              (matchesLegacyTitle ? heading.title : point?.title?.trim()) ||
               heading.title ||
               loc.title ||
               lesson.code,
