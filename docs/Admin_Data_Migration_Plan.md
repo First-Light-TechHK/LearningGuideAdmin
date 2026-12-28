@@ -171,3 +171,17 @@ requires an explicit decision.
 5. Add the orphan-media reconciliation report (read-only).
 6. Write the first real data change as a pilot (backfill `Page.externalId`) with
    a dry-run on SIT before touching UAT.
+
+## 9. Shared uploads, staged packages and knowledge images
+
+The December 26–27 Prisma migrations store upload ownership and expiry in
+`MediaUploadSession`. Its staging write count and deadline keep cleanup
+aware of in-flight chunks. `CoursePackageStagingWrite` tracks pending package
+writes by job. Object bytes remain in shared storage. Before switching from a
+legacy uploader, drain active uploads and confirm the maintenance fence for
+the release. The DEV workflow checks both origins before deployment.
+
+`KnowledgeImageReference` associates a storage key with its owner and restricts
+deletion of referenced assets. `KnowledgeImageAsset.objectKey` is unique
+when present. `KnowledgeImageReclaim` records pending object cleanup.
+Keep these tables and stored objects together when verifying a restore.

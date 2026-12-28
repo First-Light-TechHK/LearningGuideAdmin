@@ -89,13 +89,32 @@ model Page {
 }
 
 model KnowledgeImageAsset {
-  id        String   @id @default(uuid()) @db.Uuid
-  courseId  String
-  storageKey String @unique
-  createdAt DateTime @default(now())
+  id         String                    @id @default(uuid()) @db.Uuid
+  courseId   String
+  storageKey String                    @unique
+  objectKey  String?                   @unique
+  createdAt  DateTime                  @default(now())
+  references KnowledgeImageReference[]
 
   @@index([createdAt])
   @@index([courseId])
+}
+
+model KnowledgeImageReference {
+  ownerType  String
+  ownerId    String
+  storageKey String
+  asset      KnowledgeImageAsset @relation(fields: [storageKey], references: [storageKey], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([ownerType, ownerId, storageKey])
+  @@index([storageKey])
+}
+
+model KnowledgeImageReclaim {
+  objectKey String   @id
+  queuedAt  DateTime @default(now())
+
+  @@index([queuedAt, objectKey])
 }
 
 // 全局 Tag 词库（2026-10-16 方案 B 轻量版：用户输入新 tag 自动沉淀，颜色自动分配）
@@ -1115,6 +1134,7 @@ model CommerceCourse {
   lessons       Lesson[]
   versions      CourseVersion[]
   media         CourseMediaAsset[]            @relation("CourseMedia")
+  mediaUploads  MediaUploadSession[]
   trialRows     TrialSetting[]
   authors       CommerceCourseAuthor[]
   plans         CoursePlan[]
@@ -1408,6 +1428,30 @@ model CourseVersion {
   @@index([courseId, wentLiveAt])
 }
 
+/// Only the manifest is stored here. Bytes live in the existing private staging store.
+model MediaUploadSession {
+  id         String         @id @default(uuid())
+  courseId   String
+  course     CommerceCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  owner      String
+  fileName   String
+  bytesTotal Int
+  mimeType   String
+  maxBytes   Int
+  chunkKeys  String[]
+  pendingKeys String[]      @default([])
+  leaseUntil DateTime?
+  assetId    String?
+  phase      String         @default("UPLOADING")
+  revision   Int            @default(0)
+  expiresAt  DateTime
+  stagingWrites Int      @default(0)
+  stagingWriteUntil DateTime?
+
+  @@index([expiresAt])
+  @@index([courseId])
+}
+
 model CourseMediaAsset {
   id           String          @id @default(uuid())
   courseId     String
@@ -1587,8 +1631,20 @@ model CoursePackageJob {
   createdAt       DateTime               @default(now())
   updatedAt       DateTime               @updatedAt
 
+  stagingWrites CoursePackageStagingWrite[]
+
   @@index([kind, status, createdAt])
   @@index([actorEmployeeId, createdAt])
+}
+
+model CoursePackageStagingWrite {
+  id        String           @id
+  jobId     String
+  job       CoursePackageJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  key       String
+  createdAt DateTime         @default(now())
+
+  @@index([jobId])
 }
 
 /// Sandbox 课程内容重置作业（Sandbox 专项，docs/sandbox/partitioning.md §4）：
