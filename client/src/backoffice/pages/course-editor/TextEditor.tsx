@@ -1,5 +1,5 @@
 import { courseText } from '../../lib/i18n/courseText';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type MouseEvent, type Ref } from 'react';
 
 import type { Exhibit } from '../../contracts/course';
 type Asset = { id: string };
@@ -18,6 +18,15 @@ import {
 import { uploadFileWithProgress } from '../../lib/upload';
 import { Modal } from './shared';
 import { buttonStyle, exhibitTypeLabel, inputStyle } from './shared-utils';
+import { focusTextLearningPoint, readTextLearningPoint, replaceTextLearningPointTitle, type TextLearningPoint } from './textLearningPoints';
+
+type TextLearningPointTarget = TextLearningPoint & { index: number };
+
+export interface TextEditorHandle {
+  locatePoint(target: TextLearningPointTarget): void;
+  renamePoint(target: TextLearningPointTarget, title: string): boolean;
+  demotePoint(target: TextLearningPointTarget): void;
+}
 
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => {
@@ -163,8 +172,10 @@ export function TextEditor({
   language,
   onImportDocx,
   onNotice,
+  ref,
 }: {
   locale: string;
+  ref?: Ref<TextEditorHandle>;
   courseId?: string;
   value: string;
   onChange: (html: string) => void;
@@ -329,6 +340,52 @@ export function TextEditor({
   function recordEdit(before: EditorSnapshot, editor: HTMLElement, coalesceKey: string | null = null) {
     recordHistoryEdit(ensureHistory(editor), before, editor, coalesceKey);
   }
+
+  function withLearningPoint(target: TextLearningPointTarget, applyHeading: (editor: HTMLElement, heading: HTMLElement) => void) {
+    const editor = editorRef.current;
+    const heading = editor?.querySelectorAll('h1')[target.index];
+    if (!editor || !heading) return false;
+    const live = readTextLearningPoint(heading);
+    if (live.code !== target.code || live.heading !== target.heading) return false;
+    applyHeading(editor, heading);
+    return true;
+  }
+
+  function finishLearningPointEdit(before: EditorSnapshot, editor: HTMLElement, heading: HTMLElement) {
+    focusTextLearningPoint(editor, heading);
+    recordEdit(before, editor);
+    rememberSelection();
+    onChange(editor.innerHTML);
+  }
+
+  useImperativeHandle(ref, () => ({
+    locatePoint(target) {
+      withLearningPoint(target, (editor, heading) => {
+        focusTextLearningPoint(editor, heading);
+        rememberSelection();
+      });
+    },
+    renamePoint(target, title) {
+      return withLearningPoint(target, (editor, heading) => {
+        if (title === target.heading) return;
+        const before = captureSnapshot(editor);
+        replaceTextLearningPointTitle(heading, title);
+        finishLearningPointEdit(before, editor, heading);
+      });
+    },
+    demotePoint(target) {
+      withLearningPoint(target, (editor, heading) => {
+        const before = captureSnapshot(editor);
+        const subheading = editor.ownerDocument.createElement('h2');
+        for (const { name, value } of heading.attributes) {
+          if (name !== 'data-lp') subheading.setAttribute(name, value);
+        }
+        subheading.append(...Array.from(heading.childNodes));
+        heading.replaceWith(subheading);
+        finishLearningPointEdit(before, editor, subheading);
+      });
+    },
+  }));
 
   function applyHistoryStep(direction: 'undo' | 'redo') {
     const editor = editorRef.current;

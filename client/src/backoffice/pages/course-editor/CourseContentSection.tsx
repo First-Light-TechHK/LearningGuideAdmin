@@ -20,7 +20,8 @@ import { UnderstandingPanel } from './UnderstandingPanel';
 import { ExhibitDrawer } from './ExhibitDrawer';
 import { LessonVideoList } from './LessonVideoList';
 import type { LessonVideoSegment } from '../../lib/lessonVideoList';
-import { TextEditor } from './TextEditor';
+import { TextEditor, type TextEditorHandle } from './TextEditor';
+import { TextLearningPointList } from './TextLearningPointList';
 import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
 import { buttonStyle, card, dangerBtn, exhibitTypeLabel, fmtDuration, fmtTimeInput, inputStyle, labelStyle, languageLabel, localizeMissing, primaryBtn, readingTypeLabel, useNarrowLayout } from './shared-utils';
 import type { Locale } from '../../lib/i18n/config';
@@ -34,7 +35,6 @@ import { useDraftAutosave } from './useDraftPersistence';
 import { readDraft, removeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
 import { isStudyPartIssue, isVideoStudyIssue, isTextStudyIssue, useContentIssueFocus } from './useContentIssueFocus';
-import { parseTextLearningPoints } from './textLearningPoints';
 import { useOtherDirtyLanguages } from './useOtherDirtyLanguages';
 import { nextStudyCommand, studyOutcome } from './drafts/studyOutcome';
 import { savedStudyText } from './studyFeedback';
@@ -363,7 +363,7 @@ export function CourseContentSection({
     return t(l, 'course.ui.readingRowOther', { row, message: serverText(body, l) });
   }
 
-  const textLps = useMemo(() => parseTextLearningPoints(textHtml), [textHtml]);
+  const textEditor = useRef<TextEditorHandle>(null);
   const exhibits = activeLesson?.exhibits ?? [];
   // 哪里没填完、缺什么，全部来自服务器（detail.completeness.issues，保存后重新载入）；页面不自己判断。
   const lessonIssues = (course.completeness.issues ?? []).filter((issue) => issue.step === 'COURSE_CONTENT' && issue.lessonId === activeLesson?.id);
@@ -522,7 +522,7 @@ export function CourseContentSection({
       setExhibitUpload(null);
       setBusy(false);
     }
-    const { failures, lastApiFailure, uploadedCount } = summary;
+    const { failures, singleFailure, hasStale, uploadedCount } = summary;
     let refreshFailed = false;
     if (uploadedCount > 0) {
       const refreshedCourse = await onReload();
@@ -544,14 +544,8 @@ export function CourseContentSection({
           : failures.join(locale.startsWith('zh') ? '；' : '; ');
       reportFailure(
         courseText(locale, 'course.content.exhibitUploadFailed'),
-        lastApiFailure && uploadedCount === 0 && list.length === 1
-          ? lastApiFailure
-          : {
-              success: false,
-              data: null,
-              error: 'INTERNAL_ERROR',
-              message: failureSummary,
-            },
+        singleFailure ?? { success: false, data: null, error: 'INTERNAL_ERROR', message: failureSummary },
+        hasStale,
       );
     } else if (uploadedCount > 0 && !refreshFailed) {
       onNotice(courseText(locale, 'course.content.exhibitsUploadedClickCompleteFinish'));
@@ -1319,7 +1313,19 @@ export function CourseContentSection({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
                       <strong data-testid="text-learning-points-title">{courseText(locale, 'course.content.textLearningPoints')} · {languageLabel(locale, contentLanguage)}</strong>
                     </div>
+                    <TextLearningPointList
+                      key={currentDraftIdentity + ':recognition'}
+                      value={textHtml}
+                      lessonNumber={activeLessonNumber}
+                      locale={locale}
+                      editable={canEdit}
+                      editor={textEditor}
+                      issue={lessonLine('text', contentLanguage) ?? lessonLine('textLearningPoints', contentLanguage)}
+                      pointIssue={(key) => lessonLine(`textLearningPoints[${key}].title`, contentLanguage)
+                        ?? lessonLine(`textLearningPoints[${key}].body`, contentLanguage)}
+                    />
                     <TextEditor
+                      ref={textEditor}
                       courseId={course.id}
                       key={currentDraftIdentity}
                       locale={locale}
@@ -1330,24 +1336,6 @@ export function CourseContentSection({
                       onImportDocx={importDocx}
                       onNotice={onNotice}
                     />
-                    <div style={{ marginTop: 12, fontSize: 13 }}>
-                      <strong>{courseText(locale, 'course.content.learningPoints')}</strong>
-                      <p style={{ fontSize: 12, color: '#5A6577', marginTop: 4 }}>{courseText(locale, 'course.content.onlyHeading1BecomesLearning')}</p>
-                      <IssueText>{lessonLine('text', contentLanguage) ?? lessonLine('textLearningPoints', contentLanguage)}</IssueText>
-                      {textLps.map((point, index) => {
-                        // 服务器按编号（已保存的）或"#第几个标题"（还没盖章的）报问题。
-                        const key = point.code ?? `#${index + 1}`;
-                        const issue = lessonLine(`textLearningPoints[${key}].title`, contentLanguage) ?? lessonLine(`textLearningPoints[${key}].body`, contentLanguage);
-                        return (
-                          <div key={index} data-testid="text-point" style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '6px 8px', border: `1px solid ${issue ? '#F5C7A8' : '#E8EDF5'}`, borderRadius: 6, marginTop: 6 }}>
-                            <span style={{ fontSize: 12 }}>
-                              <span data-testid="text-point-code">{point.code ?? t(asLocale(locale), 'course.ui.textPointNewShort')}</span> {point.heading || courseText(locale, 'course.content.headingText')}
-                            </span>
-                            <span style={{ fontSize: 11, color: issue ? '#b42318' : '#1E7A3C' }}>{issue ?? courseText(locale, 'course.content.ok')}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
                   </div>
                 )}
               </div>

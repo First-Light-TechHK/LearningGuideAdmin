@@ -1,3 +1,4 @@
+import './support/dom'
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
@@ -50,6 +51,15 @@ describe('server issues are placed by field path', () => {
 })
 
 describe('text learning points', () => {
+  test('reads actual H1 text, entities and exact stamps without breaking inner words', () => {
+    const html = '<!-- <h1>Comment</h1> --><h1 data-lp=\'T7\'><b>Intro</b>duction<br>研究<span>方法</span> &amp; &#x26; &amp;lt;</h1>' +
+      '<h2>Detail</h2><h1 data-other-data-lp="T8">2026 Outlook</h1>'
+    assert.deepEqual(parseTextLearningPoints(html), [
+      { heading: 'Introduction 研究方法 & & &lt;', code: 'T7' },
+      { heading: '2026 Outlook', code: null },
+    ])
+  })
+
   test('headings are listed with the code the server stamped on them', () => {
     const points = parseTextLearningPoints('<h1 data-lp="T1">First</h1><p>x</p><h1>Second <b>one</b></h1><h2>skip</h2>')
     assert.deepEqual(points, [
@@ -57,6 +67,24 @@ describe('text learning points', () => {
       { heading: 'Second one', code: null },
     ])
   })
+})
+
+test('recognizes a single-quoted stamp without using a similarly named attribute', () => {
+  const html = `<h1 data-lp='T3'><em>Intro</em>duction</h1><h2>Detail</h2>` +
+    '<h1 data-other-data-lp="T4">研究方法</h1>'
+  assert.deepEqual(parseTextLearningPoints(html), [
+    { heading: 'Introduction', code: 'T3' },
+    { heading: '研究方法', code: null },
+  ])
+})
+
+test('learning point titles preserve inline words and decode entities once', () => {
+  const html = '<h1 data-lp="T7"><b>Intro</b><i>duc</i>tion<br>研究<span>方法</span> &amp; R&#x26;D &amp;lt;</h1>' +
+    '<h2>ignored</h2><h1>First <em>part</em>!&nbsp;Next</h1>'
+  assert.deepEqual(parseTextLearningPoints(html), [
+    { heading: 'Introduction 研究方法 & R&D &lt;', code: 'T7' },
+    { heading: 'First part! Next', code: null },
+  ])
 })
 
 describe('issueText localizes lesson and trial issue codes', () => {
@@ -303,4 +331,10 @@ describe('lessonDraft exactLoc and SHARED_LESSON_DRAFT_KEYS', () => {
   test('SHARED_LESSON_DRAFT_KEYS lists all shared fields across languages', () => {
     assert.deepEqual([...SHARED_LESSON_DRAFT_KEYS], ['titleEn', 'titleZh', 'descEn', 'descZh', 'readingRows'])
   })
+})
+
+test('an inline boundary cannot create an entity in the heading', () => {
+  assert.deepEqual(parseTextLearningPoints('<h1>R&cop<b>y;</b> &amp;lt;</h1>'), [
+    { heading: 'R&copy; &lt;', code: null },
+  ])
 })

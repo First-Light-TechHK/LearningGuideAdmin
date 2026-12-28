@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { CourseIssue } from '../../contracts/course';
+import { focusTextLearningPoint } from './textLearningPoints';
 
 export function isVideoStudyIssue(issue: CourseIssue): boolean {
   return (
@@ -134,7 +135,7 @@ export function useContentIssueFocus({
             const textEditor = root.querySelector<HTMLElement>('[data-testid="text-editor"]');
             const pointCode = focusIssue.rowKey ?? focusIssue.field.match(/\[([^\]]+)\]/)?.[1];
             if (textEditor && pointCode) {
-              textPointTarget = Array.from(textEditor.querySelectorAll<HTMLElement>('[data-lp]')).find(
+              textPointTarget = Array.from(textEditor.querySelectorAll<HTMLElement>('h1[data-lp]')).find(
                 (heading) => heading.dataset.lp === pointCode,
               ) ?? null;
               textEditorTarget = textEditor;
@@ -166,13 +167,7 @@ export function useContentIssueFocus({
         }
       }
       if (textPointTarget && textEditorTarget) {
-        textPointTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        textEditorTarget.focus({ preventScroll: true });
-        const range = document.createRange();
-        range.selectNodeContents(textPointTarget);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
+        focusTextLearningPoint(textEditorTarget, textPointTarget);
       } else {
         target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
         target?.focus({ preventScroll: true });

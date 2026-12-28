@@ -1,0 +1,6 @@
+@media (hover: hover) {
+  .course-ui-textPointRow:not(:hover):not(:focus-within) .course-ui-textPointDemote {
+    opacity: 0;
+    pointer-events: none;
+  }
+}

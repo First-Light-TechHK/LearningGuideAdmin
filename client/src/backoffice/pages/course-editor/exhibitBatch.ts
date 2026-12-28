@@ -1,5 +1,5 @@
 import { boRequest, type ApiFailure } from '../../lib/api';
-import { courseErrorText } from '../../lib/courseErrors';
+import { courseErrorText, isStale } from '../../lib/courseErrors';
 import { uploadFileWithProgress } from '../../lib/upload';
 
 type UploadResult = { id: string; kind?: string; originalName?: string };
@@ -18,7 +18,8 @@ export async function uploadExhibits(
   progress: (state: ExhibitUploadState) => void,
 ) {
   const failures: string[] = [];
-  let lastApiFailure: ApiFailure | null = null;
+  let singleFailure: ApiFailure | null = null;
+  let hasStale = false;
   let uploadedCount = 0;
   for (let index = 0; index < list.length; index++) {
     const file = list[index];
@@ -45,11 +46,13 @@ export async function uploadExhibits(
       }),
     });
     if (!created.success) {
-      lastApiFailure = created;
+      if (list.length === 1) singleFailure = created;
+      // A later, unrelated error must not hide an earlier revision conflict.
+      hasStale ||= isStale(created);
       failures.push(`${file.name}（${courseErrorText(locale, created)}）`);
       continue;
     }
     uploadedCount += 1;
   }
-  return { uploadedCount, failures, lastApiFailure };
+  return { uploadedCount, failures, singleFailure, hasStale };
 }

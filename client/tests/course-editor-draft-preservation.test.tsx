@@ -192,11 +192,81 @@ function typeStudyText(marker: string) {
 }
 
 /** 用户现场 X1 的动作：Exhibits 区「+ Upload exhibits」选一张图片。 */
-function uploadExhibit() {
+function uploadExhibit(...names: string[]) {
+  if (names.length === 0) names.push('probe-exhibit.png')
   const input = document.querySelector<HTMLInputElement>('input[type="file"][multiple]')
   assert.ok(input, 'batch exhibit upload input should be rendered')
   fireEvent.change(input, {
-    target: { files: [new File(['image-bytes'], 'probe-exhibit.png', { type: 'image/png' })] },
+    target: { files: names.map(name => new File(['image-bytes'], name, { type: 'image/png' })) },
+  })
+}
+
+test('Exhibit batch: a lost receipt followed by a stale draft offers manual recovery without replaying files', async () => {
+  const detail = importedShape()
+  detail.revision = 6
+  const s = renderEditor(detail)
+  await openContentTab()
+  const path = `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}/exhibits`
+  s.fake.on('POST', path, (call) => {
+    const current = s.current()
+    if (call.ifMatch !== `"r${current.revision}"`) return { status: 409, error: 'COURSE_STALE' }
+    const code = current.revision === 6 ? 'E008' : 'E009'
+    current.lessons[0].exhibits.push({ id: code, code, type: 'IMAGE', media: null, thumbnail: null, localized: {} })
+    current.revision = current.revision! + 1
+    if (code === 'E008') throw new TypeError('response lost after commit')
+    return { data: {} }
+  })
+  const gets = s.detailGets()
+  typeStudyText('unsaved-body')
+  fireEvent.change(screen.getByTestId('lesson-title-en'), { target: { value: 'unsaved-title' } })
+  fireEvent.change(screen.getByTestId('lesson-desc-en'), { target: { value: 'unsaved-description' } })
+
+  uploadExhibit('H.png', 'I.png')
+  const failure = await screen.findByTestId('course-failure')
+  assert.match(failure.textContent!, /H\.png.*No response was received.*I\.png.*draft has changed/i)
+  assert.equal(s.detailGets(), gets)
+  assert.deepEqual(s.fake.callsTo('POST', path).map(c => c.ifMatch), ['"r6"', '"r6"'])
+  const reload = failure.querySelector('button[data-testid="course-failure-reload"]')
+  assert.ok(reload, 'the batch conflict should offer Reload inside the alert')
+  assert.match(failure.textContent!, /Copy my text first/)
+  assert.equal(screen.getAllByRole('button', { name: 'Reload' }).length, 2)
+
+  fireEvent.click(reload)
+  assert.equal((await screen.findByTestId('exhibit-row')).dataset.exhibitCode, 'E008')
+  assert.equal(s.detailGets(), gets + 1)
+  assert.equal(s.fake.callsTo('POST', path).length, 2)
+  uploadExhibit('I.png')
+  await waitFor(() => assert.equal(screen.getAllByTestId('exhibit-row').length, 2))
+  assert.deepEqual(s.fake.callsTo('POST', path).map(c => c.ifMatch), ['"r6"', '"r6"', '"r7"'])
+  assert.match(textEditor().textContent!, /unsaved-body/)
+  assert.equal((screen.getByTestId('lesson-title-en') as HTMLInputElement).value, 'unsaved-title')
+  assert.equal((screen.getByTestId('lesson-desc-en') as HTMLTextAreaElement).value, 'unsaved-description')
+})
+
+for (const stale of [true, false]) {
+  test(`Exhibit batch: partial success and a final non-version 409 ${stale ? 'preserve earlier stale recovery' : 'do not suggest a stale draft'}`, async () => {
+    const detail = importedShape()
+    const s = renderEditor(detail)
+    await openContentTab()
+    const gets = s.detailGets()
+    const path = `/api/backoffice/courses/${detail.id}/lessons/${detail.lessons[0].id}/exhibits`
+    s.fake.on('POST', path, () => {
+      const index = s.fake.callsTo('POST', path).length
+      if (index === 1) {
+        s.current().lessons[0].exhibits.push({ id: 'A', code: 'E001', type: 'IMAGE', media: null, thumbnail: null, localized: {} })
+        return { data: {} }
+      }
+      if (index === 2 && !stale) throw new TypeError('network')
+      return { status: 409, error: index === 2 ? 'COURSE_STALE' : 'EXHIBIT_IN_USE' }
+    })
+    uploadExhibit('A.png', 'B.png', 'C.png')
+    const failure = await screen.findByTestId('course-failure')
+    assert.match(failure.textContent!, /Uploaded 1\/3 exhibits.*B\.png.*C\.png.*still used/)
+    assert.match(failure.textContent!, stale ? /draft has changed/i : /No response was received/)
+    assert.equal(screen.getByTestId('exhibit-row').dataset.exhibitCode, 'E001')
+    assert.equal(s.detailGets(), gets + 1)
+    assert.equal(s.fake.callsTo('POST', path).length, 3)
+    assert.equal(!!failure.querySelector('[data-testid="course-failure-reload"]'), stale)
   })
 }
 
