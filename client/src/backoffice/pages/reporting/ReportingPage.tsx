@@ -3,6 +3,7 @@ import { diagnosticFor, requestDiagnostic, type Diagnostic } from './reportDiagn
 import { useEffect, useState } from 'react'
 import { boRequest } from '../../lib/api'
 import { useLocale } from '../../lib/navigation'
+import { saveFileDownload } from '../../../api/fileDownload'
 import { ReportingChart } from './ReportingChart'
 import './reporting.css'
 
@@ -11,6 +12,7 @@ type Period = {
   startDate: string; endDate: string; timeZone: string
   window?: 'through-today' | 'completed'; asOf?: string
   ordersAvailable?: boolean
+  csvExport?: { filename: string; csv: string }
   coverageStartDate?: string | null
   coverageVerifiedThrough?: string | null
   coverageStatus?: 'complete' | 'partial' | 'unverified' | 'unavailable'
@@ -54,7 +56,7 @@ function validReport(report: Report): ReportResult {
 }
 
 async function fetchReport(tab: Tab, period: number, signal: AbortSignal): Promise<ReportResult> {
-  const params = new URLSearchParams({ period: String(period) })
+  const params = new URLSearchParams({ period: String(period), include: 'csv' })
   if (tab !== 'orders') {
     params.set('coverage', 'observed')
     params.set('window', 'through-today')
@@ -129,6 +131,7 @@ export function ReportingPage() {
   }, [tab, period, key, disconnected])
   const report = !disconnected && response?.key === key ? response.report : undefined
   const periodInfo = report?.data
+  const download = periodInfo?.csvExport
   // The server confirms the window. An older Portal may ignore the opt-in.
   const live = periodInfo?.window === 'through-today'
   const asOf = live && periodInfo.asOf && Number.isFinite(Date.parse(periodInfo.asOf))
@@ -253,6 +256,10 @@ export function ReportingPage() {
     }}>{tabs[t]}</button>)}</nav>
     <label>{copy.period} <select value={period} onChange={e=>{setResponse(undefined);setPeriod(Number(e.target.value));setExpanded(false)}}>{[[1, periodInfo && !live ? copy.yesterday : copy.todayPeriod],[7,copy.lastSeven],[30,copy.lastThirty]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
     {live && <button type="button" onClick={() => retry(n => n + 1)}>{copy.refresh}</button>}
+    {download && typeof download.csv === 'string' && typeof download.filename === 'string' &&
+      <button type="button" onClick={() => saveFileDownload({
+        blob: new Blob([download.csv], { type: 'text/csv;charset=utf-8' }), filename: download.filename,
+      })}>{copy.exportCsv}</button>}
     </div>
     <p className="reportPeriod">
       {tab === 'students' && periodInfo && !live && copy.historical}

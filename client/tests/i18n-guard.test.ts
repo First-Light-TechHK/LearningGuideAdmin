@@ -52,7 +52,10 @@ test('英文语言包没有中文（语言切换标签和中英文对照编辑�
 
 test('中文语言包没有未翻译的英文词', () => {
   const allowedKeys = new Set(['shell.switchLanguage', 'helpDesk.trace.fields.traceId'])
+  assert.equal(new Map(zh).get('reporting.exportCsv'), '下载 CSV')
+  assert.equal(new Map(en).get('reporting.exportCsv'), 'Download CSV')
   const formatNames = new Map([
+    ['reporting.exportCsv', 'CSV'],
     ['course.exhibit.glbFileLimit', 'GLB'],
     ['course.exhibit.imageFileGuidance', 'WebP'],
   ])

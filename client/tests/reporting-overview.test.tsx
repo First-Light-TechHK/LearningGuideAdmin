@@ -312,7 +312,7 @@ test('live registration totals, the last chart point and refresh all include tod
       await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 0' })
       assert.equal(document.querySelectorAll('.reportPlot rect').length, 1)
       assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '0')
-      assert.deepEqual(calls, [7, 7, 1].map(period => `period=${period}&coverage=observed&window=through-today`))
+      assert.deepEqual(calls, [7, 7, 1].map(period => `period=${period}&include=csv&coverage=observed&window=through-today`))
       view.unmount()
     } finally { server.restore() }
   }

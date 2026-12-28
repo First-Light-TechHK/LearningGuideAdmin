@@ -4,8 +4,13 @@ import {
   Get,
   Header,
   HttpException,
+  NotFoundException,
+  Param,
   Query,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
+import { buildReportExport } from '../modules/reporting/reportExport';
 import {
   readPortalReport,
   ReportError,
@@ -23,15 +28,24 @@ export class BackofficeReportingController {
   private async read(
     report: Report,
     raw: unknown,
-    options: { currency?: unknown; coverage?: unknown; window?: unknown },
-  ) {
+    options: {
+      currency?: unknown;
+      coverage?: unknown;
+      window?: unknown;
+      include?: unknown;
+    },
+  ): Promise<Record<string, unknown>> {
     const params = new URLSearchParams({ period: reportingPeriod(raw) });
-    const { currency, coverage, window } = options;
+    const { currency, coverage, window, include } = options;
+    if (include !== undefined && include !== 'csv') {
+      throw new BadRequestException('Invalid report include');
+    }
     if (coverage === 'observed') params.set('coverage', coverage);
     if (window !== undefined) {
       if (
         window !== 'through-today' ||
-        (report !== 'orders' && coverage !== 'observed')
+        report === 'orders' ||
+        coverage !== 'observed'
       ) {
         throw new BadRequestException('Invalid reporting window');
       }
@@ -44,7 +58,10 @@ export class BackofficeReportingController {
       params.set('currency', currency.toUpperCase());
     }
     try {
-      return await readPortalReport(report, params);
+      const data = await readPortalReport(report, params);
+      return include === 'csv'
+        ? { ...data, csvExport: buildReportExport(report, data) }
+        : data;
     } catch (error) {
       if (error instanceof ReportError)
         throw new HttpException(
@@ -55,14 +72,44 @@ export class BackofficeReportingController {
     }
   }
 
+  @Get(':report/export')
+  @Header('Cache-Control', 'private, no-store')
+  async export(
+    @Param('report') report: string,
+    @Query('period') period: unknown,
+    @Query('coverage') coverage: unknown,
+    @Query('window') window: unknown,
+    @Query('currency') currency: unknown,
+    @Res() response: Response,
+  ) {
+    if (
+      report !== 'students' &&
+      report !== 'course-views' &&
+      report !== 'orders'
+    )
+      throw new NotFoundException();
+    const { csvExport } = await this.read(report, period, {
+      coverage,
+      window,
+      currency,
+      include: 'csv',
+    });
+    const file = csvExport as ReturnType<typeof buildReportExport>;
+    response
+      .attachment(file.filename)
+      .type('text/csv; charset=utf-8')
+      .send(file.csv);
+  }
+
   @Get('students')
   @Header('Cache-Control', 'private, no-store')
   async students(
     @Query('period') raw?: unknown,
     @Query('coverage') coverage?: unknown,
     @Query('window') window?: unknown,
+    @Query('include') include?: unknown,
   ) {
-    return this.read('students', raw, { coverage, window });
+    return this.read('students', raw, { coverage, window, include });
   }
 
   @Get('course-views')
@@ -71,8 +118,9 @@ export class BackofficeReportingController {
     @Query('period') raw?: unknown,
     @Query('coverage') coverage?: unknown,
     @Query('window') window?: unknown,
+    @Query('include') include?: unknown,
   ) {
-    return this.read('course-views', raw, { coverage, window });
+    return this.read('course-views', raw, { coverage, window, include });
   }
 
   @Get('orders')
@@ -80,7 +128,8 @@ export class BackofficeReportingController {
   async orders(
     @Query('period') raw?: unknown,
     @Query('currency') currency?: unknown,
+    @Query('include') include?: unknown,
   ) {
-    return this.read('orders', raw, { currency });
+    return this.read('orders', raw, { currency, include });
   }
 }

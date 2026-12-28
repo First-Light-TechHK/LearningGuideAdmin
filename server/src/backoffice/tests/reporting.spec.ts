@@ -16,16 +16,20 @@ import {
 } from '../nest/reporting.controller';
 
 describe('reporting access and inputs', () => {
-  it('requires Reporting VIEW for every read and is governed by its capability', () => {
-    assert.deepEqual(routeAccess('GET', '/api/reporting/students'), {
-      kind: 'menu',
-      menus: ['reporting'],
-      action: 'VIEW',
-    });
-    assert.deepEqual(capabilityForPath('/api/reporting/students'), [
-      'reporting',
-    ]);
-  });
+  it.each(['students', 'course-views', 'orders'])(
+    'requires Reporting VIEW and its capability for %s',
+    (report) => {
+      const endpoint = `/api/reporting/${report}`;
+      for (const method of ['GET', 'HEAD']) {
+        assert.deepEqual(routeAccess(method, endpoint), {
+          kind: 'menu',
+          menus: ['reporting'],
+          action: 'VIEW',
+        });
+      }
+      assert.deepEqual(capabilityForPath(endpoint), ['reporting']);
+    },
+  );
   it('forwards the Portal student report, including optional Hong Kong today data', async () => {
     const env = jest.replaceProperty(process, 'env', {
       ...process.env,
@@ -189,6 +193,39 @@ describe('Reporting HTTP envelopes', () => {
       expect(fetch).not.toHaveBeenCalled();
     },
   );
+
+  it('keeps the Hong Kong order window, recorded cents and unknown net only in their own fields', async () => {
+    const report = {
+      period: 1,
+      startDate: '2026-12-03',
+      endDate: '2026-12-03',
+      timeZone: 'Asia/Hong_Kong',
+      currency: 'USD',
+      currencies: ['USD'],
+      scope: 'order_records',
+      recordedOrders: 2,
+      recordedAmountMinor: 13800,
+      undatedOrders: 0,
+      paidOrders: null,
+      netCollectedMinor: null,
+      daily: [
+        { date: '2026-12-03', recordedOrders: 2, paidOrders: null, netCollectedMinor: null },
+      ],
+    };
+    const fetch = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(report));
+    const response = await request(app.getHttpServer())
+      .get('/api/reporting/orders?period=1&currency=usd')
+      .expect(200)
+      .expect('Cache-Control', 'private, no-store');
+    expect(response.body).toMatchObject({ data: report, success: true, error: null });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      'https://portal.invalid/api/integration/reporting/orders?period=1&currency=USD',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
 
   it('preserves existing student management body-error behavior', async () => {
     const stalled = new Response();
