@@ -367,11 +367,11 @@ function renderVersions(onFailure: (action: string, failure: ApiFailure) => void
   )
 }
 
-function startVersionImport() {
+function startVersionImport(file = bigPackageFile()) {
   fireEvent.click(screen.getByRole('button', { name: 'Import package' }))
   const input = document.querySelector<HTMLInputElement>('input[accept=".zip,.lgcourse.zip"]')
   assert.ok(input, 'version import file input should be rendered')
-  fireEvent.change(input, { target: { files: [bigPackageFile()] } })
+  fireEvent.change(input, { target: { files: [file] } })
   fireEvent.click(screen.getByRole('button', { name: 'Import' }))
 }
 
@@ -418,4 +418,164 @@ test('版本页：轮询到 FAILED 时不 confirm，并给出明确的失败原�
   assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-1/confirm').length, 0)
   assert.equal(failures.length, 1)
   assert.match(failures[0].failure.message ?? '', /Missing video file/)
+})
+
+const jobUrl = '/api/backoffice/courses/import/job-1'
+const packageUrl = '/api/backoffice/courses/import/package'
+function versionFixture() {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.import'] })
+  const fake = fakeServer()
+  fake.on('POST', packageUrl + '/job-1/complete', { data: VALIDATING_JOB })
+  fake.on('GET', jobUrl, { data: AWAITING_JOB })
+  fake.on('POST', jobUrl + '/cancel', { data: { jobId: 'job-1', status: 'CANCELLED' } })
+  fake.on('POST', jobUrl + '/confirm', { data: { courseId: 'c1' } })
+  const failures: ApiFailure[] = []
+  const view = renderVersions((_action, error) => failures.push(error))
+  startVersionImport()
+  return { fake, view, failures }
+}
+
+for (const close of ['Cancel', 'Close', 'Escape', 'backdrop', 'unmount']) {
+  test('version import stops on ' + close + ' before confirmation, even with an outstanding poll', async () => {
+    const { fake, view } = versionFixture()
+    const pending = Promise.withResolvers<{ data: typeof AWAITING_JOB }>()
+    fake.on('GET', jobUrl, () => pending.promise)
+    await settle()
+    await nextPoll()
+    assert.equal(fake.callsTo('GET', jobUrl).length, 1)
+    if (close === 'Escape') fireEvent.keyDown(document, { key: 'Escape' })
+    else if (close === 'backdrop') fireEvent.click(screen.getByRole('dialog').parentElement!)
+    else if (close === 'unmount') view.unmount()
+    else fireEvent.click(screen.getByRole('button', { name: close }))
+    pending.resolve({ data: AWAITING_JOB })
+    await settle()
+    assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
+    assert.equal(fake.callsTo('POST', jobUrl + '/cancel').length, 1)
+    assert.equal(screen.queryByRole('dialog'), null)
+  })
+}
+
+test('a late session id is cancelled before uploading its first chunk', async () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.import'] })
+  const fake = fakeServer()
+  const pending = Promise.withResolvers<{ data: { jobId: string } }>()
+  fake.on('POST', packageUrl + '/session', () => pending.promise)
+  fake.on('POST', jobUrl + '/cancel', { data: { jobId: 'job-1', status: 'CANCELLED' } })
+  renderVersions(() => {})
+  startVersionImport()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  pending.resolve({ data: { jobId: 'job-1' } })
+  await settle()
+  assert.equal(xhrRequests.length, 0)
+  assert.equal(fake.callsTo('POST', jobUrl + '/cancel').length, 1)
+  assert.equal(fake.callsTo('POST', packageUrl + '/job-1/complete').length, 0)
+})
+
+test('failed cancellation is reported and never falls through to confirm', async () => {
+  const { fake, failures } = versionFixture()
+  fake.on('POST', jobUrl + '/cancel', { status: 409, error: 'PACKAGE_CONFLICT' })
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await nextPoll()
+  assert.equal(fake.callsTo('GET', jobUrl).length, 0)
+  assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
+  assert.equal(failures[0]?.status, 409)
+})
+
+test('no cancel promise after confirmation starts, even via Escape', async () => {
+  const { fake } = versionFixture()
+  const pending = Promise.withResolvers<{ data: { courseId: string } }>()
+  fake.on('POST', jobUrl + '/confirm', () => pending.promise)
+  await settle()
+  await nextPoll()
+  assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 1)
+  for (const name of ['Cancel', 'Close']) assert.ok((screen.getByRole('button', { name }) as HTMLButtonElement).disabled)
+  fireEvent.keyDown(document, { key: 'Escape' })
+  fireEvent.click(screen.getByRole('dialog').parentElement!)
+  assert.ok(screen.getByRole('dialog'))
+  pending.resolve({ data: { courseId: 'c1' } })
+  await settle()
+  assert.equal(fake.callsTo('POST', jobUrl + '/cancel').length, 0)
+  assert.equal(screen.queryByRole('dialog'), null)
+})
+
+for (const response of [{ status: 409, error: 'PACKAGE_CONFLICT' }, { status: 503, error: 'STORAGE_UNAVAILABLE' }, { data: { status: 'READY' } }]) {
+  test('list never claims cancellation without an acknowledgement ' + JSON.stringify(response), async () => {
+    const fake = fakeServer()
+    fake.on('POST', packageUrl + '/job-1/complete', { data: AWAITING_JOB })
+    fake.on('POST', jobUrl + '/cancel', response)
+    renderCourseManagement()
+    choosePackageFile(bigPackageFile())
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel import' }))
+    await settle()
+    assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
+    assert.doesNotMatch(document.body.textContent ?? '', /Import cancelled/)
+    assert.match(screen.getByRole('dialog').textContent ?? '', /could not confirm cancellation/i)
+    fake.on('POST', jobUrl + '/cancel', { data: { jobId: 'job-1', status: 'CANCELLED' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel import' }))
+    await settle()
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.match(document.body.textContent ?? '', /Import cancelled/)
+  })
+}
+
+
+test('a late direct-upload response cannot commit after dismissal', async () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view', 'course.import'] })
+  const fake = fakeServer()
+  fake.on('POST', jobUrl + '/cancel', { data: { status: 'CANCELLED' } })
+  const upload = Promise.withResolvers<void>()
+  globalThis.XMLHttpRequest = class extends XMLHttpRequest {
+    send() {
+      void upload.promise.then(() => {
+        Object.defineProperty(this, 'responseText', { value: JSON.stringify({ success: true, data: AWAITING_JOB }) })
+        this.onload?.(new window.ProgressEvent('load'))
+      })
+    }
+  }
+  renderVersions(() => {})
+  startVersionImport(new File(['zip'], 'small.zip'))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  upload.resolve()
+  await settle()
+  assert.equal(fake.callsTo('POST', jobUrl + '/cancel').length, 1)
+  assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
+})
+
+test('a stale poll cannot take over the next import', async () => {
+  const { fake, failures } = versionFixture()
+  const pending = Promise.withResolvers<{ data: typeof AWAITING_JOB }>()
+  fake.on('GET', jobUrl, () => pending.promise)
+  await settle()
+  await nextPoll()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  fake.on('POST', packageUrl + '/session', { data: { jobId: 'job-2', chunkSize: 201 * 1024 * 1024 } })
+  fake.on('POST', packageUrl + '/job-2/complete', { data: { ...VALIDATING_JOB, jobId: 'job-2' } })
+  fake.on('GET', '/api/backoffice/courses/import/job-2', { data: { ...AWAITING_JOB, jobId: 'job-2' } })
+  fake.on('POST', '/api/backoffice/courses/import/job-2/confirm', { data: { courseId: 'c1' } })
+  startVersionImport()
+  await settle()
+  pending.resolve({ data: AWAITING_JOB })
+  await settle()
+  assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
+  assert.ok(screen.getByRole('dialog'))
+  await nextPoll()
+  assert.equal(fake.callsTo('POST', '/api/backoffice/courses/import/job-2/confirm').length, 1)
+  assert.deepEqual(failures, [])
+})
+
+test('restoring an archive and cancelling the import have separate receipts', async () => {
+  const fake = fakeServer()
+  fake.on('POST', packageUrl + '/job-1/complete', { data: archivedJob })
+  fake.on('POST', '/api/backoffice/courses/c1/unarchive', { data: { liveStatus: 'OFFLINE' } })
+  fake.on('POST', jobUrl + '/cancel', { status: 409, error: 'PACKAGE_CONFLICT' })
+  renderCourseManagement('zh-CN')
+  choosePackageFile(bigPackageFile(), true)
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: '恢复并打开原课程' }))
+  await settle()
+  assert.match(screen.getByRole('dialog').textContent ?? '', /原课程已恢复，无法确认导入已取消/)
+  assert.equal(screen.queryByRole('button', { name: '恢复并打开原课程' }), null)
+  assert.equal(fake.callsTo('POST', jobUrl + '/confirm').length, 0)
 })

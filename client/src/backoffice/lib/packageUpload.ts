@@ -47,6 +47,7 @@ export type ImportPollOutcome<T> =
 export async function waitForImportJob<T extends ImportJobStatus>(
   initial: T,
   onUpdate?: (job: T) => void,
+  signal?: AbortSignal,
 ): Promise<ImportPollOutcome<T>> {
   let job = initial
   for (
@@ -55,7 +56,12 @@ export async function waitForImportJob<T extends ImportJobStatus>(
     attempt += 1
   ) {
     await new Promise((resolve) => setTimeout(resolve, IMPORT_POLL_INTERVAL_MS))
-    const poll = await boRequest<T>(`/api/backoffice/courses/import/${job.jobId}`)
+    if (signal?.aborted) return { ok: false, job, reason: 'status-unavailable', code: 'REQUEST_ABORTED' }
+    const poll = await boRequest<T>(`/api/backoffice/courses/import/${job.jobId}`, { signal })
+    if (signal?.aborted) return { ok: false, job, reason: 'status-unavailable', code: 'REQUEST_ABORTED' }
+    if (poll.success && poll.data?.jobId !== initial.jobId) {
+      return { ok: false, job, reason: 'status-unavailable', code: 'INVALID_RESPONSE' }
+    }
     if (!poll.success) {
       return { ok: false, job, reason: 'status-unavailable', code: importErrorCode(poll), message: poll.message }
     }
@@ -66,10 +72,22 @@ export async function waitForImportJob<T extends ImportJobStatus>(
   return { ok: true, job }
 }
 
+// Cancellation needs an explicit acknowledgement. Accept older status-only replies.
+export async function cancelImportJob(jobId: string): Promise<ApiFailure | null> {
+  const result = await boRequest<{ status: string; jobId?: string }>(
+    '/api/backoffice/courses/import/' + encodeURIComponent(jobId) + '/cancel',
+    { method: 'POST' },
+  )
+  if (!result.success) return result
+  if (result.data?.status === 'CANCELLED' && (result.data.jobId === undefined || result.data.jobId === jobId)) return null
+  return { success: false, data: null, error: 'INTERNAL_ERROR', code: 'INVALID_RESPONSE' }
+}
+
 export async function uploadCoursePackage<T>(
   file: File,
   onProgress?: (pct: number) => void,
   targetCourseId?: string,
+  control?: { signal: AbortSignal; onSession: (jobId: string) => void },
 ): Promise<UploadResult<T>> {
   if (file.size <= PACKAGE_DIRECT_UPLOAD_BYTES) {
     const url = targetCourseId
@@ -90,7 +108,10 @@ export async function uploadCoursePackage<T>(
   if (!session.success) {
     return { success: false, error: importErrorCode(session), errorMessage: session.message }
   }
-  const { jobId } = session.data
+  const jobId = session.data?.jobId
+  if (typeof jobId !== 'string' || !jobId) return { success: false, error: 'INVALID_RESPONSE' }
+  control?.onSession(jobId)
+  if (control?.signal.aborted) return { success: false, error: 'ABORTED' }
   const chunkSize = Math.max(1, session.data.chunkSize ?? PACKAGE_CHUNK_BYTES)
   const count = Math.ceil(file.size / chunkSize)
   let uploadedBytes = 0
@@ -101,13 +122,14 @@ export async function uploadCoursePackage<T>(
       `/api/backoffice/courses/import/package/${jobId}/chunk?index=${index}`,
       blob,
       (_pct, loaded) => onProgress?.(Math.min(99, Math.round(((uploadedBytes + loaded) / file.size) * 100))),
-      { field: 'chunk', method: 'PUT' },
+      { field: 'chunk', method: 'PUT', signal: control?.signal },
     )
+    if (control?.signal.aborted) return { success: false, error: 'ABORTED' }
     if (!result.success) return result
     uploadedBytes += blob.size
     onProgress?.(Math.min(99, Math.round((uploadedBytes / file.size) * 100)))
   }
-  const completed = await boRequest<T>(`/api/backoffice/courses/import/package/${jobId}/complete`, { method: 'POST' })
+  const completed = await boRequest<T>(`/api/backoffice/courses/import/package/${jobId}/complete`, { method: 'POST', signal: control?.signal })
   if (!completed.success) {
     return { success: false, error: importErrorCode(completed), errorMessage: completed.message }
   }

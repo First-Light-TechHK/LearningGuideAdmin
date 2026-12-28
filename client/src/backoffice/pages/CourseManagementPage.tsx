@@ -16,7 +16,7 @@ import { useCoursePermissions } from '../lib/coursePermissions'
 import { categoryLabel } from '../lib/categoryLabel'
 import { courseErrorText, courseFailureNotice, type CourseFailure } from '../lib/courseErrors'
 import { createCourseBody } from '../lib/courseRequests'
-import { uploadCoursePackage, waitForImportJob } from '../lib/packageUpload'
+import { cancelImportJob, uploadCoursePackage, waitForImportJob } from '../lib/packageUpload'
 import { uploadFileWithProgress } from '../lib/upload'
 import { getMessages, t } from '../lib/i18n/messages'
 import type { Locale } from '../lib/i18n/config'
@@ -459,8 +459,13 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.restoreFailed'), result))
       return
     }
-    await boRequest(`/api/backoffice/courses/import/${importJob.jobId}/cancel`, { method: 'POST' })
+    const failure = await cancelImportJob(importJob.jobId)
     setBusy(false)
+    if (failure) {
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.restoreCancelFailed'), failure))
+      setImportJob({ ...importJob, conflict: { ...conflict, archived: false } })
+      return
+    }
     openCourse(conflict.existingCourseId)
   }
 
@@ -501,8 +506,12 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   async function ignoreImport() {
     if (!importJob) return
     setBusy(true)
-    await boRequest(`/api/backoffice/courses/import/${importJob.jobId}/cancel`, { method: 'POST' })
+    const failure = await cancelImportJob(importJob.jobId)
     setBusy(false)
+    if (failure) {
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.importCancelFailed'), failure))
+      return
+    }
     setImportJob(null)
     setConfirmNotice(null)
     if (fileRef.current) fileRef.current.value = ''

@@ -9,7 +9,7 @@ import { cachedNumberingMode, cachedPreviewEntry } from '../../lib/capabilities'
 import { latestVersion, nextVersionLabel, versionName } from './versionNumbering';
 import { fadeIn, runPublishMotion } from './versionMotion';
 import { useCoursePermissions } from '../../lib/coursePermissions';
-import { uploadCoursePackage, waitForImportJob, type ImportJobStatus } from '../../lib/packageUpload';
+import { cancelImportJob, uploadCoursePackage, waitForImportJob, type ImportJobStatus } from '../../lib/packageUpload';
 import { failureCode } from '../../lib/courseErrors';
 import { useReportFailure } from './feedback';
 import { t } from '../../lib/i18n/messages';
@@ -117,10 +117,22 @@ export function CourseVersionsSection({
   const [statusOpen, setStatusOpen] = useState(false);
   const [statusTarget, setStatusTarget] = useState<'ONLINE' | 'HIDDEN' | 'OFFLINE'>('ONLINE');
   const [statusReason, setStatusReason] = useState('');
-  const [importOpen, setImportOpen] = useState(false);
+  const [importCourseId, setImportCourseId] = useState<string | null>(null);
   const [importFile, setImportFile] = useState<File | null>(null);
   const importFileRef = useRef<HTMLInputElement | null>(null);
-  const [importBusy, setImportBusy] = useState(false);
+  const [importPhase, setImportPhase] = useState<'idle' | 'upload' | 'confirm'>('idle');
+  const importBusy = importPhase !== 'idle';
+  const importing = useRef<{ controller: AbortController; confirming: boolean } | null>(null);
+  if (importCourseId !== null && importCourseId !== course.id) {
+    setImportCourseId(null);
+    setImportPhase('idle');
+    setImportFile(null);
+  }
+  useLayoutEffect(() => () => {
+    const attempt = importing.current;
+    importing.current = null;
+    if (attempt && !attempt.confirming) attempt.controller.abort();
+  }, [course.id]);
   const [importProgress, setImportProgress] = useState<number | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const { run: runExport, exportingId } = useCourseExport(course.id);
@@ -237,15 +249,49 @@ export function CourseVersionsSection({
     }
   }
 
-  async function importPackage() {
-    if (!importFile) return;
-    setImportBusy(true);
+  function closeImport() {
+    const attempt = importing.current;
+    // An overwrite cannot be recalled once dispatched, even before the next render.
+    if (attempt?.confirming) return;
+    attempt?.controller.abort();
+    setImportPhase('idle');
+    setImportCourseId(null);
+    setImportFile(null);
     setImportProgress(null);
-    // 大包自动走分块会话；小包仍是单次 POST，两条路径都落到同一个导入作业。
-    const uploaded = await uploadCoursePackage<ImportJobStatus>(importFile, undefined, course.id);
+  }
+
+  async function importPackage() {
+    if (!importFile || (importing.current && !importing.current.controller.signal.aborted)) return;
+    const attempt = { controller: new AbortController(), confirming: false };
+    importing.current = attempt;
+    const { signal } = attempt.controller;
+    setImportPhase('upload');
+    setImportProgress(null);
+    function finish() {
+      importing.current = null;
+      setImportPhase('idle');
+      setImportCourseId(null);
+      setImportProgress(null);
+    }
+    // Session creation and direct uploads can return their job ID after dismissal.
+    // Cancel that job once, and never let late results advance this import.
+    let sessionId: string | undefined;
+    function onSession(id: string) {
+      sessionId = id;
+      const cancel = async () => {
+        const failure = await cancelImportJob(id);
+        if (failure && importing.current === attempt) {
+          reportFailure(courseText(locale, 'course.list.importCancelFailed'), failure);
+        }
+      };
+      if (signal.aborted) void cancel();
+      else signal.addEventListener('abort', () => void cancel(), { once: true });
+    }
+    const uploaded = await uploadCoursePackage<ImportJobStatus>(importFile, undefined, course.id, { signal, onSession });
+    if (uploaded.success && !sessionId && uploaded.data?.jobId) onSession(uploaded.data.jobId);
+    if (signal.aborted) return;
     if (!uploaded.success) {
-      setImportBusy(false);
-      setImportOpen(false);
+      finish();
       reportFailure(courseText(locale, 'course.versionHistory.importFailed'), {
         success: false,
         data: null,
@@ -255,15 +301,22 @@ export function CourseVersionsSection({
       });
       return;
     }
-    // 分块通道（> 200 MB）complete 只返回 PACKAGE_QUEUED/VALIDATING，后台才拼包校验；
+    if (!sessionId || uploaded.data?.jobId !== sessionId) {
+      finish();
+      reportFailure(courseText(locale, 'course.versionHistory.importFailed'), {
+        success: false, data: null, error: 'INTERNAL_ERROR', code: 'INVALID_RESPONSE',
+      });
+      return;
+    }
+    // 分块通道 complete 只返回 PACKAGE_QUEUED/VALIDATING，后台才拼包校验；
     // 直接 confirm 会被服务端按 PACKAGE_CONFLICT(409) 拒绝，必须先轮询到 AWAITING_CONFIRM。
     const outcome = await waitForImportJob(uploaded.data, (job) => {
       setImportProgress(job.status === 'VALIDATING' ? job.progress ?? 0 : null);
-    });
+    }, signal);
+    if (signal.aborted) return;
     setImportProgress(null);
     const failImport = (message: string) => {
-      setImportBusy(false);
-      setImportOpen(false);
+      finish();
       reportFailure(courseText(locale, 'course.versionHistory.importFailed'), {
         success: false,
         data: null,
@@ -291,20 +344,21 @@ export function CourseVersionsSection({
       failImport(courseText(locale, 'course.versionHistory.importWasCancelledUploadPackage'));
       return;
     }
+    attempt.confirming = true;
+    setImportPhase('confirm');
     const confirm = await boRequest(`/api/backoffice/courses/import/${uploaded.data.jobId}/confirm`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ onConflict: 'ABORT', overwriteDraft: true }),
     });
-    setImportBusy(false);
+    if (importing.current !== attempt) return;
+    finish();
     if (confirm.success) {
-      setImportOpen(false);
       setImportFile(null);
       motionPending.current = { kind: 'draft' };
       onNotice(courseText(locale, 'course.versionHistory.packageImportedIntoDraft'));
       await onReload();
     } else {
-      setImportOpen(false);
       reportFailure(courseText(locale, 'course.versionHistory.importFailed'), confirm);
     }
   }
@@ -576,7 +630,10 @@ export function CourseVersionsSection({
                     onClick: () => setDeleteOpen(true),
                   })}
                   {canImport && (
-                    <button type="button" style={{ ...buttonStyle, marginLeft: 'auto' }} disabled={busy} onClick={() => setImportOpen(true)}>
+                    <button type="button" style={{ ...buttonStyle, marginLeft: 'auto' }} disabled={busy || importBusy} onClick={() => {
+                      importing.current = null;
+                      setImportCourseId(course.id);
+                    }}>
                       {courseText(locale, 'course.versionHistory.importPackage')}
                     </button>
                   )}
@@ -898,12 +955,13 @@ export function CourseVersionsSection({
         </Modal>
       )}
 
-      {importOpen && (
-        <Modal title={courseText(locale, 'course.versionHistory.importPackage')} onClose={() => setImportOpen(false)} width={476}>
+      {importCourseId === course.id && (
+        <Modal title={courseText(locale, 'course.versionHistory.importPackage')} onClose={closeImport} closeDisabled={importPhase === 'confirm'} width={476}>
           <p style={{ fontSize: 13 }}>{courseText(locale, 'course.versionHistory.packageReplacesDraftCourseWhat')}</p>
           <Field label={courseText(locale, 'course.versionHistory.uploadZip')}>
             <input
               ref={importFileRef}
+              disabled={importBusy}
               type="file"
               accept=".zip,.lgcourse.zip"
               onChange={(event) => setImportFile(event.target.files?.[0] ?? null)}
@@ -912,7 +970,7 @@ export function CourseVersionsSection({
           {importFile && (
             <div style={{ fontSize: 12, opacity: 0.75, marginTop: 6 }} data-testid="import-file-info">
               {importFile.name} · {(importFile.size / (1024 * 1024)).toFixed(2)} MB
-              {importBusy && ` · ${courseText(locale, 'course.versionHistory.uploading')}`}
+              {importPhase === 'upload' && ` · ${courseText(locale, 'course.versionHistory.uploading')}`}
               <button type="button" className="button buttonGhost" style={{ marginLeft: 8 }} disabled={importBusy} onClick={() => importFileRef.current?.click()}>
                 {courseText(locale, 'course.versionHistory.replaceFile')}
               </button>
@@ -923,8 +981,9 @@ export function CourseVersionsSection({
               {courseText(locale, 'course.versionHistory.validatingPackageProgress', { progress: String(importProgress) })}
             </div>
           )}
+          {importPhase === 'confirm' && <p role="status">{courseText(locale, 'course.versionHistory.confirmingImport')}</p>}
           <div className="course-ui-dFoot">
-            <button type="button" style={buttonStyle} onClick={() => setImportOpen(false)}>{courseText(locale, 'course.versionHistory.cancel')}</button>
+            <button type="button" style={buttonStyle} disabled={importPhase === 'confirm'} onClick={closeImport}>{courseText(locale, 'course.versionHistory.cancel')}</button>
             <button type="button" style={primaryBtn} disabled={!importFile || importBusy} onClick={() => void importPackage()}>{importBusy ? courseText(locale, 'course.versionHistory.importing') : courseText(locale, 'course.versionHistory.import')}</button>
           </div>
         </Modal>

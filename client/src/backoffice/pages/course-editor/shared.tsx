@@ -155,12 +155,14 @@ export function Modal({
   title,
   children,
   onClose,
+  closeDisabled = false,
   returnFocusTo,
   width = 560,
 }: {
   title: string;
   children: React.ReactNode;
   onClose: () => void;
+  closeDisabled?: boolean;
   /** Element to focus when the dialog closes; defaults to the element focused when it opened. */
   returnFocusTo?: HTMLElement | null;
   width?: number;
@@ -238,7 +240,7 @@ export function Modal({
       >
         <div className="modalHead">
           <div className="modalTitle" id={titleId}>{title}</div>
-          <button type="button" className="modalClose" onClick={onClose} aria-label={t(locale, 'common.close')}>
+          <button type="button" className="modalClose" disabled={closeDisabled} onClick={onClose} aria-label={t(locale, 'common.close')}>
             ×
           </button>
         </div>
