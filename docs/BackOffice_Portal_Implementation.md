@@ -149,7 +149,7 @@ Admin 触发的创建员工、修改未验证邮箱、重发激活、重置密�
 |---|---|---|
 | 语言切换 | 胶囊显示当前语言短名（`EN` / `中`），点击切到另一种 | `components/LocaleSwitch.tsx`，同一交互 |
 | 登录页 | 深色背景图 + 居中白卡 + 邮箱优先两步 | `components/AuthLayout.tsx` + `[locale]/sign-in` |
-| 认证页背景 | `/portal/auth-library.jpg` | 已复制到 `client/public/portal/auth-library.jpg` |
+| 认证页背景 | `/portal/auth-library.png` | 来源为 `client/public/portal/auth-library.png`。携带此文件的 Admin 前端制品兼容旧的 `/portal/auth-library.jpg` URL。 |
 | 返回链接 / 法律声明 | 「返回 Learning Guide Portal」+ 条款链接 | `AuthLayout` 的 `backHref` / `showLegal` |
 | 顶部栏 | 品牌 + 语言胶囊 + 账号操作 | `AppShell` 的 `.header`（PORT-NAV-001 logo 顺带落地） |
 

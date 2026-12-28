@@ -9,7 +9,7 @@
  * 这里定期以及页面重新可见时回取自述版本，与本次页面加载的版本不一致时自动 reload。
  *
  * 三条保护：
- * ① 只在页面隐藏或用户没在编辑表单时 reload，避免吞掉员工正在填的内容；
+ * ① 自动刷新避开编辑中的表单和明确需要保留状态的工作区；
  * ② 新版本要连续两次观测一致才动作，避开滚动发布期间多实例交替应答；
  * ③ reloaded 记在 sessionStorage 里，同一版本只会触发一次，不会造成刷新循环。
  */
@@ -65,6 +65,7 @@ export function decideVersionPoll(state: VersionWatchState, observed: string | n
 /** 员工正在输入时不要 reload，否则会丢掉未提交的内容。 */
 export function isEditing(): boolean {
   if (typeof document === 'undefined') return false;
+  if (document.querySelector('[data-preserve-on-update="true"]')) return true;
   const active = document.activeElement as HTMLElement | null;
   if (!active) return false;
   const tag = active.tagName;
@@ -86,6 +87,10 @@ export interface VersionWatchOptions {
 }
 
 const RELOADED_KEY = 'lg.backoffice.reloaded-version';
+// Defer repeat targets while consecutive responses still come from different
+// builds. Permit the first rollback and any previously unseen upgrade at once.
+const RECENT_KEY = RELOADED_KEY + '.recent';
+
 const BUILD_META_NAME = 'lg-build';
 
 /** 读取服务端注入的构建标识；本地 vite dev 没有这个 meta，返回 null。 */
@@ -111,26 +116,53 @@ export function startVersionWatch(options: VersionWatchOptions = {}): () => void
 
   const fetchVersion = options.fetchVersion ?? defaultFetchVersion;
   const reload = options.reload ?? (() => window.location.reload());
-  const isHidden = options.isHidden ?? (() => document.visibilityState === 'hidden');
   const editing = options.isEditing ?? isEditing;
   const pollMs = options.pollMs ?? VERSION_POLL_MS;
-  const storage = options.storage ?? (typeof sessionStorage === 'undefined' ? null : sessionStorage);
-
-  const saved = storage?.getItem(RELOADED_KEY) ?? null;
+  let storage = options.storage;
+  let saved: string | null = null;
+  try {
+    if (storage === undefined) storage = typeof sessionStorage === 'undefined' ? null : sessionStorage;
+    saved = storage?.getItem(RELOADED_KEY) ?? null;
+  } catch {
+    // Some browsers reject even reading sessionStorage. Keep the app usable.
+    storage = null;
+  }
   // 没有 meta（旧的入口文档、被中间层重写、或纯 API 角色）时退化为"首轮轮询取基线"：
   // 这样即使 HTML 注入没到达浏览器，只要 /version.json 通，自动换新依然生效。
   const state = initialVersionState(declared, saved === '' ? null : saved);
   let stopped = false;
+  let latest = 0;
+  let matching = 0;
 
   async function observe(): Promise<void> {
     if (stopped) return;
+    const request = ++latest;
     let observed: string | null = null;
     try {
       observed = await fetchVersion();
     } catch {
+      // A failed observation also breaks a streak of matching versions.
+    }
+    if (stopped || request !== latest) return;
+    matching = observed && observed === state.current ? matching + 1 : 0;
+    if (matching === VERSION_STABLE_POLLS && storage) {
+      // An observed stable rollback can be upgraded again right away.
+      try {
+        storage.setItem(RECENT_KEY, '[]');
+        // A reload may have received stale HTML. Release a previous target
+        // only after this document and two server observations agree.
+        if (state.reloaded !== state.current && state.current) {
+          storage.setItem(RELOADED_KEY, state.current);
+          state.reloaded = state.current;
+        }
+      } catch {
+        storage = null;
+      }
+    }
+    if (!observed) {
+      decideVersionPoll(state, null);
       return;
     }
-    if (stopped || !observed) return;
     // 首轮取到基线（仅在文档里没有构建标识时使用）。
     if (!state.current) {
       state.current = observed;
@@ -139,14 +171,21 @@ export function startVersionWatch(options: VersionWatchOptions = {}): () => void
     const decision = decideVersionPoll(state, observed);
     options.onDecision?.(decision, state);
     if (decision !== 'reload') return;
-    // 页面可见且用户正在编辑：先记下，等失焦或隐藏后的下一次观测再刷新。
-    if (!isHidden() && editing()) return;
-    state.reloaded = observed;
+    // Tab visibility does not prove a form was saved. Never auto-reload
+    // without a durable marker to stop a loop across page loads.
+    if (editing() || !storage) return;
     try {
-      storage?.setItem(RELOADED_KEY, observed);
+      // Time alone cannot distinguish a rollback from multiple live builds.
+      // Keep this tab's targets until two polls confirm the loaded document.
+      const recent: unknown = JSON.parse(storage.getItem(RECENT_KEY) || '[]');
+      if (!Array.isArray(recent) || !recent.every((target) => typeof target === 'string')) return;
+      if (recent.includes(observed)) return;
+      storage.setItem(RECENT_KEY, JSON.stringify([...recent, observed]));
+      storage.setItem(RELOADED_KEY, observed);
     } catch {
-      /* 隐私模式下写不进去也要能刷新 */
+      return;
     }
+    state.reloaded = observed;
     reload();
   }
 

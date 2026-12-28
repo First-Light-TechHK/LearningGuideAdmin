@@ -1,14 +1,17 @@
 /** 下载登录页背景图（Figma 图片填充），用法：node scripts/figma-asset.mjs "<节点名>" */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = "D:/Program/First-Light-TechHK/LearningGuideAdmin";
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const FILE_KEY = "sxro3x6YXENJvjhGExmlQ7";
 const target = process.argv[2] ?? "Background Image";
-const outPath = process.argv[3] ?? `${ROOT}/backoffice/public/portal/auth-library.jpg`;
+const defaultOutput = join(ROOT, "client/public/portal/auth-library.png");
+const outPath = process.argv[3] ?? defaultOutput;
 
 function token() {
   if (process.env.FIGMA_TOKEN) return process.env.FIGMA_TOKEN.trim();
-  const file = `${ROOT}/.figma-token`;
+  const file = join(ROOT, ".figma-token");
   if (existsSync(file)) {
     return readFileSync(file, "utf8")
       .split(/\r?\n/)
@@ -18,7 +21,7 @@ function token() {
   throw new Error("缺少令牌");
 }
 
-const raw = JSON.parse(readFileSync(`${ROOT}/docs/design/674-1186.metadata.json`, "utf8"));
+const raw = JSON.parse(readFileSync(join(ROOT, "docs/design/674-1186.metadata.json"), "utf8"));
 const canvas = raw.nodes["674:1186"].document;
 
 let hit = null;
@@ -49,6 +52,12 @@ if (!url) {
   process.exit(1);
 }
 
-const bin = Buffer.from(await (await fetch(url)).arrayBuffer());
+const image = await fetch(url);
+if (!image.ok) throw new Error(`获取图片失败（HTTP ${image.status}）`);
+const bin = Buffer.from(await image.arrayBuffer());
+const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+if (resolve(outPath) === defaultOutput && !bin.subarray(0, 8).equals(pngSignature)) {
+  throw new Error("登录背景需要 PNG 文件");
+}
 writeFileSync(outPath, bin);
 console.log(`已保存 ${outPath}  ${Math.round(bin.length / 1024)} KB`);
