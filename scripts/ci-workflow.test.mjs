@@ -24,6 +24,31 @@ test("job names are unchanged", () => {
   assert.match(job("client"), /\n {4}name: Client build\n/);
 });
 
+test("Overlay pairs Portal once for ordinary CI and keeps manual checks separate", () => {
+  const workflows = new URL("../.github/workflows/", import.meta.url);
+  const paired = readFileSync(new URL("production-integration.yml", workflows), "utf8").replace(/\r\n/g, "\n");
+  assert.match(workflow, /^name: CI$/m);
+  assert.match(workflow, /^run-name: Overlay /m);
+  assert.match(workflow, /^  push:$/m);
+  assert.match(workflow, /^  pull_request:$/m);
+  assert.doesNotMatch(workflow, /workflow_dispatch:/);
+  assert.match(job("integration"), /^    uses: \.\/\.github\/workflows\/production-integration\.yml$/m);
+  assert.doesNotMatch(job("integration"), /^    if:/m);
+  assert.match(paired, /^name: Production integration$/m);
+  assert.match(paired, /^  workflow_call:$/m);
+  assert.match(paired, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(paired, /^  (push|pull_request):/m);
+  assert.match(paired, /^    name: Paired production regression$/m);
+  assert.ok(paired.includes('PORTAL_SHA: ${{ steps.portal.outputs.sha }}'));
+  assert.ok(paired.includes('--admin-sha "$GITHUB_SHA"'));
+  assert.ok(paired.includes('--portal-sha "$PORTAL_SHA"'));
+  assert.match(paired, /if-no-files-found: error/);
+  const all = readdirSync(workflows).filter(file => /\.ya?ml$/.test(file))
+    .map(file => readFileSync(new URL(file, workflows), "utf8")).join("\n");
+  assert.equal(all.match(/uses: \.\/\.github\/workflows\/production-integration\.yml/g)?.length, 1);
+  assert.equal(all.match(/production-integration\/run\.py/g)?.length, 1);
+});
+
 test("the client job runs the client tests after the build", () => {
   const client = job("client");
   const build = client.indexOf("- run: npm run build");

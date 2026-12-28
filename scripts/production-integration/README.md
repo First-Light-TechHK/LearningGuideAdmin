@@ -99,7 +99,15 @@ midnight crossing invalidates the run.
 
 ## CI and trust
 
-`Production integration` checks out the triggering Admin commit. For a
+The `CI` workflow (`.github/workflows/ci.yml`, run title `Overlay`) runs
+the server, HelpDesk, client and paired checks once on each push or pull
+request. It calls `Production integration` as a reusable workflow. Running
+`Production integration` manually only verifies the selected pair and
+does not count as a `CI` run. The successful paired job uploads
+`paired-regression-<attempt>` with both commit IDs, source digests and test
+counts in `paired.json`. Private reports and logs stay out of that artifact.
+
+The paired job checks out the triggering Admin commit. For a
 push to `dev`, `main`, `sandbox`, `sit`, `uat` or the Admin default branch, the job
 uses the same branch of the public LearningGuidePortal repository. Other
 development branch pushes use Portal `dev`. Tag pushes use the Admin default branch name.

@@ -1,4 +1,5 @@
 name: CI
+run-name: Overlay · ${{ github.event_name }} · ${{ github.ref_name }}
 
 on:
   push:
@@ -173,3 +174,6 @@ jobs:
           name: admin-browser
           path: ${{ runner.temp }}/admin-browser.json
           if-no-files-found: error
+
+  integration:
+    uses: ./.github/workflows/production-integration.yml
