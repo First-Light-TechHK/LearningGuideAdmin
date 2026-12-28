@@ -7,7 +7,9 @@ import { KnowledgeMarkdown } from './KnowledgeMarkdown'
 import { CourseReferencePicker } from './CourseReferencePicker'
 import type { EditorView } from '@codemirror/view'
 import { EditorSelection, type SelectionRange, type Text } from '@codemirror/state'
-import { clearLocalDraft, localDraftKey, registerDraftFlusher, useKnowledgeStore } from '../../stores/knowledgeStore'
+import { registerDraftFlusher, useKnowledgeStore } from '../../stores/knowledgeStore'
+import { latestLocalDraft, persistLocalDraft, removeLocalCheckpoint, sameDraftContents } from '../../stores/knowledgeDraftStorage'
+import { useEmployee } from '../../backoffice/employeeSession'
 import { MarkdownSourceEditor } from './MarkdownSourceEditor'
 import { MarkdownToolbar } from './MarkdownToolbar'
 import { insertSnippet, toggleLinePrefix } from './markdownCommands'
@@ -31,15 +33,6 @@ import { teachingCardsApi, type TeachingRef } from '../../api/teachingCards'
  *  - 跨块选中、撤销/重做、查找都是 CM6 免费能力。
  * 标题栏右侧提供「预览」按钮，用与 Portal 相同的渲染器（remark-math + rehype-katex）展示效果。
  */
-
-/** 浏览器刷新/关闭页面时的本地草稿兜底 key（与 store 共用，保持单一 key 规则） */
-interface LocalDraft {
-  workspaceStamp?: string
-  contentMd?: string
-  title?: string
-  sectionTags?: Record<string, string[]>
-  savedAt?: number
-}
 
 interface ReferencePicker {
   target: EditorView
@@ -94,6 +87,9 @@ export function PageEditor() {
   const { locale, text } = useKText()
   /** PRD §3.2/§3.3：View 角色只读，Edit/Full 才可改既有内容 */
   const access = useWorkspaceAccess()
+  const { employeeId } = useEmployee()
+  const editableRef = useRef(access.canEdit)
+  useLayoutEffect(() => { editableRef.current = access.canEdit }, [access.canEdit])
 
   /** 预览态：只读渲染 contentMd（与 Portal 渲染一致） */
   const workspace = useWorkspace()
@@ -208,24 +204,13 @@ export function PageEditor() {
   /** 刷新/关闭标签页/切到后台时：仅在「确实未保存」时写本地草稿，避免为已保存内容留陈旧快照 */
   useEffect(() => {
     const persistToLocal = () => {
-      try {
-        commitRef.current()
-        const cur = useKnowledgeStore.getState().draft
-        // 只有 dirty/saving/error 才需要兜底；saved/idle 写进去会在下次打开时被误判为未保存草稿
-        if (!cur || (cur.saveState !== 'dirty' && cur.saveState !== 'saving' && cur.saveState !== 'error')) return
-        localStorage.setItem(
-          localDraftKey(cur.pageId),
-          JSON.stringify({
-            contentMd: cur.contentMd,
-            title: cur.title,
-            sectionTags: cur.sectionTags,
-            workspaceStamp: cur.workspaceStamp,
-            savedAt: Date.now(),
-          } satisfies LocalDraft),
-        )
-      } catch {
-        /* 本地存储不可用/已满：忽略 */
-      }
+      if (!editableRef.current) return
+      commitRef.current()
+      const { draft: cur, draftEmployeeId } = useKnowledgeStore.getState()
+      if (draftEmployeeId !== employeeId || !cur ||
+          (cur.saveState !== 'dirty' && cur.saveState !== 'saving' && cur.saveState !== 'error' && cur.saveState !== 'conflict')) return
+      const { contentMd, title, sectionTags, workspaceStamp, pageStamp } = cur
+      persistLocalDraft(employeeId, cur.pageId, { contentMd, title, sectionTags, workspaceStamp, pageStamp })
     }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') persistToLocal()
@@ -236,36 +221,35 @@ export function PageEditor() {
       window.removeEventListener('pagehide', persistToLocal)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [])
+  }, [employeeId])
 
-  /** 打开页面时若存在本地草稿且与服务端内容/标题不同，询问是否恢复（防刷新/崩溃丢稿）。
-   *  注：本地草稿的清理由 store 统一负责（保存成功/切页/激活/删除页），此处只读不删，
-   *  避免组件卸载后残留 key 被误认为「未保存」。 */
+  /** 只恢复仍基于当前页面版本的本地草稿。 */
   const checkedDraftRef = useRef<string | null>(null)
   useEffect(() => {
     if (!access.canEdit) return
     const st = useKnowledgeStore.getState()
     const d = st.draft
-    if (!d) return
-    if (checkedDraftRef.current === d.pageId) return
-    checkedDraftRef.current = d.pageId
-    let local: LocalDraft | null = null
-    try {
-      const raw = localStorage.getItem(localDraftKey(d.pageId))
-      local = raw ? (JSON.parse(raw) as LocalDraft) : null
-    } catch {
-      local = null
-    }
-    if (!local || local.workspaceStamp !== d.workspaceStamp || typeof local.contentMd !== 'string') return
-    // 只在「当前内存草稿已落库(idle/saved)」时提示恢复：否则内存里的编辑比本地快照更新，
-    // 「恢复」会用更旧的快照覆盖更新内容。
-    if (d.saveState !== 'idle' && d.saveState !== 'saved') return
-    // 正文与标题都一致才算「无未保存修改」
-    if (local.contentMd === d.contentMd && (local.title ?? d.title) === d.title) {
-      clearLocalDraft(d.pageId)
+    if (!d || st.draftEmployeeId !== employeeId) {
+      checkedDraftRef.current = null
       return
     }
-    const pageId = d.pageId
+    if (checkedDraftRef.current === d.pageId) return
+    checkedDraftRef.current = d.pageId
+    if (d.saveState !== 'idle' && d.saveState !== 'saved') return
+    const local = latestLocalDraft(employeeId, d)
+    if (!local) return
+
+    if (sameDraftContents(local.contents, d)) {
+      removeLocalCheckpoint(local.key)
+      return
+    }
+
+    const isCurrentPrompt = () => {
+      const current = useKnowledgeStore.getState()
+      return editableRef.current && current.draftEmployeeId === employeeId &&
+        current.draft === d && current.selectedCourseId === st.selectedCourseId &&
+        latestLocalDraft(employeeId, d)?.key === local.key
+    }
     const when = formatSavedAt(locale, local.savedAt)
     modal.confirm({
       title: text('editor.draftTitle'),
@@ -275,15 +259,15 @@ export function PageEditor() {
       okText: text('editor.restore'),
       cancelText: text('editor.discard'),
       onOk: () => {
-        useKnowledgeStore.getState().editDraft({
-          contentMd: local?.contentMd ?? '',
-          title: local?.title ?? d.title,
-          sectionTags: local?.sectionTags ?? d.sectionTags,
-        })
+        if (!isCurrentPrompt()) return
+        const { contentMd, title, sectionTags } = local.contents
+        useKnowledgeStore.getState().editDraft({ contentMd, title, sectionTags })
       },
-      onCancel: () => clearLocalDraft(pageId),
+      onCancel: () => {
+        if (isCurrentPrompt()) removeLocalCheckpoint(local.key)
+      },
     })
-  }, [draft?.pageId, access.canEdit, modal, locale, text])
+  }, [draft?.pageId, courseId, employeeId, access.canEdit, modal, locale, text])
 
   /** 临时诊断（仅开发模式）：主线程 >120ms 的长任务；验证改版效果后可删除 */
   useEffect(() => {
@@ -313,6 +297,8 @@ export function PageEditor() {
     saving: { text: text('editor.saveState.saving'), color: 'blue' },
     saved: { text: text('editor.saveState.saved'), color: 'green' },
     error: { text: text('editor.saveState.error'), color: 'red' },
+    conflict: { text: text('editor.saveState.conflict'), color: 'red' },
+    refreshError: { text: text('editor.saveState.saved'), color: 'orange' },
   }
   const save = saveStateText[draft.saveState]
   const sourceRefs = extractWikiSources({ id: draft.pageId, title: draft.title, contentMd: draft.contentMd })
@@ -529,7 +515,8 @@ export function PageEditor() {
       </div>
       {activePicker && <CourseReferencePicker key={activePicker.courseId} courseId={activePicker.courseId}
         onCancel={() => { setPicker(null); activePicker.target.focus() }} onInsert={insertCourseReference} />}
-      {draft.saveState === 'error' && (
+      {draft.saveState === 'conflict' && <Alert type="error" showIcon message={text('editor.saveConflict')} />}
+      {(draft.saveState === 'error' || draft.saveState === 'refreshError') && (
         <div
           style={{
             display: 'flex',
@@ -541,7 +528,7 @@ export function PageEditor() {
           <Alert
             type="error"
             showIcon
-            message={text('editor.saveFailed')}
+            message={text(draft.saveState === 'error' ? 'editor.saveFailed' : 'editor.refreshFailed')}
             style={{ flex: 1 }}
           />
           <Button size="small" onClick={() => void useKnowledgeStore.getState().flushSave()}>

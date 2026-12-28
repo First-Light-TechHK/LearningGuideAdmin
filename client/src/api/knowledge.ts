@@ -22,6 +22,7 @@ export interface ReleasePackagePreview {
 }
 
 export interface PageNode {
+  editStamp?: string
   id: string
   title: string
   contentMd: string
@@ -132,9 +133,10 @@ export const knowledgeApi = {
     id: string,
     data: { title?: string; contentMd?: string; sectionTags?: Record<string, string[]>; sortOrder?: number },
     workspaceStamp?: string,
+    pageStamp?: string,
   ) =>
     http
-      .put<PageNode>(`/pages/${id}`, data, { timeout: 120_000, headers: { 'X-Workspace-Stamp': workspaceStamp } })
+      .put<PageNode>(`/pages/${id}`, data, { timeout: 120_000, headers: { 'X-Workspace-Stamp': workspaceStamp, 'X-Page-Stamp': pageStamp } })
       .then((r) => r.data),
   /** 批量重排 Course 下 Page 顺序（§5.1.2，2026-10-19 新增，左侧树拖拽排序用） */
   reorderPages: (courseId: string, orderedIds: string[]) =>

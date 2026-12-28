@@ -11,6 +11,8 @@ import { t } from "./messages";
  */
 export const SERVER_MESSAGES: ReadonlyArray<readonly [zh: string, en: string]> = [
   ["Type 列请填写 Knowledge（知识测试）或 Application（应用测试）。","Type must be Knowledge or Application"],
+  ["无法在末尾添加页面，请重新排序后重试", "Unable to add a page at the end. Reorder the pages and try again."],
+  ["页面已被修改，请重新加载后编辑", "The page has changed. Reload it before editing."],
   ["问题不能为空。", "Question is empty"],
   ["参考答案不能为空。", "Reference answer is empty"],
   ["版本不存在","The release does not exist."],

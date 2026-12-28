@@ -1,5 +1,6 @@
 import { useSearchParams } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEmployee } from '../backoffice/employeeSession'
 import { Alert, Button, Spin } from '../components/ui'
 import { useKText } from '../components/knowledge/i18n'
 import { EmptyPageEditor, PageEditor } from '../components/knowledge/PageEditor'
@@ -16,6 +17,10 @@ import { useWorkspace } from '../stores/workspaceSession'
  */
 export function KnowledgeSystem({ tab }: { tab: KnowledgeTabKey }) {
   const loadCourses = useKnowledgeStore((s) => s.loadCourses)
+  const { employeeId } = useEmployee()
+  useLayoutEffect(() => {
+    useKnowledgeStore.setState({ draftEmployeeId: employeeId })
+  }, [employeeId])
 
   useEffect(() => {
     void loadCourses()

@@ -331,7 +331,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         store.editDraft({ sectionTags })
         if (!(await store.flushSave())) return
       } else {
-        await knowledgeApi.updatePage(page.id, { sectionTags }, fresh.updatedAt)
+        await knowledgeApi.updatePage(page.id, { sectionTags }, fresh.updatedAt, source.editStamp)
         await store.refreshDetail(courseId, true)
       }
       setPages((await knowledgeApi.getCourse(courseId)).pages)

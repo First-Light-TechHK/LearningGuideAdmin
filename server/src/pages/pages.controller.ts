@@ -52,8 +52,9 @@ export class PagesController {
     @Param('id') id: string,
     @Body() dto: UpdatePageDto,
     @Headers('x-workspace-stamp') stamp?: string,
+    @Headers('x-page-stamp') pageStamp?: string,
   ) {
-    return this.pagesService.update(id, dto, stamp);
+    return this.pagesService.update(id, dto, stamp, pageStamp);
   }
 
   @Delete('pages/:id')

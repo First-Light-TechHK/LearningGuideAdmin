@@ -4,6 +4,8 @@ import { lectureReferenceMarkdown } from '../src/ai/tutor/lecture-references';
 import { teachingReferenceCatalogue } from '../src/ks/contract/teaching-references';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import { FilesService } from '../src/files/files.service';
 import { AiChatService } from '../src/ai/ai-chat.service';
 import type { AiChatLogEntry } from '../src/ai/ai-chat-logger';
 import type { LlmStreamOptions } from '../src/ai/providers/llm-provider.interface';
@@ -134,16 +136,32 @@ run(
         data: { title: 'Other course' },
       });
       const cards = new TeachingCardsService(prisma);
+      const storage = new Map<string, Buffer>();
+      const files = new FilesService(
+        {
+          async putMedia(key: string, bytes: Buffer) {
+            storage.set(key, bytes);
+          },
+          async getMedia(key: string) {
+            const bytes = storage.get(key);
+            if (!bytes) throw new Error('Missing fixture image');
+            return bytes;
+          },
+          async removeMedia(key: string) {
+            storage.delete(key);
+          },
+        } as never,
+        prisma,
+      );
+      const imageName = `${randomUUID()}.png`;
+      const png = await sharp({
+        create: { width: 2, height: 2, channels: 3, background: 'white' },
+      }).png().toBuffer();
+      await files.stageReleaseImage(owner.id, imageName, png);
       const releases = new ReleasesService(
         prisma,
         { indexRelease: jest.fn().mockResolvedValue(undefined) } as never,
-        {
-          getImage: () =>
-            Promise.resolve({
-              bytes: Buffer.from([1]),
-              contentType: 'image/png',
-            }),
-        } as never,
+        files,
         compileTeachingPublication,
       );
       const saveReference = (
@@ -167,8 +185,17 @@ run(
         'L1-I01',
         'image',
         'Different numbers',
-        `${randomUUID()}.png`,
+        imageName,
       );
+      await expect(
+        prisma.knowledgeImageReference.count({
+          where: {
+            ownerType: 'TutorTeachingCard',
+            ownerId: image.id,
+            storageKey: `knowledge-pages/${owner.id}/${imageName}`,
+          },
+        }),
+      ).resolves.toBe(1);
       const formula = await saveReference(
         'L1-F01',
         'latex',
@@ -390,9 +417,13 @@ run(
         where: { courseId: owner.id },
       });
       const pages = new PagesService(prisma);
-      await pages.update(page.id, {
-        contentMd: page.contentMd + '\n\nA reviewed update.',
-      });
+      const sourcePage = await pages.findOne(page.id);
+      await pages.update(
+        page.id,
+        { contentMd: page.contentMd + '\n\nA reviewed update.' },
+        (await cards.listWithStamp(owner.id)).stamp,
+        sourcePage.editStamp,
+      );
       expect((await knowledge.getRelease(first.id))?.pages[0].contentMd).toBe(
         page.contentMd,
       );
