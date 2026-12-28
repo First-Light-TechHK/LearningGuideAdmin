@@ -7,12 +7,12 @@ import type {
   BroadcastDetailResponse,
   BroadcastDraftInput,
   NotificationBroadcast,
-  NotificationCopy,
   NotificationLanguage,
 } from '../../contracts/notifications'
 import { useEmployee } from '../../employeeSession'
 import { t } from '../../lib/i18n/messages'
 import { useLocale } from '../../lib/navigation'
+import { newIdempotencyKey } from '../../lib/idempotencyKey'
 import { notificationsApi } from '../../lib/notificationsApi'
 import {
   BROADCAST_BODY_MAX_LENGTH,
@@ -391,10 +391,10 @@ export function BroadcastEditor({
 }) {
   const locale = useLocale()
   const editing = Boolean(broadcast)
-  const [audiences, setAudiences] = useState<AudienceResponse | null>(null)
+  const [audiences, setAudiences] = useState<AudienceResponse | null>()
   const [audience, setAudience] = useState<'all' | 'paid'>(broadcast?.audience ?? 'all')
   const [selectedLanguage, setLanguage] = useState<NotificationLanguage>()
-  const { language, messageLocale } = notificationLanguage(locale, selectedLanguage)
+  const { language, messageLocale: selectedLocale } = notificationLanguage(locale, selectedLanguage)
   const [titleEn, setTitleEn] = useState(broadcast?.titleEn ?? '')
   const [bodyEn, setBodyEn] = useState(broadcast?.bodyEn ?? '')
   const [titleZh, setTitleZh] = useState(broadcast?.titleZh ?? '')
@@ -404,24 +404,31 @@ export function BroadcastEditor({
   const [issues, setIssues] = useState<Array<{ field: string; message: string }>>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [creationId] = useState(() => broadcast ? undefined : newIdempotencyKey())
   const [confirmSend, setConfirmSend] = useState(false)
+  const [stopReason, setStopReason] = useState<'sendConflict' | 'sendUnavailable' | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const employee = useEmployee()
 
+  const audienceCount = estimate(audiences?.[audience])
+  const loadingCounts = audiences === undefined
   useEffect(() => {
+    if (!loadingCounts) return
+    let active = true
     void notificationsApi.audiences().then((result) => {
-      if (result.success) setAudiences(result.data)
+      if (active) setAudiences(result.success && (result.data?.ok ?? true) ? result.data ?? null : null)
     })
-  }, [])
+    return () => { active = false }
+  }, [loadingCounts])
 
-  const draft: BroadcastDraftInput = useMemo(
+  const draft = useMemo<Required<BroadcastDraftInput>>(
     () => ({
-      titleEn,
-      bodyEn,
-      titleZh: titleZh.trim() ? titleZh : null,
-      bodyZh: bodyZh.trim() ? bodyZh : null,
-      buttonText: buttonText.trim() ? buttonText : null,
-      buttonLink: buttonLink.trim() ? buttonLink : null,
+      titleEn: titleEn.trim(),
+      bodyEn: bodyEn.trim(),
+      titleZh: titleZh.trim() || null,
+      bodyZh: bodyZh.trim() || null,
+      buttonText: buttonText.trim() || null,
+      buttonLink: buttonLink.trim() || null,
       audience,
     }),
     [titleEn, bodyEn, titleZh, bodyZh, buttonText, buttonLink, audience],
@@ -444,10 +451,22 @@ export function BroadcastEditor({
     )
   }, [audience, bodyEn, bodyZh, broadcast, buttonLink, buttonText, titleEn, titleZh])
 
-  const copy: NotificationCopy =
-    language === 'en'
-      ? { title: titleEn, message: bodyEn, buttonText }
-      : { title: titleZh, message: bodyZh, buttonText }
+  const { copy, messageLocale } = broadcastPresentation(draft, selectedLocale)
+  // Only a confirmed send can be retried. Never save over the same ID again after a lost reply.
+  const [pending, setPending] = useState<{ id: string; draft: typeof draft } | null>(null)
+  const changed = pending && !matchesCopy(pending.draft, draft)
+  const locked = busy || confirmSend
+  const sendBlocked = locked || !!stopReason || !!changed
+  const recovery = stopReason ? t(locale, `notification.broadcasts.${stopReason}`)
+    : pending && !busy ? t(locale, changed ? 'notification.broadcasts.sendChanged' : 'notification.broadcasts.sendRetry')
+      : null
+
+  function handleFailure(result: { code?: string; status?: number; message?: string; error?: string }) {
+    if (result.status === 409 && result.code === 'BROADCAST_CONFLICT') setStopReason('sendConflict')
+    else if ((result.status === 409 && result.code === 'BROADCAST_NOT_DRAFT') ||
+             (result.status === 404 && result.code === 'NOT_FOUND')) setStopReason('sendUnavailable')
+    else setError(errorText(locale, result))
+  }
 
   useEffect(() => {
     if (!dirty) return
@@ -487,20 +506,26 @@ export function BroadcastEditor({
     return true
   }
 
-  async function saveDraft(keepBusy = false): Promise<string | null> {
-    if (!validate()) return null
-    setBusy(true)
+  async function saveDraft(): Promise<string | null> {
     const result = broadcast
-      ? await notificationsApi.patchBroadcast(broadcast.id, { action: 'update', ...draftPatch(draft) })
-      : await notificationsApi.createBroadcast(draft)
-    if (!keepBusy || !result.success) setBusy(false)
-    if (result.success) return broadcast?.id ?? extractBroadcastId(result.data)
-    setError(errorText(locale, result))
-    return null
+      ? await notificationsApi.patchBroadcast(broadcast.id, { action: 'update', ...draft })
+      : await notificationsApi.createBroadcast({ ...draft, creationId })
+    if (!result.success) {
+      handleFailure(result)
+      return null
+    }
+    const saved = result.data?.broadcast
+    const id = broadcast?.id ?? (result.data?.ok === true && matchesCopy(saved, draft) &&
+      saved.status === 'draft' && typeof saved.id === 'string' ? saved.id : null)
+    if (!id) setError(t(locale, 'notification.errors.REQUEST_FAILED'))
+    return id
   }
 
   async function onSaveDraft() {
+    if (pending || stopReason || locked || !validate()) return
+    setBusy(true)
     const id = await saveDraft()
+    setBusy(false)
     if (id) onSaved(t(locale, 'notification.broadcasts.saved'))
   }
 
@@ -514,28 +539,31 @@ export function BroadcastEditor({
     else setError(errorText(locale, result))
   }
 
-  async function sendNow() {
-    if (!validate()) return
+  function sendNow() {
+    if (sendBlocked || !validate()) return
+    setNotice(null)
     setConfirmSend(true)
   }
 
   async function confirmSendNow() {
-    // Save what is on screen first, so the broadcast that goes out is the one the operator confirmed.
+    if (busy || !confirmSend || audienceCount === null || stopReason || changed) return
     setBusy(true)
-    const id = await saveDraft(true)
-    if (!id) {
+    try {
+      const id = pending?.id ?? await saveDraft()
+      if (!id) return
+      const snapshot = pending?.draft ?? draft
+      const result = await notificationsApi.patchBroadcast(id, { action: 'send_confirmed', ...snapshot })
+      const count = result.success ? confirmedRecipients(result.data, id, snapshot) : null
+      if (count !== null) {
+        setPending(null)
+        onSaved(t(locale, 'notification.broadcasts.sent', { count }))
+      } else {
+        setPending({ id, draft: snapshot })
+        if (!result.success) handleFailure(result)
+      }
+    } finally {
       setBusy(false)
       setConfirmSend(false)
-      return
-    }
-    const result = await notificationsApi.patchBroadcast(id, { action: 'send' })
-    setBusy(false)
-    setConfirmSend(false)
-    if (result.success) {
-      const count = (result.data as { recipients?: number }).recipients ?? audiences?.[audience] ?? 0
-      onSaved(t(locale, 'notification.broadcasts.sent', { count }))
-    } else {
-      setError(errorText(locale, result))
     }
   }
 
@@ -544,12 +572,24 @@ export function BroadcastEditor({
   const visibleBody = language === 'en' ? bodyEn : bodyZh
   const setVisibleTitle = language === 'en' ? setTitleEn : setTitleZh
   const setVisibleBody = language === 'en' ? setBodyEn : setBodyZh
-  const audienceCount = audiences ? audiences[audience] : 0
+
+  const countStatus = t(locale, loadingCounts ? 'notification.broadcasts.estimateLoading' : 'notification.broadcasts.estimateUnavailable')
+  const retryCounts = loadingCounts ? null : (
+    <button type="button" className="button buttonGhost buttonCompact" onClick={() => setAudiences(undefined)}>
+      {t(locale, 'common.retry')}
+    </button>
+  )
+
+  function audienceHint(value?: number) {
+    const count = estimate(value)
+    return count === null ? countStatus
+      : t(locale, 'notification.broadcasts.audienceAbout', { count: countLabel(count) })
+  }
 
   return (
     <div className="notificationEditor" data-testid="broadcast-editor">
       <div className="notificationBreadcrumb">
-        <button type="button" className="notificationCrumbLink" onClick={leave}>
+        <button type="button" className="notificationCrumbLink" onClick={leave} disabled={locked}>
           {t(locale, 'notification.broadcasts.backToList')}
         </button>
         <span aria-hidden="true">/</span>
@@ -566,29 +606,31 @@ export function BroadcastEditor({
             : t(locale, 'notification.broadcasts.newTitle')}
         </h1>
         <div className="notificationEditorActions">
-          <button type="button" className="button buttonGhost buttonCompact" onClick={leave} disabled={busy}>
+          <button type="button" className="button buttonGhost buttonCompact" onClick={leave} disabled={locked}>
             {t(locale, 'notification.broadcasts.cancel')}
           </button>
-          <button type="button" className="button buttonGhost buttonCompact" onClick={() => void onSaveDraft()} disabled={busy}>
+          <button type="button" className="button buttonGhost buttonCompact" onClick={() => void onSaveDraft()} disabled={locked || !!pending || !!stopReason}>
             {t(locale, 'notification.broadcasts.saveDraft')}
           </button>
           <button
             type="button"
             className="button buttonGhost buttonCompact"
             onClick={() => void sendTest()}
-            disabled={busy}
+            disabled={locked}
             data-testid="broadcast-send-test"
           >
             {t(locale, 'notification.sendTestToMe')}
           </button>
-          <button type="button" className="button buttonCompact" onClick={() => void sendNow()} disabled={busy} data-testid="broadcast-send-now">
+          <button type="button" className="button buttonCompact" onClick={sendNow} disabled={sendBlocked} data-testid="broadcast-send-now">
             {t(locale, 'notification.broadcasts.sendNow')}
           </button>
         </div>
       </div>
 
       {notice ? <div className="alert alertOk" role="status">{notice}</div> : null}
-      {error ? <div className="alert alertError" role="alert">{error}</div> : null}
+      {error || recovery ? (
+        <div className="alert alertError" role="alert">{[error, recovery].filter(Boolean).join(' ')}</div>
+      ) : null}
 
       <div className="notificationEditorGrid notificationBroadcastEditor">
         <div className="notificationEditorForm">
@@ -602,15 +644,14 @@ export function BroadcastEditor({
                     ? 'notificationAudienceCard notificationAudienceCardActive'
                     : 'notificationAudienceCard'
                 }
+                disabled={locked}
                 onClick={() => setAudience('all')}
               >
                 <span className="notificationRadio" data-checked={audience === 'all'} />
                 <span>
                   <strong>{t(locale, 'notification.broadcasts.audienceAll')}</strong>
                   <span className="notificationAudienceHint">
-                    {t(locale, 'notification.broadcasts.audienceAbout', {
-                      count: countLabel(audiences?.all ?? 0),
-                    })}
+                    {audienceHint(audiences?.all)}
                   </span>
                 </span>
               </button>
@@ -621,19 +662,19 @@ export function BroadcastEditor({
                     ? 'notificationAudienceCard notificationAudienceCardActive'
                     : 'notificationAudienceCard'
                 }
+                disabled={locked}
                 onClick={() => setAudience('paid')}
               >
                 <span className="notificationRadio" data-checked={audience === 'paid'} />
                 <span>
                   <strong>{t(locale, 'notification.broadcasts.audiencePaid')}</strong>
                   <span className="notificationAudienceHint">
-                    {t(locale, 'notification.broadcasts.audiencePaidHint', {
-                      count: countLabel(audiences?.paid ?? 0),
-                    })}
+                    {audienceHint(audiences?.paid)}
                   </span>
                 </span>
               </button>
             </div>
+            {!locked && (estimate(audiences?.all) === null || estimate(audiences?.paid) === null) ? retryCounts : null}
           </div>
 
           <div className="notificationLanguageBar">
@@ -680,6 +721,7 @@ export function BroadcastEditor({
             </span>
             <input
               className={fieldsByField.has(language === 'en' ? 'titleEn' : 'titleZh') ? 'fieldInput notificationFieldInvalid' : 'fieldInput'}
+              disabled={locked}
               value={visibleTitle}
               maxLength={BROADCAST_TITLE_MAX_LENGTH}
               onChange={(event) => setVisibleTitle(event.target.value)}
@@ -698,6 +740,7 @@ export function BroadcastEditor({
             </span>
             <textarea
               className={fieldsByField.has(language === 'en' ? 'bodyEn' : 'bodyZh') ? 'fieldInput notificationTextarea notificationFieldInvalid' : 'fieldInput notificationTextarea'}
+              disabled={locked}
               value={visibleBody}
               maxLength={BROADCAST_BODY_MAX_LENGTH}
               onChange={(event) => setVisibleBody(event.target.value)}
@@ -712,6 +755,7 @@ export function BroadcastEditor({
               <span className="fieldLabel">{t(locale, 'notification.broadcasts.buttonText')}</span>
               <input
                 className="fieldInput"
+                disabled={locked}
                 value={buttonText}
                 maxLength={80}
                 placeholder={t(locale, 'notification.broadcasts.buttonPlaceholder')}
@@ -722,6 +766,7 @@ export function BroadcastEditor({
               <span className="fieldLabel">{t(locale, 'notification.broadcasts.buttonLink')}</span>
               <input
                 className={fieldsByField.has('button') || fieldsByField.has('buttonLink') ? 'fieldInput notificationFieldInvalid' : 'fieldInput'}
+                disabled={locked}
                 value={buttonLink}
                 maxLength={500}
                 placeholder={t(locale, 'notification.broadcasts.linkPlaceholder')}
@@ -756,35 +801,38 @@ export function BroadcastEditor({
           locale={locale}
           title={t(locale, 'notification.broadcasts.sendConfirmTitle')}
           confirmLabel={t(locale, 'notification.broadcasts.sendNow')}
+          confirmDisabled={audienceCount === null}
           busy={busy}
-          onCancel={() => setConfirmSend(false)}
+          onCancel={() => { if (!busy) setConfirmSend(false) }}
           onConfirm={() => void confirmSendNow()}
         >
-          {t(locale, 'notification.broadcasts.sendConfirmBody', {
-            count: countLabel(audienceCount),
-          })}
+          <p className="cardBody" role="status">
+            {audienceCount === null ? countStatus
+              : t(locale, 'notification.broadcasts.sendConfirmBody', { count: countLabel(audienceCount) })}
+          </p>
+          {audienceCount === null ? retryCounts : null}
         </NotificationDialog>
       ) : null}
     </div>
   )
 }
 
-function draftPatch(draft: BroadcastDraftInput): Record<string, unknown> {
-  return {
-    titleEn: draft.titleEn,
-    bodyEn: draft.bodyEn,
-    titleZh: draft.titleZh,
-    bodyZh: draft.bodyZh,
-    buttonText: draft.buttonText,
-    buttonLink: draft.buttonLink,
-    audience: draft.audience,
-  }
+function estimate(value?: number) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
-function extractBroadcastId(data: unknown): string | null {
-  if (!data || typeof data !== 'object') return null
-  const broadcast = (data as { broadcast?: unknown }).broadcast
-  if (!broadcast || typeof broadcast !== 'object') return null
-  const id = (broadcast as { id?: unknown }).id
-  return typeof id === 'string' ? id : null
+function matchesCopy(actual: unknown, draft: Required<BroadcastDraftInput>): actual is Record<string, unknown> {
+  return !!actual && typeof actual === 'object' &&
+    Object.entries(draft).every(([key, value]) => (actual as Record<string, unknown>)[key] === value)
+}
+
+function confirmedRecipients(
+  data: { ok: true; broadcast?: unknown; recipients?: number },
+  id: string,
+  draft: Required<BroadcastDraftInput>,
+): number | null {
+  const count = estimate(data?.recipients)
+  const record = data?.broadcast
+  if (data?.ok !== true || count === null || !matchesCopy(record, draft)) return null
+  return record.id === id && record.status === 'sent' && record.recipients === count ? count : null
 }

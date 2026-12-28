@@ -108,6 +108,55 @@ function pick(
   );
 }
 
+function unconfirmedBroadcast(status = 502) {
+  return new NotificationsError(
+    status,
+    'BROADCAST_UNCONFIRMED',
+    'Broadcast receipt could not be verified',
+  );
+}
+
+// A write may have committed even when Portal's response cannot be read.
+async function checkedBroadcast(
+  write: Promise<Record<string, unknown>>,
+  expected: Record<string, unknown>,
+  sentId?: string,
+) {
+  const result = await write.catch((error: unknown) => {
+    if (
+      error instanceof NotificationsError &&
+      error.code === 'NOTIFICATIONS_UNAVAILABLE'
+    )
+      throw unconfirmedBroadcast(error.status);
+    throw error;
+  });
+  const record = result.broadcast as Record<string, unknown> | undefined;
+  const count = result.recipients;
+  if (
+    result.ok === true &&
+    record &&
+    typeof record.id === 'string' &&
+    ID.test(record.id) &&
+    BROADCAST_FIELDS.every((key) => {
+      const value = expected[key];
+      return (
+        record[key] ===
+        (typeof value === 'string' ? value.trim() || null : (value ?? null))
+      );
+    }) &&
+    (sentId === undefined
+      ? record.status === 'draft'
+      : record.id === sentId &&
+        record.status === 'sent' &&
+        typeof count === 'number' &&
+        Number.isSafeInteger(count) &&
+        count >= 0 &&
+        record.recipients === count)
+  )
+    return result;
+  throw unconfirmedBroadcast();
+}
+
 function actorOf(employee: SessionEmployee): string {
   return employee.displayName || employee.loginEmail;
 }
@@ -164,12 +213,24 @@ export function createNotificationsService(deps: {
       );
       return result;
     } catch (error) {
-      if (error instanceof NotificationsError && error.status < 500)
+      if (
+        error instanceof NotificationsError &&
+        (error.status < 500 || error.code === 'BROADCAST_UNCONFIRMED')
+      )
         await audit(
           employee,
           eventName,
           action,
-          { before: previous, after: { request, error: error.code } },
+          {
+            before: previous,
+            after: {
+              request,
+              error: error.code,
+              ...(error.code === 'BROADCAST_UNCONFIRMED'
+                ? { outcome: 'unconfirmed' }
+                : {}),
+            },
+          },
           'FAILURE',
         );
       throw error;
@@ -257,8 +318,13 @@ export function createNotificationsService(deps: {
   }
 
   async function createBroadcast(employee: SessionEmployee, rawBody: unknown) {
+    const body = bodyOf(rawBody);
+    const keyed = Object.hasOwn(body, 'creationId');
     const payload = {
-      ...pick(bodyOf(rawBody), BROADCAST_FIELDS),
+      ...pick(body, BROADCAST_FIELDS),
+      ...(keyed
+        ? { creationId: body.creationId, creatorId: employee.employeeId }
+        : {}),
       operator: actorOf(employee),
     };
     return audited(
@@ -266,7 +332,10 @@ export function createNotificationsService(deps: {
       'broadcast_draft_saved',
       'notification-broadcast',
       payload,
-      () => portal.send('POST', '/broadcasts', payload),
+      () => {
+        const write = portal.send('POST', '/broadcasts', payload);
+        return keyed ? checkedBroadcast(write, payload) : write;
+      },
       undefined,
       (result) => ({
         request: payload,
@@ -311,30 +380,41 @@ export function createNotificationsService(deps: {
     const id = idOf(rawId);
     const body = bodyOf(rawBody);
     const action = oneOf(
-      ['update', 'send', 'withdraw', 'delete'] as const,
+      ['update', 'send', 'send_confirmed', 'withdraw', 'delete'] as const,
       body.action,
       'action',
     );
     const payload = {
       action,
-      ...(action === 'update' ? pick(body, BROADCAST_FIELDS) : {}),
+      ...(action === 'update' || action === 'send_confirmed'
+        ? pick(body, BROADCAST_FIELDS)
+        : {}),
       operator: actorOf(employee),
     };
     const eventName =
-      action === 'send'
+      action === 'send' || action === 'send_confirmed'
         ? 'broadcast_sent'
         : action === 'withdraw'
           ? 'broadcast_withdrawn'
           : action === 'delete'
             ? 'broadcast_deleted'
             : 'broadcast_draft_saved';
+    const request = { action, request: payload };
     return audited(
       employee,
       eventName,
       `notification-broadcast:${id}`,
-      { action, request: payload },
-      () => portal.send('PATCH', `/broadcasts/${id}`, payload),
+      request,
+      () => {
+        const write = portal.send('PATCH', `/broadcasts/${id}`, payload);
+        return action === 'send_confirmed'
+          ? checkedBroadcast(write, payload, id)
+          : write;
+      },
       () => portal.get(`/broadcasts/${id}`),
+      action === 'send_confirmed'
+        ? (result) => ({ ...request, recipients: result.recipients })
+        : undefined,
     );
   }
 

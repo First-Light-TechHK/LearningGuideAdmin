@@ -14,10 +14,19 @@ import { Logger } from '@nestjs/common';
 const DEFAULT_TIMEOUT_MS = 8_000;
 const BROADCAST_SEND_TIMEOUT_MS = 120_000;
 
-export function notificationTimeoutMs(method: string, path: string, body: unknown): number {
-  return method === 'PATCH' && /^\/broadcasts\/[^/]+$/.test(path) &&
-    typeof body === 'object' && body !== null && 'action' in body && body.action === 'send'
-    ? BROADCAST_SEND_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+export function notificationTimeoutMs(
+  method: string,
+  path: string,
+  body: unknown,
+): number {
+  return method === 'PATCH' &&
+    /^\/broadcasts\/[^/]+$/.test(path) &&
+    typeof body === 'object' &&
+    body !== null &&
+    'action' in body &&
+    (body.action === 'send' || body.action === 'send_confirmed')
+    ? BROADCAST_SEND_TIMEOUT_MS
+    : DEFAULT_TIMEOUT_MS;
 }
 
 export class NotificationsError extends Error {
@@ -111,7 +120,8 @@ export function createPortalNotificationsClient(
     path: string,
     body?: unknown,
   ): Promise<Record<string, unknown>> {
-    const timeoutMs = options.timeoutMs ?? notificationTimeoutMs(method, path, body);
+    const timeoutMs =
+      options.timeoutMs ?? notificationTimeoutMs(method, path, body);
     const config = portalNotificationsConfig();
     if (!config) throw notConnected();
     const headers: Record<string, string> = {
@@ -163,6 +173,26 @@ export function createPortalNotificationsClient(
         logger.error(`Portal rejected the notifications token (${code})`);
         throw notConnected();
       }
+      if (response.status === 409 && code === 'broadcast_conflict') {
+        // The editor keeps its own input. Never echo a competing draft.
+        throw new NotificationsError(
+          409,
+          'BROADCAST_CONFLICT',
+          'The saved broadcast has changed',
+        );
+      }
+      if (response.status === 409 && code === 'not_draft')
+        throw new NotificationsError(
+          409,
+          'BROADCAST_NOT_DRAFT',
+          'Broadcast is no longer a draft',
+        );
+      if (response.status === 409 && code === 'not_sent')
+        throw new NotificationsError(
+          409,
+          'BROADCAST_NOT_SENT',
+          'Only a sent broadcast can be withdrawn.',
+        );
       const mapped = ERROR_MAP[code];
       if (!mapped) {
         logger.warn(

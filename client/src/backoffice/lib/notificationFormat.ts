@@ -377,18 +377,18 @@ export function previewContent(copy: NotificationCopy, channel: NotificationChan
 }
 
 // Match the delivery rule for old broadcasts. Never mix a translated title with an English body.
-function hasChineseBroadcast(broadcast: NotificationBroadcast) {
+function hasChineseBroadcast(broadcast: BroadcastDraftInput) {
   return Boolean(broadcast.titleZh?.trim() && broadcast.bodyZh?.trim())
 }
 
-export function broadcastPresentation(broadcast: NotificationBroadcast, locale: Locale) {
+export function broadcastPresentation(broadcast: BroadcastDraftInput, locale: Locale) {
   const useChinese = locale === 'zh-CN' && hasChineseBroadcast(broadcast)
   const en = { title: broadcast.titleEn, message: broadcast.bodyEn }
   const zh = { title: broadcast.titleZh ?? '', message: broadcast.bodyZh ?? '' }
   const messageLocale: Locale = useChinese ? 'zh-CN' : 'en-GB'
   return {
     messageLocale,
-    copy: useChinese ? zh : en,
+    copy: { ...(useChinese ? zh : en), buttonText: broadcast.buttonText ?? undefined },
     alternate: useChinese ? en : zh,
   }
 }

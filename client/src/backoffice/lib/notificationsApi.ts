@@ -57,7 +57,7 @@ export const notificationsApi = {
     return boRequest<BroadcastListResponse>(`${BASE}/broadcasts?page=${page}`)
   },
 
-  createBroadcast(input: BroadcastDraftInput): Promise<ApiResult<{ ok: true; broadcast: unknown }>> {
+  createBroadcast(input: BroadcastDraftInput & { creationId?: string }): Promise<ApiResult<{ ok: true; broadcast: unknown }>> {
     return postJson(`${BASE}/broadcasts`, input)
   },
 

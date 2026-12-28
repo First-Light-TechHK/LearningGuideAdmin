@@ -30,7 +30,10 @@ export function NotificationPreview({
   messageLocale?: Locale
   sample?: boolean
 }) {
-  const content = previewContent(copy, channel, messageLocale)
+  // Broadcasts have no variables. Match the literal copy saved for the inbox.
+  const content = !sample && channel === 'in_app'
+    ? { title: copy.title?.trim(), body: copy.message?.trim(), buttonText: copy.buttonText?.trim(), subject: '' }
+    : previewContent(copy, channel, messageLocale)
   const category = label ?? (template ? categoryLabel(template.category, messageLocale) : t(messageLocale, 'notification.title'))
   const head = (
     <div className="notificationPreviewHead">

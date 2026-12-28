@@ -333,6 +333,55 @@ test('group headings follow the interface language (A-11)', () => {
   assert.ok(screen.getByText('订阅 · 1'))
 })
 
+test('broadcast preview is literal and falls back as a whole without losing a Chinese draft', () => {
+  const requests = recordFetch(() => okBody({ all: 2, paid: 1 }))
+  const record = broadcast({
+    status: 'draft', titleEn: 'Hello {{user_name}}', bodyEn: 'Plan {{plan_name}}',
+    titleZh: '你好 {{user_name}}', bodyZh: null, buttonText: 'Open {{user_name}}', buttonLink: '/portal',
+  })
+  render(
+    <MemoryRouter>
+      <BroadcastEditorAsAdmin broadcast={record} onBack={() => {}} onSaved={() => {}} />
+    </MemoryRouter>,
+  )
+  fireEvent.click(screen.getByRole('button', { name: /^中文/ }))
+  const preview = within(screen.getByTestId('notification-preview'))
+  assert.ok(screen.getByDisplayValue(record.titleZh!))
+  assert.ok(preview.getByText(record.titleEn))
+  assert.ok(preview.getByText(record.bodyEn))
+  assert.ok(preview.getByText('Open {{user_name}} →'))
+  assert.ok(preview.getByText('Just now'))
+  fireEvent.change(screen.getByRole('textbox', { name: /^Message/ }), { target: { value: '公告 {{plan_name}}' } })
+  assert.ok(preview.getByText(record.titleZh!))
+  assert.ok(preview.getByText('公告 {{plan_name}}'))
+  assert.ok(preview.getByText('刚刚'))
+  assert.equal(requests.some(r => r.method !== 'GET'), false)
+  cleanup()
+  render(<NotificationPreview copy={{ title: 'Hello {{user_name}}' }} channel="in_app" locale="en-GB" />)
+  assert.ok(screen.getByText('Hello Margaret'))
+})
+
+test('broadcast list loads once when opened, without prefetching on System Notifications', async () => {
+  const requests = recordFetch(r => r.url.endsWith('/templates')
+    ? okBody({ templates: [template({ id: 'SUB_RENEWAL_SUCCESS' })] })
+    : okBody({ broadcasts: [broadcast()], total: 1, page: 1, pageSize: 20 }))
+  render(
+    <EmployeeContext.Provider value={employee}>
+      <MemoryRouter initialEntries={['/en-GB/settings']}>
+        <Routes>
+          <Route path="/:locale/settings" element={<NotificationConfigurationPage />} />
+        </Routes>
+      </MemoryRouter>
+    </EmployeeContext.Provider>,
+  )
+  await screen.findByTestId('notification-row-SUB_RENEWAL_SUCCESS')
+  const lists = () => requests.filter(r => r.url.includes('/broadcasts?'))
+  assert.equal(lists().length, 0)
+  fireEvent.click(screen.getByRole('button', { name: 'Broadcasts' }))
+  await screen.findByTestId('broadcast-row-b1')
+  assert.equal(lists().length, 1)
+})
+
 test('the broadcast preview has no sample-values note, the system preview has one (B05)', () => {
   globalThis.fetch = (() => ok({ ok: true, all: 1, paid: 1 })) as typeof fetch
   const { unmount } = render(
@@ -426,7 +475,6 @@ test('send log renders statuses, failure reasons, Test tags and filters (B06)', 
     <MemoryRouter>
       <SendLogTab
         templates={[template(), template({ id: 'EMAIL_ONLY', channels: ['email'] })]}
-        broadcasts={[broadcast()]}
       />
     </MemoryRouter>,
   )
@@ -530,7 +578,7 @@ test('send log drawer translates the subscription category and separates details
     render(
       <MemoryRouter initialEntries={[`/${locale}/log`]}>
         <Routes>
-          <Route path="/:locale/log" element={<SendLogTab templates={[template()]} broadcasts={[]} />} />
+          <Route path="/:locale/log" element={<SendLogTab templates={[template()]} />} />
         </Routes>
       </MemoryRouter>,
     )
@@ -594,7 +642,7 @@ test('send log refuses broadcast or email details even when the list was in-app 
     render(
       <MemoryRouter initialEntries={[`/${locale}/log`]}>
         <Routes>
-          <Route path="/:locale/log" element={<SendLogTab templates={[]} broadcasts={[]} />} />
+          <Route path="/:locale/log" element={<SendLogTab templates={[]} />} />
         </Routes>
       </MemoryRouter>,
     )
@@ -631,7 +679,7 @@ test('send log localizes uncatalogued subscription rows and hides unidentified b
     render(
       <MemoryRouter initialEntries={[`/${locale}/log`]}>
         <Routes>
-          <Route path="/:locale/log" element={<SendLogTab templates={[]} broadcasts={[]} />} />
+          <Route path="/:locale/log" element={<SendLogTab templates={[]} />} />
         </Routes>
       </MemoryRouter>,
     )
@@ -732,7 +780,9 @@ test('broadcast fields cap pasted text in both languages before saving', async (
 
   await user.click(screen.getByRole('button', { name: 'Save draft' }))
   const request = requests.find(({ method }) => method === 'POST')
+  assert.match(String(request?.body?.creationId), uuid4)
   assert.deepEqual(request?.body, {
+    creationId: request?.body?.creationId,
     titleEn: 'A'.repeat(60),
     bodyEn: 'B'.repeat(300),
     titleZh: '通'.repeat(60),
@@ -743,27 +793,45 @@ test('broadcast fields cap pasted text in both languages before saving', async (
   })
 })
 
-async function sendEditedDraft() {
+async function confirmBroadcast() {
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  const dialog = await screen.findByRole('dialog')
+  const send = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Send now' })
+  await waitFor(() => assert.equal(send.disabled, false))
+  fireEvent.click(send)
+}
+
+const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const newCopy = { titleEn: 'Hello', bodyEn: 'World', titleZh: null, bodyZh: null, buttonText: null, buttonLink: null, audience: 'all' }
+const editedCopy = { ...newCopy, titleEn: 'Edited maintenance notice', bodyEn: 'Tonight', titleZh: '计划维护', bodyZh: '今晚' }
+
+function draftReceipt(id: string, copy: typeof newCopy) {
+  return okBody({ ok: true, broadcast: { ...copy, id, status: 'draft' } })
+}
+
+function sentReceipt(id: string, recipients: number, copy: Record<string, unknown> = editedCopy) {
+  return okBody({ ok: true, recipients, broadcast: { ...copy, id, status: 'sent', recipients } })
+}
+
+async function sendEditedDraft(onSaved: (message: string) => void = () => {}) {
   render(
     <MemoryRouter>
       <BroadcastEditorAsAdmin
         broadcast={broadcast({ id: 'b2', status: 'draft', sentAt: null })}
         onBack={() => {}}
-        onSaved={() => {}}
+        onSaved={onSaved}
       />
     </MemoryRouter>,
   )
   fireEvent.change(screen.getByDisplayValue('Scheduled maintenance on 15 Nov'), {
     target: { value: 'Edited maintenance notice' },
   })
-  fireEvent.click(screen.getByTestId('broadcast-send-now'))
-  const dialog = await screen.findByRole('dialog')
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Send now' }))
+  await confirmBroadcast()
 }
 
 test('Send now saves the edited draft first, then sends (REV-15)', async () => {
   const requests = recordFetch((request) =>
-    request.method === 'GET' ? okBody({ all: 12500, paid: 3200 }) : okBody({ ok: true, recipients: 12500 }),
+    request.method === 'GET' ? okBody({ all: 12500, paid: 3200 }) : sentReceipt('b2', 12500),
   )
   await sendEditedDraft()
   await waitFor(() => assert.equal(requests.filter((r) => r.method === 'PATCH').length, 2))
@@ -771,7 +839,7 @@ test('Send now saves the edited draft first, then sends (REV-15)', async () => {
   assert.match(writes[0].url, /broadcasts\/b2$/)
   assert.equal(writes[0].body?.action, 'update')
   assert.equal(writes[0].body?.titleEn, 'Edited maintenance notice')
-  assert.deepEqual(writes[1].body, { action: 'send' })
+  assert.deepEqual(writes[1].body, { ...writes[0].body, action: 'send_confirmed' })
 })
 
 test('Send now does not send when saving the draft fails', async () => {
@@ -782,15 +850,15 @@ test('Send now does not send when saving the draft fails', async () => {
   )
   await sendEditedDraft()
   assert.ok(await screen.findByText('Title is too long.'))
-  assert.equal(requests.filter((r) => r.method === 'PATCH' && r.body?.action === 'send').length, 0)
+  assert.deepEqual(requests.filter((r) => r.method === 'PATCH').map(r => r.body?.action), ['update'])
   assert.equal(screen.queryByRole('dialog'), null)
 })
 
 test('Send now on a new broadcast creates the draft, then sends', async () => {
   const requests = recordFetch((request) => {
     if (request.method === 'GET') return okBody({ all: 12500, paid: 3200 })
-    if (request.method === 'POST') return okBody({ ok: true, broadcast: { id: 'new-1' } })
-    return okBody({ ok: true, recipients: 12500 })
+    if (request.method === 'POST') return draftReceipt('new-1', newCopy)
+    return sentReceipt('new-1', 12500, newCopy)
   })
   render(
     <MemoryRouter>
@@ -800,15 +868,300 @@ test('Send now on a new broadcast creates the draft, then sends', async () => {
   const inputs = screen.getAllByRole('textbox')
   fireEvent.change(inputs[0], { target: { value: 'Hello' } })
   fireEvent.change(inputs[1], { target: { value: 'World' } })
-  fireEvent.click(screen.getByTestId('broadcast-send-now'))
-  const dialog = await screen.findByRole('dialog')
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Send now' }))
+  await confirmBroadcast()
   await waitFor(() => assert.equal(requests.filter((r) => r.method === 'PATCH').length, 1))
   const writes = requests.filter((r) => r.method !== 'GET')
   assert.deepEqual(writes.map((r) => r.method), ['POST', 'PATCH'])
   assert.match(writes[1].url, /broadcasts\/new-1$/)
-  assert.deepEqual(writes[1].body, { action: 'send' })
+  assert.match(String(writes[0].body?.creationId), uuid4)
+  assert.deepEqual(writes[1].body, { ...newCopy, action: 'send_confirmed' })
 })
+
+test('Send now retains the same saved ID and seven fields on retry after a lost send response', async () => {
+  let attempts = 0
+  const saved: string[] = []
+  const requests = recordFetch((request) => {
+    if (request.method === 'GET') return okBody({ all: 99, paid: 3 })
+    if (request.method === 'POST') return draftReceipt('same-id', { ...newCopy, audience: 'paid' })
+    if (++attempts === 1) throw new TypeError('response lost after delivery')
+    return sentReceipt('same-id', 0, { ...newCopy, audience: 'paid' })
+  })
+  render(
+    <MemoryRouter>
+      <BroadcastEditorAsAdmin onBack={() => {}} onSaved={message => saved.push(message)} />
+    </MemoryRouter>,
+  )
+  const title = screen.getByRole<HTMLInputElement>('textbox', { name: /^Title/ })
+  fireEvent.change(title, { target: { value: 'Hello' } })
+  fireEvent.change(screen.getByRole('textbox', { name: /^Message/ }), { target: { value: 'World' } })
+  fireEvent.click(screen.getByRole('button', { name: /Paid subscribers/ }))
+  await confirmBroadcast()
+  const alert = await screen.findByRole('alert')
+  assert.match(alert.textContent ?? '', /retry/i)
+  assert.deepEqual(saved, [])
+  assert.equal(title.value, 'Hello')
+  assert.equal(screen.getByRole<HTMLButtonElement>('button', { name: 'Save draft' }).disabled, true)
+  fireEvent.change(title, { target: { value: 'Different' } })
+  assert.equal(screen.getByTestId('broadcast-send-now').hasAttribute('disabled'), true)
+  assert.match(alert.textContent ?? '', /copy/i)
+  fireEvent.change(title, { target: { value: 'Hello' } })
+  fireEvent.click(screen.getByRole('button', { name: /All registered users/ }))
+  assert.equal(screen.getByTestId('broadcast-send-now').hasAttribute('disabled'), true)
+  fireEvent.click(screen.getByRole('button', { name: /Paid subscribers/ }))
+  assert.equal(requests.filter(r => r.method !== 'GET').length, 2)
+  fireEvent.change(title, { target: { value: ' Hello ' } })
+  assert.equal(screen.getByTestId('broadcast-send-now').hasAttribute('disabled'), false)
+  await confirmBroadcast()
+  await waitFor(() => assert.deepEqual(saved, ['Broadcast sent to 0 learners.']))
+  const writes = requests.filter(r => r.method !== 'GET')
+  assert.deepEqual(writes.map(r => r.method), ['POST', 'PATCH', 'PATCH'])
+  assert.match(writes[1].url, /broadcasts\/same-id$/)
+  assert.deepEqual(writes[1].body, {
+    action: 'send_confirmed', titleEn: 'Hello', bodyEn: 'World', titleZh: null, bodyZh: null,
+    buttonText: null, buttonLink: null, audience: 'paid',
+  })
+  assert.deepEqual(writes[2], writes[1])
+})
+
+test('Send now never overwrites a conflicting broadcast and leaves the editor input available to copy', async () => {
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return okBody({ all: 5, paid: 1 })
+    if (r.body?.action === 'update') return okBody({ ok: true })
+    return json(409, { success: false, error: { code: 'BROADCAST_CONFLICT', message: 'changed' } })
+  })
+  await sendEditedDraft()
+  const alert = await screen.findByRole('alert')
+  assert.match(alert.textContent ?? '', /copy.*broadcasts/i)
+  const title = screen.getByDisplayValue('Edited maintenance notice')
+  fireEvent.change(title, { target: { value: 'New local text' } })
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  assert.equal(screen.queryByRole('dialog'), null)
+  assert.ok(screen.getByDisplayValue('New local text'))
+  assert.deepEqual(requests.filter(r => r.method !== 'GET').map(r => r.body?.action), ['update', 'send_confirmed'])
+})
+
+test('Send now retries an edited draft without updating it again or treating an estimate as a receipt', async () => {
+  let attempts = 0
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return okBody({ all: 5, paid: 1 })
+    if (r.body?.action === 'update') return okBody({ ok: true })
+    if (++attempts === 1) return okBody({ ok: true })
+    return sentReceipt('b2', 2)
+  })
+  await sendEditedDraft()
+  assert.match((await screen.findByRole('alert')).textContent ?? '', /retry/i)
+  await confirmBroadcast()
+  await waitFor(() => assert.ok(!screen.queryByRole('dialog')))
+  const writes = requests.filter(r => r.method !== 'GET')
+  assert.deepEqual(writes.map(r => r.body?.action), ['update', 'send_confirmed', 'send_confirmed'])
+  assert.deepEqual(writes[1], writes[2])
+})
+
+test('Send now keeps the confirmed version fixed while the request is in progress', async () => {
+  let release!: (r: Response) => void
+  const hold = new Promise<Response>(resolve => { release = resolve })
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return okBody({ all: 5, paid: 1 })
+    return r.body?.action === 'update' ? hold : sentReceipt('b2', 1)
+  })
+  await sendEditedDraft()
+  try {
+    assert.equal(screen.getByDisplayValue<HTMLInputElement>('Edited maintenance notice').disabled, true)
+    assert.equal(screen.getByRole<HTMLButtonElement>('button', { name: /Paid subscribers/ }).disabled, true)
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Send now' }))
+    assert.equal(requests.filter(r => r.method !== 'GET').length, 1)
+  } finally {
+    await act(async () => release(okBody({ ok: true })))
+  }
+  await waitFor(() => assert.ok(!screen.queryByRole('dialog')))
+  assert.deepEqual(requests.filter(r => r.method !== 'GET').map(r => r.body?.action), ['update', 'send_confirmed'])
+})
+
+test('Send now rejects mismatched, missing and invalid receipts and keeps one ID for each manual retry', async () => {
+  const saved: string[] = []
+  const reply = { ok: true, recipients: 1, broadcast: { ...editedCopy, id: 'b2', status: 'sent', recipients: 1 } }
+  const bad = [
+    { ok: true, recipients: 1 },
+    { ...reply, broadcast: { ...reply.broadcast, titleEn: 'Other' } },
+    { ...reply, broadcast: { ...reply.broadcast, audience: 'paid' } },
+    { ...reply, broadcast: { ...reply.broadcast, id: 'other' } },
+    { ...reply, broadcast: { ...reply.broadcast, status: 'draft' } },
+    { ...reply, broadcast: { ...reply.broadcast, recipients: 2 } },
+    { ...reply, recipients: -1, broadcast: { ...reply.broadcast, recipients: -1 } },
+  ]
+  let sends = 0
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return okBody({ all: 5, paid: 1 })
+    if (r.body?.action === 'update') return okBody({ ok: true })
+    return okBody(bad[sends++] ?? reply)
+  })
+  await sendEditedDraft(message => saved.push(message))
+  for (let i = 0; i < bad.length; i++) {
+    await waitFor(() => assert.ok(!screen.queryByRole('dialog')))
+    assert.deepEqual(saved, [])
+    assert.match(screen.getByRole('alert').textContent ?? '', /retry/i)
+    await confirmBroadcast()
+  }
+  await waitFor(() => assert.deepEqual(saved, ['Broadcast sent to 1 learners.']))
+  const writes = requests.filter(r => r.method !== 'GET')
+  assert.equal(writes.filter(r => r.body?.action === 'update').length, 1)
+  assert.equal(sends, bad.length + 1)
+  for (const retry of writes.slice(2)) assert.deepEqual(retry, writes[1])
+})
+
+test('broadcast confirmation does not invent zero recipients while an estimate is pending', async () => {
+  let finish!: (r: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const requests = recordFetch(() => pending)
+  render(<MemoryRouter>
+    <BroadcastEditorAsAdmin broadcast={broadcast({ status: 'draft' })} onBack={() => {}} onSaved={() => {}} />
+  </MemoryRouter>)
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  const dialog = screen.getByRole('dialog')
+  const send = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Send now' })
+  assert.doesNotMatch(dialog.textContent ?? '', /about 0/i)
+  fireEvent.click(send)
+  assert.deepEqual(requests.map(r => r.method), ['GET'])
+  assert.equal(send.disabled, true)
+  assert.match(dialog.textContent ?? '', /loading/i)
+  await act(async () => finish(okBody({ ok: true, all: 0, paid: 0 })))
+  assert.match(dialog.textContent ?? '', /about 0/i)
+  assert.equal(send.disabled, false)
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  assert.match(screen.getByRole('dialog').textContent ?? '', /about 0/i)
+  assert.deepEqual(requests.map(r => r.method), ['GET'])
+})
+
+test('broadcast confirmation can cancel while loading and uses the selected count when it arrives (NTF-BC-010,015)', async () => {
+  let finish!: (r: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const requests = recordFetch(() => pending)
+  render(<MemoryRouter>
+    <BroadcastEditorAsAdmin broadcast={broadcast({ status: 'draft' })} onBack={() => {}} onSaved={() => {}} />
+  </MemoryRouter>)
+  fireEvent.change(screen.getByDisplayValue('Scheduled maintenance on 15 Nov'), { target: { value: 'My edit' } })
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+  assert.equal(screen.queryByRole('dialog'), null)
+  assert.ok(screen.getByDisplayValue('My edit'))
+  fireEvent.click(screen.getByRole('button', { name: /Paid subscribers/ }))
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  const dialog = screen.getByRole('dialog')
+  await act(async () => finish(okBody({ ok: true, all: 1200, paid: 37 })))
+  assert.match(dialog.textContent ?? '', /Send to about 37 learners now/)
+  assert.ok(screen.getByRole('button', { name: /All registered users.*About 1,200/ }))
+  assert.ok(screen.getByRole('button', { name: /Paid subscribers.*About 37/ }))
+  assert.deepEqual(requests.map(r => r.method), ['GET'])
+})
+
+test('broadcast estimate failures only retry the count and require explicit confirmation even for zero', async () => {
+  const saved: string[] = []
+  const paid = { ...editedCopy, audience: 'paid' }
+  const responses = [
+    json(503, { success: false }),
+    okBody({ ok: true, all: 19 }),
+    okBody({ ok: true, all: 19, paid: -1 }),
+    okBody({ ok: true, all: 19, paid: 0.5 }),
+    okBody({ ok: true, all: 19, paid: 0 }),
+  ]
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return responses.shift()!
+    if (r.body?.action === 'update') return okBody({ ok: true })
+    return sentReceipt('b1', 3, paid)
+  })
+  render(<MemoryRouter>
+    <BroadcastEditorAsAdmin broadcast={broadcast({ status: 'draft', audience: 'paid' })}
+      onBack={() => {}} onSaved={message => saved.push(message)} />
+  </MemoryRouter>)
+  fireEvent.change(screen.getByDisplayValue('Scheduled maintenance on 15 Nov'), { target: { value: paid.titleEn } })
+  fireEvent.click(screen.getByTestId('broadcast-send-now'))
+  const dialog = screen.getByRole('dialog')
+  const send = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Send now' })
+  for (let i = 1; i <= 4; i++) {
+    const retry = await within(dialog).findByRole('button', { name: 'Try again' })
+    assert.match(dialog.textContent ?? '', /unavailable/i)
+    assert.equal(send.disabled, true)
+    assert.deepEqual(requests.map(r => r.method), Array(i).fill('GET'))
+    fireEvent.click(retry)
+  }
+  await waitFor(() => assert.match(dialog.textContent ?? '', /Send to about 0 learners now/))
+  assert.equal(send.disabled, false)
+  assert.deepEqual(requests.map(r => r.method), Array(5).fill('GET'))
+  assert.ok(screen.getByDisplayValue(paid.titleEn))
+  fireEvent.click(send)
+  await waitFor(() => assert.deepEqual(saved, ['Broadcast sent to 3 learners.']))
+  assert.deepEqual(requests.filter(r => r.method !== 'GET').map(r => r.body), [
+    { ...paid, action: 'update' }, { ...paid, action: 'send_confirmed' },
+  ])
+})
+
+test('broadcast creation retries keep one key, while two intentionally identical announcements use different keys', async () => {
+  let attempts = 0
+  const requests = recordFetch(r => {
+    if (r.method === 'GET') return okBody({ all: 2, paid: 1 })
+    if (r.method === 'PATCH') return sentReceipt('new-1', 1, newCopy)
+    if (++attempts === 1) throw new TypeError('lost draft receipt')
+    return draftReceipt('new-1', newCopy)
+  })
+  const saved: string[] = []
+  function open() {
+    render(<MemoryRouter><BroadcastEditorAsAdmin onBack={() => {}} onSaved={s => saved.push(s)} /></MemoryRouter>)
+    const inputs = screen.getAllByRole('textbox')
+    fireEvent.change(inputs[0], { target: { value: 'Hello' } })
+    fireEvent.change(inputs[1], { target: { value: 'World' } })
+  }
+  open()
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  await screen.findByRole('alert')
+  assert.equal(requests.some(r => r.method === 'PATCH'), false)
+  await confirmBroadcast()
+  await waitFor(() => assert.equal(saved.length, 1))
+  cleanup()
+  open()
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+  await waitFor(() => assert.equal(saved.length, 2))
+  const creates = requests.filter(r => r.method === 'POST')
+  assert.equal(creates.length, 3)
+  const keys = creates.map(r => r.body?.creationId)
+  keys.forEach(key => assert.match(String(key), uuid4))
+  assert.equal(keys[0], keys[1])
+  assert.notEqual(keys[1], keys[2])
+  assert.deepEqual(requests.filter(r => r.method === 'PATCH').map(r => r.body), [{ ...newCopy, action: 'send_confirmed' }])
+})
+
+test('broadcast creation conflict stops confirmation without replacing the edited draft', async () => {
+  const requests = recordFetch(r => r.method === 'GET' ? okBody({ all: 1, paid: 1 }) :
+    json(409, { success: false, error: { code: 'BROADCAST_CONFLICT', message: 'changed' } }))
+  render(<MemoryRouter><BroadcastEditorAsAdmin onBack={() => {}} onSaved={() => {}} /></MemoryRouter>)
+  const inputs = screen.getAllByRole('textbox')
+  fireEvent.change(inputs[0], { target: { value: 'Mine' } })
+  fireEvent.change(inputs[1], { target: { value: 'Text' } })
+  await confirmBroadcast()
+  assert.match((await screen.findByRole('alert')).textContent ?? '', /copy.*broadcasts/i)
+  assert.ok(screen.getByDisplayValue('Mine'))
+  assert.ok(screen.getByTestId('broadcast-send-now').hasAttribute('disabled'))
+  assert.equal(requests.filter(r => r.method !== 'GET').length, 1)
+})
+
+for (const [status, code] of [[409, 'BROADCAST_NOT_DRAFT'], [404, 'NOT_FOUND']] as const) {
+  test(`broadcast no longer available (${code}) stops subsequent sends and keeps input`, async () => {
+    const requests = recordFetch(r => {
+      if (r.method === 'GET') return okBody({ all: 2, paid: 1 })
+      if (r.body?.action === 'update') return okBody({ ok: true })
+      return json(status, { success: false, error: { code, message: 'gone' } })
+    })
+    await sendEditedDraft()
+    const text = (await screen.findByRole('alert')).textContent ?? ''
+    assert.match(text, /copy.*broadcasts/i)
+    assert.doesNotMatch(text, /retry/i)
+    assert.ok(screen.getByTestId('broadcast-send-now').hasAttribute('disabled'))
+    assert.ok(screen.getByRole('button', { name: 'Save draft' }).hasAttribute('disabled'))
+    assert.ok(screen.getByDisplayValue('Edited maintenance notice'))
+    assert.equal(requests.filter(r => r.method !== 'GET').length, 2)
+  })
+}
 
 test('Send now frees the buttons when the saved draft comes back without an id (A-13)', async () => {
   const requests = recordFetch((request) =>
@@ -822,9 +1175,7 @@ test('Send now frees the buttons when the saved draft comes back without an id (
   const inputs = screen.getAllByRole('textbox')
   fireEvent.change(inputs[0], { target: { value: 'Hello' } })
   fireEvent.change(inputs[1], { target: { value: 'World' } })
-  fireEvent.click(screen.getByTestId('broadcast-send-now'))
-  const dialog = await screen.findByRole('dialog')
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Send now' }))
+  await confirmBroadcast()
   await waitFor(() => assert.ok(screen.queryByRole('dialog') === null))
   assert.equal(requests.filter((r) => r.method === 'PATCH').length, 0)
   assert.equal((screen.getByTestId('broadcast-send-now') as HTMLButtonElement).disabled, false)
@@ -964,7 +1315,7 @@ test('system rules follow the operator while preview and unsaved copy follow the
 
 test('broadcast list and read-only preview use a complete language pair and preserve the original', async () => {
   for (const chinese of [true, false]) {
-    const record = broadcast({ bodyZh: chinese ? '今晚' : null })
+    const record = broadcast({ bodyZh: chinese ? '今晚' : null, buttonText: 'Go {{user_name}}', buttonLink: '/portal' })
     globalThis.fetch = async () => ok({
       broadcasts: [record], total: 1, page: 1, pageSize: 20,
       broadcast: record, timeline: [], readRate: { recipients: 1, read: 0, rate: 0 },
@@ -985,6 +1336,7 @@ test('broadcast list and read-only preview use a complete language pair and pres
     const preview = within(drawer.getByTestId('notification-preview'))
     assert.ok(preview.getByText(title))
     assert.ok(preview.getByText(chinese ? '今晚' : 'Tonight'))
+    assert.ok(preview.getByText('Go {{user_name}} →'))
     assert.ok(preview.getByText(chinese ? '刚刚' : 'Just now'))
     cleanup()
   }
