@@ -99,7 +99,8 @@ midnight crossing invalidates the run.
 
 ## CI and trust
 
-The `CI` workflow (`.github/workflows/ci.yml`, run title `Overlay`) runs
+Keep the default run name because DEV looks up `CI` by name.
+The `CI` workflow (`.github/workflows/ci.yml`) runs
 the server, HelpDesk, client and paired checks once on each push or pull
 request. It calls `Production integration` as a reusable workflow. Running
 `Production integration` manually only verifies the selected pair and

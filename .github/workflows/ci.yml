@@ -1,5 +1,4 @@
 name: CI
-run-name: Overlay · ${{ github.event_name }} · ${{ github.ref_name }}
 
 on:
   push:

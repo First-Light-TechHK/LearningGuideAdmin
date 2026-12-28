@@ -28,7 +28,8 @@ test("Overlay pairs Portal once for ordinary CI and keeps manual checks separate
   const workflows = new URL("../.github/workflows/", import.meta.url);
   const paired = readFileSync(new URL("production-integration.yml", workflows), "utf8").replace(/\r\n/g, "\n");
   assert.match(workflow, /^name: CI$/m);
-  assert.match(workflow, /^run-name: Overlay /m);
+  // DEV selects the literal name CI from the runs API. Keep its default run name.
+  assert.doesNotMatch(workflow, /^run-name\s*:/m);
   assert.match(workflow, /^  push:$/m);
   assert.match(workflow, /^  pull_request:$/m);
   assert.doesNotMatch(workflow, /workflow_dispatch:/);
