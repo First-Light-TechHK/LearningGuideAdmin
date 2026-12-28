@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -22,6 +22,13 @@ import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
  */
 type MediaRange = { start: number; end: number };
 
+const MEDIA_UPLOAD_STAGING_PREFIX = 'media-session-';
+const MEDIA_UPLOAD_ENVIRONMENTS = new Set(['dev', 'sit', 'uat', 'ppe', 'prod', 'sandbox']);
+
+export type MediaUploadObject = { sessionId: string; key: string };
+const STAGING_DIRECTORY_PAGE_SIZE = 32;
+const UPLOAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
 interface StoredMedia {
   size: number;
   open(range: MediaRange | null): Promise<Readable>;
@@ -29,17 +36,19 @@ interface StoredMedia {
 }
 
 export interface StorageDriver {
-  put(key: string, bytes: Buffer): Promise<void>;
+  put(key: string, bytes: Buffer, createOnly?: boolean): Promise<void>;
   get(key: string): Promise<Buffer>;
   /** 读取一段字节（视频 Range 请求用，避免整份文件读进内存）。 */
   getRange(key: string, start: number, length: number): Promise<Buffer>;
   /** 对象字节数；不存在返回 null。 */
-  size(key: string): Promise<number | null>;
+  size(key: string, strict?: boolean): Promise<number | null>;
   mediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null>;
   /** 对象是否存在；只有“确实不存在”才返回 false，基础设施故障必须抛出。 */
   has(key: string): Promise<boolean>;
   remove(key: string): Promise<void>;
   removePrefix(prefix: string): Promise<void>;
+  directoryPages(prefix: string): AsyncGenerator<string[]>;
+  filePages(directory: string): AsyncGenerator<string[]>;
 }
 
 /**
@@ -93,10 +102,18 @@ class LocalDriver implements StorageDriver {
     return full;
   }
 
-  async put(key: string, bytes: Buffer): Promise<void> {
+  async put(key: string, bytes: Buffer, createOnly = false): Promise<void> {
     const full = this.resolve(key);
     await fs.mkdir(path.dirname(full), { recursive: true });
-    await fs.writeFile(full, bytes);
+    if (!createOnly) return fs.writeFile(full, bytes);
+    // Publish a complete file without exposing a partial write or replacing a winner.
+    const pending = full + '.' + randomUUID();
+    try {
+      await fs.writeFile(pending, bytes, { flag: 'wx' });
+      await fs.link(pending, full);
+    } finally {
+      await fs.rm(pending, { force: true });
+    }
   }
 
   async get(key: string): Promise<Buffer> {
@@ -115,21 +132,28 @@ class LocalDriver implements StorageDriver {
     }
   }
 
-  async size(key: string): Promise<number | null> {
+  async size(key: string, strict?: boolean): Promise<number | null> {
     try {
       const info = await fs.stat(this.resolve(key));
       return info.size;
-    } catch {
-      return null;
+    } catch (error) {
+      if (!strict || (error as NodeJS.ErrnoException).code === 'ENOENT')
+        return null;
+      throw error;
     }
   }
 
-  async mediaObject(key: string, signal: AbortSignal): Promise<StoredMedia | null> {
+  async mediaObject(
+    key: string,
+    signal: AbortSignal,
+  ): Promise<StoredMedia | null> {
     signal.throwIfAborted();
-    const file = await fs.open(this.resolve(key), 'r').catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
+    const file = await fs
+      .open(this.resolve(key), 'r')
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
     if (!file) return null;
     try {
       const info = await file.stat();
@@ -178,6 +202,36 @@ class LocalDriver implements StorageDriver {
     }
     await fs.rm(this.resolve(prefix), { recursive: true, force: true });
   }
+
+  directoryPages(prefix: string): AsyncGenerator<string[]> {
+    return this.entryPages('', (entry) => entry.isDirectory() && entry.name.startsWith(prefix));
+  }
+
+  filePages(directory: string): AsyncGenerator<string[]> {
+    return this.entryPages(directory, (entry) => entry.isFile());
+  }
+
+  private async *entryPages(
+    directory: string,
+    include: (entry: Dirent) => boolean,
+  ): AsyncGenerator<string[]> {
+    const dir = await fs.opendir(directory ? this.resolve(directory) : this.root).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!dir) return;
+    let names: string[] = [];
+    let scanned = 0;
+    for await (const entry of dir) {
+      if (include(entry)) names.push(directory ? directory + '/' + entry.name : entry.name);
+      if (++scanned === STAGING_DIRECTORY_PAGE_SIZE) {
+        yield names;
+        names = [];
+        scanned = 0;
+      }
+    }
+    if (scanned) yield names;
+  }
 }
 
 class S3Driver implements StorageDriver {
@@ -200,12 +254,13 @@ class S3Driver implements StorageDriver {
     return `${this.prefix}${key.replace(/^\/+/, '')}`;
   }
 
-  async put(key: string, bytes: Buffer): Promise<void> {
+  async put(key: string, bytes: Buffer, createOnly = false): Promise<void> {
     await this.client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
         Key: this.k(key),
         Body: bytes,
+        ...(createOnly ? { IfNoneMatch: '*' } : {}),
       }),
     );
   }
@@ -249,7 +304,14 @@ class S3Driver implements StorageDriver {
     return Buffer.concat(chunks);
   }
 
-  async size(key: string): Promise<number | null> {
+  async size(key: string, strict?: boolean): Promise<number | null> {
+    if (strict) {
+      const result = await this.head(key);
+      if (!result) return null;
+      if (typeof result.ContentLength !== 'number')
+        throw new Error('Object metadata is missing its length.');
+      return result.ContentLength;
+    }
     try {
       const out = await this.client.send(
         new HeadObjectCommand({ Bucket: this.bucket, Key: this.k(key) }),
@@ -349,6 +411,49 @@ class S3Driver implements StorageDriver {
       token = listed.IsTruncated ? listed.NextContinuationToken : undefined;
     } while (token);
   }
+
+  async *directoryPages(prefix: string): AsyncGenerator<string[]> {
+    const requestedPrefix = this.k(prefix);
+    for await (const page of this.listPages(requestedPrefix)) {
+      const names: string[] = [];
+      for (const { Prefix: name } of page.CommonPrefixes ?? []) {
+        if (name?.startsWith(requestedPrefix) && name.endsWith('/')) {
+          names.push(name.slice(this.prefix.length, -1));
+        }
+      }
+      yield names;
+    }
+  }
+
+  async *filePages(directory: string): AsyncGenerator<string[]> {
+    const requestedPrefix = this.k(directory + '/');
+    for await (const page of this.listPages(requestedPrefix)) {
+      yield (page.Contents ?? []).flatMap(({ Key }) =>
+        Key?.startsWith(requestedPrefix) ? [Key.slice(this.prefix.length)] : [],
+      );
+    }
+  }
+
+  private async *listPages(requestedPrefix: string) {
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: requestedPrefix,
+          Delimiter: '/',
+          MaxKeys: STAGING_DIRECTORY_PAGE_SIZE,
+          ContinuationToken: token,
+        }),
+      );
+      yield page;
+      const next = page.IsTruncated ? page.NextContinuationToken : undefined;
+      if (page.IsTruncated && (!next || next === token)) {
+        throw new Error('Staging listing did not advance.');
+      }
+      token = next;
+    } while (token);
+  }
 }
 
 @Injectable()
@@ -356,10 +461,23 @@ export class CourseStorageService {
   private readonly logger = new Logger(CourseStorageService.name);
   private readonly media: StorageDriver;
   private readonly staging: StorageDriver;
+  private readonly mediaUploadDirectory: string;
+  private readonly mediaUploadStagingPrefix: string;
+  private readonly scanMediaUploads: boolean;
 
   constructor(
     @Inject(COMMERCE_CONFIG) private readonly config: CommerceCourseConfig,
   ) {
+    const environment = config.mediaUploadEnvironment?.trim().toLowerCase() ?? '';
+    const uploadScope = MEDIA_UPLOAD_ENVIRONMENTS.has(environment)
+      ? environment : config.mediaBucket ? 'unscoped' : 'local';
+    this.mediaUploadDirectory = 'course-media/__multipart_upload_v1-' + uploadScope;
+    this.mediaUploadStagingPrefix = MEDIA_UPLOAD_STAGING_PREFIX + (config.mediaBucket ? uploadScope + '-' : '');
+    // DEV/SIT/UAT can share the bucket. An implicit DEV fallback is unsafe.
+    this.scanMediaUploads = uploadScope !== 'unscoped';
+    if (!this.scanMediaUploads) {
+      this.logger.warn('Orphaned upload object cleanup requires an explicit supported APP_ENV.');
+    }
     const region = config.awsRegion ?? 'ap-southeast-1';
     const forcePathStyle = config.s3ForcePathStyle ?? false;
     if (config.mediaBucket) {
@@ -391,6 +509,38 @@ export class CourseStorageService {
   // ===== 课程媒体 =====
   mediaKey(courseId: string, assetId: string, extension: string): string {
     return `course-media/${courseId}/${assetId}.${extension}`;
+  }
+
+  mediaUploadKey(sessionId: string, assetId: string, extension: string): string {
+    if (!UPLOAD_ID.test(sessionId) || !UPLOAD_ID.test(assetId) || !/^[a-z0-9]{1,8}$/.test(extension)) {
+      throw new Error('Invalid chunked upload object identity.');
+    }
+    return `${this.mediaUploadDirectory}/${sessionId}~${assetId}.${extension}`;
+  }
+
+  async *mediaUploadObjectPages(): AsyncGenerator<MediaUploadObject[]> {
+    if (!this.scanMediaUploads) return;
+    await this.assertStagingRootSafe();
+    if (!this.config.mediaBucket) {
+      const root = await resolvedExistingPath(this.config.mediaRoot);
+      const directory = path.join(root, this.mediaUploadDirectory);
+      if (await resolvedExistingPath(directory) !== directory) {
+        throw new Error('Refusing to scan a redirected chunked upload directory.');
+      }
+    }
+
+    for await (const keys of this.media.filePages(this.mediaUploadDirectory)) {
+      const prefix = this.mediaUploadDirectory + '/';
+      const objects: MediaUploadObject[] = [];
+      for (const key of keys) {
+        if (!key.startsWith(prefix)) continue;
+        const name = key.slice(prefix.length);
+        const match = /^([a-f0-9-]{36})~([a-f0-9-]{36})\.[a-z0-9]{1,8}$/.exec(name);
+        if (!match || !UPLOAD_ID.test(match[1]) || !UPLOAD_ID.test(match[2])) continue;
+        objects.push({ sessionId: match[1], key });
+      }
+      yield objects;
+    }
   }
 
   putMedia(key: string, bytes: Buffer): Promise<void> {
@@ -431,12 +581,16 @@ export class CourseStorageService {
     return `${jobId}/${name}`;
   }
 
-  putStaging(key: string, bytes: Buffer): Promise<void> {
-    return this.staging.put(key, bytes);
+  putStaging(key: string, bytes: Buffer, createOnly = false): Promise<void> {
+    return this.staging.put(key, bytes, createOnly);
   }
 
   getStaging(key: string): Promise<Buffer> {
     return this.staging.get(key);
+  }
+
+  stagingSize(key: string): Promise<number | null> {
+    return this.staging.size(key, true);
   }
 
   hasStaging(key: string): Promise<boolean> {
@@ -447,8 +601,30 @@ export class CourseStorageService {
     return this.staging.remove(key);
   }
 
-  clearStagingPrefix(jobId: string): Promise<void> {
-    return this.staging.removePrefix(jobId);
+  async clearStagingPrefix(jobId: string): Promise<void> {
+    if (!jobId.trim() || jobId === '.' || jobId === '..' || /[\/\\\0]/.test(jobId)) {
+      throw new Error('Invalid job directory for course package staging cleanup');
+    }
+    await this.staging.removePrefix(this.config.mediaBucket ? `${jobId}/` : jobId);
+  }
+
+  mediaUploadStagingKey(sessionId: string, name: string): string {
+    return this.stagingKey(this.mediaUploadStagingPrefix + sessionId, name);
+  }
+
+  clearMediaUploadStaging(sessionId: string): Promise<void> {
+    const directory = this.mediaUploadStagingPrefix + sessionId;
+    return this.staging.removePrefix(this.config.mediaBucket ? directory + '/' : directory);
+  }
+
+  async *mediaUploadStagingPages(): AsyncGenerator<string[]> {
+    await this.assertStagingRootSafe();
+    if (!this.scanMediaUploads) return;
+    for await (const names of this.staging.directoryPages(this.mediaUploadStagingPrefix)) {
+      yield names
+        .map((name) => name.slice(this.mediaUploadStagingPrefix.length))
+        .filter((name) => UPLOAD_ID.test(name));
+    }
   }
 
   /**
