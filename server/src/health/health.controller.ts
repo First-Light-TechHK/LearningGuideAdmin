@@ -1,5 +1,6 @@
 import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { uploadPolicy } from '../commerce-courses/upload-policy';
 import { readBuildIdentity } from './build-identity';
 
 /**
@@ -20,7 +21,9 @@ export class HealthController {
       buildCommit,
       service: 'learning-guide-admin',
       environment,
-      ...(environment === 'DEV' ? { sourceDigest } : {}),
+      ...(environment === 'DEV'
+        ? { sourceDigest, mediaUpload: uploadPolicy(this.config) }
+        : {}),
     };
   }
 }
