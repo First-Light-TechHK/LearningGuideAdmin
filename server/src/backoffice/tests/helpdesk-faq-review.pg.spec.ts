@@ -219,6 +219,96 @@ describeDb('FAQ review (PostgreSQL)', () => {
     ).rejects.toThrow(/append-only/);
   });
 
+  it('replays a simultaneous review and leaves other cards untouched', async () => {
+    const { faqs, reviews } = services();
+    const faq = await card(1);
+    const other = await card(2);
+    const decision = {
+      status: 'needs_change',
+      note: 'Clarify the steps',
+      version: faq.version,
+    };
+    let reads = 0;
+    let releaseBoth!: () => void;
+    const bothRead = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const concurrentReviews = createFaqReviewService({
+      faqs,
+      reviews: createPgFaqReviewRepository(db, (work) =>
+        db.withTransaction((client) =>
+          work({
+            query: async (sql, params) => {
+              const result = await client.query(sql, params);
+              if (sql.includes('WHERE r.idempotency_key') && reads < 2) {
+                reads += 1;
+                if (reads === 2) releaseBoth();
+                await bothRead;
+              }
+              return result;
+            },
+          }),
+        ),
+      ),
+    });
+    const responses = await Promise.allSettled([
+      concurrentReviews.review({ employeeId: EMP }, faq.id, decision, KEY(2)),
+      concurrentReviews.review({ employeeId: EMP }, faq.id, decision, KEY(2)),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+    ]);
+    const committed = responses.flatMap((response) =>
+      response.status === 'fulfilled' ? [response.value] : [],
+    );
+    expect(committed.map(({ replayed }) => replayed).sort()).toEqual([
+      false,
+      true,
+    ]);
+    expect(committed[0].review).toEqual(committed[1].review);
+
+    await Promise.all([
+      rejects(
+        reviews.review({ employeeId: OTHER }, faq.id, decision, KEY(2)),
+        400,
+        'INVALID_INPUT',
+      ),
+      rejects(
+        reviews.review({ employeeId: EMP }, other.id, decision, KEY(2)),
+        400,
+        'INVALID_INPUT',
+      ),
+    ]);
+    const reader = await pool.connect();
+    try {
+      const { rows } = await reader.query(
+        `SELECT f.id, f.version, r.status, r.note, r.employee_id
+           FROM helpdesk_faqs f LEFT JOIN helpdesk_faq_reviews r ON r.faq_id = f.id
+          WHERE f.id = ANY($1::uuid[]) ORDER BY f.id = $2 DESC`,
+        [[faq.id, other.id], faq.id],
+      );
+      expect(rows).toEqual([
+        {
+          id: faq.id,
+          version: faq.version,
+          status: 'needs_change',
+          note: decision.note,
+          employee_id: EMP,
+        },
+        {
+          id: other.id,
+          version: other.version,
+          status: null,
+          note: null,
+          employee_id: null,
+        },
+      ]);
+    } finally {
+      reader.release();
+    }
+  });
+
   it('filters the queue by status and counts all three, archived cards left out', async () => {
     const { faqs, reviews } = services();
     const a = await card(1);
@@ -267,6 +357,34 @@ describeDb('FAQ review (PostgreSQL)', () => {
       400,
       'INVALID_INPUT',
     );
+  });
+
+  it('keeps the queue filter, counters and decisions on one read during a concurrent review', async () => {
+    const { reviews, faqs } = services();
+    const faq = await card(1);
+    const repository = createPgFaqReviewRepository(db, db.withTransaction);
+    const duringReview = createFaqReviewService({
+      faqs,
+      reviews: {
+        ...repository,
+        async queue(filter) {
+          const page = await repository.queue(filter);
+          await reviews.review({ employeeId: EMP }, faq.id, {
+            status: 'ok',
+            version: faq.version,
+          });
+          return page;
+        },
+      },
+    });
+
+    const first = await duringReview.queue({ status: 'unreviewed' });
+    expect(first.faqs.map(({ id }) => id)).toEqual([faq.id]);
+    expect(first.counts).toEqual({ unreviewed: 1, ok: 0, needs_change: 0 });
+    expect(first.reviews[faq.id].status).toBe('unreviewed');
+    const next = await reviews.queue({ status: 'unreviewed' });
+    expect(next.faqs).toEqual([]);
+    expect(next.counts).toEqual({ unreviewed: 0, ok: 1, needs_change: 0 });
   });
 
   it('builds one timeline: field changes per version, placements and reviews, newest first, with names', async () => {

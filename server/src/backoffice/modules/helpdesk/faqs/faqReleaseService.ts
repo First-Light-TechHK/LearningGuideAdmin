@@ -197,9 +197,12 @@ export function createPgFaqReleaseSource(
     async current() {
       const head = await graph.published();
       if (!head) return null;
-      if (cache?.id === head.id) return cache.release;
+      if (cache?.id === head.id && cache.release.version === head.version)
+        return cache.release;
       const row = await graph.release(head.version);
-      if (!row || row.id !== head.id) return null;
+      // null means no release yet and would allow reading the working copy.
+      if (!row?.snapshot || row.id !== head.id || row.version !== head.version)
+        throw new Error('Published FAQ snapshot unavailable');
       cache = {
         id: head.id,
         release: {
@@ -641,20 +644,7 @@ export function createFaqReleaseService(
           'FAQ_RELEASE_NOT_PUBLISHED',
           'Only a release that was published before can be rolled back to',
         );
-      const current = await publishedRelease();
-      if (
-        current &&
-        (current.version === target.version ||
-          current.sourceVersion === target.version)
-      )
-        return { release: summary(current, current.version), created: false };
       const checks = checkFaqGraph(target.snapshot);
-      if (!checks.passed)
-        throw new HelpdeskError(
-          409,
-          'FAQ_RELEASE_CHECKS_FAILED',
-          'That release no longer passes the graph checks',
-        );
       const report: FaqReleaseEvalReport = {
         kind: 'rollback',
         passed: true,
@@ -665,17 +655,28 @@ export function createFaqReleaseService(
         sourceVersion: target.version,
         sourceReport: target.evalReport,
       };
-      const { release: inserted } = await graph.insertRelease({
+      const result = await graph.rollbackRelease({
         snapshot: target.snapshot,
         snapshotHash: target.snapshotHash,
         checks,
-        status: 'draft',
         evalReport: report,
         sourceVersion: target.version,
         employeeId: actor.employeeId,
-        dedupe: false,
       });
-      return { release: await publish(actor, inserted.version), created: true };
+      if (!result)
+        throw new HelpdeskError(
+          409,
+          'FAQ_RELEASE_CHECKS_FAILED',
+          'That release no longer passes the graph checks',
+        );
+      if (result.created) {
+        indexVectors(result.release.version);
+        changed();
+      }
+      return {
+        release: summary(result.release, result.release.version),
+        created: result.created,
+      };
     },
   };
 }

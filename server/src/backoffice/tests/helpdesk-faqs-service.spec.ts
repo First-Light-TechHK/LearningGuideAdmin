@@ -1,3 +1,9 @@
+import { HelpdeskSuggestService } from '../../ai/helpdesk/helpdesk-suggest.service';
+import { createMemoryAgentEventLog } from '../../ai/helpdesk/trace/agent-event.store';
+import { createHelpdeskQaSource } from '../modules/helpdesk/faqs/faqQaSource';
+import { freezeNode } from '../modules/helpdesk/faqs/faqRelease';
+import { createPgFaqReleaseSource } from '../modules/helpdesk/faqs/faqReleaseService';
+import { createPgFaqReviewRepository } from '../modules/helpdesk/faqs/faqReview';
 import type { SessionEmployee } from '../contracts/employee';
 import type { HelpdeskFaq } from '../modules/helpdesk/faqs/faqContracts';
 import {
@@ -823,5 +829,147 @@ describe('FAQs: v5 question-tree node fields (graph design §2.1)', () => {
     expect((await service.published({ locale: 'en-GB' })).body.faqs).toEqual(
       [],
     );
+  });
+});
+
+describe('FAQ publication and staff review boundaries', () => {
+  function versionedSource() {
+    const card = faq();
+    const edition = (version: number) => ({
+      ...card,
+      answerEn: 'Edition ' + version,
+    });
+    let current = 0;
+    const qa = createHelpdeskQaSource({
+      repository: {
+        ...createMemoryFaqRepository(),
+        getPublished: (_, scope) =>
+          Promise.resolve(edition(scope?.release ?? 0)),
+      },
+      releases: {
+        current: () => {
+          const version = ++current;
+          return Promise.resolve({
+            version,
+            publishedAt: card.updatedAt,
+            snapshot: {
+              nodes: [freezeNode(edition(version))],
+              edges: [],
+              phrasings: [],
+            },
+          });
+        },
+      },
+      liveEdges: () => Promise.resolve([]),
+    });
+    return { qa, card, edition, currentVersion: () => current };
+  }
+
+  it('pins the FAQ content and version for one turn in either language', async () => {
+    const { qa, card, edition, currentVersion } = versionedSource();
+    for (const version of [1, 2]) {
+      const turn = qa.forTurn!();
+      const [release, english, chinese] = await Promise.all([
+        turn.releaseVersion?.(),
+        turn.findPublished(card.id, 'en-GB'),
+        turn.findPublished(card.id, 'zh-CN'),
+      ]);
+      expect(release).toBe(version);
+      expect(english?.answer).toBe(edition(version).answerEn);
+      expect(chinese?.answer).toBe(card.answerZh);
+      expect(currentVersion()).toBe(version);
+    }
+  });
+
+  it('reads a single published edition for a chip, its receipt and log, then sees the next edition', async () => {
+    const { qa, card, edition, currentVersion } = versionedSource();
+    const recorded: (number | null | undefined)[] = [];
+    const service = new HelpdeskSuggestService({
+      qa,
+      env: () => ({ HELPDESK_RERANK_MODEL: 'off' }),
+      runner: { run: jest.fn() },
+      rateLimit: { tryHit: () => Promise.resolve(true) },
+      events: createMemoryAgentEventLog(),
+      log: {
+        record(entry) {
+          recorded.push(entry.turn?.releaseVersion);
+          return Promise.resolve();
+        },
+        setOutcome: jest.fn(),
+        purgeQueryText: () => Promise.resolve(0),
+      },
+    });
+    try {
+      for (const version of [1, 2]) {
+        const result = await service.suggest({
+          learnerId: 'learner',
+          locale: 'en-GB',
+          source: 'chip',
+          faqId: card.id,
+          context: {},
+        });
+        expect(result.releaseVersion).toBe(version);
+        expect(result.suggestion?.answer).toBe(edition(version).answerEn);
+        expect(recorded.at(-1)).toBe(version);
+        expect(currentVersion()).toBe(version);
+      }
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it('does not expose working content when a published snapshot is unavailable', async () => {
+    const card = faq();
+    const releases = createPgFaqReleaseSource({
+      published: () =>
+        Promise.resolve({ version: 1, id: 'v1', publishedAt: card.updatedAt }),
+      release: () => Promise.resolve(null),
+    });
+    const qa = createHelpdeskQaSource({
+      releases,
+      repository: createMemoryFaqRepository([card]),
+      liveEdges: () => Promise.resolve([]),
+    });
+    await expect(qa.findPublished(card.id, 'en-GB')).rejects.toThrow();
+  });
+
+  it('replays only the same staff decision on the same FAQ edition', async () => {
+    const card = faq();
+    const input = {
+      faqId: card.id,
+      version: card.version,
+      status: 'needs_change' as const,
+      note: 'Clarify the instructions',
+      employeeId: employee.employeeId,
+      idempotencyKey: '0192aaaa-0000-7000-8000-000000000003',
+    };
+    const row = {
+      faq_id: input.faqId,
+      faq_version: input.version,
+      version: input.version,
+      status: input.status,
+      note: input.note,
+      employee_id: input.employeeId,
+      at: card.updatedAt,
+    };
+    const repo = createPgFaqReviewRepository(undefined, (work) =>
+      work({ query: () => Promise.resolve({ rows: [row] }) }),
+    );
+    await expect(repo.record(input)).resolves.toMatchObject({
+      ok: true,
+      replayed: true,
+    });
+    for (const change of [
+      { status: 'ok' as const },
+      { note: 'Change it again' },
+      { version: card.version + 1 },
+      { employeeId: '0192aaaa-0000-7000-8000-000000000002' },
+      { faqId: faq().id },
+    ]) {
+      await expect(repo.record({ ...input, ...change })).rejects.toMatchObject({
+        status: 400,
+        code: 'INVALID_INPUT',
+      });
+    }
   });
 });

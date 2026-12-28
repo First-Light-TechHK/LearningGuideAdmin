@@ -282,6 +282,78 @@ const RELEASE_NODE_RECORD = `id uuid, key text, type text, entry boolean, catego
   popular boolean, "popularRank" int, "questionEn" text, "answerEn" text, "questionZh" text, "answerZh" text,
   keywords text[], signals text[], version int, "updatedAt" timestamptz, "phrasingText" text`;
 
+async function insertReleaseRows(
+  client: SqlClient,
+  release: Omit<NewRelease, 'dedupe'>,
+): Promise<FaqReleaseRow> {
+  const next = await client.query(
+    'SELECT COALESCE(max(version), 0) + 1 AS v FROM helpdesk_faq_releases',
+  );
+  const version = Number(next.rows[0].v);
+  const { rows } = await client.query(
+    `INSERT INTO helpdesk_faq_releases
+       (id, version, status, snapshot, snapshot_hash, checks, eval_report, source_version,
+        created_by)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, $8, $9)
+     RETURNING ${RELEASE_COLUMNS}`,
+    [
+      uuidv7(),
+      version,
+      release.status,
+      JSON.stringify(release.snapshot),
+      release.snapshotHash,
+      JSON.stringify(release.checks),
+      release.evalReport === null
+        ? null
+        : JSON.stringify(release.evalReport),
+      release.sourceVersion,
+      release.employeeId,
+    ],
+  );
+  const phrasingText = new Map<string, string[]>();
+  for (const phrasing of release.snapshot.phrasings) {
+    const list = phrasingText.get(phrasing.faqId) ?? [];
+    list.push(phrasingSearchText(phrasing.text));
+    phrasingText.set(phrasing.faqId, list);
+  }
+  const records = release.snapshot.nodes.map((node) => ({
+    ...node,
+    phrasingText: (phrasingText.get(node.id) ?? []).join('\n'),
+  }));
+  await client.query(
+    `INSERT INTO helpdesk_faq_release_nodes
+       (release_version, id, key, node_type, entry, category, popular, popular_rank,
+        question_en, answer_en, question_zh, answer_zh, keywords, signals, version,
+        created_at, updated_at, phrasing_text)
+     SELECT $1, n.id, n.key, n.type, n.entry, n.category, n.popular, n."popularRank",
+            n."questionEn",
+            n."answerEn", n."questionZh", n."answerZh", COALESCE(n.keywords, '{}'),
+            COALESCE(n.signals, '{}'), COALESCE(n.version, 1),
+            COALESCE(n."updatedAt", now()), COALESCE(n."updatedAt", now()),
+            COALESCE(n."phrasingText", '')
+       FROM jsonb_to_recordset($2::jsonb) AS n(${RELEASE_NODE_RECORD})`,
+    [version, JSON.stringify(records)],
+  );
+  return toRelease(rows[0]);
+}
+
+async function promoteRelease(
+  client: SqlClient,
+  version: number,
+  employeeId: string | null,
+): Promise<FaqReleaseRow> {
+  await client.query(
+    `UPDATE helpdesk_faq_releases SET status = 'superseded' WHERE status = 'published'`,
+  );
+  const { rows } = await client.query(
+    `UPDATE helpdesk_faq_releases
+        SET status = 'published', published_by = $2, published_at = clock_timestamp()
+      WHERE version = $1 RETURNING ${RELEASE_COLUMNS}`,
+    [version, employeeId],
+  );
+  return toRelease(rows[0]);
+}
+
 export function createPgFaqGraphRepository(db: SqlDb = defaultDb) {
   async function edgeFor(
     client: SqlClient,
@@ -721,55 +793,10 @@ export function createPgFaqGraphRepository(db: SqlDb = defaultDb) {
           if (same.rows.length > 0)
             return { release: toRelease(same.rows[0]), created: false };
         }
-        const next = await client.query(
-          'SELECT COALESCE(max(version), 0) + 1 AS v FROM helpdesk_faq_releases',
-        );
-        const version = Number(next.rows[0].v);
-        const { rows } = await client.query(
-          `INSERT INTO helpdesk_faq_releases
-             (id, version, status, snapshot, snapshot_hash, checks, eval_report, source_version,
-              created_by)
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, $8, $9)
-           RETURNING ${RELEASE_COLUMNS}`,
-          [
-            uuidv7(),
-            version,
-            release.status,
-            JSON.stringify(release.snapshot),
-            release.snapshotHash,
-            JSON.stringify(release.checks),
-            release.evalReport === null
-              ? null
-              : JSON.stringify(release.evalReport),
-            release.sourceVersion,
-            release.employeeId,
-          ],
-        );
-        const phrasingText = new Map<string, string[]>();
-        for (const phrasing of release.snapshot.phrasings) {
-          const list = phrasingText.get(phrasing.faqId) ?? [];
-          list.push(phrasingSearchText(phrasing.text));
-          phrasingText.set(phrasing.faqId, list);
-        }
-        const records = release.snapshot.nodes.map((node) => ({
-          ...node,
-          phrasingText: (phrasingText.get(node.id) ?? []).join('\n'),
-        }));
-        await client.query(
-          `INSERT INTO helpdesk_faq_release_nodes
-             (release_version, id, key, node_type, entry, category, popular, popular_rank,
-              question_en, answer_en, question_zh, answer_zh, keywords, signals, version,
-              created_at, updated_at, phrasing_text)
-           SELECT $1, n.id, n.key, n.type, n.entry, n.category, n.popular, n."popularRank",
-                  n."questionEn",
-                  n."answerEn", n."questionZh", n."answerZh", COALESCE(n.keywords, '{}'),
-                  COALESCE(n.signals, '{}'), COALESCE(n.version, 1),
-                  COALESCE(n."updatedAt", now()), COALESCE(n."updatedAt", now()),
-                  COALESCE(n."phrasingText", '')
-             FROM jsonb_to_recordset($2::jsonb) AS n(${RELEASE_NODE_RECORD})`,
-          [version, JSON.stringify(records)],
-        );
-        return { release: toRelease(rows[0]), created: true };
+        return {
+          release: await insertReleaseRows(client, release),
+          created: true,
+        };
       });
     },
 
@@ -895,21 +922,44 @@ export function createPgFaqGraphRepository(db: SqlDb = defaultDb) {
           release.status === 'draft' ? ready(release, published) : 'not_ready';
         if (readiness === 'not_ready') return { kind: 'not_ready', release };
         if (readiness === 'stale') return { kind: 'stale', release, published };
-        const old = await client.query(
-          `UPDATE helpdesk_faq_releases SET status = 'superseded'
-            WHERE status = 'published' RETURNING version`,
-        );
-        const { rows } = await client.query(
-          `UPDATE helpdesk_faq_releases
-              SET status = 'published', published_by = $2, published_at = clock_timestamp()
-            WHERE version = $1 RETURNING ${RELEASE_COLUMNS}`,
-          [version, employeeId],
-        );
         return {
           kind: 'published',
-          release: toRelease(rows[0]),
-          previous: old.rows.length > 0 ? Number(old.rows[0].version) : null,
+          release: await promoteRelease(client, version, employeeId),
+          previous: published,
         };
+      });
+    },
+
+    /** 同一事务内去重、复制检索行并切换上线版本。 */
+    rollbackRelease(
+      release: Omit<NewRelease, 'dedupe' | 'status' | 'sourceVersion'> & {
+        sourceVersion: number;
+      },
+    ): Promise<{ release: FaqReleaseRow; created: boolean } | null> {
+      return db.withTransaction(async (client) => {
+        await client.query(RELEASE_LOCK);
+        const { rows } = await client.query(
+          `SELECT ${RELEASE_COLUMNS} FROM helpdesk_faq_releases WHERE status = 'published'`,
+        );
+        if (rows.length > 0) {
+          const live = toRelease(rows[0]);
+          if (
+            live.version === release.sourceVersion ||
+            live.sourceVersion === release.sourceVersion
+          )
+            return { release: live, created: false };
+        }
+        if (!release.checks.passed) return null;
+        const inserted = await insertReleaseRows(client, {
+          ...release,
+          status: 'draft',
+        });
+        const published = await promoteRelease(
+          client,
+          inserted.version,
+          release.employeeId,
+        );
+        return { release: published, created: true };
       });
     },
   };

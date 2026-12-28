@@ -184,6 +184,16 @@ export function createHelpdeskQaSource(
   }
 
   return {
+    forTurn() {
+      // Share even a missing release or a failed read, but only for this turn.
+      let release: ReturnType<FaqReleaseSource['current']> | undefined;
+      return createHelpdeskQaSource({
+        ...deps,
+        repository,
+        releases: { current: () => (release ??= deps.releases.current()) },
+      });
+    },
+
     async releaseVersion() {
       return (await deps.releases.current())?.version ?? null;
     },
