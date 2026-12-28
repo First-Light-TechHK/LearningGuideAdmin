@@ -28,6 +28,7 @@ import { runEchoMotion } from './course-editor/versionMotion';
 import { CourseInfoSection } from './course-editor/CourseInfoSection';
 import { acceptCourseDetail, recordStudyReceipt, type EditorView, type RevisionRecheck } from './course-editor/drafts/studyReadback';
 import type { StudyResult, StudySave } from './course-editor/drafts/studySave';
+import { VideoUploadScope } from './course-editor/LessonVideoList';
 import { CourseContentSection } from './course-editor/CourseContentSection';
 import { CourseTrialSection } from './course-editor/CourseTrialSection';
 import { CourseVersionsSection } from './course-editor/CourseVersionsSection';
@@ -86,13 +87,13 @@ export function CourseEditorPage() {
     setToast(message ? { kind: 'success', text: message } : null);
   }, []);
   const reportFailure = useCallback(
-    (action: string, result: ApiFailure) => {
+    (action: string, result: ApiFailure, batchHasStale = false) => {
       setNotice('');
       const text = courseFailureNotice(locale, action, result, employeeId);
       setToast({ kind: 'error', text });
       setFailure({
         text,
-        stale: isStale(result) || failureNeedsReload(result),
+        stale: batchHasStale || isStale(result) || failureNeedsReload(result),
       });
     },
     [locale, employeeId],
@@ -376,7 +377,7 @@ export function CourseEditorPage() {
 
   return (
     <FailureProvider value={reportFailure}>
-    <section className="card cardGrow course-ui-page" data-testid="course-editor-page">
+    <section className="card cardGrow course-ui-page" data-testid="course-editor-page" data-preserve-on-update="true">
       <header className="course-ui-head">
         <div className="course-ui-headMain">
           <nav className="course-ui-crumb" aria-label={t(locale as Locale, 'course.ui.header.breadcrumb')}>
@@ -530,7 +531,9 @@ export function CourseEditorPage() {
       <div className="course-ui-panel" data-course-tab-panel data-testid={`course-tab-panel-${tab}`}>
         <div style={{ display: 'contents' }} inert={tab === 'trial' ? !canManageCommerce : tab === 'versions' ? false : !canEdit}>
           {tab === 'info' && <CourseInfoSection locale={locale} course={course} categories={localizedCategories} busy={publicationBlocked} setBusy={setBusy} onReload={load} onNotice={showNotice} onNext={() => setTab('content')} canEdit={canEdit} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} />}
-          {tab === 'content' && <CourseContentSection beginContentWrite={beginContentWrite} studyHead={studyHead} onStudySaved={confirmStudy} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          <VideoUploadScope key={JSON.stringify([employeeId, courseId])}>
+            {tab === 'content' && <CourseContentSection beginContentWrite={beginContentWrite} studyHead={studyHead} onStudySaved={confirmStudy} locale={locale} course={course} activeLessonId={activeLessonId} setActiveLessonId={setActiveLessonId} contentLanguage={contentLanguage} issueFocus={issueFocus} onIssueFocused={clearIssueFocus} busy={busy} setBusy={setBusy} onReload={load} onNotice={showNotice} canEdit={canEdit} />}
+          </VideoUploadScope>
           {tab === 'trial' && trial && <CourseTrialSection canManage={canManageCommerce} locale={locale} courseId={course.id} trial={trial} course={course} busy={publicationBlocked} setBusy={setBusy} onReload={load} onNotice={showNotice} contentLanguage={contentLanguage} />}
           {tab === 'versions' && <CourseVersionsSection locale={locale} course={course} selectedContentLanguage={selectedContentLanguage} versions={versions} history={history} historyPage={historyPage} setHistoryPage={setHistoryPage} busy={publicationBlocked} setBusy={setBusy} onReload={loadVoid} onNotice={showNotice} onNavigateToIssue={navigateToIssue} />}
         </div>

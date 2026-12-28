@@ -1,10 +1,10 @@
 import { courseText } from '../../lib/i18n/courseText';
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { UploadProgress } from '../../components/UploadProgress';
 import { boRequest } from '../../lib/api';
 import { lessonVideoFailure } from './lessonVideoFailure';
 import { attachLessonVideo, type LessonVideoListState, type LessonVideoSegment } from '../../lib/lessonVideoList';
-import { formatBytes, uploadMediaInChunks } from '../../lib/upload';
+import { cancelMediaUpload, formatBytes, uploadMediaInChunks } from '../../lib/upload';
 import { buttonStyle, dangerBtn, fmtDuration, languageLabel } from './shared-utils';
 
 type Upload = {
@@ -14,12 +14,51 @@ type Upload = {
   pct: number;
   error?: string;
   resumeSessionId?: string;
+  cancelSessionId?: string;
+  checkingCancel?: boolean;
   assetId?: string;
   originalAssetId?: string;
   refreshBeforeRetry?: boolean;
   segmentId?: string;
   replaceId?: string;
 };
+
+// One volatile queue per lesson and language within this editor only.
+// No browser storage, file serialization or automatic upload on return.
+function createQueue() {
+  let rows: Upload[] = [];
+  const listeners = new Set<() => void>();
+  return {
+    get current() { return rows; },
+    read: () => rows,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => { listeners.delete(notify); };
+    },
+    replace(next: Upload[]) {
+      // Keep completed positions only while an earlier item can be retried.
+      rows = next.every(row => row.phase === 'done') ? [] : next;
+      listeners.forEach(notify => notify());
+    },
+  };
+}
+
+type Queue = ReturnType<typeof createQueue>;
+const UploadScope = createContext<((identity: string) => Queue) | null>(null);
+
+export function VideoUploadScope({ children }: { children: ReactNode }) {
+  const [lookup] = useState(() => {
+    const queues = new Map<string, Queue>();
+    return (key: string) => {
+      const existing = queues.get(key);
+      if (existing) return existing;
+      const queue = createQueue();
+      queues.set(key, queue);
+      return queue;
+    };
+  });
+  return <UploadScope.Provider value={lookup}>{children}</UploadScope.Provider>;
+}
 
 type VideoWrite = { acknowledge: (revision: number) => void; finish: (refreshed: boolean) => void };
 
@@ -40,7 +79,9 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   const target = { lesson: lessonCode, language: languageLabel(locale, language) };
   const accept = 'video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm';
   const [state, setState] = useState<LessonVideoListState | null>(null);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  const lookup = useContext(UploadScope);
+  const [jobs] = useState(() => lookup?.(JSON.stringify([courseId, lessonId, language])) ?? createQueue());
+  const uploads = useSyncExternalStore(jobs.subscribe, jobs.read);
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [refreshFailed, setRefreshFailed] = useState(false);
@@ -48,7 +89,6 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   useEffect(() => { setRefreshFailed(false); }, [courseRevision]);
   const [working, setWorking] = useState(false);
   const list = useRef<LessonVideoListState | null>(null);
-  const jobs = useRef<Upload[]>([]);
   const active = useRef<AbortController | null>(null);
   const handling = useRef(false);
   const mounted = useRef(true);
@@ -97,12 +137,20 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
   }, [endpoint, language]);
 
   function setJobs(next: Upload[]) {
-    jobs.current = next;
-    if (mounted.current) setUploads(next);
+    jobs.replace(next);
   }
 
   function mark(id: string, changes: Partial<Upload>) {
     setJobs(jobs.current.map((row) => row.id === id ? { ...row, ...changes } : row));
+  }
+
+  function trackCancellation(id: string, sessionId: string, confirmation: Promise<boolean>) {
+    mark(id, { phase: 'cancelled', cancelSessionId: sessionId, checkingCancel: true });
+    void confirmation.catch(() => false).then((confirmed) => {
+      // A delayed DELETE must not replace the status of a new upload.
+      if (jobs.current.find(row => row.id === id)?.cancelSessionId !== sessionId) return;
+      mark(id, { cancelSessionId: confirmed ? undefined : sessionId, checkingCancel: false });
+    });
   }
 
   async function persist(segments: Array<{ id?: string; assetId: string }>, write?: VideoWrite, jobId?: string) {
@@ -179,15 +227,19 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
               },
             });
             active.current = null;
-            if (!mounted.current) break;
             if (!response.success) {
-              if (response.cancelled) { mark(id, { phase: 'cancelled' }); continue; }
+              if (response.cancelled) {
+                trackCancellation(id, response.sessionId, response.confirmation);
+                continue;
+              }
               mark(id, { resumeSessionId: response.resumeSessionId });
               throw new Error(lessonVideoFailure(locale, response.stage, target, response.failure));
             }
             assetId = response.data.id;
           }
           mark(id, { phase: 'saving', assetId, resumeSessionId: undefined });
+          // A delayed completion can offer a retry in its own context only.
+          if (!mounted.current) break;
           const prior = list.current?.segments ?? [];
           if (row.replaceId && prior.find((part) => part.id === row.replaceId)?.assetId !== row.originalAssetId) {
             throw new Error(courseText(locale, 'course.lessonVideo.listChanged'));
@@ -206,6 +258,17 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
       }
       if (saved && mounted.current) refreshed = await refreshCourse();
     } finally {
+      if (!mounted.current) {
+        setJobs(jobs.current.map(row => {
+          if (!targets.includes(row.id)) return row;
+          if (row.phase === 'queued') return { ...row, phase: 'cancelled' };
+          if (row.phase === 'saving') return {
+            ...row, phase: 'failed', refreshBeforeRetry: true,
+            error: courseText(locale, 'course.lessonVideo.reviewLink'),
+          };
+          return row;
+        }));
+      }
       write?.finish(refreshed && !jobs.current.some(row => row.assetId && row.phase === 'failed'));
       handling.current = false;
       if (mounted.current) setWorking(false);
@@ -247,7 +310,8 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
     void modify(ordered);
   }
 
-  const locked = disabled || working || !state;
+  const locked = disabled || working || !state ||
+    uploads.some(row => row.phase === 'uploading' || row.phase === 'processing' || row.phase === 'saving');
   // Keep visually hidden inputs inside the lesson's scroll panel.
   const fileLabelStyle = { ...buttonStyle, position: 'relative' as const, opacity: locked ? 0.6 : 1 };
   const segments = state?.segments ?? [];
@@ -291,15 +355,21 @@ export function LessonVideoList({ courseId, lessonId, lessonCode, language, loca
         {segments.length > 0 && courseText(locale, 'course.lessonVideo.lessonDurationDuration', { duration: String(fmtDuration(segments.some((item) => item.durationSeconds === null) ? null : segments.reduce((sum, item) => sum + (item.durationSeconds ?? 0), 0))) })}
       </p>
       {uploads.filter((row) => row.phase !== 'done').map((row) => <div key={row.id} data-testid="lesson-video-upload">
-        <UploadProgress tone={row.phase === 'failed' ? 'error' : row.phase === 'cancelled' ? 'muted' : 'active'}
+        <UploadProgress tone={row.phase === 'failed' || (row.cancelSessionId && !row.checkingCancel) ? 'error' : row.phase === 'cancelled' ? 'muted' : 'active'}
           title={row.file.name} pct={row.phase === 'uploading' ? row.pct : undefined}
           detail={row.error ?? (row.phase === 'processing' ? courseText(locale, 'course.lessonVideo.processing')
             : row.phase === 'saving' ? courseText(locale, 'course.lessonVideo.savingLesson')
+            : row.checkingCancel ? courseText(locale, 'course.lessonVideo.cancelChecking')
+            : row.cancelSessionId ? courseText(locale, 'course.lessonVideo.cancelUnknown')
             : row.phase === 'cancelled' ? courseText(locale, 'course.lessonVideo.cancelled') : undefined)}
           onCancel={row.phase === 'uploading' ? () => active.current?.abort() : row.phase === 'queued' ? () => mark(row.id, { phase: 'cancelled' }) : undefined}
           cancelLabel={courseText(locale, 'course.lessonVideo.cancelUpload')} />
-        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined }); void run([row.id]); }}>
-          {courseText(locale, row.assetId ? 'course.lessonVideo.retryLink' : row.resumeSessionId ? 'course.lessonVideo.retryConfirm' : 'course.lessonVideo.retry')}
+        {row.cancelSessionId && !row.checkingCancel && <button type="button" style={buttonStyle} disabled={locked} onClick={() => {
+          const session = row.cancelSessionId;
+          if (session) trackCancellation(row.id, session, cancelMediaUpload(courseId, session));
+        }}>{courseText(locale, 'course.lessonVideo.retryCancel')}</button>}
+        {(row.phase === 'failed' || row.phase === 'cancelled') && <button type="button" style={buttonStyle} disabled={locked} onClick={() => { mark(row.id, { phase: 'queued', pct: 0, error: undefined, cancelSessionId: undefined, checkingCancel: false }); void run([row.id]); }}>
+          {courseText(locale, row.cancelSessionId ? 'course.lessonVideo.startAgain' : row.assetId ? 'course.lessonVideo.retryLink' : row.resumeSessionId ? 'course.lessonVideo.retryConfirm' : 'course.lessonVideo.retry')}
         </button>}
       </div>)}
     </section>
