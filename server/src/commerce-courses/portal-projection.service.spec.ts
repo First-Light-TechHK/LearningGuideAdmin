@@ -634,6 +634,27 @@ describe('published Study & Exploration visibility', () => {
     expect(preview?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([incomplete.id, complete.id]);
   });
 
+  it('lists trial lesson IDs from the same publication as the projected syllabus', async () => {
+    const { service, row, snapshot, complete, incomplete } = legacyProjectionFixture();
+    snapshot.visibleStudyLessonIds = [complete.id];
+    Object.assign(row, {
+      trialEnabled: true,
+      trialRows: [complete.id, incomplete.id, 'draft-only'].map((lessonId) => ({
+        lessonId,
+        status: 'READY',
+      })),
+    });
+
+    const current = await service.getCourseById(row.id);
+    expect(current?.trial).toEqual({ enabled: true, lessonIds: [complete.id] });
+    expect(current?.sections[0].lessons.map(({ id, isPublic }) => ({ id, isPublic })))
+      .toEqual([{ id: complete.id, isPublic: true }]);
+
+    const preview = await service.getPreviewCourse(row.id, row.liveVersionId);
+    expect(preview?.trial.lessonIds).toEqual([complete.id, incomplete.id]);
+    expect(preview?.sections[0].lessons.map(({ id }) => id)).toEqual([incomplete.id, complete.id]);
+  });
+
   it.each([
     'long lesson title',
     'long exhibit source',

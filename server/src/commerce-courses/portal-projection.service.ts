@@ -1,7 +1,12 @@
 import { professorCredit } from './course-credits';
 import { applicationQuestions } from './application-questions';
 import { createHash } from 'node:crypto';
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  PreconditionFailedException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   captureVersionSnapshot,
@@ -22,6 +27,14 @@ import { parseTextStructure } from './text-structure';
 import { learnerSnapshot } from './published-applications';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
+
+type PublishedMediaIndex = { coverAssetId?: string | null } & (
+  | { assetIds: ReadonlySet<string> }
+  | { assetError: unknown }
+);
+
+const MAX_MEDIA_VERSIONS = 64;
+const MAX_RETAINED_MEDIA_IDS = 4096;
 
 function validApplicationSource(definition: SnapshotUnderstanding) {
   const test = definition.applicationTest;
@@ -373,7 +386,54 @@ export class PortalProjectionService {
     };
   }
 
-  async getCoverBytes(courseId: string, enrolledAudience = false) {
+  // Only immutable publication content is retained. The live course and
+  // storage location must be resolved again for every segment and cover.
+  private readonly mediaIndexes = new Map<string, Promise<PublishedMediaIndex | null>>();
+
+  private publishedMediaIndex(courseId: string, versionId: string) {
+    const key = JSON.stringify([courseId, versionId]);
+    const cached = this.mediaIndexes.get(key);
+    if (cached) return cached;
+
+    const pending = this.prisma.courseVersion.findFirst({
+      where: { id: versionId, courseId },
+      select: { snapshotData: true },
+    }).then<PublishedMediaIndex | null>(version => {
+      const snapshot = version?.snapshotData;
+      if (!isVersionSnapshot(snapshot)) return null;
+      const coverAssetId = Object.hasOwn(snapshot.course, 'coverAssetId')
+        ? snapshotCoverAssetId(snapshot, null)
+        : undefined;
+      try {
+        return {
+          coverAssetId,
+          assetIds: new Set(snapshotAssetIds(learnerSnapshot(snapshot), courseId)),
+        };
+      } catch (assetError) {
+        // A damaged lesson can prevent asset discovery without invalidating
+        // an otherwise readable cover. Preserve that distinction.
+        return { coverAssetId, assetError };
+      }
+    });
+    if (this.mediaIndexes.size >= MAX_MEDIA_VERSIONS) {
+      const oldest = this.mediaIndexes.keys().next();
+      if (!oldest.done) this.mediaIndexes.delete(oldest.value);
+    }
+    this.mediaIndexes.set(key, pending);
+    const forget = () => {
+      if (this.mediaIndexes.get(key) === pending) this.mediaIndexes.delete(key);
+    };
+    void pending.then(index => {
+      if (!index || 'assetError' in index || index.assetIds.size > MAX_RETAINED_MEDIA_IDS) forget();
+    }, forget);
+    return pending;
+  }
+
+  private async publishedMediaCourse(
+    courseId: string,
+    enrolledAudience: boolean,
+    expectedVersionId?: string,
+  ) {
     const course = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: {
@@ -388,41 +448,71 @@ export class PortalProjectionService {
       !canProjectLiveStatus(course.liveStatus, enrolledAudience) ||
       course.archivedAt ||
       !course.liveVersionId
-    )
+    ) {
       return null;
-    const version = await this.prisma.courseVersion.findFirst({
-      where: { id: course.liveVersionId, courseId },
-      select: { snapshotData: true },
-    });
-    if (!version) return null;
-    const snapshot = version.snapshotData;
-    if (!isVersionSnapshot(snapshot)) return null;
-    return this.snapshotCover(courseId, snapshot, course.coverAssetId);
+    }
+    if (expectedVersionId !== undefined && course.liveVersionId !== expectedVersionId) {
+      throw new PreconditionFailedException('Published course media changed.');
+    }
+    return { ...course, liveVersionId: course.liveVersionId };
   }
 
-  async getMediaBytes(courseId: string, assetId: string, enrolledAudience = false) {
-    const course = await this.prisma.commerceCourse.findUnique({
-      where: { id: courseId },
-      select: { liveStatus: true, archivedAt: true, liveVersionId: true },
-    });
-    if (!course || !canProjectLiveStatus(course.liveStatus, enrolledAudience) || course.archivedAt || !course.liveVersionId)
-      return null;
-    const live = await this.prisma.courseVersion.findFirst({
-      where: { id: course.liveVersionId, courseId },
-      select: { snapshotData: true },
-    });
-    const snapshot = live?.snapshotData;
-    if (!isVersionSnapshot(snapshot) || !snapshotAssetIds(learnerSnapshot(snapshot), courseId).includes(assetId)) return null;
-    const asset = await this.prisma.courseMediaAsset.findFirst({
-      where: { id: assetId, courseId },
+  async getCoverBytes(
+    courseId: string,
+    enrolledAudience = false,
+    expectedVersionId?: string,
+  ) {
+    const course = await this.publishedMediaCourse(courseId, enrolledAudience, expectedVersionId);
+    if (!course) return null;
+    const index = await this.publishedMediaIndex(courseId, course.liveVersionId);
+    if (!index) return null;
+    const fallbackCover = index.coverAssetId === undefined;
+    const assetId = fallbackCover ? course.coverAssetId : index.coverAssetId;
+    if (!assetId) return null;
+    return this.optionalCoverRead(
+      () => this.publishedMediaAsset(courseId, assetId, course.liveVersionId, enrolledAudience, fallbackCover),
+      null,
+    );
+  }
+
+  async getMediaBytes(
+    courseId: string,
+    assetId: string,
+    enrolledAudience = false,
+    expectedVersionId?: string,
+  ) {
+    const course = await this.publishedMediaCourse(courseId, enrolledAudience, expectedVersionId);
+    if (!course) return null;
+    const index = await this.publishedMediaIndex(courseId, course.liveVersionId);
+    if (!index) return null;
+    if ('assetError' in index) throw index.assetError;
+    if (!index.assetIds.has(assetId)) return null;
+    return this.publishedMediaAsset(courseId, assetId, course.liveVersionId, enrolledAudience);
+  }
+
+  private publishedMediaAsset(
+    courseId: string,
+    assetId: string,
+    versionId: string,
+    enrolledAudience: boolean,
+    fallbackCover = false,
+  ) {
+    // The live pointer or visibility can change while loading the snapshot.
+    // Match them again in the same statement that returns the storage key.
+    return this.prisma.courseMediaAsset.findFirst({
+      where: {
+        id: assetId,
+        courseId,
+        course: {
+          liveVersionId: versionId,
+          archivedAt: null,
+          liveStatus: enrolledAudience ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE',
+          versions: { some: { id: versionId } },
+          ...(fallbackCover ? { coverAssetId: assetId } : {}),
+        },
+      },
       select: { storageKey: true, extension: true, size: true },
     });
-    if (!asset) return null;
-    return {
-      storageKey: asset.storageKey,
-      extension: asset.extension,
-      size: asset.size,
-    };
   }
 
   /** 预览媒体（草稿/指定版本）：只要课程未归档即可，不要求已 ONLINE。 */
@@ -608,16 +698,21 @@ export class PortalProjectionService {
       snapshot.course.localizations,
       snapshot.course.defaultContentLanguage,
     );
+    const lessons = snapshot.course.lessons.map(withReadableExhibits).sort(
+      (a, b) => a.sortOrder - b.sortOrder,
+    );
+    // Operations can configure trial lessons while the draft and the
+    // selected publication have different syllabuses.
+    const lessonIds = new Set(lessons.map((lesson) => lesson.id));
     const publicLessonIds = new Set(
       row.trialRows
-        .filter((trial) => row.trialEnabled && trial.status === 'READY')
+        .filter(
+          (trial) => row.trialEnabled && trial.status === 'READY' && lessonIds.has(trial.lessonId),
+        )
         .map((trial) => trial.lessonId),
     );
     const trialRowByLesson = new Map(
       row.trialRows.map((trial) => [trial.lessonId, trial]),
-    );
-    const lessons = snapshot.course.lessons.map(withReadableExhibits).sort(
-      (a, b) => a.sortOrder - b.sortOrder,
     );
     return {
       id: row.id,

@@ -94,8 +94,16 @@ export class PortalCoursesController {
   }
 
   @Get('media/:courseId/cover')
-  async cover(@Param('courseId') courseId: string, @Res() res: Response, @Query('audience') audience?: string) {
-    const media = await this.projection.getCoverBytes(courseId, audience === 'enrolled');
+  async cover(
+    @Param('courseId') courseId: string,
+    @Res() res: Response,
+    @Query('audience') audience?: string,
+    @Query('publishedVersion') expectedVersionId?: string,
+  ) {
+    const media = await this.projection.getCoverBytes(courseId, audience === 'enrolled', expectedVersionId);
+    if (media && expectedVersionId !== undefined) {
+      res.setHeader('X-LG-Published-Version', encodeURIComponent(expectedVersionId));
+    }
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new NotFoundException({
         code: 'COURSE_MEDIA_NOT_FOUND',
@@ -110,8 +118,12 @@ export class PortalCoursesController {
     @Param('assetId') assetId: string,
     @Res() res: Response,
     @Query('audience') audience?: string,
+    @Query('publishedVersion') expectedVersionId?: string,
   ) {
-    const media = await this.projection.getMediaBytes(courseId, assetId, audience === 'enrolled');
+    const media = await this.projection.getMediaBytes(courseId, assetId, audience === 'enrolled', expectedVersionId);
+    if (media && expectedVersionId !== undefined) {
+      res.setHeader('X-LG-Published-Version', encodeURIComponent(expectedVersionId));
+    }
     if (!media || !(await sendMedia(res, this.storage, media))) {
       throw new NotFoundException({
         code: 'COURSE_MEDIA_NOT_FOUND',
