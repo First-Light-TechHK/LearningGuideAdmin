@@ -2,7 +2,7 @@ import type {
   PackageLesson,
   PackageValidationIssue,
 } from './contracts/manifest';
-import { parseTextStructure, sameTextHeading } from './text-structure';
+import { importedHeadingCodes, parseTextStructure, sameTextHeading } from './text-structure';
 export { sameTextHeading } from './text-structure';
 
 /**
@@ -51,6 +51,13 @@ export function packageTextIssues(
         '.learningPoints',
       );
     }
+    // Older exports include the old text-run spacing. Validate one
+    // interpretation throughout; never combine partial matches by row.
+    const legacyTitles = headings.length > 0 && headings.every((h, i) =>
+      typeof points[i]?.heading === 'string' &&
+      sameTextHeading(h.legacyTitle ?? h.title, points[i].heading),
+    );
+    const codes = legacyTitles ? [] : importedHeadingCodes(headings, points);
     const seen = new Set<string>();
     for (const [index, point] of points.entries()) {
       const field = `.learningPoints[${index}]`;
@@ -74,7 +81,9 @@ export function packageTextIssues(
       if (
         typeof point?.heading !== 'string' ||
         (heading &&
-          (!sameTextHeading(heading.title, point.heading) ||
+          ((!legacyTitles &&
+            (!sameTextHeading(heading.title, point.heading) ||
+              (heading.legacyTitle !== undefined && codes[index] !== point.code))) ||
             (heading.code !== null && heading.code !== point.code)))
       ) {
         error(

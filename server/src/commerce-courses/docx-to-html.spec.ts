@@ -99,6 +99,35 @@ async function docxWithFonts(body: string): Promise<Buffer> {
 }
 
 describe('convertDocxToHtml', () => {
+  it('recognises a localized Heading 1 independently of its Word style ID', async () => {
+    const zip = await JSZip.loadAsync(await docxBytes());
+    zip.file(
+      'word/styles.xml',
+      '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+        '<w:style w:type="paragraph" w:styleId="1"><w:name w:val="标题 1"/></w:style>' +
+        '<w:style w:type="paragraph" w:styleId="2"><w:name w:val="标题 2"/></w:style>' +
+        '</w:styles>',
+    );
+    const paragraph = (id: string) =>
+      '<w:p><w:pPr><w:pStyle w:val="' + id + '"/></w:pPr>' +
+      '<w:r><w:rPr><w:b/></w:rPr><w:t>研究</w:t></w:r><w:r><w:t>方法</w:t></w:r></w:p>';
+    zip.file(
+      'word/document.xml',
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+        paragraph('1') + paragraph('1') + paragraph('2') +
+        '</w:body></w:document>',
+    );
+    const result = await convertDocxToHtml(await zip.generateAsync({ type: 'nodebuffer' }));
+    expect(result.headings.map((point) => point.title)).toEqual(['研究方法', '研究方法']);
+    expect(result.html).toContain('<h1><strong>研究</strong>方法</h1>');
+  });
+
+  it('keeps a formatted word intact in a native or promoted heading', () => {
+    const raw = '<h1><b>Intro</b>duction</h1><p><strong>2.1 Word<i>play</i></strong></p>';
+    expect(extractDocxHeadings(normalizeDocxHtml(raw, PROMOTE)).map((p) => p.title)).toEqual(['Introduction', 'Wordplay']);
+    expect(extractDocxHeadings(normalizeDocxHtml(raw)).map((p) => p.title)).toEqual(['Introduction']);
+  });
+
   it('turns only the Heading 1 style into an h1 for the editor', async () => {
     const result = await convertDocxToHtml(await docxBytes());
     expect(result.html).toContain('<h1>Real heading</h1>');
@@ -169,6 +198,16 @@ describe('extractDocxHeadings', () => {
   });
 });
 
+it('extracts bilingual Word H1 titles across inline runs without inserting spaces', () => {
+  expect(extractDocxHeadings(
+    '<h1>1.1 <strong>Intro</strong>duction</h1>' +
+    '<h1>1.2 中<em>文</em> 标题<br/>第二行</h1>',
+  )).toEqual([
+    { code: '1.1', title: 'Introduction' },
+    { code: '1.2', title: '中文 标题 第二行' },
+  ]);
+});
+
 describe('convertDocxToHtml course fonts', () => {
   const run = (font: string, text: string, extra = '') =>
     `<w:r><w:rPr>${extra}<w:rFonts w:ascii="${font}"/></w:rPr><w:t>${text}</w:t></w:r>`;
@@ -215,4 +254,11 @@ describe('convertDocxToHtml course fonts', () => {
     const raw = await convertDocxToHtml(await docxWithFonts(body), PROMOTE);
     expect(raw.html).toBe('<h1><span data-font="jost">Styled numbered heading</span></h1>');
   });
+});
+
+it('preserves the opt-in bold source outline when the number ends at a run boundary', () => {
+  const html = '<p><strong>2.1<i>Intro</i>duction</strong></p>';
+  expect(normalizeDocxHtml(html, PROMOTE)).toBe('<h1>Introduction</h1>');
+  expect(normalizeDocxHtml(html)).toBe(html);
+  expect(normalizeDocxHtml('<p><strong>2.1Introduction</strong></p>', PROMOTE)).not.toContain('<h1>');
 });

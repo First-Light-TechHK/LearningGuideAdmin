@@ -7,8 +7,8 @@ import {
 } from './application-questions';
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
-import { convertDocxToHtml } from './docx-to-html';
-import { sameTextHeading, stripHtml } from './text-structure';
+import { convertDocxToHtml, type DocxHtmlResult } from './docx-to-html';
+import { sameTextHeading, sectionPrefix, stampLearningPoints, headingText } from './text-structure';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { duplicateTargetColumn, lessonResolver } from './lesson-import-target';
 import { normalizeHeader } from './sheet-table';
@@ -908,9 +908,67 @@ function groupLessonRows<T>(
  * shorten two fully qualified numbers to their last component. */
 function sameWorkbookHeading(word: string, excel: string, lessonNo: number) {
   if (sameTextHeading(word, excel)) return true;
-  const qualify = (title: string) =>
-    title.replace(/^\d+(?=\s|[.、](?!\d))/, `${lessonNo}.$&`);
-  return sameTextHeading(qualify(word), qualify(stripHtml(excel)));
+  const qualify = (title: string) => {
+    const number = sectionPrefix(title)?.number;
+    return number && !number.includes('.') ? `${lessonNo}.${title}` : title;
+  };
+  return sameTextHeading(qualify(word), qualify(headingText(excel)));
+}
+
+// One complete title column must agree with one interpretation of its DOCX.
+// A per-row fallback could hide a reordered or edited outline.
+function checkWorkbookHeadings(
+  doc: DocxHtmlResult,
+  expected: string[],
+  lessonNo: number,
+  lang: string,
+) {
+  if (!expected.length) return;
+  const headings = doc.sourceHeadingTitles ?? [];
+  const mismatch = (title: string, i: number) =>
+    !title || !expected[i] || !sameWorkbookHeading(title, expected[i], lessonNo);
+  const index = headings.findIndex(mismatch);
+  if (index < 0 && headings.length === expected.length) return;
+  const legacy = doc.legacySourceHeadingTitles;
+  if (legacy?.length === expected.length && !legacy.some(mismatch)) return;
+  const i = index < 0 ? headings.length : index;
+  throw new Error(
+    `Lesson ${lessonNo} ${lang} 第 ${i + 1} 个文本学习点不一致：Excel「${expected[i] ?? '缺失'}」，DOCX「${headings[i] ?? '缺失'}」`,
+  );
+}
+
+// Only these raw converters generate the HTML and LP rows from the same
+// ordered H1s. Bind that identity before packaging if title matching is
+// ambiguous. Never infer IDs from spreadsheet fallback rows or external HTML.
+function rawLessonText(doc: DocxHtmlResult | null, prefix: string, fallback: string[] = []) {
+  const rows = doc?.headings.length
+    ? doc.headings
+    : fallback.map(title => ({ code: '', title }));
+  const source = doc?.sourceHeadingTitles;
+  const legacy = doc?.legacySourceHeadingTitles;
+  const authored = doc?.headings.length && source && source.length === rows.length;
+  let numbers = rows.map((row, i) => row.code || String(i + 1));
+  // Keep an old ID only when a native H1 retained its full source text.
+  // A comparable prefix need not have produced a code. Promoted paragraphs
+  // already consumed their printed number and keep their ordinal identity.
+  if (authored && legacy?.every(Boolean)) {
+    const prior = legacy.map((title, i) => {
+      if (rows[i].code || rows[i].title !== source[i]) return numbers[i];
+      return sectionPrefix(title)?.docxCode ?? numbers[i];
+    });
+    if (new Set(prior).size === rows.length) numbers = prior;
+  }
+  const learningPoints: PackageTextLearningPoint[] = rows.map((row, i) => ({
+    code: prefix + numbers[i],
+    heading: row.title,
+    level: 1,
+  }));
+  const html = doc?.html ?? '';
+  const bind = authored && (legacy || new Set(rows.map(r => r.title)).size < rows.length);
+  return {
+    html: bind ? stampLearningPoints(html, learningPoints.map(p => p.code)) : html,
+    learningPoints,
+  };
 }
 
 async function buildNewTemplatePackage(
@@ -1097,19 +1155,7 @@ async function buildNewTemplatePackage(
 
       if (converted && learningMode !== 'VIDEO_ONLY' && def.textColumns.has(lang)) {
         const expected = def.points.map((p) => isZh ? p.textZh : p.textEn).filter(Boolean);
-        if (expected.length) {
-          // Only the original Word titles retain numbers on promoted paragraphs.
-          const headings = converted.sourceHeadingTitles ?? [];
-          const count = Math.max(expected.length, headings.length);
-          for (let index = 0; index < count; index++) {
-            const title = headings[index];
-            if (!title || !expected[index] || !sameWorkbookHeading(title, expected[index], def.no)) {
-              throw new Error(
-                `Lesson ${def.no} ${lang} 第 ${index + 1} 个文本学习点不一致：Excel「${expected[index] ?? '缺失'}」，DOCX「${title ?? '缺失'}」`,
-              );
-            }
-          }
-        }
+        checkWorkbookHeadings(converted, expected, def.no, lang);
       }
 
       const title =
@@ -1149,14 +1195,7 @@ async function buildNewTemplatePackage(
 
       // A missing translation must remain missing: the Portal uses the
       // effective material language to decide where progress is recorded.
-      const text = converted?.html ? {
-        html: converted.html,
-        learningPoints: converted.headings.map((heading, index) => ({
-          code: `T-${heading.code || index + 1}`,
-          heading: heading.title,
-          level: 1,
-        })),
-      } : null;
+      const text = converted?.html ? rawLessonText(converted, 'T-') : null;
 
       localized[lang] = {
         title,
@@ -1437,7 +1476,6 @@ async function buildLegacyPackage(
     const converted = docx
       ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
       : null;
-    const html = converted?.html ?? '';
     if (!docx) warnings.push(`Lesson ${lesson.no} 缺少文本课件 DOCX`);
     if (converted)
       for (const message of converted.warnings)
@@ -1504,18 +1542,6 @@ async function buildLegacyPackage(
       });
     }
 
-    const textLearningPoints: PackageTextLearningPoint[] = converted?.headings
-      .length
-      ? converted.headings.map((heading, i) => ({
-          code: `T-${lesson.no}.${heading.code || i + 1}`,
-          heading: heading.title,
-          level: 1,
-        }))
-      : lesson.textLps.map((heading, i) => ({
-          code: `T-${lesson.no}.${i + 1}`,
-          heading,
-          level: 1,
-        }));
     const videoLearningPoints: PackageVideoLearningPoint[] = video
       ? lesson.videoLps.map((lp, i) => ({
           code: `V-${lesson.no}.${i + 1}`,
@@ -1534,7 +1560,7 @@ async function buildLegacyPackage(
             exhibitTriggers: [],
           }
         : null,
-      text: { html, learningPoints: textLearningPoints },
+      text: rawLessonText(converted, `T-${lesson.no}.`, lesson.textLps),
     };
     warnTimesBeyondVideo(lesson.no, LANG, loc.video, warnings);
     const qs: PackageKnowledgeQuestion[] = knowledge.get(lesson.no) || [];

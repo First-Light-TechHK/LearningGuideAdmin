@@ -1,4 +1,5 @@
 import mammoth from 'mammoth';
+import { headingText, sectionPrefix, stripHtml } from './text-structure';
 
 /**
  * 原始素材 ZIP 里的文本课件 DOCX → 正文 HTML。
@@ -29,11 +30,12 @@ export interface DocxHtmlResult {
   headings: DocxHeading[];
   /** 原始素材校验使用的完整标题。升格时去掉的编号不参与投影或学习点 ID。 */
   sourceHeadingTitles?: string[];
+  /** Only for comparing a complete legacy spreadsheet, never a display title. */
+  legacySourceHeadingTitles?: string[];
   warnings: string[];
   imageFailed?: boolean;
 }
 
-const NUMBERED_HEADING = /^\s*(\d+(?:\.\d+)*)[.、]?\s+(\S[\s\S]*)$/;
 const EMPTY_PARAGRAPH = /<p>\s*<\/p>/gi;
 const SINGLE_CELL_TABLE =
   /<table>\s*<tr>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>\s*<\/table>/gi;
@@ -54,7 +56,8 @@ const COURSE_FONT_BY_NAME = new Map<string, string>([
 const COURSE_FONT_IDS = new Set(COURSE_FONT_BY_NAME.values());
 
 /** mammoth 1.13 的 html path 支持 span[data-font='…']，把合成样式名映射成 span。 */
-const COURSE_FONT_STYLE_MAP = [
+const COURSE_STYLE_MAP = [
+  "p[style-name='标题 1'] => h1:fresh",
   "r[style-name='course-font:albert-sans'] => span[data-font='albert-sans']",
   "r[style-name='course-font:jost'] => span[data-font='jost']",
   "r[style-name='course-font:castoro-titling'] => span[data-font='castoro-titling']",
@@ -103,19 +106,6 @@ function transformCourseFonts(element: unknown): unknown {
   return next;
 }
 
-function stripTags(html: string): string {
-  return html
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -150,24 +140,35 @@ export function normalizeDocxHtml(
 function normalizeDocxContent(html: string, options: DocxConvertOptions) {
   let out = html.replace(SINGLE_CELL_TABLE, '$1');
   const sourceHeadingTitles: string[] = [];
+  const legacySourceHeadingTitles: string[] = [];
+  function rememberTitle(title: string, legacy: string) {
+    sourceHeadingTitles.push(title);
+    // A formatting boundary inside "12" used to produce "1 2". An empty
+    // alternative rules out that entire legacy column, never a new LP code.
+    const currentNo = title !== legacy && sectionPrefix(title)?.number;
+    const legacyNo = currentNo && sectionPrefix(legacy)?.number;
+    legacySourceHeadingTitles.push(legacyNo && currentNo !== legacyNo ? '' : legacy);
+  }
 
   if (options.promoteBoldNumbered) {
     const seenNumbers = new Set<string>();
     // Collect in document order, even when native and promoted H1s share a title.
     out = out.replace(HEADING_OR_BOLD_PARAGRAPH, (full, heading: string | undefined, fontId: string | undefined, inner: string) => {
       if (heading !== undefined) {
-        sourceHeadingTitles.push(stripTags(heading));
+        rememberTitle(headingText(heading), stripHtml(heading));
         return full;
       }
-      const text = stripTags(inner);
-      const match = NUMBERED_HEADING.exec(text);
-      if (!match) return full;
-      const code = match[1];
-      if (seenNumbers.has(code)) return full;
-      seenNumbers.add(code);
-      const title = match[2].trim();
+      const text = headingText(inner);
+      const legacy = stripHtml(inner);
+      const current = sectionPrefix(text);
+      // A formatting boundary can supply a missing space, but cannot change
+      // an explicit section number or trigger a second promotion of that ID.
+      const code = current?.docxCode ?? sectionPrefix(legacy)?.docxCode;
+      if (!code || (current && current.number !== code) || !text.startsWith(code) || seenNumbers.has(code)) return full;
+      const title = current?.title ?? text.slice(code.length).replace(/^[.、]/, '').trim();
       if (!title) return full;
-      sourceHeadingTitles.push(text);
+      seenNumbers.add(code);
+      rememberTitle(current ? text : `${code} ${title}`, legacy);
       const escaped = escapeHtml(title);
       return fontId && COURSE_FONT_IDS.has(fontId)
         ? `<h1><span data-font="${fontId}">${escaped}</span></h1>`
@@ -179,6 +180,9 @@ function normalizeDocxContent(html: string, options: DocxConvertOptions) {
   return {
     html: out || '<p></p>',
     ...(options.promoteBoldNumbered ? { sourceHeadingTitles } : {}),
+    ...(legacySourceHeadingTitles.some((t, i) => t !== sourceHeadingTitles[i])
+      ? { legacySourceHeadingTitles }
+      : {}),
   };
 }
 
@@ -186,12 +190,12 @@ function normalizeDocxContent(html: string, options: DocxConvertOptions) {
 export function extractDocxHeadings(html: string): DocxHeading[] {
   const headings: DocxHeading[] = [];
   for (const match of html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)) {
-    const text = stripTags(match[1] ?? '');
+    const text = headingText(match[1] ?? '');
     if (!text) continue;
-    const numbered = NUMBERED_HEADING.exec(text);
+    const numbered = sectionPrefix(text);
     headings.push(
-      numbered
-        ? { code: numbered[1], title: numbered[2].trim() }
+      numbered?.docxCode
+        ? { code: numbered.docxCode, title: numbered.title }
         : { code: '', title: text },
     );
   }
@@ -218,7 +222,7 @@ export async function convertDocxToHtml(
     const result = await mammoth.convertToHtml(
       { buffer: bytes },
       {
-        styleMap: COURSE_FONT_STYLE_MAP,
+        styleMap: COURSE_STYLE_MAP,
         transformDocument: transformCourseFonts,
         ...(convertImage ? { convertImage } : {}),
       },

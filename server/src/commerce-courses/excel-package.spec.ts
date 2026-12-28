@@ -1,3 +1,4 @@
+import { previewTextThroughPoint } from './text-structure';
 import { validateCourseContent } from './package-validate';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -751,6 +752,143 @@ describe('buildPackageFromRawZip text courseware (.docx)', () => {
         .text?.html ?? '';
     expect(html).toContain('<span data-font="albert-sans">Styled raw line</span> unsupported');
     expect(html).not.toMatch(/Comic Sans/i);
+  });
+});
+
+describe('raw DOCX heading runs', () => {
+  async function convert(runs: [string, string][], titles?: string[], legacy = false) {
+    const zip = new JSZip();
+    const doc = await JSZip.loadAsync(await docxWithBoldNumbered());
+    const xml = await doc.file('word/document.xml')!.async('string');
+    const body = runs.map(([first, last], index) =>
+      '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>' +
+      '<w:r><w:rPr><w:b/></w:rPr><w:t>' + first + '</w:t></w:r>' +
+      '<w:r><w:t>' + last + '</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>Body ' + index + '</w:t></w:r></w:p>',
+    ).join('');
+    doc.file('word/document.xml', xml.replace(/<w:body>[\s\S]*?<\/w:body>/, '<w:body>' + body + '</w:body>'));
+    if (legacy) {
+      zip.file('Legacy.xlsx', legacyWorkbook());
+    } else {
+      const wb = XLSX.read(newTemplateWorkbook('S001'), { type: 'buffer' });
+      wb.Sheets.Checklist.B4.v = 'Text';
+      XLSX.utils.sheet_add_aoa(wb.Sheets.Lessons, (titles ?? runs.map(r => r.join(''))).map((t, i) => [i + 1, t]), { origin: 'A7' });
+      zip.file('course.xlsx', XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    }
+    zip.file(legacy ? 'Lesson 1文本课件.docx' : 'Lesson 1 English.docx', await doc.generateAsync({ type: 'nodebuffer' }));
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    const { course } = await readManifest(built.bytes);
+    const problems = validateCourseContent(course).errors;
+    // The text-only legacy fixture has no video.
+    expect(legacy ? problems.filter(p => p.code !== 'LESSON_VIDEO_MISSING') : problems).toEqual([]);
+    return course.lessons[0].localized['en-GB'].text!;
+  }
+
+  it.each([false, true])('keeps two equal H1s with distinct identities (legacy %s)', async legacy => {
+    const text = await convert([['研究', '方法'], ['研究', '方法']], undefined, legacy);
+    expect(text.learningPoints.map(p => p.heading)).toEqual(['研究方法', '研究方法']);
+    expect(text.learningPoints[0].code).not.toBe(text.learningPoints[1].code);
+    expect(text.html).toContain('Body 0');
+    expect(text.html).toContain('Body 1');
+  });
+
+  it('does not treat the two halves of an explicit section number as another valid number', async () => {
+    const runs: [string, string][] = [['1', '2 Intro'], ['Com', 'pletion']];
+    await expect(convert(runs, ['1 2 Intro', 'Com pletion'])).rejects.toThrow(/Lesson 1 en-GB/);
+    const text = await convert(runs, ['12 Intro', 'Completion']);
+    expect(text.learningPoints[0]).toMatchObject({ code: 'T-12', heading: 'Intro' });
+  });
+
+  it.each([
+    ['1', '2.Intro', '3', '4.Ending'],
+    ['1', '2、研究方法', '3', '4、结语'],
+    ['1.', '2.Intro', '1.', '3.Ending'],
+    ['1.', '2、研究', '1.', '3、结语'],
+  ])('rejects a conflicting legacy break in %s + %s, preserving the unspaced document', async (a, b, c, d) => {
+    const runs: [string, string][] = [[a, b], [c, d]];
+    await expect(convert(runs, [a + ' ' + b, c + ' ' + d])).rejects.toThrow(/Lesson 1 en-GB/);
+    const text = await convert(runs, [a + b, c + d]);
+    expect(text.learningPoints.map(p => [p.code, p.heading])).toEqual([
+      ['T-1', a + b], ['T-2', c + d],
+    ]);
+  });
+
+  it('keeps a natural unit whole across formatting boundaries', async () => {
+    const text = await convert([['3', 'D printing'], ['5', 'G devices']]);
+    expect(text.learningPoints.map(p => p.heading)).toEqual(['3D printing', '5G devices']);
+  });
+
+  it.each([false, true])('retains legacy references without changing a split heading or opening the next section (legacy %s)', async legacy => {
+    const text = await convert([['2', 'D printing'], ['1', 'G devices']], undefined, legacy);
+    const prefix = legacy ? 'T-1.' : 'T-';
+    const rows = text.learningPoints.map(p => ({ code: p.code, title: p.heading }));
+    const preview = previewTextThroughPoint(text.html, prefix + '2', rows);
+    expect(preview).toContain('Body 0');
+    expect(preview).not.toContain('Body 1');
+    expect(rows).toEqual([
+      { code: prefix + '2', title: '2D printing' },
+      { code: prefix + '1', title: '1G devices' },
+    ]);
+  });
+
+  it('reserves an earlier split title identity alongside a real explicit number', async () => {
+    const text = await convert([['3', '维图形'], ['1 结语', '']]);
+    expect(text.learningPoints.map(p => [p.code, p.heading])).toEqual([
+      ['T-3', '3维图形'], ['T-1', '结语'],
+    ]);
+  });
+
+  it('discards a conflicting legacy allocation without changing explicit article numbers', async () => {
+    const text = await convert([['3', 'D printing'], ['3 Intro', '']]);
+    expect(text.learningPoints.map(p => [p.code, p.heading])).toEqual([
+      ['T-1', '3D printing'], ['T-3', 'Intro'],
+    ]);
+  });
+
+  it.each([
+    ['12.', 'Intro', '1 End', '', '12', '1'],
+    ['12、', '研究', '1 结果', '', '12', '1'],
+    ['2.', 'Intro', '1.', 'End', '2', '1'],
+    ['1.4.', 'Intro', '1.3.', 'End', '1.4', '1.3'],
+    ['1.4、', '引言', '2 结果', '', '1.4', '2'],
+    ['12.Intro', '', 'Ending', '', '1', '2'],
+    ['12.', 'Intro', '12 End', '', '1', '12'],
+  ])('preserves a distinct old identity across punctuation in %s + %s and %s + %s', async (a, b, c, d, first, last) => {
+    const text = await convert([[a, b], [c, d]]);
+    const rows = text.learningPoints.map(p => ({ code: p.code, title: p.heading }));
+    expect(rows.map(p => p.code)).toEqual(['T-' + first, 'T-' + last]);
+    expect(rows[0].title).toBe(a + b);
+    const preview = previewTextThroughPoint(text.html, 'T-' + first, rows);
+    expect(preview).toContain('Body 0');
+    expect(preview).not.toContain('Body 1');
+  });
+
+  it('retains an ordinal identity when a promoted paragraph consumed its printed number', async () => {
+    const doc = await docxWithBoldNumbered(
+      '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>12.</w:t></w:r>' +
+      '<w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>Intro</w:t></w:r></w:p>',
+    );
+    const zip = new JSZip();
+    zip.file('Legacy.xlsx', legacyWorkbook());
+    zip.file('Lesson 1文本课件.docx', doc);
+    const built = await buildPackageFromRawZip(await zip.generateAsync({ type: 'nodebuffer' }));
+    const text = (await readManifest(built.bytes)).course.lessons[0].localized['en-GB'].text!;
+    expect(text.learningPoints[2]).toMatchObject({ code: 'T-1.3', heading: 'Intro' });
+  });
+
+  it('does not accept a different explicit number just because punctuation ends a run', async () => {
+    await expect(convert([['12.', 'Intro'], ['3 End', '']], ['1. Intro', '3 End'])).rejects.toThrow(/Lesson 1 en-GB/);
+  });
+
+  it('accepts a whole legacy workbook without treating differently formatted cells as interchangeable', async () => {
+    const runs: [string, string][] = [['Inter', 'action'], ['Com', 'pletion']];
+    for (const titles of [['Inter action', 'Com pletion'], ['Interaction', 'Completion']]) {
+      const text = await convert(runs, titles);
+      expect(text.learningPoints.map(p => p.heading)).toEqual(['Interaction', 'Completion']);
+    }
+    await expect(convert(runs, ['Inter action', 'Completion'])).rejects.toThrow(/Lesson 1 en-GB/);
+    await expect(convert(runs, ['Interaction', 'Com pletion'])).rejects.toThrow(/Lesson 1 en-GB/);
+    await expect(convert(runs, ['Completion', 'Interaction'])).rejects.toThrow(/Lesson 1 en-GB/);
   });
 });
 

@@ -220,6 +220,25 @@ describe('package text learning point identity', () => {
     return payload;
   }
 
+  it('accepts original and canonical packages without mixing interpretations row by row', () => {
+    const html = '<h1>Now<b>here</b></h1><h1>Now h<b>ere</b></h1>';
+    const check = (titles: string[]) => validateCourseContent(textCourse(html, titles)).errors.map(e => e.code);
+    expect(check(['Now here', 'Now h ere'])).not.toContain('TEXT_LP_HEADING_MISMATCH');
+    expect(check(['Nowhere', 'Now here'])).not.toContain('TEXT_LP_HEADING_MISMATCH');
+    expect(check(['Nowhere', 'Now h ere'])).toContain('TEXT_LP_HEADING_MISMATCH');
+  });
+
+  it('does not import a display-only boundary that cannot be bound unambiguously', () => {
+    const html = '<h1>Now<b>here</b></h1><h1>Nowhere</h1>';
+    const ambiguous = textCourse(html, ['Nowhere', 'Nowhere']);
+    expect(validateCourseContent(ambiguous).errors.map(e => e.code)).toContain('TEXT_LP_HEADING_MISMATCH');
+    const stamped = textCourse('<h1 data-lp="T-1">Now<b>here</b></h1><h1 data-lp="T-2">Nowhere</h1>', ['Nowhere', 'Nowhere']);
+    expect(validateCourseContent(stamped).errors.map(e => e.code)).not.toContain('TEXT_LP_HEADING_MISMATCH');
+    const unstampable = textCourse('<h1>Now h<b>ere</b></h1><h1>Now<b>here</b></h1>', ['Now here', 'Nowhere']);
+    unstampable.lessons[0].localized['en-GB'].text!.learningPoints![0].code = 'unsafe code';
+    expect(validateCourseContent(unstampable).errors.map(e => e.code)).toContain('TEXT_LP_HEADING_MISMATCH');
+  });
+
   it.each([
     ['missing row', '<h1>One</h1><p>Body</p>', []],
     ['extra row', '<h1>One</h1>', ['One', 'Two']],
