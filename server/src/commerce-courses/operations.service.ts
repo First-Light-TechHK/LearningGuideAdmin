@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { HISTORY_ACTIONS } from './publishing.service';
 import { lockCourse } from './course-write';
@@ -334,7 +335,51 @@ export class OperationsService {
     };
   }
 
-  private async validatePopularForSave(items: PopularInput): Promise<void> {
+  private async lockPopular(tx: Prisma.TransactionClient) {
+    await tx.$queryRaw`SELECT 1 AS locked
+      FROM pg_advisory_xact_lock(hashtext('learningguide.admin.operations.popular-courses'))`;
+  }
+
+  private async popularCoursesForWrite(
+    tx: Prisma.TransactionClient,
+    ids: string[],
+  ) {
+    // Status updates and archive take an exclusive lock on these course rows.
+    return tx.$queryRaw<Array<{ id: string; liveStatus: string }>>`
+      SELECT id, "liveStatus"::text AS "liveStatus" FROM "CommerceCourse"
+      WHERE id IN (${Prisma.join(ids)}) AND "archivedAt" IS NULL
+      ORDER BY id FOR SHARE
+    `;
+  }
+
+  private async writePopularEntries(
+    tx: Prisma.TransactionClient,
+    entries: PublishedPopularItem[],
+  ) {
+    const desired = JSON.stringify(
+      entries.map((entry) => ({ ...entry, id: randomUUID() })),
+    );
+    await tx.$executeRaw`
+      WITH desired AS (
+        SELECT * FROM jsonb_to_recordset(${desired}::jsonb)
+          AS item(id text, "courseId" text, "sortOrder" integer)
+      ), removed AS (
+        DELETE FROM "PopularCourseEntry" AS existing
+        WHERE NOT EXISTS (
+          SELECT 1 FROM desired WHERE desired."courseId" = existing."courseId"
+        )
+      )
+      INSERT INTO "PopularCourseEntry" ("id", "courseId", "sortOrder")
+      SELECT id, "courseId", "sortOrder" FROM desired
+      ON CONFLICT ("courseId") DO UPDATE SET "sortOrder" = EXCLUDED."sortOrder"
+      WHERE "PopularCourseEntry"."sortOrder" IS DISTINCT FROM EXCLUDED."sortOrder"
+    `;
+  }
+
+  private async validatePopularForSave(
+    tx: Prisma.TransactionClient,
+    items: PopularInput,
+  ): Promise<void> {
     if (items.length > POPULAR_LIMIT) {
       throw new ConflictException({
         code: 'POPULAR_LIMIT',
@@ -349,10 +394,7 @@ export class OperationsService {
       });
     }
     if (ids.length > 0) {
-      const courses = await this.prisma.commerceCourse.findMany({
-        where: { id: { in: ids }, archivedAt: null },
-        select: { id: true, liveStatus: true },
-      });
+      const courses = await this.popularCoursesForWrite(tx, ids);
       if (courses.length !== ids.length) {
         throw new NotFoundException({
           code: 'COURSE_NOT_FOUND',
@@ -369,12 +411,10 @@ export class OperationsService {
   }
 
   /**
-   * Publish 校验：1–6 门、不重复、全部仍为未归档的 Online 课程。
+   * Publish 先校验数量与重复项。Online 和归档状态只在事务内锁定后检查。
    * 返回按当前顺序归一化后的条目（sortOrder = 0..n-1）。
    */
-  private async orderedPopularForPublish(
-    items: PopularInput,
-  ): Promise<PublishedPopularItem[]> {
+  private orderedPopularForPublish(items: PopularInput): PublishedPopularItem[] {
     if (items.length < 1 || items.length > POPULAR_LIMIT) {
       throw new ConflictException({
         code: 'OPERATIONS_INVALID',
@@ -388,7 +428,7 @@ export class OperationsService {
         message: 'The same course cannot be added twice.',
       });
     }
-    const ordered = items
+    return items
       .map((item, index) => ({
         courseId: item.courseId,
         sortOrder: item.sortOrder ?? index,
@@ -396,17 +436,17 @@ export class OperationsService {
       }))
       .sort((a, b) => a.sortOrder - b.sortOrder || a.index - b.index)
       .map((item, index) => ({ courseId: item.courseId, sortOrder: index }));
-    const courses = await this.prisma.commerceCourse.findMany({
-      where: { id: { in: ids }, archivedAt: null },
-      select: { id: true, liveStatus: true },
-    });
+  }
+
+  private async checkPopularEligibility(
+    tx: Prisma.TransactionClient,
+    ordered: PublishedPopularItem[],
+  ) {
+    const ids = ordered.map((item) => item.courseId);
+    const courses = await this.popularCoursesForWrite(tx, ids);
     const online = new Set(
       courses
-        .filter(
-          (course) =>
-            course.liveStatus === undefined ||
-            course.liveStatus === 'ONLINE',
-        )
+        .filter((course) => course.liveStatus === 'ONLINE')
         .map((course) => course.id),
     );
     if (ordered.some((item) => !online.has(item.courseId))) {
@@ -416,18 +456,19 @@ export class OperationsService {
           'Replace or remove courses that are no longer Online before publishing.',
       });
     }
-    return ordered;
   }
 
   async savePopular(items: PopularInput) {
-    await this.validatePopularForSave(items);
     await this.prisma.$transaction(async (tx) => {
-      await tx.popularCourseEntry.deleteMany({});
-      for (const [index, item] of items.entries()) {
-        await tx.popularCourseEntry.create({
-          data: { courseId: item.courseId, sortOrder: item.sortOrder ?? index },
-        });
-      }
+      await this.lockPopular(tx);
+      await this.validatePopularForSave(tx, items);
+      await this.writePopularEntries(
+        tx,
+        items.map((item, index) => ({
+          courseId: item.courseId,
+          sortOrder: item.sortOrder ?? index,
+        })),
+      );
     });
     return this.getPopular();
   }
@@ -783,30 +824,14 @@ export class OperationsService {
         ? ['popular', 'banner']
         : [normalizedSection];
 
-    let popularSnapshot: PublishedPopularItem[] | null = null;
-    let popularWorking: PublishedPopularItem[] | null = null;
+    const popularInput =
+      sections.includes('popular') && payload?.popular !== undefined
+        ? this.orderedPopularForPublish(parsePopularPayload(payload.popular))
+        : null;
     let bannerSnapshot: BannerSnapshot | null = null;
     let bannerPayloadProvided = false;
     let homepageSnapshot: HomepageSnapshot | null = null;
     let homepagePayloadProvided = false;
-
-    if (sections.includes('popular')) {
-      if (payload?.popular !== undefined) {
-        const items = parsePopularPayload(payload.popular);
-        popularSnapshot = await this.orderedPopularForPublish(items);
-        popularWorking = popularSnapshot;
-      } else {
-        const entries = await this.prisma.popularCourseEntry.findMany({
-          orderBy: { sortOrder: 'asc' },
-        });
-        popularSnapshot = await this.orderedPopularForPublish(
-          entries.map((entry) => ({
-            courseId: entry.courseId,
-            sortOrder: entry.sortOrder,
-          })),
-        );
-      }
-    }
 
     if (sections.includes('banner')) {
       if (payload?.banner !== undefined) {
@@ -853,22 +878,27 @@ export class OperationsService {
       }
     }
 
-    const now = new Date();
-    await this.prisma.$transaction(async (tx) => {
+    const publishedAt = await this.prisma.$transaction(async (tx) => {
+      let popularSnapshot: PublishedPopularItem[] | null = null;
+      if (sections.includes('popular')) {
+        await this.lockPopular(tx);
+        popularSnapshot =
+          popularInput ??
+          this.orderedPopularForPublish(
+            await tx.popularCourseEntry.findMany({
+              orderBy: { sortOrder: 'asc' },
+            }),
+          );
+        await this.checkPopularEligibility(tx, popularSnapshot);
+      }
       // Status and Trial changes take this same lock. Recheck before any snapshot writes.
       if (bannerSnapshot?.enabled && bannerSnapshot.courseId) {
         await lockCourse(tx, bannerSnapshot.courseId);
         await this.resolveBannerForPublish(bannerSnapshot, tx);
       }
-      if (sections.includes('popular') && popularSnapshot) {
-        if (popularWorking) {
-          await tx.popularCourseEntry.deleteMany({});
-          for (const item of popularWorking) {
-            await tx.popularCourseEntry.create({
-              data: { courseId: item.courseId, sortOrder: item.sortOrder },
-            });
-          }
-        }
+      const now = new Date();
+      if (popularSnapshot) {
+        if (popularInput) await this.writePopularEntries(tx, popularSnapshot);
         const publishedItems =
           popularSnapshot as unknown as Prisma.InputJsonValue;
         await tx.popularCoursesState.upsert({
@@ -956,7 +986,8 @@ export class OperationsService {
           detail: { section: normalizedSection, reason: reason ?? null },
         },
       });
+      return now;
     });
-    return { publishedAt: now, section: normalizedSection };
+    return { publishedAt, section: normalizedSection };
   }
 }

@@ -7,7 +7,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
-import { pickSummaryLocalization, summaryTitle } from './course-summary';
+import { readCourseList, type CourseListQuery } from './course-list';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
 import { writeLessonFields } from './study-write';
 import type { LegacyLessonEdit, LegacyRevision } from './course-write';
@@ -172,123 +172,8 @@ export class CommerceCoursesService {
     };
   }
 
-  async list(query: {
-    search?: string;
-    lifecycleStatus?: string;
-    liveStatus?: string;
-    categoryId?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
-    const page = Math.max(1, query.page ?? 1);
-    const pageSize = Math.min(100, Math.max(1, query.pageSize ?? 10));
-    const where: Prisma.CommerceCourseWhereInput = { archivedAt: null };
-    if (query.lifecycleStatus)
-      where.lifecycleStatus = query.lifecycleStatus as never;
-    if (query.liveStatus) where.liveStatus = query.liveStatus as never;
-    if (query.categoryId) where.categoryId = query.categoryId;
-    if (query.search?.trim()) {
-      const q = query.search.trim();
-      where.OR = [
-        { code: { contains: q, mode: 'insensitive' } },
-        { slug: { contains: q, mode: 'insensitive' } },
-        {
-          localizations: {
-            some: { title: { contains: q, mode: 'insensitive' } },
-          },
-        },
-      ];
-    }
-    const [rows, total, counts] = await Promise.all([
-      this.prisma.commerceCourse.findMany({
-        where,
-        orderBy: { updatedAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        include: {
-          category: true,
-          localizations: true,
-          cover: true,
-          _count: { select: { lessons: { where: { archivedAt: null } } } },
-        },
-      }),
-      this.prisma.commerceCourse.count({ where }),
-      this.countsByStatus(),
-    ]);
-    const liveVersionIds = rows
-      .map((row) => row.liveVersionId)
-      .filter((id): id is string => Boolean(id));
-    const liveVersions = liveVersionIds.length
-      ? await this.prisma.courseVersion.findMany({
-          where: { id: { in: liveVersionIds } },
-          select: {
-            id: true,
-            versionLabel: true,
-            wentLiveAt: true,
-            createdAt: true,
-          },
-        })
-      : [];
-    const liveVersionById = new Map(
-      liveVersions.map((version) => [version.id, version]),
-    );
-    return {
-      courses: rows.map((row) => {
-        const liveVersion = row.liveVersionId
-          ? liveVersionById.get(row.liveVersionId)
-          : undefined;
-        return {
-          ...this.toSummary(row),
-          liveVersionLabel: liveVersion?.versionLabel ?? null,
-          liveVersionWentLiveAt:
-            liveVersion?.wentLiveAt?.toISOString() ??
-            liveVersion?.createdAt.toISOString() ??
-            null,
-        };
-      }),
-      total,
-      page,
-      pages: Math.max(1, Math.ceil(total / pageSize)),
-      counts,
-    };
-  }
-
-  private async countsByStatus() {
-    const [grouped, draft, published, online, hidden, offline] =
-      await Promise.all([
-        this.prisma.commerceCourse.groupBy({
-          by: ['lifecycleStatus'],
-          where: { archivedAt: null },
-          _count: { _all: true },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, hasDraft: true },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveVersionId: { not: null } },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'ONLINE' },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'HIDDEN' },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'OFFLINE' },
-        }),
-      ]);
-    const counts = {
-      total: 0,
-      draft,
-      published,
-      online,
-      hidden,
-      offline,
-      notPublished: 0,
-    };
-    for (const g of grouped) counts.total += g._count._all;
-    counts.notPublished = counts.total - counts.published;
-    return counts;
+  async list(query: CourseListQuery) {
+    return readCourseList(this.prisma, query);
   }
 
   async detail(id: string) {
@@ -1502,57 +1387,5 @@ export class CommerceCoursesService {
       { hasChanges: (changed: boolean) => changed },
     );
     return this.detail(id);
-  }
-
-  private toSummary(row: {
-    id: string;
-    code: string;
-    slug: string;
-    defaultContentLanguage: string;
-    learningMode: string;
-    learningLanguages: unknown;
-    lifecycleStatus: string;
-    liveStatus: string;
-    liveVersionId: string | null;
-    hasDraft: boolean;
-    trialEnabled: boolean;
-    updatedAt: Date;
-    category: { id: string; name: string; localized: unknown } | null;
-    localizations: {
-      language: string;
-      title: string;
-      shortDescription: string | null;
-    }[];
-    _count: { lessons: number };
-  }) {
-    // localizations 的返回顺序不稳定（没有 orderBy，Postgres 堆顺序可能因更新而改变），
-    // 若直接取 [0]，可能拿到「添加学习语言」时以空标题占位的本地化记录，导致列表里
-    // 课程名为空。选择规则见 pickSummaryLocalization。
-    const localized = pickSummaryLocalization(
-      row.localizations,
-      row.defaultContentLanguage,
-    );
-    const title = summaryTitle(row.localizations, row.defaultContentLanguage, {
-      slug: row.slug,
-      code: row.code,
-    });
-    return {
-      id: row.id,
-      code: row.code,
-      slug: row.slug,
-      title,
-      subtitle: localized?.shortDescription ?? null,
-      category: categoryRef(row.category),
-      learningMode: row.learningMode,
-      learningLanguages: row.learningLanguages,
-      lessonCount: row._count.lessons,
-      lifecycleStatus: row.lifecycleStatus,
-      liveStatus: row.liveStatus,
-      liveVersionId: row.liveVersionId,
-      hasDraft: row.hasDraft,
-      trialEnabled: row.trialEnabled,
-      published: Boolean(row.liveVersionId),
-      updatedAt: row.updatedAt,
-    };
   }
 }

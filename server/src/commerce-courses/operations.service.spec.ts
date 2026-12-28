@@ -170,8 +170,22 @@ function makeService(
     });
 
   const prisma = {
-    $queryRaw: jest.fn((sql: TemplateStringsArray, id: string) =>
-      Promise.resolve(sql.join('').includes('FOR UPDATE') ? filterCourses({ id }) : [])),
+    $queryRaw: jest.fn((sql: TemplateStringsArray, param?: string | Prisma.Sql) => {
+      const statement = sql.join('');
+      if (statement.includes('FOR UPDATE') && typeof param === 'string')
+        return Promise.resolve(filterCourses({ id: param }));
+      if (statement.includes('FOR SHARE') && typeof param === 'object') {
+        return Promise.resolve(
+          filterCourses({ id: { in: param.values as string[] }, archivedAt: null }),
+        );
+      }
+      return Promise.resolve([]);
+    }),
+    $executeRaw: jest.fn((_sql: TemplateStringsArray, desired: string) => {
+      const next = JSON.parse(desired) as PopularEntry[];
+      entries = next.map(({ courseId, sortOrder }) => ({ courseId, sortOrder }));
+      return Promise.resolve(entries.length);
+    }),
     popularCourseEntry: {
       findMany: jest.fn(
         ({ orderBy }: { orderBy: { sortOrder: 'asc' | 'desc' } }) =>
@@ -1144,8 +1158,45 @@ describe('OperationsService.publish snapshots and atomicity', () => {
         publishedCourseId: 'course-a',
         publishedLocalized: localized,
       });
-      expect(world.prisma.$transaction).not.toHaveBeenCalled();
+      const { prisma } = world;
+      const dynamic = testCase.name === 'popular non-online' || testCase.name === 'popular deleted';
+      expect(prisma.$transaction).toHaveBeenCalledTimes(dynamic ? 1 : 0);
+      expect(prisma.$queryRaw.mock.calls.filter(([sql]) => sql.join('').includes('FOR SHARE')))
+        .toHaveLength(dynamic ? 1 : 0);
+      if (dynamic) expect(prisma.commerceCourse.findMany).not.toHaveBeenCalled();
+      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+      expect(prisma.popularCoursesState.upsert).not.toHaveBeenCalled();
+      expect(prisma.discoveryBanner.upsert).not.toHaveBeenCalled();
+      expect(prisma.homepageBanner.upsert).not.toHaveBeenCalled();
+      expect(prisma.courseAuthoringActivity.create).not.toHaveBeenCalled();
     }
+  });
+
+  it('rejects a course taken offline before the locked read without partially publishing either section', async () => {
+    const featured = course('course-b');
+    const world = makeService({
+      courses: [course('course-a'), featured],
+      entries: [{ courseId: 'course-a', sortOrder: 0 }],
+    });
+    const { prisma } = world;
+    const before = [world.entries(), world.state(), world.banner()];
+    prisma.$transaction.mockImplementationOnce((run: (tx: typeof prisma) => Promise<unknown>) => {
+      featured.liveStatus = 'OFFLINE';
+      return run(prisma);
+    });
+    await expect(world.service.publish('both', 'emp-1', undefined, {
+      popular: { items: [{ courseId: featured.id }] },
+      banner: { enabled: true, courseId: 'course-a', localized: fullBannerLocalized() },
+    })).rejects.toMatchObject({
+      response: { code: 'OPERATIONS_INVALID', message: 'Replace or remove courses that are no longer Online before publishing.' },
+    });
+    expect(prisma.$queryRaw.mock.calls.filter(([sql]) => sql.join('').includes('FOR SHARE'))).toHaveLength(1);
+    expect(prisma.commerceCourse.findMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expect(prisma.popularCoursesState.upsert).not.toHaveBeenCalled();
+    expect(prisma.discoveryBanner.upsert).not.toHaveBeenCalled();
+    expect(prisma.courseAuthoringActivity.create).not.toHaveBeenCalled();
+    expect([world.entries(), world.state(), world.banner()]).toEqual(before);
   });
 });
 
