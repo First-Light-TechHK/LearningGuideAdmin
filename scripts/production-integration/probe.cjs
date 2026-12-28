@@ -8,7 +8,16 @@ const dayNow = () => Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000)
 let stage = 'seed'
 function checkPrivateRun() {
   const run = path.dirname(pgdata)
-  assert.match(run, /^\/(?:private\/)?tmp\/lg-qa-[a-z0-9_]{8}$/)
+  // Match the launcher-selected parent, the private archive and this process.
+  // A similarly named directory or a symlink to the approved run must not pass.
+  assert.equal(path.dirname(run), cfg.workRoot)
+  assert.equal(fs.realpathSync(cfg.workRoot), cfg.workRoot)
+  assert.match(path.basename(run), /^lg-qa-[a-z0-9_]{8}$/)
+  assert.equal(__dirname, path.join(run, 'admin', 'scripts', 'production-integration'))
+  assert.equal(process.cwd(), run)
+  const dir = fs.lstatSync(run)
+  assert.ok(dir.isDirectory() && dir.uid === process.getuid() && (dir.mode & 0o777) === 0o700)
+  for (const key of ['HOME', 'TMPDIR', 'TMP', 'TEMP']) assert.equal(process.env[key], run)
   assert.equal(path.basename(pgdata), 'pg')
   assert.equal(fs.realpathSync(process.env.HOME), run)
   assert.equal(fs.realpathSync(pgdata), pgdata)

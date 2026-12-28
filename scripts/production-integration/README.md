@@ -30,7 +30,7 @@ independently to two empty databases. For each database the runner compares
 successful migration names and checksums against Git and exercises the vector
 extension with a live query.
 
-Paired mode checks every system notification against the pinned Portal templates.
+Paired mode checks every system notification against the selected Portal templates.
 The Admin English name, trigger, recipient and frequency must match the seed.
 Chinese must be translated for all four fields. The result includes
 `notificationCatalogueTests`. To see the failing template and field locally,
@@ -46,7 +46,7 @@ and legacy failure. A republished lesson must retain its original text anchors
 in both languages after renumbering. At least eleven tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
-Both modes run eleven Nest E2E suites in the dedicated test
+Both modes run twelve Nest E2E suites in the dedicated test
 database with private media and package directories. These fixtures provision
 employees and must stay separate from the browser's first-login setup.
 The command in the archived server directory is
@@ -55,7 +55,7 @@ The command in the archived server directory is
 npm run test:e2e -- --runInBand --ci --runTestsByPath \
   test/commerce-courses-workflow.e2e-spec.ts test/course-write.e2e-spec.ts \
   test/publishing-lifecycle-races.e2e-spec.ts test/course-readings.e2e-spec.ts \
-  test/course-study-points.e2e-spec.ts \
+  test/course-study-points.e2e-spec.ts test/course-text-points.e2e-spec.ts \
   test/course-package-qa-20261120.e2e-spec.ts test/course-information.e2e-spec.ts \
   test/course-editor-persistence.e2e-spec.ts \
   test/course-exhibits.e2e-spec.ts \
@@ -66,7 +66,9 @@ npm run test:e2e -- --runInBand --ci --runTestsByPath \
 
 The editor persistence suite checks bilingual overview limits, atomic rejection,
 chunk recovery, repeated completion and lesson video readback against PostgreSQL.
-The runner requires a successful process, exactly these eleven report paths,
+The text learning points suite checks HTML stamps and the persisted identity
+of surviving H1 points after a title edit and H2 demotion through study save.
+The runner requires a successful process, exactly these twelve report paths,
 nonempty passing assertions in every suite and matching Jest totals. Missing,
 duplicate, interrupted, failed, pending, skipped and todo results fail the run.
 The temporary report stays private. The summary includes only the additional
@@ -97,24 +99,25 @@ midnight crossing invalidates the run.
 
 ## CI and trust
 
-`Production integration` runs the paired suite on every Admin push and pull
-request. It checks out the triggering Admin commit, reads `portal.sha` and
-fetches only that exact public Portal commit without credentials. This works
-with shallow Git histories. An unavailable pin or missing contract fails CI.
-The repository name is fixed and neither checkout persists credentials.
-No service secret, personal token, cloud account or deployment is required.
+`Production integration` checks out the triggering Admin commit. For a
+push to `dev`, `main`, `sandbox`, `sit`, `uat` or the Admin default branch, the job
+uses the same branch of the public LearningGuidePortal repository. Other
+development branch pushes use Portal `dev`. Tag pushes use the Admin default branch name.
+Pull requests use the target branch name, regardless of the source fork
+or branch. If the selected ref cannot be fetched, the job fails.
 
-Portal runs the HTTP suite independently on its own pushes and pull requests.
-To advance the pairing, review and publish the Portal commit first, then update
-`portal.sha` in an Admin PR. To test a reviewed alternative without changing
-the pin, use **Run workflow** on the Admin default branch with a full lowercase
-Portal SHA. Local runs always take explicit SHAs and support pre-publication
+The runner fetches from the fixed public repository anonymously and prints
+both commit IDs. It checks out the fetched commit detached and uses that
+same SHA throughout the build, tests and runtime checks, even if the branch
+moves. Neither checkout persists credentials. A new run resolves its own
+pair. A Portal push runs its independent HTTP suite and does not retrigger
+the Admin job.
+
+To repeat an exact Portal revision, use **Run workflow** on the Admin
+default branch with a reviewed full lowercase Portal commit SHA. This
+verifies that Portal revision against the selected Admin commit. Local
+paired runs still require two explicit SHAs and support pre-publication
 testing. Run only trusted source from both projects.
-
-A Portal push does not change this pairing. For a change spanning both
-repositories, compare the Portal SHA in the passing paired result with
-`portal.sha` before merging the Admin change. Local unstaged files and
-unpublished test snapshots are never part of a push-triggered pairing.
 
 The Ubuntu CI provisioning script installs a checksum-verified version of
 pgvector on the disposable runner. Do not run it on a developer machine.
