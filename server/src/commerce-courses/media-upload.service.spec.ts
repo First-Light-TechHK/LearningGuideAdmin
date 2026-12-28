@@ -2,6 +2,84 @@ import { CourseAuthoringService } from './course-authoring.service';
 import { MediaUploadService } from './media-upload.service';
 import type { CommerceCourseConfig } from './commerce.config';
 
+import type { MediaUploadSession } from '@prisma/client';
+import type { PrismaService } from '../prisma/prisma.service';
+
+// Lightweight unit fixture. Real concurrent updates are covered by media-upload.pg.spec.ts.
+function sessions() {
+  type Changes = Omit<Partial<MediaUploadSession>, 'revision' | 'stagingWrites'> & {
+    revision?: { increment: number };
+    stagingWrites?: number | { increment: number } | { decrement: number };
+  };
+  let row: MediaUploadSession | undefined;
+
+  function update(current: MediaUploadSession, data: Changes) {
+    const { revision, stagingWrites, ...fields } = data;
+    let count = current.stagingWrites;
+    if (typeof stagingWrites === 'number') count = stagingWrites;
+    else if (stagingWrites && 'increment' in stagingWrites) count += stagingWrites.increment;
+    else if (stagingWrites) count -= stagingWrites.decrement;
+    return {
+      ...current,
+      ...fields,
+      revision: current.revision + (revision?.increment ?? 0),
+      stagingWrites: count,
+    };
+  }
+
+  return {
+    mediaUploadSession: {
+      create: ({ data }: { data: MediaUploadSession }) =>
+        Promise.resolve(
+          (row = {
+            ...data,
+            id: 'upload',
+            phase: 'UPLOADING',
+            revision: 0,
+            pendingKeys: [],
+            stagingWrites: 0,
+            stagingWriteUntil: null,
+            leaseUntil: null,
+            assetId: null,
+          }),
+        ),
+      findUnique: ({
+        where,
+      }: {
+        where: { id: string; courseId: string; owner: string };
+      }) =>
+        Promise.resolve(
+          row &&
+            row.id === where.id &&
+            row.courseId === where.courseId &&
+            row.owner === where.owner
+            ? row
+            : null,
+        ),
+      updateManyAndReturn: ({
+        where,
+        data,
+      }: {
+        where: { revision: number };
+        data: Changes;
+      }) => {
+        if (!row || row.revision !== where.revision) return Promise.resolve([]);
+        row = update(row, data);
+        return Promise.resolve([row]);
+      },
+      updateMany: ({ data }: { data: Changes }) => {
+        if (!row) return Promise.resolve({ count: 0 });
+        row = update(row, data);
+        return Promise.resolve({ count: 1 });
+      },
+      deleteMany: () => {
+        row = undefined;
+        return Promise.resolve({ count: 1 });
+      },
+    },
+  } as unknown as PrismaService;
+}
+
 const MB = 1024 * 1024;
 
 function config(
@@ -21,7 +99,8 @@ function fakeStorage() {
   const files = new Map<string, Buffer>();
   return {
     files,
-    stagingKey: (jobId: string, name: string) => `${jobId}/${name}`,
+    mediaUploadKey: (session: string, id: string) => session + '/' + id,
+    mediaUploadStagingKey: (session: string, name: string) => 'media-session-' + session + '/' + name,
     putStaging: jest.fn((key: string, bytes: Buffer) => {
       files.set(key, bytes);
       return Promise.resolve();
@@ -30,9 +109,13 @@ function fakeStorage() {
       Promise.resolve(files.get(key) as Buffer),
     ),
     hasStaging: jest.fn((key: string) => Promise.resolve(files.has(key))),
-    clearStagingPrefix: jest.fn((prefix: string) => {
+    removeStaging: jest.fn((key: string) => {
+      files.delete(key);
+      return Promise.resolve();
+    }),
+    clearMediaUploadStaging: jest.fn((id: string) => {
       for (const key of [...files.keys()])
-        if (key.startsWith(prefix)) files.delete(key);
+        if (key.startsWith('media-session-' + id + '/')) files.delete(key);
       return Promise.resolve();
     }),
   };
@@ -40,6 +123,7 @@ function fakeStorage() {
 
 function fakeAuthoring() {
   return {
+    findMediaUploadReceipt: jest.fn().mockResolvedValue(null),
     ensureCourseExists: jest.fn(() => Promise.resolve()),
     uploadMedia: jest.fn(() =>
       Promise.resolve({ id: 'asset-1', kind: 'VIDEO' }),
@@ -53,6 +137,7 @@ describe('MediaUploadService', () => {
       fakeAuthoring() as never,
       fakeStorage() as never,
       config(),
+      sessions(),
     );
     await expect(
       service.createSession(
@@ -83,6 +168,7 @@ describe('MediaUploadService', () => {
       authoring as never,
       storage as never,
       config(),
+      sessions(),
     );
     const total = MediaUploadService.CHUNK_BYTES + 1024;
     const session = await service.createSession(
@@ -114,7 +200,7 @@ describe('MediaUploadService', () => {
     expect(passed.originalname).toBe('lesson.mp4');
     expect(passed.buffer.length).toBe(total);
     expect(passed.buffer.subarray(0, 4)).toEqual(Buffer.from([1, 1, 1, 1]));
-    expect(storage.clearStagingPrefix).toHaveBeenCalled();
+    expect(storage.clearMediaUploadStaging).toHaveBeenCalled();
   });
 
   it('缺块时拒绝合并，并提示重试', async () => {
@@ -122,6 +208,7 @@ describe('MediaUploadService', () => {
       fakeAuthoring() as never,
       fakeStorage() as never,
       config(),
+      sessions(),
     );
     const total = MediaUploadService.CHUNK_BYTES + 10;
     const session = await service.createSession(
@@ -152,6 +239,7 @@ describe('MediaUploadService', () => {
       fakeAuthoring() as never,
       storage as never,
       config(),
+      sessions(),
     );
     const session = await service.createSession(
       'course-1',
@@ -162,12 +250,12 @@ describe('MediaUploadService', () => {
       'owner',
     );
     await service.cancel('course-1', session.sessionId, 'owner');
-    expect(storage.clearStagingPrefix).toHaveBeenCalledWith(
-      `media-session-${session.sessionId}`,
+    expect(storage.clearMediaUploadStaging).toHaveBeenCalledWith(
+      session.sessionId,
     );
-    expect(() =>
+    await expect(
       service.status('course-1', session.sessionId, 'owner'),
-    ).toThrow();
+    ).rejects.toThrow();
   });
 });
 
@@ -184,6 +272,7 @@ describe('media upload confirmation', () => {
       fakeAuthoring() as never,
       storage as never,
       config(),
+      sessions(),
     );
     const { sessionId } = await service.createSession('c1', input, 'owner');
     await expect(
@@ -194,7 +283,7 @@ describe('media upload confirmation', () => {
     await service.cancel('c1', sessionId, 'other');
     expect(storage.files.size).toBe(1);
     await expect(service.complete('c1', sessionId, 'other')).rejects.toThrow();
-    expect(service.status('c1', sessionId, 'owner').bytesReceived).toBe(
+    expect((await service.status('c1', sessionId, 'owner')).bytesReceived).toBe(
       bytes.length,
     );
   });
@@ -206,7 +295,13 @@ describe('media upload confirmation', () => {
       putMedia: jest.fn(),
     };
     let stored: Record<string, unknown> = {};
+    const database = sessions();
     const prisma = {
+      $transaction: (fn: (tx: PrismaService) => unknown) =>
+        fn({
+          ...database,
+          courseMediaAsset: prisma.courseMediaAsset,
+        } as unknown as PrismaService),
       commerceCourse: { findUnique: () => Promise.resolve({ id: 'c1' }) },
       courseMediaAsset: {
         create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
@@ -242,6 +337,7 @@ describe('media upload confirmation', () => {
         new CourseAuthoringService(prisma as never, storage as never, config()),
         storage as never,
         config(),
+        database,
       );
     const first = makeService();
     const { sessionId } = await first.createSession('c1', input, 'owner');

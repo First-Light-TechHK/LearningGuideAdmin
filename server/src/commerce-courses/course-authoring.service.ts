@@ -171,7 +171,12 @@ export class CourseAuthoringService {
     file:
       { originalname: string; mimetype?: string; buffer: Buffer } | undefined,
     expected?: 'COVER' | 'VIDEO' | 'IMAGE',
-    receipt?: { id: string; owner: string },
+    receipt?: {
+      id: string;
+      owner: string;
+      storageKey: string;
+      commit: (tx: CourseTx) => Promise<void>;
+    },
   ) {
     if (!file?.buffer) {
       throw new BadRequestException({
@@ -202,17 +207,15 @@ export class CourseAuthoringService {
     this.assertExpectedKind(validated.kind, expected);
 
     const assetId = receipt?.id ?? randomUUID();
-    const storageKey = this.storage.mediaKey(
-      courseId,
-      assetId,
-      validated.extension,
-    );
+    const storageKey = receipt?.storageKey ??
+      this.storage.mediaKey(courseId, assetId, validated.extension);
     await this.storage.putMedia(storageKey, file.buffer);
     const durationSeconds = validated.kind === 'VIDEO'
       ? probeVideoDurationSeconds(validated.extension, file.buffer)
       : null;
     try {
-      const asset = await this.prisma.courseMediaAsset.create({
+      const checksum = CourseStorageService.sha256(file.buffer);
+      const persist = (tx: Pick<CourseTx, 'courseMediaAsset'>) => tx.courseMediaAsset.create({
         data: {
           id: assetId,
           ...(receipt && { createdBy: receipt.owner }),
@@ -223,7 +226,7 @@ export class CourseAuthoringService {
           extension: validated.extension,
           size: validated.size,
           storageKey,
-          checksum: CourseStorageService.sha256(file.buffer),
+          checksum,
           durationSeconds,
         },
         select: {
@@ -235,10 +238,17 @@ export class CourseAuthoringService {
           size: true,
         },
       });
+      const asset = receipt
+        ? await this.prisma.$transaction(async (tx) => {
+            await receipt.commit(tx);
+            return persist(tx);
+          })
+        : await persist(this.prisma);
       this.rememberVideoDuration(asset.id, durationSeconds);
       return { ...asset, durationSeconds };
     } catch (error) {
-      await this.storage.removeMedia(storageKey).catch(() => undefined);
+      // The upload coordinator reconciles the claim before removing its key.
+      if (!receipt) await this.storage.removeMedia(storageKey).catch(() => undefined);
       throw error;
     }
   }
@@ -515,7 +525,7 @@ export class CourseAuthoringService {
     revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
+      const exhibits = await this.requireExhibitOrder(courseId, lessonId, tx);
       const type = upper(body.type);
       if (!EXHIBIT_TYPES.has(type)) {
         throw new BadRequestException({
@@ -530,7 +540,7 @@ export class CourseAuthoringService {
         await this.requireAsset(courseId, body.thumbnailAssetId, tx);
       }
       // Historical imports can contain ties and gaps. Append after the actual last row.
-      await this.saveExhibitOrder(tx, courseId, lessonId, lesson.exhibits);
+      await this.saveExhibitOrder(tx, courseId, lessonId, exhibits);
       const code = await this.allocateExhibitCode(courseId, tx);
       // 图片展品未单独传缩略图时默认使用原图（与 ExhibitDrawer 说明一致）。
       const thumbnailAssetId =
@@ -540,7 +550,7 @@ export class CourseAuthoringService {
         data: {
           lessonId,
           courseId,
-          sortOrder: lesson.exhibits.length + 1,
+          sortOrder: exhibits.length + 1,
           code,
           type: type as never,
           mediaAssetId: body.mediaAssetId ?? null,
@@ -566,8 +576,8 @@ export class CourseAuthoringService {
     revision?: LegacyRevision,
   ) {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const exhibit = lesson.exhibits.find((row) => row.id === exhibitId);
+      const exhibits = await this.requireExhibitOrder(courseId, lessonId, tx);
+      const exhibit = exhibits.find((row) => row.id === exhibitId);
       if (!exhibit)
         throw new NotFoundException({
           code: 'EXHIBIT_NOT_FOUND',
@@ -586,7 +596,7 @@ export class CourseAuthoringService {
           message: 'Media type must be Image, Video or 3D.',
         });
       }
-      await this.saveExhibitOrder(tx, courseId, lessonId, lesson.exhibits);
+      await this.saveExhibitOrder(tx, courseId, lessonId, exhibits);
       return tx.exhibit.update({
         where: { id: exhibitId },
         data: {
@@ -612,7 +622,7 @@ export class CourseAuthoringService {
     return runCourseWrite(this.prisma, courseId, async (tx) => {
       const lesson = await this.requireLesson(courseId, lessonId, tx);
       const exhibit = lesson.exhibits.find((row) => row.id === exhibitId);
-      if (!exhibit)
+      if (!exhibit || exhibit.courseId !== courseId)
         throw new NotFoundException({
           code: 'EXHIBIT_NOT_FOUND',
           message: 'Exhibit not found.',
@@ -635,7 +645,17 @@ export class CourseAuthoringService {
           details: { usages },
         });
       }
-      await tx.exhibit.delete({ where: { id: exhibitId, courseId, lessonId } });
+      // Imported triggers can point to another lesson. Protect those references
+      // from the foreign key's ON DELETE SET NULL without exposing their details.
+      const deleted = await tx.exhibit.deleteMany({
+        where: { id: exhibitId, courseId, lessonId, triggers: { none: {} } },
+      });
+      if (deleted.count === 0) {
+        throw new ConflictException({
+          code: 'EXHIBIT_IN_USE',
+          message: 'This exhibit is referenced by a video trigger.',
+        });
+      }
       await this.saveExhibitOrder(
         tx,
         courseId,
@@ -666,8 +686,8 @@ export class CourseAuthoringService {
     }
     const order = ids as string[];
     return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const byId = new Map(lesson.exhibits.map((row) => [row.id, row]));
+      const current = await this.requireExhibitOrder(courseId, lessonId, tx);
+      const byId = new Map(current.map((row) => [row.id, row]));
       if (order.some((id) => !byId.has(id))) {
         throw new NotFoundException({
           code: 'EXHIBIT_NOT_FOUND',
@@ -1508,6 +1528,24 @@ export class CourseAuthoringService {
     let sequence = 1;
     while (taken.has(formatKnowledgeCode(lessonNo, sequence))) sequence += 1;
     return formatKnowledgeCode(lessonNo, sequence);
+  }
+
+  private async requireExhibitOrder(courseId: string, lessonId: string, db: CourseTx) {
+    const lesson = await db.lesson.findFirst({
+      where: { id: lessonId, courseId, archivedAt: null },
+      select: {
+        exhibits: {
+          orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
+          select: { id: true, code: true, courseId: true, sortOrder: true },
+        },
+      },
+    });
+    if (!lesson)
+      throw new NotFoundException({
+        code: 'LESSON_NOT_FOUND',
+        message: 'Lesson not found.',
+      });
+    return lesson.exhibits;
   }
 
   private async requireLesson(

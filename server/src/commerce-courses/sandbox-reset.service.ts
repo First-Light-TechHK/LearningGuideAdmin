@@ -396,6 +396,8 @@ export class SandboxResetService {
       if (scope.staging) {
         await this.progress(jobId, 'STAGING', 35);
         await this.storage.clearStagingRoot();
+        // Completed mappings are receipts, not staging data.
+        await this.prisma.mediaUploadSession.deleteMany({ where: { phase: { not: 'DONE' } } });
         report.staging = 'cleared';
       }
 

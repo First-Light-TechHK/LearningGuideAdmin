@@ -25,6 +25,7 @@ function makePrisma(): AnyPrisma {
       update: jest.fn().mockResolvedValue({}),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
+    mediaUploadSession: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
     coursePackageJob: {
       count: jest.fn().mockResolvedValue(0),
       deleteMany: jest.fn().mockResolvedValue({ count: 2 }),
@@ -322,6 +323,7 @@ describe('SandboxResetService.execute', () => {
 
     expect(prisma.coursePackageJob.deleteMany).toHaveBeenCalled();
     expect(storage.clearStagingRoot).toHaveBeenCalled();
+    expect(prisma.mediaUploadSession.deleteMany).toHaveBeenCalled();
     expect(storage.clearCourseMediaRoot).toHaveBeenCalled();
     expect(prisma.popularCoursesState.updateMany).toHaveBeenCalledWith({
       data: {
