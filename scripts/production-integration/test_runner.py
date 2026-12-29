@@ -460,8 +460,8 @@ install_pgvector
             }
             output = server / 'jest.json'
 
-            def invoke():
-                return subprocess.run([sys.executable, '-B', run.HERE / 'check_server_jest.py', output.name],
+            def invoke(*options):
+                return subprocess.run([sys.executable, '-B', run.HERE / 'check_server_jest.py', *options, output.name],
                                       cwd=server, capture_output=True, text=True)
 
             def reject(bad, diagnostic):
@@ -475,6 +475,23 @@ install_pgvector
             good = invoke()
             self.assertEqual(good.returncode, 0, good.stderr)
             self.assertIn('2 suites, 3 passed', good.stdout)
+
+            # Upgrade discovery is intentionally independent of Jest's src/eval roots.
+            upgrades = json.loads(json.dumps(report))
+            for result, filename in zip(upgrades['testResults'], (
+                    'course-migrations.e2e-spec.ts', 'course-delivery-heads-migration.e2e-spec.ts')):
+                path = server / 'test' / filename
+                path.touch()
+                result['name'] = str(path)
+            output.write_text(json.dumps(upgrades))
+            self.assertEqual(invoke('--upgrades').returncode, 0)
+            upgrades['testResults'][1]['assertionResults'][0]['status'] = 'pending'
+            output.write_text(json.dumps(upgrades))
+            self.assertNotEqual(invoke('--upgrades').returncode, 0)
+            upgrades['testResults'].pop()
+            output.write_text(json.dumps(upgrades))
+            self.assertNotEqual(invoke('--upgrades').returncode, 0)
+            output.write_text(json.dumps(report))
             for status in ('pending', 'skipped', 'todo', 'failed', 'disabled'):
                 bad = copy.deepcopy(report)
                 bad['testResults'][0]['assertionResults'][1]['status'] = status

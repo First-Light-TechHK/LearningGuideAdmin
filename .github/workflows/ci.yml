@@ -32,12 +32,57 @@ jobs:
         working-directory: server
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Protect published migrations
+        id: migrations
+        working-directory: .
+        env:
+          BASE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          upgrades=true
+          # The PR checkout is the merge result. A multi-commit push can have a more distant base.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$BASE" =~ ^0{40}$ ]]; then
+            echo "New ref with no previous revision. Check published history against the PR base."
+          elif [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0{40}$ ]]; then
+            git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"
+            # Drafts on unprotected feature branches are still editable.
+            if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_REF_PROTECTED" == true ||
+                  "$GITHUB_REF" == refs/heads/dev || "$GITHUB_REF" == refs/heads/main ]]; then
+              git diff --no-renames --exit-code --name-status --diff-filter=MDT "$BASE" HEAD -- 'server/prisma/migrations/*/migration.sql'
+            fi
+            # Shared code, test helpers and build settings can change upgrade behaviour.
+            if git diff --quiet --no-renames "$BASE" HEAD -- \
+              server/prisma server/test server/scripts server/.npmrc server/Dockerfile \
+              server/src/commerce-courses server/src/prisma server/src/common server/src/config \
+              server/src/contracts server/src/types ':(glob)server/src/*.ts' \
+              server/src/backoffice/lib server/src/backoffice/nest server/src/backoffice/repositories \
+              server/src/backoffice/modules/portalIntegration.ts server/src/backoffice/modules/rbac \
+              server/src/backoffice/modules/notification \
+              ':(glob)server/*.json' ':(glob)server/*.config.*' scripts/production-integration \
+              scripts/ci-workflow.test.mjs .github/workflows/ci.yml \
+              ':(exclude,glob)**/*.md' ':(exclude,glob)**/*.mdx'; then
+              upgrades=false
+            else
+              # A changed path returns 1. A failed comparison must fail the check.
+              [[ $? == 1 ]]
+            fi
+          else
+            echo "Missing or invalid migration comparison commit" >&2
+            exit 1
+          fi
+          echo "upgrades=$upgrades" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm ci
+      - name: Check server runtime boundaries
+        run: |
+          node --test scripts/check-architecture.test.mjs
+          node scripts/check-architecture.mjs
       - run: npx prisma generate
       - run: npm run build
       - name: Migrate the isolated test database and run every server test
@@ -58,6 +103,17 @@ jobs:
           report=$(mktemp "$RUNNER_TEMP/admin-jest.XXXXXXXX")
           npm test -- --runInBand --json --outputFile="$report"
           python3 -B ../scripts/production-integration/check_server_jest.py "$report"
+      - name: Verify upgrades on existing course data
+        if: steps.migrations.outputs.upgrades != 'false'
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_jest
+        run: |
+          set -euo pipefail
+          report=$(mktemp "$RUNNER_TEMP/admin-upgrades.XXXXXXXX")
+          npm run test:e2e -- --runInBand --ci --runTestsByPath \
+            test/course-migrations.e2e-spec.ts test/course-delivery-heads-migration.e2e-spec.ts \
+            --json --outputFile="$report"
+          python3 -B ../scripts/production-integration/check_server_jest.py --upgrades "$report"
       - run: npm run test:scripts
 
   helpdesk-eval:
