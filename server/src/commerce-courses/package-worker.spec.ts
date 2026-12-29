@@ -332,3 +332,39 @@ it('cleans the persisted object of an abandoned export before the replacement be
   expect(f.objects.has(abandoned)).toBe(false);
   expect(await f.worker.readExport(f.claim.id)).toEqual(Buffer.from('zip'));
 });
+
+it('drains an active import without claiming the next export', async () => {
+  let notify!: () => void;
+  const entered = new Promise<void>((resolve) => (notify = resolve));
+  let finish!: (processed: boolean) => void;
+  const jobs = {
+    reconcilePackageJobs: jest.fn().mockResolvedValue(undefined),
+    runQueuedImport: jest.fn(() => {
+      notify();
+      return new Promise<boolean>((resolve) => (finish = resolve));
+    }),
+  };
+  const db = { $queryRaw: jest.fn().mockResolvedValue([]) };
+  const worker = new PackageWorker(
+    db as never,
+    {} as never,
+    {} as never,
+    { jobHeartbeatMs: 1000, jobConcurrency: 2 } as never,
+    jobs as never,
+  );
+  const poller = worker as unknown as { tick(): Promise<void> };
+  const running = poller.tick();
+  await entered;
+  let stopped = false;
+  const drained = Promise.resolve(worker.onModuleDestroy()).then(() => {
+    stopped = true;
+  });
+  await Promise.resolve();
+  const stoppedTooSoon = stopped;
+  finish(true);
+  await Promise.all([drained, running]);
+  await poller.tick();
+  expect(db.$queryRaw).not.toHaveBeenCalled();
+  expect(stoppedTooSoon).toBe(false);
+  expect(jobs.runQueuedImport).toHaveBeenCalledTimes(1);
+});

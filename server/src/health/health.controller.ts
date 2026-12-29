@@ -1,4 +1,5 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import { acceptingWork } from '../common/runtime-lifecycle';
 import { ConfigService } from '@nestjs/config';
 import { uploadPolicy } from '../commerce-courses/upload-policy';
 import { readBuildIdentity } from './build-identity';
@@ -14,6 +15,7 @@ export class HealthController {
 
   @Get()
   check() {
+    if (!acceptingWork()) throw new ServiceUnavailableException();
     const environment = this.config.get<string>('APP_ENV') ?? 'DEV';
     const { buildCommit, sourceDigest } = readBuildIdentity();
     return {

@@ -1,5 +1,6 @@
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 
+import { NATIVE_POOL_MAX } from '../../prisma/connection-budget';
 import { databaseUrl } from './env';
 
 let sharedPool: Pool | undefined;
@@ -30,7 +31,7 @@ export function pool(): Pool {
     sharedPool = new Pool({
       connectionString,
       ssl: sslConfig(connectionString),
-      max: 5,
+      max: NATIVE_POOL_MAX,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 5_000,
     });

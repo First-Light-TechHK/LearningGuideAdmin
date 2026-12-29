@@ -6,6 +6,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { acceptingWork } from '../common/runtime-lifecycle';
 import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
@@ -31,7 +32,7 @@ type ExportClaim = {
 export class PackageWorker implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PackageWorker.name);
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
+  private running?: Promise<void>;
   private stopped = false;
   private nextReconcileAt = 0;
 
@@ -50,14 +51,20 @@ export class PackageWorker implements OnModuleInit, OnModuleDestroy {
     if (typeof this.timer.unref === 'function') this.timer.unref();
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
+    await this.running;
   }
 
-  private async tick(): Promise<void> {
-    if (this.running || this.stopped) return;
-    this.running = true;
+  private tick(): Promise<void> {
+    if (this.stopped || !acceptingWork()) return Promise.resolve();
+    return (this.running ??= this.runTick().finally(() => {
+      this.running = undefined;
+    }));
+  }
+
+  private async runTick(): Promise<void> {
     try {
       const now = Date.now();
       if (now >= this.nextReconcileAt) {
@@ -66,11 +73,13 @@ export class PackageWorker implements OnModuleInit, OnModuleDestroy {
           this.logger.warn('Course package recovery scan failed');
         });
       }
-      for (let i = 0; i < this.config.jobConcurrency && !this.stopped; i++) {
+      for (let i = 0; i < this.config.jobConcurrency; i++) {
+        if (this.stopped || !acceptingWork()) break;
         const imported = await this.jobs.runQueuedImport().catch(() => {
           this.logger.warn('Course package validation will be retried');
           return false;
         });
+        if (this.stopped || !acceptingWork()) break;
         const claimed = await this.claimExport();
         if (claimed) await this.runExport(claimed);
         if (!imported && !claimed) break;
@@ -79,8 +88,6 @@ export class PackageWorker implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         'Export worker tick failed; check job and storage receipts.',
       );
-    } finally {
-      this.running = false;
     }
   }
 
