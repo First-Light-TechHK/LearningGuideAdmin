@@ -24,7 +24,7 @@ export interface ScratchDatabase {
   drop(): Promise<void>;
 }
 
-function connectionFor(database: string): string {
+export function connectionFor(database: string): string {
   const url = new URL(
     process.env.DATABASE_URL ?? 'postgresql://admin@localhost:5433/postgres',
   );
