@@ -1,4 +1,4 @@
-import { decodeHTML } from 'entities';
+import { decodeHTML, decodeHTMLAttribute } from 'entities';
 
 /**
  * 文本模式的结构（PRD 12.5.2）：只有 Heading 1 是学习点（LP），H1 文字即 LP 标题，
@@ -23,8 +23,23 @@ export interface TextHeading {
   index: number;
 }
 
-const HEADING = /<h1\b([^>]*)>([\s\S]*?)<\/h1>/gi;
-const STAMP = /\sdata-lp\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const HEADING = /<h1(?=[\t\n\f\r >])((?:[^<>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/h1\s*>/gi;
+// Consume quoted values whole so title="Note data-lp='T5'" cannot claim
+// another point. The editor reads the first real attribute via getAttribute.
+const STAMP_OR_QUOTED =
+  /"[^"]*"|'[^']*'|([\t\n\f\r ]data-lp)(?=[\t\n\f\r =>/]|$)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]+)))?/gi;
+
+function readStamp(attributes: string): string | null {
+  for (const [, name, double, single, bare] of attributes.matchAll(STAMP_OR_QUOTED)) {
+    if (name) return decodeHTMLAttribute(double ?? single ?? bare ?? '').trim() || null;
+  }
+  return null;
+}
+
+function withoutStamps(attributes: string): string {
+  return attributes.replace(STAMP_OR_QUOTED, (text, name) => name ? '' : text);
+}
+
 const SAFE_CODE = /^[\w.-]+$/;
 /** 编辑器插入的展品卡片（TextEditor.tsx）；卡片里的标题和说明不是正文。 */
 const EXHIBIT_CARD =
@@ -69,7 +84,6 @@ export function parseTextStructure(
   if (!html) return [];
   const matches = [...html.matchAll(HEADING)];
   return matches.map((match, index) => {
-    const stamp = STAMP.exec(` ${match[1] ?? ''}`);
     const start = (match.index ?? 0) + match[0].length;
     const end =
       index + 1 < matches.length
@@ -79,7 +93,7 @@ export function parseTextStructure(
     const title = headingText(match[2] ?? '');
     const legacyTitle = stripHtml(match[2] ?? '');
     return {
-      code: (stamp?.[1] ?? stamp?.[2] ?? '').trim() || null,
+      code: readStamp(match[1]),
       title,
       ...(legacyTitle !== title ? { legacyTitle } : {}),
       hasBody: body.length > 0,
@@ -351,7 +365,7 @@ export function matchTextPoints<
 
 /** 去掉所有学习点章：内容指纹不看章，只盖章不会让草稿变成"有改动"。 */
 export function stripLearningPointStamps(html: string): string {
-  return html.replace(new RegExp(STAMP.source, 'gi'), '');
+  return html.replace(HEADING_TAG, withoutStamps);
 }
 
 /**
@@ -364,14 +378,11 @@ export function stampLearningPoints(
   codes: ReadonlyArray<string | null | undefined>,
 ): string {
   let position = 0;
-  return html.replace(
-    /(<h1\b)([^>]*)(>[\s\S]*?<\/h1>)/gi,
-    (_whole, open: string, attributes: string, rest: string) => {
-      const code = codes[position++];
-      const kept = ` ${attributes}`.replace(STAMP, '').trim();
-      const stamp = code && SAFE_CODE.test(code) ? `data-lp="${code}"` : '';
-      const joined = [kept, stamp].filter(Boolean).join(' ');
-      return `${open}${joined ? ` ${joined}` : ''}${rest}`;
-    },
-  );
+  return html.replace(HEADING, (whole: string, attributes: string) => {
+    const code = codes[position++];
+    const kept = withoutStamps(attributes).trim();
+    const stamp = code && SAFE_CODE.test(code) ? `data-lp="${code}"` : '';
+    const joined = [kept, stamp].filter(Boolean).join(' ');
+    return whole.slice(0, 3) + (joined ? ' ' + joined : '') + whole.slice(3 + attributes.length);
+  });
 }

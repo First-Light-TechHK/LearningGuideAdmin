@@ -4,6 +4,7 @@ import {
   parseTextStructure,
   previewCutoffHeading,
   stampLearningPoints,
+  stripLearningPointStamps,
   previewTextThroughPoint,
   splitTextPointSegments,
 } from './text-structure';
@@ -98,6 +99,60 @@ describe('parseTextStructure', () => {
     expect(
       parseTextStructure('<h1>Tom &amp; Jerry&nbsp;</h1><p>x</p>')[0].title,
     ).toBe('Tom & Jerry');
+  });
+});
+
+describe('learning point identity in authored HTML', () => {
+  const hint = "title=\"Note data-lp='T5'\"";
+  const first = '<h1 ' + hint + ' data-lp="T1">Intro</h1><p>Public</p>';
+  const last = '<h1 data-lp="T5">Later</h1><p>Private</p>';
+
+  it('does not give a stamp to a hint or to a similarly named attribute', () => {
+    const html = '<h1 ' + hint + ' x-data-lp="T3">Intro</h1>';
+    expect(parseTextStructure(html)[0].code).toBeNull();
+    expect(stampLearningPoints(html, ['T1'])).toBe(
+      '<h1 ' + hint + ' x-data-lp="T3" data-lp="T1">Intro</h1>',
+    );
+  });
+
+  it('keeps both existing identities and the preview boundary on save', () => {
+    const html = first + last;
+    const points = [
+      { id: 'one', code: 'T1', title: 'Original intro' },
+      { id: 'five', code: 'T5', title: 'Later' },
+    ];
+    expect(matchTextPoints(parseTextStructure(html), points)).toEqual(points);
+    expect(stampLearningPoints(html, ['T1', 'T5'])).toBe(html);
+    expect(previewTextThroughPoint(html, 'T1', points)).toBe(first);
+    expect(previewTextThroughPoint(first, 'T5', [])).toBe('');
+  });
+
+  it('handles quoted angles, case and character references without changing the title', () => {
+    const attrs = "title='A > B data-lp=\"T5\"'";
+    const text = 'In<em>tro</em> &amp; 研究';
+    const html = '<H1 ' + attrs + " DATA-LP=' T&#49; '>" + text + '</H1>';
+    expect(parseTextStructure(html)[0]).toMatchObject({
+      title: 'Intro & 研究',
+      code: 'T1',
+    });
+    expect(stampLearningPoints(html, ['T2'])).toBe(
+      '<H1 ' + attrs + ' data-lp="T2">' + text + '</H1>',
+    );
+  });
+
+  it('keeps data-lp text in hints and prose when computing the draft fingerprint', () => {
+    const prose = "<p>Example data-lp='T1'</p>";
+    const plain = '<h1 ' + hint + '>Intro</h1><p>Public</p>' + prose;
+    expect(stripLearningPointStamps(first + prose)).toBe(plain);
+    expect(stripLearningPointStamps(plain)).toBe(plain);
+  });
+
+  it('reads the first actual attribute and removes duplicates when restamping', () => {
+    const html = '<h1 data-lp=T1 DATA-LP="T9">Intro</h1>';
+    expect(parseTextStructure(html)[0].code).toBe('T1');
+    expect(stampLearningPoints(html, ['T2'])).toBe(
+      '<h1 data-lp="T2">Intro</h1>',
+    );
   });
 });
 
