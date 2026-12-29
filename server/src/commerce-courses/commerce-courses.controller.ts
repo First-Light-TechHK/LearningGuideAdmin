@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -55,7 +56,9 @@ import {
   DraftRevisionInterceptor,
   DraftRevision,
   etagFor,
+  parseIfMatch,
 } from './draft-revision';
+import { customLessonNumberingEnabled } from './lesson-numbering';
 import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
 import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
@@ -411,7 +414,22 @@ export class CommerceCoursesController {
     @Param('lessonId') lessonId: string,
     @Body() body: LessonUpdateBody,
     @DraftRevision() revision: LegacyRevision,
+    @Headers('if-match') ifMatch?: string,
   ) {
+    // An explicit code-only edit must carry the revision of the displayed draft.
+    // Legacy title/description forms may echo an old code, never use it to rename.
+    if (
+      !customLessonNumberingEnabled() &&
+      body && Object.keys(body).length === 1 && Object.hasOwn(body, 'code')
+    ) {
+      if (!Number.isSafeInteger(parseIfMatch(ifMatch))) {
+        throw new BadRequestException({
+          code: 'VALIDATION_ERROR',
+          message: 'Editing a lesson code requires the current draft revision.',
+        });
+      }
+      return this.courses.updateLessonCode(id, lessonId, body.code, revision);
+    }
     return this.courses.updateLesson(id, lessonId, body, revision);
   }
 

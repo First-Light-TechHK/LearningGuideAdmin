@@ -99,7 +99,7 @@ export interface LessonCreateBody {
 }
 
 export interface LessonUpdateBody {
-  /** 只能和现有的一致；不同就 400 LESSON_ID_IMMUTABLE。 */
+  /** 单独改号需 If-Match；旧表单同时保存其他字段时只能回传原编号。 */
   code?: string;
   /** Sandbox：改号时传新的 Lesson Number（1..9999）。 */
   lessonNumber?: unknown;
@@ -1091,8 +1091,45 @@ export class CommerceCoursesService {
     return this.detail(id);
   }
 
+  /** Edit a draft label only. The UUID, position and published version are unchanged. */
+  async updateLessonCode(
+    id: string,
+    lessonId: string,
+    input: unknown,
+    revision: LegacyRevision,
+  ) {
+    const digits = typeof input === 'string' ? /^L?([0-9]{1,4})$/i.exec(input.trim())?.[1] : undefined;
+    const number = parseLessonNumber(digits);
+    const code = formatLessonCode(number);
+    await runCourseWrite(
+      this.prisma,
+      id,
+      async (tx) => {
+        // Package imports can use a prefixed code such as S001-L05.
+        // Reuse its numeric identity, including archived rows, inside the course lock.
+        const lessons = await this.lessonsOfCourse(tx, id);
+        const lesson = lessons.find((row) => row.id === lessonId && !row.archivedAt);
+        if (!lesson) {
+          throw new NotFoundException({ code: 'LESSON_NOT_FOUND', message: 'Lesson not found' });
+        }
+        if (lesson.code === code) return false;
+        if (lessons.some((row) => row.id !== lessonId && effectiveLessonNumber(row) === number)) {
+          throw new ConflictException({
+            code: 'LESSON_CODE_DUPLICATE',
+            message: 'A lesson with this code already exists in the course.',
+          });
+        }
+        await tx.lesson.update({ where: { id: lessonId }, data: { code } });
+        return true;
+      },
+      revision,
+      { hasChanges: (changed) => changed },
+    );
+    return this.detail(id);
+  }
+
   /**
-   * 改课时：Lesson ID 和位置不能通过编辑改（改位置用 reorder），发来的 `sortOrder` 忽略；
+   * 改课时正文：编号单独修改，改位置用 reorder，发来的 `sortOrder` 忽略；
    * 发来的 `code` 与现有的不同就整个请求 400，什么都不写。课时名清空就保持为空。
    */
   async updateLesson(id: string, lessonId: string, body: LessonUpdateBody, revision?: LegacyRevision) {

@@ -47,9 +47,11 @@ describe('GET /api/backoffice/environment 的自定义编号能力字段', () =>
   it('is true only for APP_ENV=SANDBOX', () => {
     process.env.APP_ENV = 'SANDBOX';
     expect(controllerFor(undefined).get().customLessonNumberingEnabled).toBe(true);
+    expect(controllerFor(undefined).get().lessonCodeEditingEnabled).toBe(false);
     for (const env of ['DEV', 'SIT', 'UAT', 'PPE', 'PROD']) {
       process.env.APP_ENV = env;
       expect(controllerFor(undefined).get().customLessonNumberingEnabled).toBe(false);
+      expect(controllerFor(undefined).get().lessonCodeEditingEnabled).toBe(true);
     }
   });
 });

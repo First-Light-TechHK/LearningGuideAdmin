@@ -90,9 +90,10 @@ describe('Course lessons (e2e)', () => {
 
       expect(fourth.code).toBe('L004');
       const rows = await active(course.id);
+      expect(rows.map((row) => row.id)).toEqual([three.id, one.id, fourth.id]);
       expect(rows.map((row) => [row.code, row.sortOrder])).toEqual([
-        ['L003', 1],
-        ['L001', 2],
+        ['L001', 1],
+        ['L003', 2],
         ['L004', 3],
       ]);
     });
@@ -155,7 +156,89 @@ describe('Course lessons (e2e)', () => {
   });
 
   describe('edit', () => {
-    it('refuses to change the Lesson ID and saves nothing from that request', async () => {
+    it('changes only the display code under the current draft revision', async () => {
+      const course = await fixtures.createCourse(agent, { title: 'Edit code' });
+      const first = await fixtures.createLesson(agent, course.id);
+      const lesson = await fixtures.createLesson(agent, course.id, {
+        titles: { 'en-GB': 'Two', 'zh-CN': '二' },
+      });
+      await prisma.trialSetting.create({
+        data: { courseId: course.id, lessonId: lesson.id },
+      });
+      const url = lessonUrl(course.id, lesson.id);
+      const detail = `/api/backoffice/courses/${course.id}`;
+      const before = (await agent.get(detail).expect(200)).headers.etag;
+      const saved = await agent.put(url).set('If-Match', before)
+        .send({ code: ' l5 ' }).expect(200);
+      const tag = saved.headers.etag;
+      expect(tag).not.toEqual(before);
+      await agent.put(url).set('If-Match', before)
+        .send({ code: 'L006' }).expect(409);
+      const same = await agent.put(url).set('If-Match', tag)
+        .send({ code: '005' }).expect(200);
+      expect(same.headers.etag).toEqual(tag);
+      expect((await agent.get(detail).expect(200)).headers.etag).toEqual(tag);
+      expect((await active(course.id)).map(({ id, code, sortOrder }) =>
+        [id, code, sortOrder])).toEqual([
+        [first.id, 'L001', 1], [lesson.id, 'L005', 2],
+      ]);
+      expect(await titlesOf(lesson.id)).toEqual([['en-GB', 'Two'], ['zh-CN', '二']]);
+      expect(await prisma.trialSetting.count({ where: { lessonId: lesson.id } })).toBe(1);
+    });
+
+    it('rejects stale, malformed, cross-course and occupied codes without changing the draft', async () => {
+      const course = await fixtures.createCourse(agent, { title: 'Bad codes' });
+      const lesson = await fixtures.createLesson(agent, course.id);
+      await fixtures.createLesson(agent, course.id);
+      const third = await fixtures.createLesson(agent, course.id);
+      await agent.delete(lessonUrl(course.id, third.id)).expect(200);
+      const other = await fixtures.createCourse(agent, { title: 'Other' });
+      const foreign = await fixtures.createLesson(agent, other.id);
+      const url = lessonUrl(course.id, lesson.id);
+      const detail = `/api/backoffice/courses/${course.id}`;
+      const tag = (await agent.get(detail).expect(200)).headers.etag;
+      await agent.put(url).send({ code: 'L004' }).expect(400);
+      await agent.put(url).set('If-Match', '*').send({ code: 'L004' }).expect(400);
+      await agent.put(lessonUrl(course.id, foreign.id)).set('If-Match', tag)
+        .send({ code: 'L004' }).expect(404);
+      for (const code of ['', null, 'L0', 'x005', 'L10000', 3, 'L1.2']) {
+        await agent.put(url).set('If-Match', tag).send({ code }).expect(400);
+      }
+      for (const code of ['2', 'L003']) {
+        const result: ErrorResponse = await agent.put(url).set('If-Match', tag)
+          .send({ code }).expect(409);
+        expect(result.body.error.code).toBe('LESSON_CODE_DUPLICATE');
+      }
+      expect((await agent.get(detail).expect(200)).headers.etag).toEqual(tag);
+      expect((await active(course.id)).map((row) => row.code)).toEqual(['L001', 'L002']);
+      expect((await active(other.id))[0].code).toEqual(foreign.code);
+    });
+
+    it('checks package lesson numbers, including imported codes, and skips a manually assigned number on create', async () => {
+      const course = await fixtures.createCourse(agent, { title: 'Imported labels' });
+      const original = await fixtures.createLesson(agent, course.id);
+      const edited = await fixtures.createLesson(agent, course.id);
+      await prisma.lesson.update({ where: { id: original.id }, data: { code: 'S001-L05' } });
+      const url = lessonUrl(course.id, edited.id);
+      const detail = `/api/backoffice/courses/${course.id}`;
+      const tag = (await agent.get(detail).expect(200)).headers.etag;
+      const duplicate: ErrorResponse = await agent.put(url).set('If-Match', tag)
+        .send({ code: 'L005' }).expect(409);
+      expect(duplicate.body.error.code).toBe('LESSON_CODE_DUPLICATE');
+      await agent.put(url).set('If-Match', tag).send({ code: 'L003' }).expect(200);
+      // The existing database counter reserves a high-water mark on import and on edit.
+      const afterImport = await fixtures.createLesson(agent, course.id);
+      expect(afterImport.code).toBe('L006');
+      const current = (await agent.get(detail).expect(200)).headers.etag;
+      await agent.put(url).set('If-Match', current).send({ code: 'L009' }).expect(200);
+      const afterEdit = await fixtures.createLesson(agent, course.id);
+      expect(afterEdit.code).toBe('L010');
+      expect((await active(course.id)).map((row) => row.code)).toEqual([
+        'S001-L05', 'L009', 'L006', 'L010',
+      ]);
+    });
+
+    it('rejects changing the code together with other fields without partial writes', async () => {
       const course = await fixtures.createCourse(agent, { title: 'Immutable' });
       const lesson = await fixtures.createLesson(agent, course.id, {
         title: 'Before',
