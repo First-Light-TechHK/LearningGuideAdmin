@@ -140,20 +140,36 @@ for (const language of languages) {
   }
 }
 
+const catalogueIds = Array.from({ length: 201 }, (_, i) => 'c' + String(i).padStart(3, '0'));
+
 function catalogueFixture(t) {
-  const rows = Array.from({ length: 201 }, (_, i) => ({
-    id: 'c' + String(i).padStart(3, '0'), liveStatus: 'ONLINE', liveVersionId: 'v' + i,
+  // Deliberately store the rows out of order. Both APIs page by increasing ID.
+  const rows = catalogueIds.map((id, i) => ({
+    id, liveStatus: 'ONLINE', liveVersionId: 'v' + i,
     categoryId: 'cat', coverAssetId: null, archivedAt: null,
-  }));
+  })).reverse();
   const snapshots = new Map(rows.map(row => [row.liveVersionId, fixture()]));
+  const category = { id: 'cat', name: 'Science' };
   let broken = false, withdrawn = false;
+  const page = (afterId, take) => rows.filter(row =>
+    (!withdrawn || row.id !== 'c199') && (!afterId || row.id > afterId))
+    .sort((a, b) => a.id.localeCompare(b.id)).slice(0, take);
+  const version = row => broken && row.id === 'c199' ? {} : snapshots.get(row.liveVersionId);
   const projection = new PortalProjectionService({
-    commerceCourse: { findMany: async ({ where, take }) => rows.filter(row =>
-      (!withdrawn || row.id !== 'c199') && (!where.id?.gt || row.id > where.id.gt)).slice(0, take) },
+    // Resolve the bound cursor and page size, including Prisma SQL fragments.
+    // PostgreSQL integration tests cover the SQL itself.
+    $queryRaw: async (statement, ...bindings) => {
+      const params = (Array.isArray(statement) ? bindings : statement.values)
+        .flatMap(value => Array.isArray(value?.values) ? value.values : [value]);
+      const take = params.pop();
+      if (!Number.isSafeInteger(take) || take < 1 || params.length > 1 ||
+          params.some(value => typeof value !== 'string')) throw new Error('Invalid catalogue page');
+      return page(params[0], take).map(row => ({ ...row, snapshotData: version(row), category }));
+    },
+    commerceCourse: { findMany: async ({ where, take }) => page(where.id?.gt, take) },
     courseVersion: { findMany: async ({ where }) => rows.filter(row => where.id.in.includes(row.liveVersionId))
-      .map(row => ({ id: row.liveVersionId, courseId: row.id,
-        snapshotData: broken && row.id === 'c199' ? {} : snapshots.get(row.liveVersionId) })) },
-    courseCatalogueEntry: { findMany: async () => [{ id: 'cat', name: 'Science' }] },
+      .map(row => ({ id: row.liveVersionId, courseId: row.id, snapshotData: version(row) })) },
+    courseCatalogueEntry: { findMany: async () => [category] },
     courseMediaAsset: { findMany: async () => [] },
   });
   const previous = Object.fromEntries(['PORTAL_COURSE_SOURCE', 'ADMIN_PORTAL_BASE_URL', 'ADMIN_PORTAL_API_TOKEN']
@@ -189,6 +205,7 @@ test('snapshot pagination crosses a partial page and retains the following cours
   assert.equal(result.completeness, 'partial');
   assert.deepEqual(result.unavailableIds, ['c199']);
   assert.equal(result.courses.at(-1).id, 'c200');
+  assert.deepEqual(result.courses.map(course => course.id), catalogueIds.filter(id => id !== 'c199'));
   assert.deepEqual(fixture.cursors, [undefined, 'c199']);
 });
 
@@ -200,11 +217,14 @@ test('snapshot recovery and withdrawal produce complete authoritative scans', as
   const recovered = await readCatalogueSnapshot();
   assert.equal(recovered.completeness, 'complete');
   assert.equal(recovered.courses.length, 201);
+  assert.deepEqual(recovered.courses.map(course => course.id), catalogueIds);
   fixture.withdraw();
   const withdrawn = await readCatalogueSnapshot();
   assert.equal(withdrawn.completeness, 'complete');
   assert.equal(withdrawn.courses.length, 200);
   assert.equal(withdrawn.courses.some(course => course.id === 'c199'), false);
+  assert.deepEqual(withdrawn.courses.map(course => course.id), catalogueIds.filter(id => id !== 'c199'));
+  assert.deepEqual(fixture.cursors, [undefined, 'c199', undefined, 'c199', undefined, 'c200']);
 });
 
 test('legacy catalogue fails instead of silently omitting a broken course', async t => {
