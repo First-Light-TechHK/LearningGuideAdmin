@@ -390,6 +390,113 @@ describe('Reporting CSV HTTP download', () => {
     }
   });
 
+  const week = {
+    ...orders,
+    period: 7,
+    startDate: '2026-11-28',
+    undatedOrders: 0,
+    netSource: 'stripe_test',
+    netCollectedMinor: -250,
+    daily: [1750, 0, 0, 0, 0, 0, -2000].map((netCollectedMinor, i) => ({
+      date: new Date(Date.UTC(2026, 10, 28 + i)).toISOString().slice(0, 10),
+      recordedOrders: i === 0 ? 1 : 0,
+      paidOrders: null,
+      netCollectedMinor,
+    })),
+  };
+
+  it('keeps test net separate from gross, including refund-only days and zero', async () => {
+    process.env.APP_ENV = 'DEV';
+    portalFetch.mockImplementation(() => Promise.resolve(Response.json(week)));
+    const get = (path: string) =>
+      request(app.getHttpServer())
+        .get('/api/reporting/orders' + path)
+        .set('Cookie', cookie('reader'))
+        .expect(200);
+    const inline = await get('?period=7&include=csv');
+    const file = await get('/export?period=7');
+    expect(inline.body).toMatchObject({
+      data: { ...week, csvExport: { csv: file.text } },
+    });
+    expect(rows(file.text)).toEqual(
+      expect.arrayContaining([
+        ['metadata', 'netSource', '', '', '', 'stripe_test'],
+        ['summary', 'recordedAmountMinor', '', '', '', '1750'],
+        ['summary', 'netCollectedMinor', '', '', '', '-250'],
+        ['daily', 'netCollectedMinor', '2026-11-29', '', '', '0'],
+        ['daily', 'netCollectedMinor', '2026-12-04', '', '', '-2000'],
+      ]),
+    );
+    const today = {
+      ...todayOrders,
+      undatedOrders: 0,
+      netSource: 'stripe_test',
+      netCollectedMinor: 0,
+      daily: [{ ...todayOrders.daily[0], netCollectedMinor: 0 }],
+    };
+    for (const env of ['SIT', 'UAT', 'SANDBOX']) {
+      process.env.APP_ENV = env;
+      portalFetch.mockResolvedValueOnce(Response.json(today));
+      const live = await get('?' + todayQuery);
+      expect(live.body).toMatchObject({ data: today });
+    }
+  });
+
+  it('rejects untrusted or incomplete net data in JSON and both CSV paths', async () => {
+    process.env.APP_ENV = 'DEV';
+    const first = (changes: Record<string, unknown>) => [
+      { ...week.daily[0], ...changes },
+      ...week.daily.slice(1),
+    ];
+    for (const [i, changes] of [
+      { netSource: undefined },
+      { netSource: 'stripe_live' },
+      { currency: 'HKD' },
+      { undatedOrders: 1 },
+      { paidOrders: 1 },
+      { period: 30 },
+      { startDate: week.daily[1].date },
+      { endDate: '2026-12-05' },
+      { netCollectedMinor: 250 },
+      { netCollectedMinor: null },
+      { netCollectedMinor: null, netSource: undefined },
+      { daily: week.daily.slice(1) },
+      { daily: first({ date: week.daily[1].date }) },
+      { daily: first({ paidOrders: 1 }) },
+      { daily: first({ netCollectedMinor: null }) },
+      { daily: first({ netCollectedMinor: '1750' }) },
+      { daily: first({ netCollectedMinor: 1750.5 }) },
+      { daily: first({ netCollectedMinor: 2 ** 53 }) },
+    ].entries()) {
+      const path = ['?', '/export?', '?include=csv&'][i % 3];
+      portalFetch.mockResolvedValueOnce(Response.json({ ...week, ...changes }));
+      const response = await request(app.getHttpServer())
+        .get('/api/reporting/orders' + path + 'period=7')
+        .set('Cookie', cookie('reader'))
+        .expect(502);
+      expect(response.body).toMatchObject({
+        error: { code: 'REPORTING_INVALID_RESPONSE' },
+      });
+      expect(response.headers['content-disposition']).toBeUndefined();
+    }
+  });
+
+  it('requires an explicit test environment only for verified test net', async () => {
+    for (const env of ['', 'typo', 'PPE', 'PROD']) {
+      process.env.APP_ENV = env;
+      for (const [payload, status] of [
+        [week, 502],
+        [orders, 200],
+      ] as const) {
+        portalFetch.mockResolvedValueOnce(Response.json(payload));
+        await request(app.getHttpServer())
+          .get('/api/reporting/orders?period=' + payload.period)
+          .set('Cookie', cookie('reader'))
+          .expect(status);
+      }
+    }
+  });
+
   it('retains a known gross zero and an explicitly unknown net', async () => {
     portalFetch.mockResolvedValueOnce(Response.json(data.emptyOrders));
     const response = await request(app.getHttpServer())

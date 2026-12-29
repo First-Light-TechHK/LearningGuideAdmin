@@ -52,13 +52,68 @@ function csvCell(value: string | number) {
   return /[",\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
 }
 
+// A legacy or unverified period has no source and no amounts. Never promote
+// a gross subtotal or a subset of verified days to a period net amount.
+function assertOrderNet(
+  data: Record<string, unknown>,
+  params: URLSearchParams,
+) {
+  if (!Array.isArray(data.daily)) throw invalid();
+  const days = data.daily.map(asRecord);
+  if (
+    data.netSource === undefined &&
+    data.netCollectedMinor == null &&
+    days.every((row) => row.netCollectedMinor == null)
+  )
+    return;
+
+  // appEnvName() defaults missing and unknown values to DEV.
+  const env = process.env.APP_ENV?.trim().toUpperCase() ?? '';
+  const period = Number(params.get('period'));
+  if (
+    !['DEV', 'SIT', 'UAT', 'SANDBOX'].includes(env) ||
+    data.netSource !== 'stripe_test' ||
+    data.scope !== 'order_records' ||
+    data.timeZone !== 'Asia/Hong_Kong' ||
+    data.currency !== 'USD' ||
+    (params.get('currency') ?? 'USD') !== data.currency ||
+    data.undatedOrders !== 0 ||
+    data.paidOrders !== null ||
+    data.period !== period ||
+    days.length !== period ||
+    typeof data.netCollectedMinor !== 'number' ||
+    !Number.isSafeInteger(data.netCollectedMinor)
+  )
+    throw invalid();
+
+  const start = Date.parse(day(data.startDate));
+  let sum = 0n;
+  for (const [i, row] of days.entries()) {
+    const net = row.netCollectedMinor;
+    if (
+      Date.parse(day(row.date)) !== start + i * 86_400_000 ||
+      row.paidOrders !== null ||
+      typeof net !== 'number' ||
+      !Number.isSafeInteger(net)
+    )
+      throw invalid();
+    sum += BigInt(net);
+  }
+  if (
+    days.at(-1)?.date !== data.endDate ||
+    sum !== BigInt(data.netCollectedMinor)
+  )
+    throw invalid();
+}
+
 // An older Portal can ignore the new query and return yesterday. Use the
 // Portal cutoff, not the Admin response clock, when a request spans midnight.
 export function assertOrderWindow(
   data: Record<string, unknown>,
-  today: boolean,
+  params: URLSearchParams,
 ) {
-  if (!today) {
+  assertOrderNet(data, params);
+  if (params.get('window') !== 'through-today') {
     if (data.window != null && data.window !== 'completed') throw invalid();
     return;
   }
@@ -88,9 +143,9 @@ export function assertOrderWindow(
 export function buildReportExport(
   report: Report,
   data: Record<string, unknown>,
-  todayOrders = false,
+  params: URLSearchParams,
 ) {
-  if (report === 'orders') assertOrderWindow(data, todayOrders);
+  if (report === 'orders') assertOrderWindow(data, params);
   const start = day(data.startDate);
   const end = day(data.endDate);
   const window = data.window ?? 'completed';
@@ -142,6 +197,8 @@ export function buildReportExport(
   ]) {
     if (typeof data[key] === 'string') metadata(key, data[key]);
   }
+  if (report === 'orders' && data.netSource === 'stripe_test')
+    metadata('netSource', data.netSource);
 
   function addMetrics(
     section: string,

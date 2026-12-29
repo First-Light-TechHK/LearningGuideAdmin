@@ -71,10 +71,10 @@ export class BackofficeReportingController {
       if (include === 'csv') {
         return {
           ...data,
-          csvExport: buildReportExport(report, data, todayOrders),
+          csvExport: buildReportExport(report, data, params),
         };
       }
-      if (report === 'orders') assertOrderWindow(data, todayOrders);
+      if (report === 'orders') assertOrderWindow(data, params);
       return data;
     } catch (error) {
       if (error instanceof ReportError)
