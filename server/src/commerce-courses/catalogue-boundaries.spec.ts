@@ -88,6 +88,32 @@ test('an empty snapshot page avoids the optional media lookup', async () => {
   expect(prisma.courseMediaAsset.findMany).not.toHaveBeenCalled();
 });
 
+test('unreferenced media do not increase the cover rows loaded for a fixed catalogue page', async () => {
+  async function readPage(extra: number) {
+    const { prisma, service } = fixture();
+    // Include other assets of the same course. Filtering by course alone is insufficient.
+    const assets = ['cover', ...Array.from({ length: extra }, (_, i) => 'unused-' + i)]
+      .map(id => ({ id, courseId: 'a', storageKey: id + '.jpg' }));
+    let loaded = 0;
+    type Query = { where?: { id?: string | { equals?: string; in?: string[] } } };
+    prisma.courseMediaAsset.findMany.mockImplementation(async ({ where }: Query = {}) => {
+      const key = where?.id;
+      const ids = typeof key === 'string' ? [key] : key?.in ?? (key?.equals && [key.equals]);
+      const rows = assets.filter(asset => !ids || ids.includes(asset.id));
+      loaded += rows.length;
+      return rows;
+    });
+    const { courses } = await service.listCourseSnapshot(3);
+    return { covers: courses.map(course => course.coverUrl), loaded };
+  }
+
+  const baseline = await readPage(0);
+  expect(baseline.covers).toEqual(['/api/portal/v1/media/a/cover', null, null]);
+  const expanded = await readPage(100);
+  expect(expanded.covers).toEqual(baseline.covers);
+  expect(expanded.loaded).toBeLessThanOrEqual(baseline.loaded);
+});
+
 test('legacy null title and optional cover failure preserve all courses', async () => {
   const { prisma, service } = fixture();
   prisma.courseMediaAsset.findMany.mockRejectedValue(new Error('unavailable'));
