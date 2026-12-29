@@ -13,7 +13,7 @@ import {
 import { resolveSession } from '../modules/user-authentication/services/session';
 import { hashPassword } from '../modules/user-authentication/services/password';
 import { signIn } from '../modules/user-authentication/services/signIn';
-import { updateEmployee } from '../modules/employee-account/services/employeeAccount';
+import { listEmployees, updateEmployee } from '../modules/employee-account/services/employeeAccount';
 import {
   effectiveModuleLevel,
   type FeatureGrantMap,
@@ -155,6 +155,52 @@ describeDb('employee feature grants (PostgreSQL)', () => {
     await insertEmployee(ADMIN_A, 'admin.a@example.com', 'ADMIN');
     await insertEmployee(ADMIN_B, 'admin.b@example.com', 'ADMIN');
     await insertEmployee(FINANCE_C, 'finance.c@example.com', 'FINANCE');
+  });
+
+  it('keeps filtered employee reads proportional to the page and preserves the empty-page count', async () => {
+    const emails = Array.from({ length: 201 }, (_, i) =>
+      `page_${String(i).padStart(3, '0')}@example.invalid`,
+    );
+    // Same creation time deliberately exercises the secondary sort. The
+    // similarly named control must not match the literal underscore filter.
+    await db.query(
+      `INSERT INTO employees (login_email, role, account_status, email_verification, password_hash, created_at)
+       SELECT email, 'FINANCE', 'ACTIVE', 'VERIFIED', 'scrypt$x', now()
+       FROM unnest($1::text[]) AS x(email)`,
+      [['pagex0@example.invalid', ...emails.slice().reverse()]],
+    );
+
+    async function read(page: number, pageSize: number) {
+      const query = jest.spyOn(db, 'query');
+      try {
+        const result = await listEmployees({
+          email: 'PAGE_', role: 'FINANCE', status: 'Active', page, pageSize,
+        });
+        const offset = (page - 1) * pageSize;
+        const expected = emails.slice(offset, offset + pageSize);
+        expect(result.total).toBe(emails.length);
+        expect(result.items.map((item) => item.loginEmail)).toEqual(expected);
+
+        // Count data actually transferred to the repository. Allow a separate
+        // count query or an empty-page sentinel, including both together, without binding the SQL.
+        const replies = await Promise.all(
+          query.mock.results.map(({ value }) => value as Promise<unknown[]>),
+        );
+        const rows = replies.flat();
+        expect(replies.length).toBeGreaterThan(0);
+        expect(rows.length).toBeLessThanOrEqual(Math.max(1, expected.length) + 1);
+        for (const row of rows) expect(row).not.toHaveProperty('password_hash');
+        return replies.length;
+      } finally {
+        query.mockRestore();
+      }
+    }
+
+    const small = await read(1, 10);
+    const large = await read(2, 100);
+    expect(large).toBeLessThanOrEqual(small + 1);
+    await read(3, 100);
+    await read(4, 100);
   });
 
   describe('停用与会话边界', () => {
