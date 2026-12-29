@@ -355,6 +355,95 @@ function gate() {
       ).toBe(false);
       await expect(a.api.status(...key)).rejects.toThrow();
     });
+    it.each(['recover', 'cancel', 'replace', 'reject'])(
+      'drains a claim during shutdown without losing or reviving a workbook (%s)',
+      async (action) => {
+        const course = await newCourse();
+        const a = instance(writer),
+          b = instance(reader);
+        const bytes = await teachingWorkbookExample(['latex']);
+        const { id } = await a.api.start(
+          course,
+          employee,
+          'next.xlsx',
+          bytes.length,
+          ['latex'],
+        );
+        const key = [course, employee, id] as const;
+        await a.api.append(...key, 0, bytes);
+        const claim = a.records.claim.bind(a.records);
+        const entered = gate(),
+          pending = gate();
+        const order: string[] = [];
+        jest
+          .spyOn(a.records, 'claim')
+          .mockResolvedValueOnce(undefined)
+          .mockImplementationOnce(async () => {
+            const row = action === 'reject' ? undefined : await claim();
+            entered.release();
+            await pending.wait;
+            order.push('claim');
+            if (action === 'reject') throw Error('claim unavailable');
+            return row;
+          });
+        await expect(a.api.finish(...key)).resolves.toEqual({
+          state: 'waiting',
+        });
+        const started = jest.spyOn(a.storage, 'getStaging');
+        const recovery = a.api.resume();
+        await entered.wait;
+        const stopping = a.api
+          .onModuleDestroy()
+          .then(() => order.push('shutdown'));
+        const state = async () => {
+          const [row] =
+            (await reader.$queryRaw`SELECT state,revision,"readAttempts",
+            "leaseUntil" IS NULL AS released FROM "TeachingWorkbookUpload" WHERE id=${id}`) as object[];
+          return row;
+        };
+        let other;
+        try {
+          if (action === 'cancel') await b.api.cancel(...key);
+          if (action === 'replace') {
+            await reader.$executeRaw`UPDATE "TeachingWorkbookUpload"
+              SET "leaseUntil"=now()-interval '1 second' WHERE id=${id}`;
+            await expect(b.records.claim()).resolves.toMatchObject({
+              id,
+              state: 'reading',
+            });
+          }
+          other = await state();
+        } finally {
+          pending.release();
+        }
+        if (action === 'reject')
+          await expect(recovery).rejects.toThrow('claim unavailable');
+        else await recovery;
+        await stopping;
+        expect(order).toEqual(['claim', 'shutdown']);
+        expect(started).not.toHaveBeenCalled();
+        if (action === 'cancel' || action === 'replace') {
+          expect(await state()).toEqual(other);
+          if (action === 'replace') await b.api.cancel(...key);
+          return;
+        }
+        expect(await state()).toMatchObject({
+          state: 'waiting',
+          readAttempts: 0,
+          released: true,
+        });
+        const [part] = await b.records.parts(id);
+        expect(objects.get(part.object)?.equals(bytes)).toBe(true);
+        await b.api.resume();
+        await ready(b.api, key);
+        expect(await state()).toMatchObject({
+          state: 'ready',
+          readAttempts: 1,
+        });
+        await b.api.cancel(...key);
+      },
+    );
+
     it('stops retrying a persistently unavailable object after one reader takeover', async () => {
       const course = await newCourse(),
         a = instance(writer),

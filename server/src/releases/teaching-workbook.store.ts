@@ -149,7 +149,7 @@ export class TeachingWorkbookStore {
       AND "leaseUntil">clock_timestamp() AND "expiresAt">clock_timestamp()`;
     if (!rows.length) throw changed();
   }
-  async claim() {
+  async claim(): Promise<Upload | undefined> {
     return this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(719305,2)`;
       const [s] = await tx.$queryRaw<
@@ -166,6 +166,15 @@ export class TeachingWorkbookStore {
       return s;
     });
   }
+  async returnUnstarted(s: Upload) {
+    // Only an unconsumed claim can be handed back. A successor or cancellation wins.
+    await this.db.$executeRaw`UPDATE "TeachingWorkbookUpload"
+       SET state='waiting',"leaseUntil"=NULL,"readAttempts"="readAttempts"-1,revision=revision+1
+       WHERE id=${s.id} AND "courseId"=${s.courseId} AND "employeeId"=${s.employeeId}
+         AND state='reading' AND revision=${s.revision} AND "readAttempts">0
+         AND "expiresAt">clock_timestamp()`;
+  }
+
   async expired() {
     return this.db.$queryRaw<
       { id: string }[]

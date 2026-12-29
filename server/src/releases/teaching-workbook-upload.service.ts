@@ -80,6 +80,7 @@ export class TeachingWorkbookUploadService
   private cancelStart?: () => void;
   private maintenance?: Promise<void>;
   private running?: Promise<void>;
+  private claiming?: Promise<Upload | undefined>;
 
   onModuleInit() {
     const tick = () => {
@@ -111,6 +112,8 @@ export class TeachingWorkbookUploadService
     this.cancelStart?.();
     clearInterval(this.timer);
     await this.maintenance;
+    // The previous reader can schedule a follow-up claim before it settles.
+    await Promise.allSettled([this.claiming]);
     await this.running;
   }
   private key(session: Upload, item: string) {
@@ -292,14 +295,18 @@ export class TeachingWorkbookUploadService
     this.reading = true;
     let next: Upload | undefined;
     try {
-      next = await this.records.claim();
+      this.claiming = this.records.claim();
+      next = await this.claiming;
     } finally {
+      this.claiming = undefined;
       if (!next) this.reading = false;
     }
-    if (!next || !this.live()) return;
+    if (!next) return;
     const job = next;
     this.running = new Promise<void>((resolve) => setImmediate(resolve))
-      .then(() => (this.live() ? this.prepare(job) : undefined))
+      .then(() =>
+        this.live() ? this.prepare(job) : this.records.returnUnstarted(job),
+      )
       .catch(() => this.logger.warn('Workbook lease pending recovery'))
       .finally(() => {
         this.reading = false;
@@ -316,7 +323,10 @@ export class TeachingWorkbookUploadService
         throw new TeachingImportError([{ code: 'workbookChunkMissing' }]);
       const bytes = Buffer.alloc(session.bytes);
       for (const [i, c] of chunks.entries()) {
-        if (!this.live()) return;
+        if (!this.live()) {
+          if (i === 0) await this.records.returnUnstarted(session);
+          return;
+        }
         const chunk = await this.verified(c.object, c.digest);
         if (
           c.part !== i ||
