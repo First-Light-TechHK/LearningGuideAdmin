@@ -5,7 +5,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { CourseDetail, CourseIssue, Lesson, LessonCompleteness } from '../../contracts/course';
 import { boRequest, type ApiResult } from '../../lib/api';
-import { cachedCustomLessonNumberingEnabled } from '../../lib/capabilities';
+import { cachedCustomLessonNumberingEnabled, cachedLessonCodeEditingEnabled } from '../../lib/capabilities';
 import { courseErrorText, courseFailureNotice, rowFailure } from '../../lib/courseErrors';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { formatCourseIssue, issueLine } from '../../lib/courseIssues';
@@ -91,6 +91,46 @@ function lessonVideoDuration(localization: ReturnType<typeof exactLoc>): number 
   return localization.videoSegments.reduce((sum, segment) => sum + (segment.durationSeconds ?? 0), 0);
 }
 
+function LessonCodeEditor({ locale, code, busy, save }: {
+  locale: string;
+  code: string;
+  busy: boolean;
+  save: (value: string) => Promise<string | null>;
+}) {
+  const [input, setInput] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const label = courseText(locale, 'course.content.lessonId');
+
+  async function submit() {
+    if (busy || input === null) return;
+    const digits = /^L?([0-9]{1,4})$/i.exec(input.trim())?.[1];
+    const number = parseLessonNumberInput(digits);
+    if (number === null) {
+      setError(courseText(locale, 'course.errors.LESSON_NUMBER_INVALID'));
+      return;
+    }
+    const next = 'L' + String(number).padStart(3, '0');
+    const problem = next === code ? null : await save(next);
+    setError(problem);
+    if (!problem) setInput(null);
+  }
+
+  return (
+    <Field label={label} hint={courseText(locale, 'course.content.lessonNumberPrompt')}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <input data-testid="lesson-id" aria-label={label} value={input ?? code} disabled={busy}
+          onChange={event => { setInput(event.target.value); setError(null); }}
+          aria-invalid={error ? true : undefined} style={{ ...inputStyle, minWidth: 0 }} />
+        <button type="button" data-testid="save-lesson-code" style={{ ...buttonStyle, flexShrink: 0 }}
+          disabled={busy || input === null || input === code} onClick={() => void submit()}>
+          {courseText(locale, 'course.content.saveLessonNumber')}
+        </button>
+      </div>
+      {error && <div role="alert" style={{ color: '#b42318' }}>{error}</div>}
+    </Field>
+  );
+}
+
 export function CourseContentSection({
   locale,
   course,
@@ -131,6 +171,7 @@ export function CourseContentSection({
   const [part, setPart] = useState<'study' | 'understanding'>('study');
   const [studyTab, setStudyTab] = useState<'video' | 'text'>('video');
   const customNumbering = cachedCustomLessonNumberingEnabled();
+  const canChangeCode = canEdit && !customNumbering && cachedLessonCodeEditingEnabled() && course.revision != null;
   const reportFailure = useReportFailure();
   const pendingTitle = useRef<{ courseId: string; language: string; title: string } | null>(null);
   const [lessonNumberInput, setLessonNumberInput] = useState('');
@@ -668,7 +709,7 @@ export function CourseContentSection({
     dragLessonRef.current = null;
     setDragLessonId(null);
     setDropLessonId(null);
-    if (busy || !draggedId || draggedId === targetLessonId) return;
+    if (!lessonDragEnabled || !draggedId || draggedId === targetLessonId) return;
     const ordered = reorderedIds(sortedLessons.map((lesson) => lesson.id), draggedId, targetLessonId);
     if (!ordered) return;
     await submitLessonOrder(ordered);
@@ -678,6 +719,20 @@ export function CourseContentSection({
     dragLessonRef.current = null;
     setDragLessonId(null);
     setDropLessonId(null);
+  }
+
+  async function saveLessonCode(code: string) {
+    const action = courseText(locale, 'course.content.lessonNumberUpdateFailed');
+    if (!canChangeCode || !activeLesson || busy) return action;
+    const result = await changeContent('lesson-code:' + activeLesson.id, () =>
+      boRequest<CourseDetail>(`/api/backoffice/courses/${course.id}/lessons/${activeLesson.id}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'If-Match': `"r${course.revision}"` },
+        body: JSON.stringify({ code }),
+      }));
+    if (result.success) return null;
+    reportFailure(action, result);
+    return courseErrorText(locale, result);
   }
 
   /** Sandbox：改 Lesson Number；服务端同步更新 Lesson ID 与顺序，成功后重载显示新编号。 */
@@ -873,26 +928,44 @@ export function CourseContentSection({
           const dragging = dragLessonId === lesson.id;
           const dropTarget = dropLessonId === lesson.id && !dragging;
           return (
-            <div key={lesson.id} style={{ display: 'flex', alignItems: 'stretch', gap: 4, marginBottom: 6 }}>
+            <div
+              key={lesson.id}
+              style={{ display: 'flex', alignItems: 'stretch', gap: 4, marginBottom: 6 }}
+              onDragStart={(event) => {
+                if (!lessonDragEnabled) {
+                  event.preventDefault();
+                  return;
+                }
+                dragLessonRef.current = lesson.id;
+                if (event.dataTransfer) {
+                  event.dataTransfer.effectAllowed = 'move';
+                  event.dataTransfer.setData('application/x-course-lesson', lesson.id);
+                }
+                setDragLessonId(lesson.id);
+                setDropLessonId(null);
+              }}
+              onDragEnd={clearLessonDrag}
+              onDragOver={(event) => {
+                if (!lessonDragEnabled || !dragLessonRef.current) return;
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+                if (dragLessonRef.current !== lesson.id && dropLessonId !== lesson.id) setDropLessonId(lesson.id);
+              }}
+              onDragLeave={(event) => {
+                if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+                if (dropLessonId === lesson.id) setDropLessonId(null);
+              }}
+              onDrop={(event) => {
+                if (!lessonDragEnabled || !dragLessonRef.current) return;
+                event.preventDefault();
+                void dropLessonOn(lesson.id);
+              }}
+            >
               <span
                 data-testid="lesson-drag-handle"
                 draggable={lessonDragEnabled}
                 aria-hidden="true"
                 title={lessonDragEnabled ? courseText(locale, 'course.content.dragToReorder') : undefined}
-                onDragStart={(event) => {
-                  if (!lessonDragEnabled) {
-                    event.preventDefault();
-                    return;
-                  }
-                  dragLessonRef.current = lesson.id;
-                  if (event.dataTransfer) {
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('text/plain', lesson.id);
-                  }
-                  setDragLessonId(lesson.id);
-                  setDropLessonId(null);
-                }}
-                onDragEnd={clearLessonDrag}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -912,21 +985,6 @@ export function CourseContentSection({
                 data-testid="lesson-row"
                 data-lesson-id={lesson.id}
                 data-lesson-code={lesson.code}
-                onDragOver={(event) => {
-                  if (!lessonDragEnabled) return;
-                  event.preventDefault();
-                  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-                  if (dragLessonRef.current && dragLessonRef.current !== lesson.id && dropLessonId !== lesson.id) setDropLessonId(lesson.id);
-                }}
-                onDragLeave={(event) => {
-                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-                  if (dropLessonId === lesson.id) setDropLessonId(null);
-                }}
-                onDrop={(event) => {
-                  if (!lessonDragEnabled) return;
-                  event.preventDefault();
-                  void dropLessonOn(lesson.id);
-                }}
                 style={{
                   flex: 1,
                   minWidth: 0,
@@ -937,10 +995,10 @@ export function CourseContentSection({
                   opacity: dragging ? 0.5 : 1,
                 }}
               >
-                <button type="button" title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', flex: 1, minWidth: 0, textAlign: 'left', marginBottom: 0, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
+                <button type="button" draggable={lessonDragEnabled} title={lessonTooltip(completeness)} onClick={() => setActiveLessonId(lesson.id)} style={{ ...buttonStyle, display: 'block', flex: 1, minWidth: 0, textAlign: 'left', marginBottom: 0, borderColor: activeLessonId === lesson.id ? '#2B58C8' : '#E8EDF5', background: activeLessonId === lesson.id ? '#F5F8FF' : '#fff' }}>
                   <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontWeight: 600 }}>{customNumbering ? lessonNumberOf(lesson) : lesson.sortOrder}. {title}</span>
-                    <span>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
+                    <span style={{ fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }}>{customNumbering ? lessonNumberOf(lesson) : lesson.sortOrder}. {title}</span>
+                    <span style={{ flexShrink: 0 }}>{completeness?.studyComplete ? '✓' : '!'}{completeness?.understandingComplete ? '✓' : '!'}</span>
                   </span>
                   <span style={{ display: 'block', fontSize: 11, color: '#5A6577', marginTop: 2 }}>{meta}</span>
                 </button>
@@ -1049,7 +1107,11 @@ export function CourseContentSection({
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16, marginTop: 10 }}>
               <div>
                 <label style={labelStyle}>{courseText(locale, 'course.content.english')}</label>
-                <Field label={courseText(locale, 'course.content.lessonId')} hint={customNumbering ? t(locale as Locale, 'course.ui.lessonIdAuto') : t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
+                {canChangeCode ? (
+                  <LessonCodeEditor key={activeLesson.id} locale={locale} code={activeLesson.code} busy={busy} save={saveLessonCode} />
+                ) : (
+                  <Field label={courseText(locale, 'course.content.lessonId')} hint={customNumbering ? t(locale as Locale, 'course.ui.lessonIdAuto') : t(locale as Locale, 'course.ui.lessonIdFixed')}><input data-testid="lesson-id" readOnly aria-readonly="true" value={activeLesson.code} style={{ ...inputStyle, background: '#F5F7FA' }} /></Field>
+                )}
                 <Field label={courseText(locale, 'course.content.lessonTitleRequired')}><input data-testid="lesson-title-en" value={lessonTitleEn} onChange={(event) => setLessonTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{titleEnIssue}</IssueText></Field>
                 <Field label={courseText(locale, 'course.content.lessonDescription')}><textarea data-testid="lesson-desc-en" rows={2} value={lessonDescEn} onChange={(event) => setLessonDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} /><IssueText>{descEnIssue}</IssueText></Field>
               </div>

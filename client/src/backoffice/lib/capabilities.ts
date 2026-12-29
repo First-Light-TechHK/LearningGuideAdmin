@@ -36,6 +36,8 @@ export type EnvironmentResponse = {
   sandboxResetEnabled?: unknown
   /** Sandbox 自定义课程/课时编号：仅 Sandbox 为 true。 */
   customLessonNumberingEnabled?: unknown
+  /** Only controls editing an existing lesson code, independently of Sandbox numbering. */
+  lessonCodeEditingEnabled?: unknown
 }
 
 /** 解析 Sandbox 重置入口：只认布尔 true；缺失/旧服务端 = 关闭（不可见）。 */
@@ -92,12 +94,14 @@ let environmentCache: {
   numberingMode: 'sandbox' | 'production' | null
   sandboxResetEnabled: boolean
   customLessonNumberingEnabled: boolean
+  lessonCodeEditingEnabled: boolean
 } = {
   capabilities: ALL_CAPABILITIES,
   previewEntry: DEFAULT_PREVIEW_ENTRY,
   numberingMode: null,
   sandboxResetEnabled: false,
   customLessonNumberingEnabled: false,
+  lessonCodeEditingEnabled: false,
 }
 
 /** 记住一次环境端点结果（ShellRoute 专用）；payload 为 null（读取失败）时回退全开 + learner。 */
@@ -113,6 +117,7 @@ export function rememberEnvironment(
         : null,
     sandboxResetEnabled: sandboxResetEnabledFromEnvironment(payload),
     customLessonNumberingEnabled: customLessonNumberingEnabledFromEnvironment(payload),
+    lessonCodeEditingEnabled: payload?.lessonCodeEditingEnabled === true,
   }
 }
 
@@ -139,6 +144,10 @@ export function cachedSandboxResetEnabled(): boolean {
 /** ShellRoute 拉过环境端点后的 Sandbox 自定义编号能力（仅 Sandbox 为 true）。 */
 export function cachedCustomLessonNumberingEnabled(): boolean {
   return environmentCache.customLessonNumberingEnabled
+}
+
+export function cachedLessonCodeEditingEnabled(): boolean {
+  return environmentCache.lessonCodeEditingEnabled
 }
 
 /**

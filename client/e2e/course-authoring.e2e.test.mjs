@@ -164,7 +164,7 @@ test('author a course end to end against the real server', async () => {
   assert.equal(course.localizations.find((item) => item.language === 'zh-CN').title, '对齐课程')
   assert.equal(course.localizations.find((item) => item.language === 'en-GB').title, 'Align Course')
 
-  // 4. Lessons: add two, the Lesson ID is read-only, reorder.
+  // 4. Lessons: use the server's numbering capability, then reorder.
   await openTab(/Course Content/)
   promptAnswer = 'First lesson'
   await page.getByRole('button', { name: /Add$/ }).first().click()
@@ -176,8 +176,18 @@ test('author a course end to end against the real server', async () => {
   course = await courseNow(courseId)
   const banner = await page.getByTestId('course-failure').allInnerTexts()
   assert.equal(course.lessons.length, 2, `two lessons; page says ${JSON.stringify(banner)}`)
-  const [firstCode, secondCode] = course.lessons.map((lesson) => lesson.code)
-  assert.equal(await page.getByTestId('lesson-id').getAttribute('readonly'), '')
+  const orderedLessons = detail => [...detail.lessons].sort((a, b) => a.sortOrder - b.sortOrder)
+  const [first, second] = orderedLessons(course)
+  assert.notEqual(first.id, second.id)
+  const expectedOrder = [[second.id, first.code], [first.id, second.code]]
+  const envResponse = await context.request.get(`${base}/api/backoffice/environment`)
+  assert.equal(envResponse.status(), 200)
+  const env = (await envResponse.json()).data
+  assert.ok(env)
+  const canChangeCode = env.lessonCodeEditingEnabled === true && env.customLessonNumberingEnabled !== true && course.revision != null
+  const lessonCode = page.getByTestId('lesson-id')
+  assert.equal(await lessonCode.isEditable(), canChangeCode)
+  if (!canChangeCode) assert.equal(await lessonCode.getAttribute('readonly'), '')
   await page.getByRole('button', { name: /^1\./ }).click()
   await fillLessonInfo('First lesson', 'About the first lesson.', '第一课', '关于第一课。')
   await save()
@@ -185,11 +195,17 @@ test('author a course end to end against the real server', async () => {
   await fillLessonInfo('Second lesson', 'About the second lesson.', '第二课', '关于第二课。')
   await save()
   const reorder = page.waitForResponse((response) => response.url().includes('/lessons/reorder') && response.request().method() === 'PUT')
-  await page.getByRole('button', { name: '↑' }).first().click()
+  const handles = page.getByTestId('lesson-drag-handle')
+  await handles.nth(1).dragTo(handles.nth(0))
   assert.equal((await reorder).status(), 200)
   await settle()
   course = await courseNow(courseId)
-  assert.deepEqual([...course.lessons].sort((a, b) => a.sortOrder - b.sortOrder).map((lesson) => lesson.code), [secondCode, firstCode])
+  // Moving the original lesson does not move the display code of its slot.
+  assert.deepEqual(orderedLessons(course).map(lesson => [lesson.id, lesson.code]), expectedOrder)
+  const displayedOrder = await page.getByTestId('lesson-row').evaluateAll(rows =>
+    rows.map(row => [row.dataset.lessonId, row.dataset.lessonCode]))
+  assert.deepEqual(displayedOrder, expectedOrder)
+  assert.equal(await lessonCode.inputValue(), first.code)
   await shot('lessons-reordered')
 
   // Work in the lesson that is now first (the former second).

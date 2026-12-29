@@ -13,9 +13,9 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import type { CourseDetail } from '../src/backoffice/contracts/course'
 import { EmployeeContext } from '../src/backoffice/employeeSession'
-import { rememberEnvironment } from '../src/backoffice/lib/capabilities'
+import { rememberAccountFeatures, rememberEnvironment } from '../src/backoffice/lib/capabilities'
 import { CourseEditorPage } from '../src/backoffice/pages/CourseEditorPage'
-import { employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
+import { deferred, employee, installFakeServer, type FakeServer } from './support/helpdesk-fake'
 
 function threeLessonCourse(): CourseDetail {
   const detail = JSON.parse(readFileSync(new URL('./fixtures/course-completeness-low3.detail.json', import.meta.url), 'utf8')) as CourseDetail
@@ -123,6 +123,7 @@ afterEach(() => {
   cleanup()
   server?.restore()
   server = null
+  rememberAccountFeatures(null)
   rememberEnvironment(null)
 })
 
@@ -276,4 +277,144 @@ test('Sandbox exposes drag and up/down reorder, rotates Lesson Numbers and Lesso
   assert.match(screen.getByRole('heading', { level: 2 }).textContent ?? '', /Lesson 3 · First lesson/)
   assert.equal(screen.getByTestId('lesson-id').getAttribute('value'), 'S001-L03')
   assert.equal(screen.getByTestId('lesson-number-input').getAttribute('value'), '3')
+})
+
+function sparseLessons(): CourseDetail {
+  const course = threeLessonCourse()
+  course.code = 'C019'
+  course.lessons.length = 2
+  course.lessons[1].code = 'L005'
+  for (const loc of course.lessons[1].localizations) loc.title = '22222222222222222222222222222222'
+  return course
+}
+
+const titleInput = () => screen.getByTestId('lesson-title-en') as HTMLInputElement
+
+test('a vertical handle-to-handle drop keeps the selected lesson and its unsaved edit across sparse slots', async () => {
+  const editor = renderEditor(sparseLessons())
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  fireEvent.click((await screen.findAllByTestId('lesson-row'))[1].querySelector('button')!)
+  assert.equal((screen.getByTestId('lesson-id') as HTMLInputElement).value, 'L005')
+  fireEvent.change(titleInput(), { target: { value: 'Unsaved second lesson' } })
+  fireEvent.dragStart(handles()[1])
+  fireEvent.dragOver(handles()[0])
+  fireEvent.drop(handles()[0])
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-2', 'lesson-1']))
+  assert.deepEqual(editor.fake.callsTo('PUT', editor.reorderPath).map(call => call.body), [
+    { lessonIds: ['lesson-2', 'lesson-1'] },
+  ])
+  assert.deepEqual(codes(), ['L001', 'L005'])
+  assert.equal((screen.getByTestId('lesson-id') as HTMLInputElement).value, 'L001')
+  assert.equal(titleInput().value, 'Unsaved second lesson')
+  assert.equal(editor.fake.callsTo('PUT', /\/study$/).length, 0)
+})
+
+test('dragging by a title respects cancellation and a later selection and edit during reload', async () => {
+  const course = sparseLessons()
+  const editor = renderEditor(course)
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  const title = await screen.findByText(/^2\. 2222/)
+  assert.ok(title.closest('[draggable="true"]'), 'the title needs a native draggable ancestor')
+  fireEvent.dragStart(title)
+  fireEvent.dragEnd(title)
+  fireEvent.drop(rows()[0])
+  assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 0)
+
+  const resume = deferred<void>()
+  const base = `/api/backoffice/courses/${course.id}`
+  editor.fake.on('GET', base, async () => {
+    await resume.promise
+    return { data: structuredClone(editor.current()) }
+  })
+  fireEvent.dragStart(title)
+  fireEvent.dragOver(rows()[0])
+  fireEvent.drop(rows()[0])
+  try {
+    await waitFor(() => assert.equal(editor.fake.callsTo('GET', base).length, 2))
+    fireEvent.click(rows()[1].querySelector('button')!)
+    titleInput().focus()
+    fireEvent.change(titleInput(), { target: { value: 'Typed before the response' } })
+  } finally {
+    resume.resolve()
+  }
+  await waitFor(() => assert.deepEqual(ids(), ['lesson-2', 'lesson-1']))
+  assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 1)
+  assert.equal((screen.getByTestId('lesson-id') as HTMLInputElement).value, 'L001')
+  assert.equal(titleInput().value, 'Typed before the response')
+  assert.ok(document.activeElement === titleInput())
+})
+
+test('view-only access cannot initiate a reorder through a title or a handle', async () => {
+  rememberAccountFeatures({ features: ['module.course', 'course.view'] })
+  const editor = renderEditor(sparseLessons())
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  const title = await screen.findByText(/^2\. 2222/)
+  for (const source of [title, handles()[1]]) {
+    assert.ok(!source.closest('[draggable="true"]'))
+    fireEvent.dragStart(source)
+    fireEvent.dragOver(rows()[0])
+    fireEvent.drop(rows()[0])
+  }
+  assert.equal(editor.fake.callsTo('PUT', editor.reorderPath).length, 0)
+})
+
+const lessonIdField = () => screen.getByTestId('lesson-id') as HTMLInputElement
+
+test('the lesson ID follows its own boolean editing capability, not the Sandbox switch or view-only access', async () => {
+  const course = { ...sparseLessons(), revision: 7 }
+  for (const [enabled, viewOnly, sandbox] of [
+    [undefined, false, false], ['true', false, false], [true, true, false], [true, false, true],
+  ] as const) {
+    rememberEnvironment({ lessonCodeEditingEnabled: enabled, customLessonNumberingEnabled: sandbox })
+    rememberAccountFeatures(viewOnly ? { features: ['module.course', 'course.view'] } : null)
+    const editor = renderEditor(course, sandbox)
+    fireEvent.click(await screen.findByTestId('course-tab-content'))
+    assert.ok(lessonIdField().readOnly)
+    assert.ok(!screen.queryByTestId('save-lesson-code'))
+    assert.equal(!!screen.queryByTestId('lesson-number-editor'), sandbox)
+    cleanup()
+    editor.restore()
+  }
+})
+
+test('editing L005 changes the code of that lesson alone, normalizes the input and keeps other work intact', async () => {
+  rememberEnvironment({ lessonCodeEditingEnabled: true })
+  const course = { ...sparseLessons(), revision: 7 }
+  const editor = renderEditor(course)
+  fireEvent.click(await screen.findByTestId('course-tab-content'))
+  fireEvent.click(rows()[1].querySelector('button')!)
+  assert.equal(lessonIdField().readOnly, false)
+  assert.equal(lessonIdField().value, 'L005')
+  const path = `/api/backoffice/courses/${course.id}/lessons/lesson-2`
+  const submit = (value: string) => {
+    fireEvent.change(lessonIdField(), { target: { value } })
+    fireEvent.click(screen.getByTestId('save-lesson-code'))
+  }
+  fireEvent.change(titleInput(), { target: { value: 'Not ready to save' } })
+  submit(' 5 ')
+  assert.equal(lessonIdField().value, 'L005')
+  for (const invalid of ['', 'L000', 'L00001', '10000', 'L12-A']) {
+    submit(invalid)
+    assert.equal(lessonIdField().getAttribute('aria-invalid'), 'true')
+  }
+  assert.equal(editor.fake.callsTo('PUT', path).length, 0)
+  editor.fake.on('PUT', path, { status: 409, error: 'LESSON_CODE_DUPLICATE' })
+  submit('1')
+  await waitFor(() => assert.equal(lessonIdField().getAttribute('aria-invalid'), 'true'))
+  assert.equal(lessonIdField().value, '1')
+  assert.deepEqual(codes(), ['L001', 'L005'])
+  editor.fake.on('PUT', path, () => {
+    const current = editor.current()
+    current.lessons[1].code = 'L008'
+    current.revision = 8
+    return { data: structuredClone(current) }
+  })
+  submit(' l8 ')
+  await waitFor(() => assert.deepEqual(codes(), ['L001', 'L008']))
+  assert.equal(lessonIdField().value, 'L008')
+  assert.deepEqual(ids(), ['lesson-1', 'lesson-2'])
+  assert.equal(titleInput().value, 'Not ready to save')
+  assert.deepEqual(editor.fake.calls.filter(call => call.method === 'PUT').map(c => [c.path, c.ifMatch, c.body]), [
+    [path, '"r7"', { code: 'L001' }], [path, '"r7"', { code: 'L008' }],
+  ])
 })
