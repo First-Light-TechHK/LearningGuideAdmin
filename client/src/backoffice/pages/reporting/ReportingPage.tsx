@@ -20,7 +20,8 @@ type Period = {
 }
 type OrderReport = Period & {
   scope: 'order_records'; recordedOrders: number; recordedAmountMinor?: number; currency: 'USD'; undatedOrders: number
-  daily: { date: string; recordedOrders: number }[]
+  period?: number; paidOrders?: null; netSource?: 'stripe_test'; netCollectedMinor?: Metric
+  daily: { date: string; recordedOrders: number; paidOrders?: null; netCollectedMinor?: Metric }[]
 }
 type StudentReport = Period & {
   registrationReason?: string
@@ -41,6 +42,24 @@ type Report = { tab: 'students'; data: StudentReport } | { tab: 'course-views'; 
 
 type ReportResult = Report | { tab: 'failed'; diagnostic: Diagnostic; data?: never }
 
+// Older Admin versions can forward Portal data without checking net amounts.
+function validOrderNet(data: OrderReport, selection: Selection) {
+  const net = data.netCollectedMinor
+  if (data.netSource === undefined && net == null && data.daily.every(row => row.netCollectedMinor == null)) return true
+  const period = selection === 'today' ? 1 : selection
+  const start = epochDay(data.startDate)
+  if (data.netSource !== 'stripe_test' || data.currency !== 'USD' || data.timeZone !== 'Asia/Hong_Kong' ||
+      data.undatedOrders !== 0 || data.paidOrders !== null || data.period !== period || start === null ||
+      data.daily.length !== period || data.daily.at(-1)?.date !== data.endDate || net == null || !Number.isSafeInteger(net)) return false
+  let sum = 0n
+  for (const [i, row] of data.daily.entries()) {
+    const amount = row.netCollectedMinor
+    if (epochDay(row.date) !== start + i || row.paidOrders !== null || amount == null || !Number.isSafeInteger(amount)) return false
+    sum += BigInt(amount)
+  }
+  return sum === BigInt(net)
+}
+
 // A legacy server may omit coverage metadata. Reject malformed structures
 // instead of rendering a broken series or silently reporting an empty period.
 function validReport(report: Report, selection: Selection): ReportResult {
@@ -50,7 +69,8 @@ function validReport(report: Report, selection: Selection): ReportResult {
       !Array.isArray(data.daily) || !data.daily.every(day => epochDay(day?.date) !== null)) return invalid
   if (report.tab === 'orders') {
     const today = selection === 'today'
-    if (report.data.scope !== 'order_records' || today !== (data.window === 'through-today')) return invalid
+    if (report.data.scope !== 'order_records' || today !== (data.window === 'through-today') ||
+        !validOrderNet(report.data, selection)) return invalid
     if (today && (data.startDate !== data.endDate || data.daily.length !== 1 ||
       data.daily[0].date !== data.startDate || !data.asOf || !Number.isFinite(Date.parse(data.asOf)))) return invalid
   }
@@ -244,9 +264,9 @@ export function ReportingPage() {
       <dl className="reportKpis">
         {kpi(count + ' · ' + d.currency, valueText(canShowSubtotal ? d.recordedOrders : null))}
         {kpi(amount + ' · ' + d.currency, orderAmount)}
-        {kpi(copy.net + ' · ' + d.currency, unavailable)}
+        {kpi(copy.net + ' · ' + d.currency, d.netCollectedMinor == null ? unavailable : text.usdMinor(d.netCollectedMinor))}
       </dl>
-      <p className="reportHint">{copy.netHint}</p>
+      <p className="reportHint">{d.netCollectedMinor == null ? copy.netHint : copy.testNetHint}</p>
       {hasUndatedOrders && <p className="reportNotice" role="status">{copy.undatedNotice} · {format(d.undatedOrders)}</p>}
       <section><h2>{copy.dailyOrders}</h2>
         <ReportingChart dates={d.daily.map(p => p.date)} line={{ label: count, values: d.daily.map(p => hasUndatedOrders && p.recordedOrders === 0 ? null : p.recordedOrders), format }} title={count} locale={locale} allowEmptyPeriod={!hasUndatedOrders}/>

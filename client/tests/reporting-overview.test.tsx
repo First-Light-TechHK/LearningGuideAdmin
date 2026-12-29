@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { reportingI18n } from '../src/backoffice/pages/reporting/reportingI18n'
 import { ReportingPage } from '../src/backoffice/pages/reporting/ReportingPage'
 import { deferred, installFakeServer, type Reply } from './support/helpdesk-fake'
 afterEach(cleanup)
@@ -370,4 +371,60 @@ test('today is a distinct order window with one Hong Kong day, refresh and match
     assert.equal(server.callsTo('GET', '/api/reporting/orders').at(-1)!.query.has('window'), false)
     assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
   } finally { server.restore() }
+})
+
+test('orders display signed test net, distinguish zero and reject unverified totals in both locales', async () => {
+  for (const copy of [
+    { locale: 'zh-CN', tab: '订单', period: '统计周期', hint: /不扣手续费/ },
+    { locale: 'en-GB', tab: 'Orders', period: 'Period', hint: /before fees/ },
+  ]) {
+    const server = installFakeServer()
+    const dates = { startDate: '2026-12-01', endDate: '2026-12-07', timeZone: 'Asia/Hong_Kong' }
+    server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+      uniqueVisitors: 5, newRegistrations: 0, totalRegisteredStudents: 5, newPayingStudents: null, daily: [] } })
+    let invalid = false
+    server.on('GET', '/api/reporting/orders', call => {
+      const period = Number(call.query.get('period'))
+      const today = call.query.has('window')
+      const daily = (period === 7 ? [1750, 0, 0, 0, 0, 0, -2000] : [0]).map((netCollectedMinor, i) => ({
+        date: '2026-12-0' + (i + 1), recordedOrders: i ? 0 : 1, paidOrders: null, netCollectedMinor,
+      }))
+      return { data: { ...dates, period, endDate: daily.at(-1)!.date, scope: 'order_records', currency: 'USD',
+        ...(today ? { window: 'through-today', asOf: '2026-12-01T01:00:00.000Z' } : {}),
+        recordedOrders: 1, recordedAmountMinor: 1750, paidOrders: null, undatedOrders: 0,
+        netSource: invalid ? 'stripe_live' : 'stripe_test', netCollectedMinor: period === 7 ? -250 : today ? 500 : 0,
+        daily, csvExport: { filename: 'orders.csv', csv: 'fixture' } } }
+    })
+    const values = () => Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent)
+    const usd = new Intl.NumberFormat(copy.locale, { style: 'currency', currency: 'USD' })
+    try {
+      render(<MemoryRouter initialEntries={['/' + copy.locale + '/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      await waitFor(() => assert.equal(values()[0], '5'))
+      fireEvent.click(screen.getByRole('button', { name: copy.tab }))
+      await screen.findByText(usd.format(17.5))
+      assert.deepEqual(values(), ['1', usd.format(17.5), usd.format(-2.5)])
+      assert.ok(screen.getByText(copy.hint))
+      const change = (value: string) => fireEvent.change(screen.getByLabelText(copy.period), { target: { value } })
+      change('1')
+      await screen.findByText(usd.format(0))
+      assert.deepEqual(values(), ['1', usd.format(17.5), usd.format(0)])
+      change('today')
+      await screen.findByText('REPORTING_INVALID_RESPONSE')
+      assert.deepEqual(values(), [])
+      invalid = true
+      change('7')
+      await screen.findByText('REPORTING_INVALID_RESPONSE')
+      assert.deepEqual(values(), [])
+    } finally {
+      server.restore()
+      cleanup()
+    }
+  }
+})
+
+test('test net preserves cents across signed safe integer amounts', () => {
+  const { usdMinor } = reportingI18n('zh-CN')
+  assert.ok(usdMinor(-1).startsWith('-'))
+  assert.ok(usdMinor(-1).endsWith('0.01'))
+  assert.ok(usdMinor(Number.MAX_SAFE_INTEGER - 1).endsWith('90,071,992,547,409.90'))
 })
