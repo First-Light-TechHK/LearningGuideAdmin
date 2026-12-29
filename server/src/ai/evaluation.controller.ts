@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto';
 import { AiChatService } from './ai-chat.service';
 import { AI_CHAT, isRunningSolution } from '../common/tutor-running-solution';
 import { pipeSseWithAbort } from './sse-stream';
 import { ChatStreamDto } from './dto/chat-stream.dto';
-import type { EvaluationSnapshot } from './evaluation-execution';
 import {
   BadRequestException,
   Body,
@@ -46,16 +44,6 @@ function exportFileStem(name: string | undefined, id: string) {
 
 @Controller('ai/evaluation')
 export class EvaluationController {
-  private readonly sessions = new Map<
-    string,
-    {
-      owner: string;
-      config: EvaluationConfig;
-      snapshot: EvaluationSnapshot;
-      expires: number;
-      busy: boolean;
-    }
-  >();
   constructor(
     private readonly tasks: EvaluationService,
     private readonly chat: AiChatService,
@@ -66,9 +54,6 @@ export class EvaluationController {
     @Body() config: EvaluationConfig,
   ) {
     const owner = this.owner(req);
-    for (const [id, session] of this.sessions)
-      if (session.expires < Date.now() && !session.busy)
-        this.sessions.delete(id);
     if (
       !config ||
       !Array.isArray(config.modes) ||
@@ -79,18 +64,13 @@ export class EvaluationController {
         !['zh-CN', 'en-GB'].includes(config.locale))
     )
       throw new BadRequestException('INVALID_CONFIG');
-    if (this.sessions.size >= 500)
-      throw new BadRequestException('SESSION_LIMIT');
     const snapshots = await this.tasks.snapshot(config);
-    const id = randomUUID();
-    this.sessions.set(id, {
+    const { courseId, releaseId, model, modes, locale, kind } = config;
+    return this.tasks.sessions.create(
       owner,
-      config: { ...config, runningSolution: AI_CHAT },
-      snapshot: snapshots[config.modes[0]]!,
-      expires: Date.now() + 30 * 60 * 1000,
-      busy: false,
-    });
-    return { id };
+      { courseId, releaseId, model, modes, locale, kind, runningSolution: AI_CHAT },
+      snapshots[modes[0]]!,
+    );
   }
   @Post('sessions/:id/answer')
   async answer(
@@ -99,17 +79,8 @@ export class EvaluationController {
     @Body() dto: ChatStreamDto,
     @Res() res: Response,
   ) {
-    const session = this.sessions.get(id);
-    if (
-      !session ||
-      session.owner !== this.owner(req) ||
-      session.expires < Date.now()
-    )
-      throw new BadRequestException('SESSION_EXPIRED_START_NEW_TEST');
-    if (session.busy) throw new BadRequestException('SESSION_BUSY');
-    session.busy = true;
-    let runtime: unknown;
-    try {
+    return this.tasks.sessions.answer(id, this.owner(req), async (session, lease) => {
+      let runtime: unknown;
       await pipeSseWithAbort(
         (signal) =>
           this.chat.streamDialogueTest(
@@ -123,7 +94,7 @@ export class EvaluationController {
                 conversationId: id,
               }),
             },
-            signal,
+            AbortSignal.any([signal, lease]),
             {
               snapshot: session.snapshot,
               locale: session.config.locale,
@@ -137,10 +108,7 @@ export class EvaluationController {
         res,
         () => runtime,
       );
-    } finally {
-      session.busy = false;
-      session.expires = Date.now() + 30 * 60 * 1000;
-    }
+    });
   }
   private owner(req: BackofficeRequest) {
     if (!req.employee) throw new BadRequestException('EMPLOYEE_REQUIRED');
