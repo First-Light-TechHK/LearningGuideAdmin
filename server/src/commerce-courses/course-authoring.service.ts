@@ -20,6 +20,7 @@ import {
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { parseLanguage, parseLearningLanguages, parseOptionalLanguage } from './course-info';
 import { writeStudyReadings } from './study-write';
+import { CourseSyncPending } from './course-sync';
 import { runCourseWrite, type LegacyRevision, type CourseTx } from './course-write';
 import {
   parseTriggers,
@@ -278,8 +279,9 @@ export class CourseAuthoringService {
           where: { id: courseId },
           data: { coverAssetId: asset.id },
         });
-      }, revision);
+      }, revision, undefined, true);
     } catch (error) {
+      if (error instanceof CourseSyncPending) throw error;
       // 封面没绑上：刚传的文件和资产行不留下孤儿。
       await this.discardUploadedAsset(courseId, asset);
       throw error;
@@ -305,7 +307,7 @@ export class CourseAuthoringService {
         where: { id: courseId },
         data: { coverAssetId: null },
       });
-    }, revision);
+    }, revision, undefined, true);
     return { deleted: true };
   }
 

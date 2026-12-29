@@ -7,6 +7,7 @@ import {
   PreconditionFailedException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { Prisma, type CommerceCourse, type CourseCatalogueEntry } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   captureVersionSnapshot,
@@ -25,6 +26,14 @@ import { lessonProjection } from './lesson-projection';
 import { customLessonNumberingEnabled, effectiveLessonNumber } from './lesson-numbering';
 import { parseTextStructure } from './text-structure';
 import { learnerSnapshot } from './published-applications';
+
+type SnapshotPageRow = Pick<CommerceCourse,
+  'id' | 'slug' | 'code' | 'liveStatus' | 'liveVersionId' | 'categoryId' | 'coverAssetId' |
+  'subtitle' | 'level' | 'tags' | 'referencePrice' | 'discount'
+> & {
+  snapshotData: unknown;
+  category: Pick<CourseCatalogueEntry, 'id' | 'name' | 'localized'> | null;
+};
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
 
@@ -118,7 +127,7 @@ export class PortalProjectionService {
   private readonly logger = new Logger(PortalProjectionService.name);
   constructor(private readonly prisma: PrismaService) {}
 
-  private async optionalCovers(ids: string[]) {
+  private async optionalCovers(ids: string[], unavailable?: () => void) {
     if (!ids.length) return [];
     return this.optionalCoverRead(
       () => this.prisma.courseMediaAsset.findMany({
@@ -126,10 +135,11 @@ export class PortalProjectionService {
         select: { id: true, courseId: true, storageKey: true },
       }),
       [],
+      unavailable,
     );
   }
 
-  private async optionalCoverRead<T>(load: () => Promise<T>, fallback: T): Promise<T> {
+  private async optionalCoverRead<T>(load: () => Promise<T>, fallback: T, unavailable?: () => void): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
@@ -139,6 +149,7 @@ export class PortalProjectionService {
         }),
       ]);
     } catch {
+      unavailable?.();
       this.logger.warn('Course cover decoration unavailable');
       return fallback;
     } finally {
@@ -146,52 +157,98 @@ export class PortalProjectionService {
     }
   }
 
-  async listCourseSnapshot(limit = 50, pagination: { afterId?: string; includeHidden?: boolean } = {}) {
-    const rows = await this.prisma.commerceCourse.findMany({
-      where: {
-        liveStatus: pagination.includeHidden ? { in: ['ONLINE', 'HIDDEN'] } : 'ONLINE',
-        archivedAt: null,
-        ...(pagination.afterId ? { id: { gt: pagination.afterId } } : {}),
-      },
-      orderBy: { id: 'asc' }, take: limit,
+  private async catalogueEtag(): Promise<string | null> {
+    // The vector changes in the same PostgreSQL commit as the rows it protects.
+    // This protocol version is specific to the enrolled first-page projection.
+    // Bump its prefix when the projected representation changes.
+    const [row] = await this.prisma.$queryRaw<Array<{ vector: string }>>`
+      SELECT string_agg(revision::text, ',' ORDER BY slot) AS vector
+      FROM "PortalCatalogueRevision"
+      HAVING count(*) >= 16`.catch(() => []);
+    // Includes a rolling upgrade with no validator table. Never substitute a
+    // remembered version on read failure. The normal required reads still run.
+    if (!row) return null;
+    const h = createHash('sha256').update(row.vector).digest('hex');
+    // Deterministic UUIDv8. Only a change token, never an access credential.
+    const id = `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+    return `"lg-catalogue-v1-${id}"`;
+  }
+
+  async enrolledCatalogue(ifNoneMatch?: string) {
+    const before = await this.catalogueEtag();
+    if (before && ifNoneMatch === before) return { etag: before, page: null };
+
+    let coversAvailable = true;
+    const page = await this.readCourseSnapshot(200, { includeHidden: true }, () => {
+      coversAvailable = false;
     });
-    const versions = rows.length ? await this.prisma.courseVersion.findMany({
-      where: { id: { in: rows.map(row => row.liveVersionId).filter((id): id is string => Boolean(id)) } },
-      select: { id: true, courseId: true, snapshotData: true },
-    }) : [];
-    const byId = new Map(versions.map(version => [version.id, version]));
+    const stable = before && coversAvailable && page.completeness === 'complete'
+      && !page.nextAfterId && before === await this.catalogueEtag();
+    return { etag: stable ? before : null, page };
+  }
+
+  listCourseSnapshot(limit = 50, pagination: { afterId?: string; includeHidden?: boolean } = {}) {
+    return this.readCourseSnapshot(limit, pagination);
+  }
+
+  private async readCourseSnapshot(
+    limit: number,
+    pagination: { afterId?: string; includeHidden?: boolean },
+    coverUnavailable?: () => void,
+  ) {
+    // The cursor describes the scanned page, including broken live pointers.
+    // Resolve the published version and category on the same snapshot. Covers
+    // retain their independent timeout and fail-open decoration policy below.
+    const visibility = pagination.includeHidden
+      ? Prisma.sql`"liveStatus" IN ('ONLINE', 'HIDDEN')`
+      : Prisma.sql`"liveStatus" = 'ONLINE'`;
+    const cursor = pagination.afterId ? Prisma.sql`AND id > ${pagination.afterId}` : Prisma.empty;
+    const rows = await this.prisma.$queryRaw<SnapshotPageRow[]>`
+      SELECT page.*, v."snapshotData",
+             CASE WHEN cat.id IS NOT NULL THEN jsonb_build_object(
+               'id', cat.id, 'name', cat.name, 'localized', cat.localized
+             ) END AS category
+      FROM (
+        SELECT id, slug, code, "liveStatus", "liveVersionId", "categoryId", "coverAssetId",
+               subtitle, level, tags, "referencePrice", discount
+        FROM "CommerceCourse"
+        WHERE "archivedAt" IS NULL AND ${visibility} ${cursor}
+        ORDER BY id LIMIT ${limit}
+      ) page
+      LEFT JOIN "CourseVersion" v ON v.id = page."liveVersionId" AND v."courseId" = page.id
+      LEFT JOIN "CourseCatalogueEntry" cat ON cat.id = CASE
+        -- Only a missing key inherits the legacy category. JSON null explicitly clears it.
+        WHEN v."snapshotData" #> '{course,categoryId}' IS NULL THEN page."categoryId"
+        WHEN jsonb_typeof(v."snapshotData" #> '{course,categoryId}') = 'string'
+          THEN v."snapshotData" #>> '{course,categoryId}'
+      END
+      ORDER BY page.id`;
     const unavailableIds: string[] = [];
-    const entries: Array<{ row: typeof rows[number]; snapshot: VersionSnapshot }> = [];
+    const entries: Array<{ row: SnapshotPageRow; snapshot: VersionSnapshot }> = [];
     for (const row of rows) {
-      const version = byId.get(row.liveVersionId ?? '');
-      if (!version || version.courseId !== row.id || !isVersionSnapshot(version.snapshotData)) {
+      if (!row.liveVersionId || !isVersionSnapshot(row.snapshotData)) {
         unavailableIds.push(row.id);
         continue;
       }
-      entries.push({ row, snapshot: version.snapshotData });
+      entries.push({ row, snapshot: row.snapshotData });
     }
-    const categoryIds = [...new Set(entries.map(({ row, snapshot }) => snapshotCategoryId(snapshot, row.categoryId)).filter((id): id is string => Boolean(id)))];
     const coverIds = [...new Set(entries.map(({ row, snapshot }) => snapshotCoverAssetId(snapshot, row.coverAssetId)).filter((id): id is string => Boolean(id)))];
-    const [categories, covers] = await Promise.all([
-      categoryIds.length ? this.prisma.courseCatalogueEntry.findMany({
-        where: { id: { in: categoryIds } }, select: { id: true, name: true, localized: true },
-      }) : [],
-      this.optionalCovers(coverIds),
-    ]);
-    const categoryById = new Map(categories.map(category => [category.id, category]));
+    const covers = await this.optionalCovers(coverIds, coverUnavailable);
     const coverById = new Map(covers.map(cover => [`${cover.courseId}:${cover.id}`, cover]));
     const courses = [];
     for (const { row, snapshot } of entries) {
       const categoryId = snapshotCategoryId(snapshot, row.categoryId);
       const coverId = snapshotCoverAssetId(snapshot, row.coverAssetId);
-      if (categoryId && !categoryById.has(categoryId)) {
+      if (categoryId && row.category?.id !== categoryId) {
         unavailableIds.push(row.id);
         continue;
       }
+      const cover = coverId ? coverById.get(`${row.id}:${coverId}`) ?? null : null;
+      if (coverId && !cover) coverUnavailable?.();
       try {
         courses.push(this.toSummary({
-          ...row, category: categoryId ? categoryById.get(categoryId) ?? null : null,
-          cover: coverId ? coverById.get(`${row.id}:${coverId}`) ?? null : null,
+          ...row, category: categoryId ? row.category : null,
+          cover,
         }, learnerSnapshot(snapshot)));
       } catch {
         unavailableIds.push(row.id);
@@ -282,8 +339,53 @@ export class PortalProjectionService {
     return summaries;
   }
 
-  async getCourseById(id: string, enrolledAudience = false) {
-    const row = await this.prisma.commerceCourse.findUnique({
+  // A single statement gives one MVCC snapshot, including an empty enrolment.
+  // Keep confirmed apply separate from the in-flight intent on the same course.
+  async deliveryHeads(source: string) {
+    type Pending = { operationId: string; state: 'preparing' | 'apply' | 'cancel'; digest: string | null };
+    const rows = await this.prisma.$queryRaw<Array<{
+      bootstrap: string; ready: boolean; courseId: string | null; revision: number;
+      operationId: string | null; digest: string | null; pending: Pending | null;
+    }>>`
+      SELECT s.bootstrap, s.ready, h.course AS "courseId", h.revision, a.id AS "operationId", a.digest,
+        CASE WHEN h.pending IS NOT NULL THEN jsonb_build_object(
+          'operationId', h.pending, 'state', p.state, 'digest', p.digest
+        ) END AS pending
+      FROM "CourseSyncSource" s
+      LEFT JOIN "CourseSyncHead" h ON true
+      LEFT JOIN "CourseSyncOperation" a ON a.id=h.confirmed AND a.source=s.source AND a.state IN ('done','notify')
+      LEFT JOIN "CourseSyncOperation" p ON p.id=h.pending AND p.source=s.source
+      WHERE s.source=${source} ORDER BY h.course`;
+    if (!rows.length) throw new ServiceUnavailableException('Course sync source unavailable');
+    const heads = [];
+    for (const { courseId, revision, operationId, digest, pending } of rows) {
+      if (courseId === null) continue;
+      if ((revision > 0 && (!operationId || !digest || !/^[0-9a-f]{64}$/.test(digest))) ||
+          (pending && (!['preparing','apply','cancel'].includes(pending.state) ||
+            (pending.state === 'apply' ? !/^[0-9a-f]{64}$/.test(pending.digest ?? '') : pending.digest !== null)))) {
+        throw new ServiceUnavailableException('Course sync receipt unavailable');
+      }
+      heads.push({ courseId, revision, operationId, digest, pending });
+    }
+    // A lost ready reply leaves the sender unconfirmed. Only the receiver
+    // can prove it committed this exact bootstrap, using its durable receipt.
+    const { bootstrap, ready } = rows[0];
+    const readyPending = !ready && heads.every(h => h.revision > 0 && h.pending === null);
+    return { source, bootstrap, ready, readyPending, heads };
+  }
+
+  // The learner adapter consumes course pricing fields, not Admin sales plans.
+  // The ordinary v1 detail and preview endpoints keep their own full shape.
+  async getDeliveryCourse(id: string, tx: Prisma.TransactionClient) {
+    const detail = await this.getCourseById(id, true, tx);
+    if (!detail) return null;
+    const { plans: _salesPlans, ...course } = detail;
+    return course;
+  }
+
+  async getCourseById(id: string, enrolledAudience = false, tx?: Prisma.TransactionClient) {
+    const db = tx ?? this.prisma;
+    const row = await db.commerceCourse.findUnique({
       where: { id },
       include: {
         trialRows: true,
@@ -296,7 +398,7 @@ export class PortalProjectionService {
             },
           },
         },
-        plans: {
+        plans: tx ? false : {
           where: { active: true },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
         },
@@ -309,7 +411,7 @@ export class PortalProjectionService {
     )
       return null;
     if (!row.liveVersionId) throw new ServiceUnavailableException('Course snapshot unavailable');
-    const version = await this.prisma.courseVersion.findUnique({
+    const version = await db.courseVersion.findUnique({
       where: { id: row.liveVersionId },
       select: { courseId: true, snapshotData: true },
     });
@@ -323,9 +425,10 @@ export class PortalProjectionService {
         categoryId: row.categoryId,
         coverAssetId: row.coverAssetId,
       },
+      tx,
     );
     return {
-      ...this.toDetail({ ...row, category, cover }, learnerSnapshot(snapshot)),
+      ...this.toDetail({ ...row, category, cover, plans: tx ? [] : row.plans }, learnerSnapshot(snapshot)),
       ...(row.liveStatus === 'HIDDEN' ? { liveStatus: 'HIDDEN' as const } : {}),
       publishedVersionId: row.liveVersionId,
     };
@@ -569,8 +672,22 @@ export class PortalProjectionService {
     courseId: string,
     snapshot: VersionSnapshot,
     fallback: { categoryId: string | null; coverAssetId: string | null },
+    tx?: Prisma.TransactionClient,
   ) {
     const categoryId = snapshotCategoryId(snapshot, fallback.categoryId);
+    // The outbox stores an authoritative snapshot. A failed optional cover
+    // read or missing category must never be persisted as an empty policy.
+    if (tx) {
+      const category = categoryId ? (await tx.$queryRaw<{ name: string; localized: unknown }[]>
+        `SELECT name,localized FROM "CourseCatalogueEntry" WHERE id=${categoryId} FOR SHARE`)[0] : null;
+      const coverId = snapshotCoverAssetId(snapshot, fallback.coverAssetId);
+      const cover = coverId ? await tx.courseMediaAsset.findFirst({
+        where: { id: coverId, courseId }, select: { storageKey: true, extension: true, size: true },
+      }) : null;
+      if ((categoryId && !category) || (coverId && !cover))
+        throw new ServiceUnavailableException('Incomplete course presentation');
+      return { category, cover };
+    }
     const [category, cover] = await Promise.all([
       categoryId
         ? this.prisma.courseCatalogueEntry.findUnique({

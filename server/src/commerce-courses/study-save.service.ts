@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import {
   BadRequestException,
   ConflictException,
@@ -218,7 +219,7 @@ export class StudySaveService {
     if (!actorId) throw new UnauthorizedException();
     const command = studyCommand(ifMatch, body);
     const { requestId, fingerprint, base } = command;
-    return this.prisma.$transaction(
+    return courseMutation(this.prisma, courseId,
       async (tx) => {
         // One course lock owns the claim until COMMIT. A duplicate waits, then
         // replays the receipt or, after rollback, becomes the sole writer.
@@ -277,7 +278,7 @@ export class StudySaveService {
         });
         return saved(command, revision, generated);
       },
-      { timeout: 60000 },
+      { timeout: 60000, trialPointsOnly: true },
     );
   }
 }

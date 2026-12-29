@@ -26,14 +26,22 @@ function fixture() {
       visibleStudyLessonIds: [],
     },
   }));
+  const courseCatalogueEntry = {
+    findMany: jest.fn().mockResolvedValue([{ id: 'cat', name: 'Category', localized: {} }]),
+  };
   const prisma = {
+    // The snapshot uses a joined row. Retain the separate delegates for the
+    // legacy array endpoint and the same mutable fixtures for both contracts.
+    $queryRaw: jest.fn().mockImplementation(async () => {
+      const [category] = await courseCatalogueEntry.findMany();
+      return rows.map(row => ({
+        ...row, category,
+        snapshotData: versions.find(v => v.id === row.liveVersionId && v.courseId === row.id)?.snapshotData ?? null,
+      }));
+    }),
     commerceCourse: { findMany: jest.fn().mockResolvedValue(rows) },
     courseVersion: { findMany: jest.fn().mockResolvedValue(versions) },
-    courseCatalogueEntry: {
-      findMany: jest
-        .fn()
-        .mockResolvedValue([{ id: 'cat', name: 'Category', localized: {} }]),
-    },
+    courseCatalogueEntry,
     courseMediaAsset: { findMany: jest.fn().mockResolvedValue([]) },
   };
   return {
@@ -43,6 +51,42 @@ function fixture() {
     service: new PortalProjectionService(prisma as never),
   };
 }
+
+test('snapshot keeps hidden status, distinguishes cleared and missing categories, and checks cover ownership', async () => {
+  const { prisma, rows, versions, service } = fixture();
+  const category = { id: 'cat', name: 'Science', localized: {} };
+  const joined = rows.map((row, i) => ({
+    ...row, category, liveStatus: i === 0 ? 'HIDDEN' : 'ONLINE', snapshotData: versions[i].snapshotData,
+  }));
+  Reflect.deleteProperty(joined[0].snapshotData.course, 'categoryId');
+  Object.assign(joined[1].snapshotData.course, { categoryId: null });
+  Object.assign(joined[1], { category: null });
+  Object.assign(joined[2].snapshotData.course, { categoryId: 'missing' });
+  Object.assign(joined[2], { category: null });
+  prisma.$queryRaw.mockResolvedValueOnce(joined);
+  prisma.courseMediaAsset.findMany.mockResolvedValueOnce([{ id: 'cover', courseId: 'b', storageKey: 'cover.jpg' }]);
+  const cursor = "after'quoted";
+  const page = await service.listCourseSnapshot(3, { afterId: cursor, includeHidden: true });
+  expect(page).toMatchObject({
+    completeness: 'partial', nextAfterId: 'c', unavailableIds: ['c'],
+    courses: [
+      { id: 'a', category: 'Science', liveStatus: 'HIDDEN', coverUrl: null },
+      { id: 'b', category: null, coverUrl: '/api/portal/v1/media/b/cover' },
+    ],
+  });
+  expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+  expect(prisma.commerceCourse.findMany).not.toHaveBeenCalled();
+  expect(prisma.courseVersion.findMany).not.toHaveBeenCalled();
+});
+
+test('an empty snapshot page avoids the optional media lookup', async () => {
+  const { prisma, service } = fixture();
+  prisma.$queryRaw.mockResolvedValueOnce([]);
+  expect(await service.listCourseSnapshot()).toEqual({
+    courses: [], completeness: 'complete', nextAfterId: null, unavailableIds: [],
+  });
+  expect(prisma.courseMediaAsset.findMany).not.toHaveBeenCalled();
+});
 
 test('legacy null title and optional cover failure preserve all courses', async () => {
   const { prisma, service } = fixture();
@@ -130,4 +174,73 @@ test('a stalled optional cover cannot hold a published detail or its next read',
   } finally {
     jest.useRealTimers();
   }
+});
+
+describe('conditional enrolled first-page projection', () => {
+  const revision = { vector: 'fixture-vector' };
+  const page = (size = 1) => Array.from({ length: size }, (_, i) => ({
+    id: String(i), liveVersionId: 'version', category: null, coverAssetId: null,
+    snapshotData: { course: { localizations: [{ language: 'en-GB', title: 'Course' }], lessons: [] } },
+  }));
+  const pattern = /^"lg-catalogue-v1-[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}"$/;
+
+  test('only an exact stable tag skips rebuilding the projection', async () => {
+    const { prisma, service } = fixture();
+    const raw = prisma.$queryRaw;
+    const full = () => raw.mockResolvedValueOnce([revision]).mockResolvedValueOnce(page())
+      .mockResolvedValueOnce([revision]);
+    full();
+    const fresh = await service.enrolledCatalogue();
+    expect(fresh.etag).toMatch(pattern);
+    expect(fresh.page?.courses).toHaveLength(1);
+    raw.mockClear().mockResolvedValueOnce([revision]);
+    expect(await service.enrolledCatalogue(fresh.etag!)).toEqual({ etag: fresh.etag, page: null });
+    expect(raw).toHaveBeenCalledTimes(1);
+    for (const value of ['*', 'W/' + fresh.etag, fresh.etag + ', "another"', '"unrelated"']) {
+      full();
+      expect(await service.enrolledCatalogue(value)).toEqual(fresh);
+    }
+  });
+
+  test('no tag for an uninstalled authority, a racing commit, a full page or a broken version', async () => {
+    const { prisma, service } = fixture();
+    const raw = prisma.$queryRaw;
+    raw.mockRejectedValueOnce(new Error('not installed')).mockResolvedValueOnce(page());
+    expect((await service.enrolledCatalogue()).etag).toBeNull();
+    raw.mockResolvedValueOnce([revision]).mockResolvedValueOnce(page())
+      .mockResolvedValueOnce([{ vector: 'changed' }]);
+    expect((await service.enrolledCatalogue()).etag).toBeNull();
+    raw.mockResolvedValueOnce([revision]).mockResolvedValueOnce(page(200));
+    expect(await service.enrolledCatalogue()).toMatchObject({ etag: null, page: { nextAfterId: '199' } });
+    raw.mockResolvedValueOnce([revision]).mockResolvedValueOnce([{ id: 'bad' }]);
+    expect(await service.enrolledCatalogue()).toMatchObject({
+      etag: null, page: { completeness: 'partial', unavailableIds: ['bad'] },
+    });
+  });
+
+  test('a late, failed or foreign cover never certifies a degraded response', async () => {
+    jest.useFakeTimers();
+    try {
+      const { prisma, service } = fixture();
+      const raw = prisma.$queryRaw;
+      const call = () => {
+        raw.mockResolvedValueOnce([revision]).mockResolvedValueOnce([{ ...page()[0], coverAssetId: 'img' }]);
+        return service.enrolledCatalogue();
+      };
+      prisma.courseMediaAsset.findMany.mockImplementationOnce(() => new Promise(() => {}));
+      const pending = call();
+      await jest.advanceTimersByTimeAsync(1501);
+      expect(await pending).toMatchObject({ etag: null, page: { completeness: 'complete' } });
+      prisma.courseMediaAsset.findMany.mockRejectedValueOnce(new Error('failed'));
+      expect((await call()).etag).toBeNull();
+      prisma.courseMediaAsset.findMany.mockResolvedValueOnce([{ id: 'img', courseId: 'elsewhere' }]);
+      expect((await call()).etag).toBeNull();
+      prisma.courseMediaAsset.findMany.mockResolvedValueOnce([{ id: 'img', courseId: '0', storageKey: 'img' }]);
+      const recovered = call();
+      raw.mockResolvedValueOnce([revision]);
+      expect((await recovered).etag).toMatch(pattern);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

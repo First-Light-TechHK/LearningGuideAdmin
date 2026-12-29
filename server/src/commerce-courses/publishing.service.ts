@@ -7,7 +7,8 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { notifyCourseNewLaunch } from '../backoffice/modules/notification/events';
+import { courseMutation, courseSyncSource } from './course-sync';
+import { courseLaunchEventKey, emitNotificationEvent, type NotificationEventInput } from '../backoffice/modules/notification/events';
 import {
   COMMERCE_CONFIG,
   type CommerceCourseConfig,
@@ -281,7 +282,7 @@ export class PublishingService {
 
     // 锁住课程行后再取上一版本号、拍快照：两人同时点发布时第二个请求等第一个提交，
     // 然后看到草稿已发布返回 NO_DRAFT，不会撞 (courseId, versionNo) 唯一键变成 500。
-    const publication = await this.prisma.$transaction(
+    const publication = await courseMutation(this.prisma, courseId,
       async (tx) => {
         const [locked] = await tx.$queryRaw<
           {
@@ -453,13 +454,14 @@ export class PublishingService {
    * Notification P0：课程第一次变为 ONLINE 时发 COURSE_NEW_LAUNCH（eventKey=course+线上版本）。
    * PRD 第 5 节：开关只有模板的 On/Off，发布时的 notifyLearners 勾选不参与。异步执行，不阻塞状态变更。
    */
-  private async emitCourseNewLaunch(
+  private async courseNewLaunch(
     courseId: string,
     versionId: string,
-  ): Promise<void> {
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<NotificationEventInput> {
     // The editable course may already contain the next draft. Read the exact
     // version that reached ONLINE, even if another publish has happened since.
-    const version = await this.prisma.courseVersion.findFirst({
+    const version = await db.courseVersion.findFirst({
       where: { id: versionId, courseId },
       select: {
         snapshotData: true,
@@ -472,7 +474,7 @@ export class PublishingService {
     const snapshot = version.snapshotData;
     const categoryId = snapshotCategoryId(snapshot, version.course.categoryId);
     const category = categoryId
-      ? await this.prisma.courseCatalogueEntry.findUnique({
+      ? await db.courseCatalogueEntry.findUnique({
           where: { id: categoryId },
           select: { name: true, localized: true },
         })
@@ -482,13 +484,15 @@ export class PublishingService {
       slug: snapshot.course.slug ?? version.course.slug,
       category,
     });
-    await notifyCourseNewLaunch({
-      courseId,
-      versionId,
-      courseTitle: params.courseTitle,
-      categoryName: params.categoryName,
-      courseLink: params.courseLink + '?adminCourseId=' + encodeURIComponent(courseId),
-    });
+    return {
+      eventType: 'COURSE_NEW_LAUNCH',
+      eventKey: courseLaunchEventKey(courseId, versionId),
+      params: {
+        course_title: params.courseTitle,
+        category_name: params.categoryName,
+        course_link: params.courseLink + '?adminCourseId=' + encodeURIComponent(courseId),
+      },
+    };
   }
 
   private resolveSource(course: {
@@ -521,7 +525,7 @@ export class PublishingService {
     revision: LegacyRevision = draftRevision(actorEmployeeId, null),
   ) {
     // 锁住课程行再判断和覆盖：重复点击或与发布同时发生时按顺序执行，第二次看到没有草稿返回 409。
-    const { result, onCommit } = await this.prisma.$transaction(
+    const { result, onCommit } = await courseMutation(this.prisma, courseId,
       async (tx) => {
         const [course] = await tx.$queryRaw<
           {
@@ -609,7 +613,7 @@ export class PublishingService {
       });
     }
     // 标记草稿、写快照、记历史在同一事务里：中途失败不会留下"有草稿但内容没恢复"的半成品。
-    const onCommit = await this.prisma.$transaction(
+    const onCommit = await courseMutation(this.prisma, courseId,
       async (tx) => {
         const commit = await revision(tx, courseId);
         await tx.commerceCourse.update({
@@ -652,7 +656,7 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const transition = await this.prisma.$transaction(async (tx) => {
+    const transition = await courseMutation(this.prisma, courseId, async (tx) => {
       await lockCourse(tx, courseId);
       const course = await tx.commerceCourse.findUnique({
         where: { id: courseId },
@@ -717,10 +721,14 @@ export class PublishingService {
         firstOnlineTransition:
           status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
       };
+    }, {
+      activation: true,
+      launch: async (result, tx) => result.firstOnlineTransition
+        ? this.courseNewLaunch(courseId, result.liveVersionId, tx) : null,
     });
     const { from, liveVersionId, firstOnlineTransition } = transition;
-    if (firstOnlineTransition) {
-      void this.emitCourseNewLaunch(courseId, liveVersionId).catch((error) => {
+    if (firstOnlineTransition && !courseSyncSource()) {
+      void this.courseNewLaunch(courseId, liveVersionId).then(input => emitNotificationEvent(input)).catch((error) => {
         this.logger.warn(
           `COURSE_NEW_LAUNCH event could not be prepared: ${
             error instanceof Error ? error.message : String(error)

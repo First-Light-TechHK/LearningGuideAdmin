@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import {
   ConflictException,
   Injectable,
@@ -200,7 +201,7 @@ export class TrialService {
       rows?: TrialRowInput[];
     },
   ) {
-    await this.prisma.$transaction(async (tx) => {
+    await courseMutation(this.prisma, courseId, async (tx) => {
       await lockCourse(tx, courseId);
       const course = await tx.commerceCourse.findUnique({
         where: { id: courseId },

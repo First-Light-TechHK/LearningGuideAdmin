@@ -1,6 +1,7 @@
-import { Inject, Injectable, Optional, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Optional, OnApplicationShutdown } from '@nestjs/common';
 import { Pool, type PoolClient } from 'pg';
 import { sslConfig } from '../backoffice/lib/db';
+import { SANDBOX_POOL_MAX } from '../prisma/connection-budget';
 import { databaseUrl } from '../backoffice/lib/env';
 
 /** Global per-database lock shared by all Sandbox course writers and reset workers. */
@@ -35,13 +36,13 @@ export class SandboxLockLease {
 }
 
 @Injectable()
-export class SandboxWriteLock implements OnModuleDestroy {
+export class SandboxWriteLock implements OnApplicationShutdown {
   private ownPool?: Pool;
   constructor(@Optional() @Inject('SANDBOX_LOCK_POOL') private readonly injectedPool?: Pick<Pool, 'connect'>) {}
   async acquire(mode: SandboxLockMode): Promise<SandboxLockLease | null> {
     if (!this.injectedPool && !this.ownPool) {
       const connectionString = databaseUrl();
-      this.ownPool = new Pool({ connectionString, ssl: sslConfig(connectionString), max: 20, connectionTimeoutMillis: 5000 });
+      this.ownPool = new Pool({ connectionString, ssl: sslConfig(connectionString), max: SANDBOX_POOL_MAX, connectionTimeoutMillis: 5000 });
     }
     const client = await (this.injectedPool ?? this.ownPool!).connect();
     try {
@@ -54,6 +55,6 @@ export class SandboxWriteLock implements OnModuleDestroy {
       throw error;
     }
   }
-  async onModuleDestroy(): Promise<void> { if (this.ownPool) await this.ownPool.end(); }
+  async onApplicationShutdown(): Promise<void> { if (this.ownPool) await this.ownPool.end(); }
 
 }

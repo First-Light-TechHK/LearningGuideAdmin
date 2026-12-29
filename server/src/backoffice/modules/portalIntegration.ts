@@ -30,7 +30,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export type TransportOptions = { fetchImpl?: typeof fetch; timeoutMs?: number };
+export type TransportOptions = { fetchImpl?: typeof fetch; timeoutMs?: number; syncDigest?: string };
 
 type ErrorPolicy = {
   disconnected(reason: 'configuration' | 'rejected'): Error;
@@ -64,6 +64,8 @@ export function portalTransport(
       authorization: `Bearer ${config.token}`,
       accept: 'application/json, application/problem+json',
     };
+    if (path === '/course-sync' && options.syncDigest)
+      headers['X-LG-Sync-Digest'] = options.syncDigest;
     if (body !== undefined) headers['content-type'] = 'application/json';
     const signal = AbortSignal.timeout(timeoutMs);
     let response: Response;

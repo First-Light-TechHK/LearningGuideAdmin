@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
+import { acceptingWork } from '../common/runtime-lifecycle';
 import { PrismaService } from '../prisma/prisma.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { CourseAuthoringService } from './course-authoring.service';
@@ -96,7 +97,7 @@ export class MediaUploadService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     this.timer = setInterval(() => {
-      if (this.maintenance) return;
+      if (!acceptingWork() || this.maintenance) return;
       this.maintenance = this.purgeExpired()
         .catch(() => this.logger.warn('Upload cleanup will retry.'))
         .finally(() => {

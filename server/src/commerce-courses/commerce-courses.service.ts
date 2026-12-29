@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import {
   BadRequestException,
   ConflictException,
@@ -275,7 +276,7 @@ export class CommerceCoursesService {
     actorEmployeeId: string | null,
     reason?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return courseMutation(this.prisma, id, async (tx) => {
       // Knowledge writers lock their course before acquiring the source course lock.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
       await lockCourse(tx, id);
@@ -366,7 +367,7 @@ export class CommerceCoursesService {
     actorEmployeeId: string | null,
     reason: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return courseMutation(this.prisma, id, async (tx) => {
       // The source-state trigger can update knowledge courses in this transaction.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "CommerceCourse" WHERE id = ${id} FOR UPDATE`;
@@ -567,7 +568,7 @@ export class CommerceCoursesService {
         this.prisma,
         id,
         (tx) => this.applyCourseUpdate(tx, id, patch, actorEmployeeId),
-        revision,
+        revision, undefined, true,
       );
     } catch (error) {
       if (
@@ -851,7 +852,7 @@ export class CommerceCoursesService {
       for (const [language, patch] of input.localizations) {
         await this.saveLocalization(tx, id, language, patch);
       }
-    }, revision);
+    }, revision, undefined, input.categoryId !== undefined || input.code !== undefined);
     return this.detail(id);
   }
 

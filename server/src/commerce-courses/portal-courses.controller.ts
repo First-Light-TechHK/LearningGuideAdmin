@@ -1,12 +1,16 @@
 import {
   Controller,
   BadRequestException,
+  ServiceUnavailableException,
   Get,
+  Headers,
   NotFoundException,
+  Optional,
   Param,
   Query,
   Res,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
 
 import { sendMedia } from './media-stream';
@@ -26,7 +30,21 @@ export class PortalCoursesController {
     private readonly preview: PortalPreviewService,
     private readonly storage: CourseStorageService,
     private readonly operations: OperationsService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
+
+  @Get('course-delivery-heads')
+  deliveryHeads(@Res({ passthrough: true }) response: Response) {
+    // The /portal service guard validates X-API-Key. Never expose delivery
+    // receipts in the development mode that disables the global guard.
+    const source = this.config?.get<string>('COURSE_SYNC_SOURCE')?.trim();
+    if (this.config?.get<string>('AUTH_ENABLED') !== 'true' ||
+        !this.config.get<string>('AUTH_TOKEN')?.trim() || !source) {
+      throw new ServiceUnavailableException('Course sync verification unavailable');
+    }
+    response.setHeader('Cache-Control', 'private, no-store');
+    return this.projection.deliveryHeads(source);
+  }
 
   @Get('courses')
   list(
@@ -35,7 +53,15 @@ export class PortalCoursesController {
     @Query('afterId') afterId?: string,
     @Query('audience') audience?: string,
     @Query('snapshot') snapshot?: string,
+    @Headers('if-none-match') ifNoneMatch?: string,
+    @Res({ passthrough: true }) response?: Response,
   ) {
+    if (snapshot === '1' && limit === '200' && audience === 'enrolled' && paged === '1'
+        && afterId === undefined && response?.req.method === 'GET'
+        && Object.keys(response.req.query).length === 4
+        && this.config?.get<string>('AUTH_ENABLED') === 'true') {
+      return this.enrolledCatalogue(response, ifNoneMatch);
+    }
     const parsedLimit = limit === undefined ? undefined : Number(limit);
     if (snapshot === '1' && parsedLimit !== undefined &&
       (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200))
@@ -46,6 +72,19 @@ export class PortalCoursesController {
     return paged === '1'
       ? this.projection.listCourses(parsedLimit, { afterId, ...(audience === 'enrolled' ? { includeHidden: true } : {}) })
       : this.projection.listCourses(parsedLimit);
+  }
+
+  private async enrolledCatalogue(response: Response, ifNoneMatch?: string) {
+    // Express normally accepts weak matches, lists and * on res.send(). This
+    // service contract accepts only the exact authority tag after authentication.
+    delete response.req.headers['if-none-match'];
+    response.setHeader('Cache-Control', 'private, no-store');
+    const { page, etag } = await this.projection.enrolledCatalogue(ifNoneMatch);
+    // An empty header list suppresses Express's automatic weak entity tag
+    // without emitting an ETag on partial or degraded responses.
+    response.setHeader('ETag', etag ?? []);
+    if (!page) response.status(304);
+    return page;
   }
 
   @Get('courses/:id')

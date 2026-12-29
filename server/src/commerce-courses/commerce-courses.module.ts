@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { CourseSyncRelay } from './course-sync-relay';
 import { ConfigService } from '@nestjs/config';
 
 import {
@@ -76,6 +77,7 @@ import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
     StudySaveService,
     MediaUploadService,
     PortalProjectionService,
+    CourseSyncRelay,
     PortalPreviewService,
     SandboxResetService,
     SandboxResetWorker,

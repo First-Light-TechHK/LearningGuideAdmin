@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import { professorCredit, localizedProfessorName } from './course-credits';
 import { overviewProblem } from './course-overview';
 import { bindImportedHeadings } from './text-structure';
@@ -611,7 +612,7 @@ export class PackageImporter {
         job,
       );
       const result = { courseId, warnings };
-      await this.prisma.$transaction(async (tx) => {
+      await courseMutation(this.prisma, courseId, async (tx) => {
         await write(tx, media);
         await job?.commit(tx, result);
         awaitingCommit = true;

@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -104,8 +105,9 @@ export async function runCourseWrite<T>(
   write: (tx: CourseTx) => Promise<T>,
   legacyRevision: LegacyRevision = draftRevision(null, null),
   edit?: LegacyLessonEdit | { hasChanges: (result: T) => boolean },
+  projected = false,
 ): Promise<T> {
-  const { result, onCommit } = await prisma.$transaction(
+  const { result, onCommit } = await courseMutation(prisma, courseId,
     async (tx) => {
       // Imports may accept no rows. Check the condition and hold the same
       // course lock throughout, but advance only for a non-empty import.
@@ -124,7 +126,7 @@ export async function runCourseWrite<T>(
       await markDraftChanged(tx, courseId);
       return { result, onCommit };
     },
-    { timeout: 60_000 },
+    { timeout: 60_000, trialPointsOnly: !projected },
   );
   onCommit();
   return result;
