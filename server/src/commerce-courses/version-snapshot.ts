@@ -549,6 +549,9 @@ export async function applyVersionSnapshotInTx(
     where: { courseId },
     select: { id: true, code: true, sortOrder: true },
   });
+  const existingById = new Map(
+    existingLessons.map((lesson) => [lesson.id, lesson]),
+  );
   // Learning-point IDs are regenerated below. Preserve only references that
   // can be resolved unambiguously within this course, lesson and language.
   const trialRows = await tx.trialSetting.findMany({ where: { courseId } });
@@ -575,9 +578,15 @@ export async function applyVersionSnapshotInTx(
             where: { id: course.liveVersionId }, select: { courseId: true, snapshotData: true },
           }) : null;
           const liveSnapshot = live?.courseId === courseId && isVersionSnapshot(live.snapshotData) ? live.snapshotData : null;
-          const lessonCode = existingLessons.find(lesson => lesson.id === trial.lessonId)?.code;
-          const matches = liveSnapshot?.course.lessons.filter(lesson => lesson.code === lessonCode)
-            .flatMap(lesson => lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)) ?? [];
+          // Display codes can move to a different lesson before restore.
+          // Only the same course's lesson UUID can carry a confirmed cutoff.
+          const owners = existingById.has(trial.lessonId)
+            ? liveSnapshot?.course.lessons.filter(lesson => lesson?.id === trial.lessonId)
+            : undefined;
+          const matches = owners?.length === 1 && Array.isArray(owners[0].learningPoints)
+            ? owners[0].learningPoints.filter(point =>
+                point?.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)
+            : [];
           if (matches.length !== 1) {
             saved[language] = { ...saved[language], textLpCode: null };
             await tx.trialSetting.update({ where: { id: trial.id }, data: { status: 'RE_CONFIRM' } });
@@ -599,9 +608,6 @@ export async function applyVersionSnapshotInTx(
       where: { id: trial.id }, data: { cutoffs: saved },
     });
   }
-  const existingById = new Map(
-    existingLessons.map((lesson) => [lesson.id, lesson]),
-  );
   const idByCode = new Map(
     existingLessons.map((lesson) => [lesson.code, lesson.id]),
   );

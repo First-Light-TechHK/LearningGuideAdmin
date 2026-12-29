@@ -500,6 +500,63 @@ describe('applyVersionSnapshotInTx lesson identity resolution', () => {
     ]);
   });
 
+  it.each([
+    ['original lesson', 'READY', 'T1'],
+    ['different lesson', 'RE_CONFIRM', null],
+    ['missing lesson', 'RE_CONFIRM', null],
+    ['ambiguous lesson', 'RE_CONFIRM', null],
+    ['unchanged code', 'READY', 'T1'],
+    ['pending confirmation', 'RE_CONFIRM', 'T1'],
+  ] as const)(
+    'resolves a legacy text trial independently of display code: %s',
+    async (owner, status, textLpCode) => {
+      const original = snapshotLesson({ id: 'u1', code: 'L002', sortOrder: 1 });
+      const other = snapshotLesson({ id: 'u2', code: 'L005', sortOrder: 2 });
+      const point = {
+        source: 'TEXT', language: 'en-GB', code: 'T1', title: 'End of trial',
+        timeSeconds: null, anchorHeading: null, sortOrder: 1,
+      };
+      original.learningPoints = [{ ...point, code: owner === 'different lesson' ? 'T2' : 'T1' }];
+      other.learningPoints = [{ ...point, code: owner === 'original lesson' ? 'T2' : 'T1' }];
+      const live = snapshot('S001', [original, other]);
+      const target = structuredClone(live);
+      if (owner === 'missing lesson') live.course.lessons.shift();
+      if (owner === 'ambiguous lesson')
+        live.course.lessons.push(snapshotLesson({ id: 'u1', code: 'L006', sortOrder: 3 }));
+
+      const db = fakeDb({
+        courseCode: 'S001',
+        lessons: owner === 'unchanged code' ? [original, other] : [
+          { id: 'u1', code: 'L005', sortOrder: 1 },
+          { id: 'u2', code: 'L002', sortOrder: 2 },
+        ],
+      });
+      const trial = {
+        id: 'trial-1', lessonId: 'u1',
+        status: owner === 'pending confirmation' ? 'RE_CONFIRM' : 'READY',
+        textCutoffLearningPointId: 'removed-point', confirmedTextCutoffCode: 'T1',
+        cutoffs: { 'en-GB': { videoSeconds: 15 }, 'zh-CN': { textLpCode: 'T8' } },
+      };
+      db.tx.commerceCourse.findUnique.mockResolvedValue({ ...live.course, id: 'c1', liveVersionId: 'live' });
+      const tx = {
+        ...db.tx,
+        courseVersion: { findUnique: async () => ({ courseId: 'c1', snapshotData: live }) },
+        trialSetting: {
+          findMany: async () => [trial],
+          update: async ({ where, data }: { where: { id: string }; data: object }) => {
+            expect(where.id).toBe(trial.id);
+            return Object.assign(trial, data);
+          },
+        },
+      };
+      await applyVersionSnapshotInTx(tx as never, 'c1', target, 'version');
+      expect(trial).toMatchObject({
+        lessonId: 'u1', status,
+        cutoffs: { 'en-GB': { videoSeconds: 15, textLpCode }, 'zh-CN': { textLpCode: 'T8' } },
+      });
+    },
+  );
+
   it('restores an older version after lessons were renumbered, resolving rows by id', async () => {
     process.env.APP_ENV = 'SANDBOX';
     const db = fakeDb({
