@@ -35,18 +35,25 @@ type CourseReport = Period & {
   courses: { courseId: string; courseName: string; totalViews: number; uniqueViewers: Metric }[] | null
 }
 type Tab = 'students' | 'course-views' | 'orders'
+// On Orders, 1 always means the last completed day. Today is an explicit opt-in.
+type Selection = 1 | 7 | 30 | 'today'
 type Report = { tab: 'students'; data: StudentReport } | { tab: 'course-views'; data: CourseReport } | { tab: 'orders'; data: OrderReport }
 
 type ReportResult = Report | { tab: 'failed'; diagnostic: Diagnostic; data?: never }
 
 // A legacy server may omit coverage metadata. Reject malformed structures
 // instead of rendering a broken series or silently reporting an empty period.
-function validReport(report: Report): ReportResult {
+function validReport(report: Report, selection: Selection): ReportResult {
   const { data } = report
   const invalid = { tab: 'failed', diagnostic: 'REPORTING_INVALID_RESPONSE' } as const
   if (!data || epochDay(data.startDate) === null || epochDay(data.endDate) === null ||
       !Array.isArray(data.daily) || !data.daily.every(day => epochDay(day?.date) !== null)) return invalid
-  if (report.tab === 'orders' && report.data.scope !== 'order_records') return invalid
+  if (report.tab === 'orders') {
+    const today = selection === 'today'
+    if (report.data.scope !== 'order_records' || today !== (data.window === 'through-today')) return invalid
+    if (today && (data.startDate !== data.endDate || data.daily.length !== 1 ||
+      data.daily[0].date !== data.startDate || !data.asOf || !Number.isFinite(Date.parse(data.asOf)))) return invalid
+  }
   if (report.tab === 'course-views') {
     const rows = report.data.courses
     if (rows != null && (!Array.isArray(rows) || !rows.every(row => typeof row?.courseId === 'string' &&
@@ -55,17 +62,15 @@ function validReport(report: Report): ReportResult {
   return report
 }
 
-async function fetchReport(tab: Tab, period: number, signal: AbortSignal): Promise<ReportResult> {
-  const params = new URLSearchParams({ period: String(period), include: 'csv' })
-  if (tab !== 'orders') {
-    params.set('coverage', 'observed')
-    params.set('window', 'through-today')
-  }
+async function fetchReport(tab: Tab, period: Selection, signal: AbortSignal): Promise<ReportResult> {
+  const params = new URLSearchParams({ period: period === 'today' ? '1' : String(period), include: 'csv' })
+  if (tab !== 'orders') params.set('coverage', 'observed')
+  if (tab !== 'orders' || period === 'today') params.set('window', 'through-today')
   const url = '/api/reporting/' + tab + '?' + params.toString()
   async function read<T>(wrap: (data: T) => Report): Promise<ReportResult> {
     const res = await boRequest<T>(url, { signal })
     if (res.success === false) return { tab: 'failed', diagnostic: requestDiagnostic(res) }
-    return validReport(wrap(res.data))
+    return validReport(wrap(res.data), period)
   }
   if (tab === 'students') return read<StudentReport>(data => ({ tab, data }))
   if (tab === 'orders') return read<OrderReport>(data => ({ tab, data }))
@@ -110,7 +115,7 @@ export function ReportingPage() {
   const tabs = { students: copy.students, 'course-views': copy.courses, orders: copy.orders }
   const activities = { visitors: copy.visitors, registrations: copy.registrations, paying: copy.paying }
   const [tab, setTab] = useState<Tab>('students')
-  const [period, setPeriod] = useState(7)
+  const [period, setPeriod] = useState<Selection>(7)
   const [series, setSeries] = useState<keyof typeof activities>('visitors')
   const [expanded, setExpanded] = useState(false)
   const [attempt, retry] = useState(0)
@@ -252,9 +257,23 @@ export function ReportingPage() {
 
   return <main className="reportPage"><h1>{copy.title}</h1><div className="reportFilters">
     <nav aria-label={copy.choose}>{(Object.keys(tabs) as Tab[]).map(t=><button key={t} type="button" aria-pressed={t===tab} onClick={() => {
-      if (t !== tab) { setResponse(undefined); setTab(t) }
+      if (t !== tab) {
+        setResponse(undefined)
+        if (period === 'today') setPeriod(1)
+        setTab(t)
+      }
     }}>{tabs[t]}</button>)}</nav>
-    <label>{copy.period} <select value={period} onChange={e=>{setResponse(undefined);setPeriod(Number(e.target.value));setExpanded(false)}}>{[[1, periodInfo && !live ? copy.yesterday : copy.todayPeriod],[7,copy.lastSeven],[30,copy.lastThirty]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
+    <label>{copy.period} <select value={period} onChange={e => {
+      const value = e.target.value
+      setResponse(undefined)
+      setPeriod(value === 'today' ? 'today' : value === '1' ? 1 : value === '30' ? 30 : 7)
+      setExpanded(false)
+    }}>
+      {tab === 'orders' && <option value="today">{copy.todayPeriod}</option>}
+      <option value="1">{tab === 'orders' || (periodInfo && !live) ? copy.yesterday : copy.todayPeriod}</option>
+      <option value="7">{copy.lastSeven}</option>
+      <option value="30">{copy.lastThirty}</option>
+    </select></label>
     {live && <button type="button" onClick={() => retry(n => n + 1)}>{copy.refresh}</button>}
     {download && typeof download.csv === 'string' && typeof download.filename === 'string' &&
       <button type="button" onClick={() => saveFileDownload({

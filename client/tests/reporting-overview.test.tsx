@@ -82,9 +82,9 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
     fireEvent.click(screen.getByRole('button', { name: '订单' }))
     const amount = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
     await screen.findByText(amount.format(138))
-    // Orders keep completed days through yesterday: no today option, no refresh control and no window parameter.
+    // The three completed periods still have no live window or refresh button.
     assert.ok(screen.getByRole('option', { name: '昨天' }))
-    assert.equal(screen.queryByRole('option', { name: '今天' }), null)
+    assert.ok(screen.getByRole('option', { name: '今天' }))
     assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
     const amountLabel = screen.getByText('已付款订单总额 · USD')
     assert.equal(amountLabel.nextElementSibling?.textContent, amount.format(138))
@@ -326,4 +326,48 @@ test('chart hit targets reset the pointer focus outline while keeping a keyboard
   const keyboardOutlineAt = css.search(/\.reportPlot \[tabindex\]:focus-visible\s*\{[^}]*outline:\s*3px solid #2774c8/)
   assert.ok(keyboardOutlineAt >= 0, 'keyboard focus on chart points still needs a visible custom outline')
   assert.ok(keyboardOutlineAt > pointerResetAt, 'the focus-visible rule must come after the focus reset to win the cascade')
+})
+
+test('today is a distinct order window with one Hong Kong day, refresh and matching CSV', async () => {
+  const server = installFakeServer()
+  const dates = { startDate: '2026-12-28', endDate: '2026-12-28', timeZone: 'Asia/Hong_Kong' }
+  const date = '2026-12-29'
+  const history = { ...dates, scope: 'order_records', currency: 'USD', recordedOrders: 1, recordedAmountMinor: 3900,
+    undatedOrders: 0, daily: [{ date: dates.endDate, recordedOrders: 1 }] }
+  server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+    uniqueVisitors: 0, newRegistrations: 0, totalRegisteredStudents: 0, newPayingStudents: null, daily: [] } })
+  let stale = false
+  server.on('GET', '/api/reporting/orders', call => {
+    if (stale || !call.query.has('window')) return { data: history }
+    return { data: { ...history, period: 1, startDate: date, endDate: date, window: 'through-today',
+      asOf: '2026-12-28T16:05:00.000Z', recordedOrders: 10, recordedAmountMinor: 41100,
+      daily: [{ date, recordedOrders: 10 }], csvExport: { filename: 'today.csv', csv: date + ',10' } } }
+  })
+  try {
+    render(<MemoryRouter initialEntries={['/zh-CN/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    await screen.findByText('截至期末注册学员总数 · 0')
+    fireEvent.click(screen.getByRole('button', { name: '订单' }))
+    await screen.findByText(/香港时间，截至昨天/)
+    const select = screen.getByLabelText('统计周期')
+    const today = screen.getByRole('option', { name: '今天' }) as HTMLOptionElement
+    assert.notEqual(today.value, (screen.getByRole('option', { name: '昨天' }) as HTMLOptionElement).value)
+    fireEvent.change(select, { target: { value: today.value } })
+    await screen.findByText(/香港时间，含今天，统计至本次查询 · 00:05/)
+    const query = server.callsTo('GET', '/api/reporting/orders').at(-1)!.query
+    assert.deepEqual(Object.fromEntries(query), { period: '1', include: 'csv', window: 'through-today' })
+    assert.ok(screen.getByRole('button', { name: date + ' · 已付款订单记录 10' }))
+    const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
+    assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, usd.format(411))
+    assert.equal(screen.getByText('净收款 · USD').nextElementSibling?.textContent, '—')
+    assert.ok(screen.getByRole('button', { name: '下载 CSV' }))
+    stale = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新报表' }))
+    await screen.findByText('REPORTING_INVALID_RESPONSE')
+    assert.equal(screen.queryByRole('button', { name: '下载 CSV' }), null)
+    assert.equal(screen.queryByText(usd.format(39)), null)
+    fireEvent.change(select, { target: { value: '1' } })
+    await screen.findByText(usd.format(39))
+    assert.equal(server.callsTo('GET', '/api/reporting/orders').at(-1)!.query.has('window'), false)
+    assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
+  } finally { server.restore() }
 })

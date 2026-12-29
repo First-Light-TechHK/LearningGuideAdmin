@@ -10,7 +10,7 @@
 
 ## 时间与状态
 
-默认打开访客与学员，选择最近 7 天。访客与学员和课程浏览可以选择今天、最近 7 天或最近 30 天；按香港时间计算，最近 N 天包含今天和此前 N−1 天，今天截至服务端查询时刻，点「刷新报表」重新取数。订单报表保持截至昨天的完整自然日，仅提供昨天、最近 7 天和最近 30 天，没有今天选项，也不显示刷新按钮。
+默认打开访客与学员，选择最近 7 天。访客与学员和课程浏览可以选择今天、最近 7 天或最近 30 天；按香港时间计算，最近 N 天包含今天和此前 N−1 天，今天截至服务端查询时刻，点「刷新报表」重新取数。订单报表单独提供「今天」，按香港时间从当天零点统计至本次查询，支持刷新。昨天、最近 7 天和最近 30 天仍统计截至昨天的完整自然日。
 
 访客与学员采用含今天的窗口时，注册曲线的最后一点等于今日新增，期间新增已包含今天。今天没有注册时仍显示 0 点。访客与注册来源独立，浏览采集开始较晚不应截断注册历史。
 
@@ -18,7 +18,7 @@
 
 ## 接口和采集
 
-浏览器按报表类型调用 /api/reporting/students 或 /api/reporting/course-views，传入 period、coverage=observed 和 window=through-today。旧客户端省略 window 时继续查到昨天；旧服务未回传新窗口时按历史口径标注。未声明支持部分覆盖的旧客户端沿用完整周期校验。Portal 通过 ordersAvailable 声明订单数据是否可用。支持时，打开订单页请求 /api/reporting/orders，沿用同一周期并保持截至昨天的完整自然日，不传 window。后台检查员工 Reporting 查看权限，再以服务凭证从 Portal 读取汇总。含今天的访客与学员和课程浏览响应返回 startDate、endDate、timeZone、daily 数据、window、asOf 及该报表的 KPI；订单响应不返回 window 和 asOf，只返回 startDate、endDate、timeZone、daily 数据及订单 KPI。部分指标可为 null，浏览覆盖状态 coverageStatus 区分 complete、partial、unverified 和 unavailable。查询失败且无可用来源时响应 503。
+浏览器按报表类型调用 /api/reporting/students 或 /api/reporting/course-views，传入 period、coverage=observed 和 window=through-today。旧客户端省略 window 时继续查到昨天；旧服务未回传新窗口时按历史口径标注。未声明支持部分覆盖的旧客户端沿用完整周期校验。Portal 通过 ordersAvailable 声明订单数据是否可用。支持时，打开订单页请求 /api/reporting/orders，仅「今天」传 period=1 和 window=through-today，不传 coverage。其他周期不传 window，period=1 仍指昨天。后台检查员工 Reporting 查看权限，再以服务凭证从 Portal 读取汇总。含今天的访客与学员和课程浏览响应返回 startDate、endDate、timeZone、daily 数据、window、asOf 及该报表的 KPI；订单只有「今天」返回 window 和 asOf，起止日和唯一的日数据必须对应 asOf 的香港日期。界面与 CSV 使用同一份汇总。部分指标可为 null，浏览覆盖状态 coverageStatus 区分 complete、partial、unverified 和 unavailable。查询失败且无可用来源时响应 503。
 
 HTTP 200 可以同时有可用指标和局部提示。排查时记录统计周期、页面日期范围、查询时刻（含今天的窗口显示 asOf）、状态码和页面诊断码，无需复制账号或请求头。
 
