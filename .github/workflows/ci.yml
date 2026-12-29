@@ -51,6 +51,10 @@ jobs:
           set -euo pipefail
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres admin_jest
           npx --no-install prisma migrate deploy
+          # This suite seeds an empty database and installs a write fence.
+          docker exec "$POSTGRES_CONTAINER" createdb -U postgres -T template0 course_sync_jest
+          export COURSE_SYNC_TEST_URL="${DATABASE_URL%/*}/course_sync_jest?schema=course_sync_ci"
+          DATABASE_URL="$COURSE_SYNC_TEST_URL" npx --no-install prisma migrate deploy
           report=$(mktemp "$RUNNER_TEMP/admin-jest.XXXXXXXX")
           npm test -- --runInBand --json --outputFile="$report"
           python3 -B ../scripts/production-integration/check_server_jest.py "$report"
