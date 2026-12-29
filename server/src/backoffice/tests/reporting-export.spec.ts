@@ -51,9 +51,19 @@ const orders = {
     },
   ],
 };
+const todayOrders = {
+  ...orders,
+  startDate: '2026-12-05',
+  endDate: '2026-12-05',
+  window: 'through-today',
+  asOf: '2026-12-04T16:00:00.000Z',
+  daily: [{ ...orders.daily[0], date: '2026-12-05' }],
+};
+const todayQuery = 'period=1&window=through-today';
 const fixturePath = process.env.M38_EXPORT_PORTAL_PAYLOADS;
-const data = fixturePath
-  ? JSON.parse(readFileSync(fixturePath, 'utf8'))
+type ReportFixtures = Record<string, Record<string, unknown>>;
+const data: ReportFixtures = fixturePath
+  ? (JSON.parse(readFileSync(fixturePath, 'utf8')) as ReportFixtures)
   : {
       students: {
         ...live,
@@ -141,9 +151,10 @@ describe('Reporting CSV HTTP download', () => {
       PORTAL_STUDENTS_BASE_URL: 'https://portal.invalid',
       PORTAL_STUDENTS_TOKEN: token,
     });
-    jest.mocked(resolveSession).mockImplementation(async (session) => {
-      if (session !== 'reader' && session !== 'restricted') return null;
-      return {
+    jest.mocked(resolveSession).mockImplementation((session) => {
+      if (session !== 'reader' && session !== 'restricted')
+        return Promise.resolve(null);
+      return Promise.resolve({
         employeeId: session,
         role: 'COURSE_CREATOR',
         loginEmail: session + '@example.test',
@@ -152,31 +163,35 @@ describe('Reporting CSV HTTP download', () => {
         emailVerification: 'VERIFIED',
         displayStatus: 'Active',
         isBootstrapAdmin: false,
-      } satisfies SessionEmployee;
+      } satisfies SessionEmployee);
     });
     jest
       .mocked(mapForEmployee)
-      .mockImplementation(async (id) =>
-        id === 'restricted'
-          ? new Map([['module.reporting', false]])
-          : new Map(),
+      .mockImplementation((id) =>
+        Promise.resolve(
+          id === 'restricted'
+            ? new Map([['module.reporting', false]])
+            : new Map(),
+        ),
       );
     portalFetch = jest
       .spyOn(globalThis, 'fetch')
-      .mockImplementation(async (input, init) => {
-        const url = new URL(String(input));
+      .mockImplementation((input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
         expect(url.origin).toBe('https://portal.invalid');
         expect(new Headers(init?.headers).get('authorization')).toBe(
           'Bearer ' + token,
         );
         expect(url.searchParams.has('include')).toBe(false);
         const name = url.pathname.split('/').at(-1)!;
-        return Response.json({
-          ...data[name],
-          email: 'private@example.test',
-          userId: 'private-user',
-          token,
-        });
+        return Promise.resolve(
+          Response.json({
+            ...data[name],
+            email: 'private@example.test',
+            userId: 'private-user',
+            token,
+          }),
+        );
       });
   });
 
@@ -192,6 +207,9 @@ describe('Reporting CSV HTTP download', () => {
         .expect(200)
         .expect('Cache-Control', 'private, no-store');
       expect(portalFetch).toHaveBeenCalledTimes(1);
+      const { data: reportData } = summary.body as {
+        data: { endDate: string; csvExport: { filename: string; csv: string } };
+      };
       const file = await request(app.getHttpServer())
         .get(`${exportBase}/${report}/export?${query}`)
         .set('Cookie', cookie('reader'))
@@ -200,9 +218,9 @@ describe('Reporting CSV HTTP download', () => {
         .expect('Content-Type', /text\/csv; charset=utf-8/i)
         .expect(
           'Content-Disposition',
-          `attachment; filename="${summary.body.data.csvExport.filename}"`,
+          `attachment; filename="${reportData.csvExport.filename}"`,
         );
-      expect(file.text).toBe(summary.body.data.csvExport.csv);
+      expect(file.text).toBe(reportData.csvExport.csv);
       const artifact = process.env.M38_EXPORT_DOWNLOAD_DIR;
       if (artifact)
         writeFileSync(`${artifact}/${report}.csv`, file.text, { flag: 'wx' });
@@ -220,7 +238,7 @@ describe('Reporting CSV HTTP download', () => {
           (row) => row[0] === section && row[1] === metric && row[2] === date,
         )?.[5];
       expect(value('metadata', 'timeZone')).toBe('Asia/Hong_Kong');
-      expect(value('metadata', 'endDate')).toBe(summary.body.data.endDate);
+      expect(value('metadata', 'endDate')).toBe(reportData.endDate);
       expect(value('metadata', 'asOf')).toBe(
         report === 'orders' ? '2026-12-04T16:00:00.000Z' : live.asOf,
       );
@@ -271,6 +289,107 @@ describe('Reporting CSV HTTP download', () => {
     },
   );
 
+  it('uses the same Hong Kong order cutoff for JSON, inline CSV and the download', async () => {
+    const url = '/api/reporting/orders';
+    portalFetch.mockImplementation(() =>
+      Promise.resolve(Response.json(todayOrders)),
+    );
+    const get = (suffix: string) =>
+      request(app.getHttpServer())
+        .get(url + suffix)
+        .set('Cookie', cookie('reader'))
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+    const report = await get('?' + todayQuery);
+    expect(report.body).toMatchObject({ data: todayOrders });
+    const inline = await get('?' + todayQuery + '&include=csv');
+    const download = await get('/export?' + todayQuery);
+    expect(inline.body).toMatchObject({
+      data: { csvExport: { csv: download.text } },
+    });
+    expect(download.headers['content-disposition']).toContain(
+      'reporting-orders-2026-12-05-2026-12-05.csv',
+    );
+    expect(rows(download.text)).toEqual(
+      expect.arrayContaining([
+        ['metadata', 'window', '', '', '', 'through-today'],
+        ['metadata', 'asOf', '', '', '', todayOrders.asOf],
+        ['metadata', 'cutoffBoundary', '', '', '', 'inclusive'],
+        ['summary', 'recordedAmountMinor', '', '', '', '1750'],
+        ['summary', 'netCollectedMinor', '', '', '', ''],
+        ['daily', 'recordedOrders', '2026-12-05', '', '', '1'],
+      ]),
+    );
+    expect(portalFetch).toHaveBeenCalledTimes(3);
+    for (const [input] of portalFetch.mock.calls) {
+      expect(input).toBe(
+        'https://portal.invalid/api/integration/reporting/orders?' + todayQuery,
+      );
+    }
+    await request(app.getHttpServer())
+      .get(url + '/export?' + todayQuery)
+      .set('Cookie', cookie('restricted'))
+      .expect(403);
+    expect(portalFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects mixed order windows before querying Portal', async () => {
+    for (const query of [
+      'window=through-today',
+      'period=7&window=through-today',
+      'period=30&window=through-today',
+      'period=1&window=',
+      'period=1&window=unknown',
+      todayQuery + '&coverage=observed',
+      todayQuery + '&currency=HKD',
+      todayQuery + '&period=1',
+      todayQuery + '&window=through-today',
+    ]) {
+      for (const path of ['orders', 'orders/export']) {
+        await request(app.getHttpServer())
+          .get('/api/reporting/' + path + '?' + query)
+          .set('Cookie', cookie('reader'))
+          .expect(400);
+      }
+    }
+    expect(portalFetch).not.toHaveBeenCalled();
+  });
+
+  it('never labels completed or inconsistent Portal data as today', async () => {
+    const url = '/api/reporting/orders';
+    for (const [suffix, payload] of [
+      ['?' + todayQuery, orders],
+      ['/export?' + todayQuery, orders],
+      ['?' + todayQuery + '&include=csv', orders],
+      ['?period=1', todayOrders],
+      ['/export?period=7', todayOrders],
+      ['?' + todayQuery, { ...todayOrders, period: 7 }],
+      ['?' + todayQuery, { ...todayOrders, currency: 'HKD' }],
+      ['?' + todayQuery, { ...todayOrders, timeZone: 'UTC' }],
+      ['?' + todayQuery, { ...todayOrders, startDate: orders.startDate }],
+      ['?' + todayQuery, { ...todayOrders, asOf: undefined }],
+      ['?' + todayQuery, { ...todayOrders, asOf: '2026-12-04T15:59:59.999Z' }],
+      ['?' + todayQuery, { ...todayOrders, asOf: '2026-12-05' }],
+      ['?' + todayQuery, { ...todayOrders, daily: [] }],
+      ['?' + todayQuery, { ...todayOrders, daily: orders.daily }],
+      ['?' + todayQuery, { ...todayOrders, recordedOrders: 9 }],
+      [
+        '/export?' + todayQuery,
+        { ...todayOrders, daily: [...todayOrders.daily, ...todayOrders.daily] },
+      ],
+    ] as const) {
+      portalFetch.mockResolvedValueOnce(Response.json(payload));
+      const result = await request(app.getHttpServer())
+        .get(url + suffix)
+        .set('Cookie', cookie('reader'))
+        .expect(502);
+      expect(result.body).toMatchObject({
+        error: { code: 'REPORTING_INVALID_RESPONSE' },
+      });
+      expect(result.headers['content-disposition']).toBeUndefined();
+    }
+  });
+
   it('retains a known gross zero and an explicitly unknown net', async () => {
     portalFetch.mockResolvedValueOnce(Response.json(data.emptyOrders));
     const response = await request(app.getHttpServer())
@@ -292,7 +411,7 @@ describe('Reporting CSV HTTP download', () => {
       .set('Cookie', cookie('reader'))
       .expect(404);
     await request(app.getHttpServer())
-      .get('/api/reporting/orders/export?period=1&window=through-today')
+      .get('/api/reporting/orders/export?period=7&window=through-today')
       .set('Cookie', cookie('reader'))
       .expect(400);
     expect(portalFetch).not.toHaveBeenCalled();

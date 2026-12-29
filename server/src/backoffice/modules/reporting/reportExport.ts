@@ -52,10 +52,45 @@ function csvCell(value: string | number) {
   return /[",\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
 }
 
+// An older Portal can ignore the new query and return yesterday. Use the
+// Portal cutoff, not the Admin response clock, when a request spans midnight.
+export function assertOrderWindow(
+  data: Record<string, unknown>,
+  today: boolean,
+) {
+  if (!today) {
+    if (data.window != null && data.window !== 'completed') throw invalid();
+    return;
+  }
+  const start = day(data.startDate);
+  const asOf = text(data.asOf);
+  const instant = Date.parse(asOf);
+  if (
+    data.window !== 'through-today' ||
+    data.period !== 1 ||
+    data.scope !== 'order_records' ||
+    data.currency !== 'USD' ||
+    data.timeZone !== 'Asia/Hong_Kong' ||
+    data.endDate !== start ||
+    !Array.isArray(data.daily) ||
+    data.daily.length !== 1 ||
+    asRecord(data.daily[0]).date !== start ||
+    asRecord(data.daily[0]).recordedOrders !== data.recordedOrders ||
+    !Number.isSafeInteger(data.recordedOrders) ||
+    !Number.isFinite(instant) ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(asOf) ||
+    new Date(instant).toISOString().slice(0, 19) !== asOf.slice(0, 19) ||
+    new Date(instant + 8 * 3_600_000).toISOString().slice(0, 10) !== start
+  )
+    throw invalid();
+}
+
 export function buildReportExport(
   report: Report,
   data: Record<string, unknown>,
+  todayOrders = false,
 ) {
+  if (report === 'orders') assertOrderWindow(data, todayOrders);
   const start = day(data.startDate);
   const end = day(data.endDate);
   const window = data.window ?? 'completed';
@@ -64,9 +99,7 @@ export function buildReportExport(
     data.timeZone !== 'Asia/Hong_Kong' ||
     (window !== 'completed' && window !== 'through-today') ||
     (report === 'orders' &&
-      (window !== 'completed' ||
-        data.scope !== 'order_records' ||
-        data.currency !== 'USD'))
+      (data.scope !== 'order_records' || data.currency !== 'USD'))
   ) {
     throw invalid();
   }

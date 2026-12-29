@@ -10,7 +10,10 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
-import { buildReportExport } from '../modules/reporting/reportExport';
+import {
+  assertOrderWindow,
+  buildReportExport,
+} from '../modules/reporting/reportExport';
 import {
   readPortalReport,
   ReportError,
@@ -40,28 +43,39 @@ export class BackofficeReportingController {
     if (include !== undefined && include !== 'csv') {
       throw new BadRequestException('Invalid report include');
     }
-    if (coverage === 'observed') params.set('coverage', coverage);
+    if (report !== 'orders' && coverage === 'observed')
+      params.set('coverage', coverage);
     if (window !== undefined) {
-      if (
-        window !== 'through-today' ||
-        report === 'orders' ||
-        coverage !== 'observed'
-      ) {
+      const allowed =
+        report === 'orders'
+          ? raw === '1' && coverage === undefined
+          : coverage === 'observed';
+      if (window !== 'through-today' || !allowed) {
         throw new BadRequestException('Invalid reporting window');
       }
       params.set('window', window);
     }
+    const todayOrders = report === 'orders' && window === 'through-today';
     if (currency !== undefined) {
-      if (typeof currency !== 'string' || !/^[a-zA-Z]{3}$/.test(currency)) {
+      if (
+        typeof currency !== 'string' ||
+        !/^[a-zA-Z]{3}$/.test(currency) ||
+        (todayOrders && currency.toUpperCase() !== 'USD')
+      ) {
         throw new BadRequestException('Invalid currency');
       }
       params.set('currency', currency.toUpperCase());
     }
     try {
       const data = await readPortalReport(report, params);
-      return include === 'csv'
-        ? { ...data, csvExport: buildReportExport(report, data) }
-        : data;
+      if (include === 'csv') {
+        return {
+          ...data,
+          csvExport: buildReportExport(report, data, todayOrders),
+        };
+      }
+      if (report === 'orders') assertOrderWindow(data, todayOrders);
+      return data;
     } catch (error) {
       if (error instanceof ReportError)
         throw new HttpException(
@@ -129,7 +143,9 @@ export class BackofficeReportingController {
     @Query('period') raw?: unknown,
     @Query('currency') currency?: unknown,
     @Query('include') include?: unknown,
+    @Query('window') window?: unknown,
+    @Query('coverage') coverage?: unknown,
   ) {
-    return this.read('orders', raw, { currency, include });
+    return this.read('orders', raw, { currency, include, window, coverage });
   }
 }
