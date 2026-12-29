@@ -4,9 +4,11 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
-  ServiceUnavailableException,
+  Logger,
   type OnModuleDestroy,
+  type OnModuleInit,
 } from '@nestjs/common';
+import { acceptingWork, whenReady } from '../common/runtime-lifecycle';
 import { randomUUID } from 'node:crypto';
 import { CourseStorageService } from '../commerce-courses/storage.service';
 import { FilesService } from '../files/files.service';
@@ -22,22 +24,17 @@ import {
 } from './teaching-import-files';
 import {
   TeachingImportError,
-  type TeachingImportIssue,
   WorkbookCommitUnconfirmed,
 } from './teaching-import-issues';
+import {
+  TeachingWorkbookStore,
+  StaleWorkbook,
+  changed,
+  type Upload,
+} from './teaching-workbook.store';
 import { transferHash } from './teaching-sheet-rows';
 
 export const TEACHING_CHUNK_BYTES = 5 * 1024 * 1024;
-const sessionTtl = 60 * 60 * 1000;
-type State =
-  | 'uploading'
-  | 'waiting'
-  | 'reading'
-  | 'ready'
-  | 'failed'
-  | 'saving'
-  | 'saved'
-  | 'cancelled';
 type Review = Awaited<
   ReturnType<TeachingCardsService['previewTeachingWorkbook']>
 > & {
@@ -51,24 +48,11 @@ type Review = Awaited<
     locked: boolean;
   }[];
 };
-type Upload = {
-  id: string;
-  courseId: string;
-  employeeId: string;
-  bytes: number;
-  kinds: WorkbookKind[];
-  state: State;
-  updatedAt: number;
-  chunks: Map<number, string>;
-  writes: Set<number>;
+type Document = {
   sheets?: WorkbookSheet[];
   review?: Review;
   originalFormulas?: WorkbookSheet;
   overrides?: Record<string, string>;
-  issues?: TeachingImportIssue[];
-  saved?: number;
-  unconfirmed?: { assets: Set<string>; signatures: Set<string> };
-  signature?: string;
 };
 
 function formulaSources(sheets: WorkbookSheet[], original?: WorkbookSheet) {
@@ -86,60 +70,133 @@ function formulaSources(sheets: WorkbookSheet[], original?: WorkbookSheet) {
 }
 
 @Injectable()
-export class TeachingWorkbookUploadService implements OnModuleDestroy {
-  private readonly active = new Map<string, Upload>();
-  private readonly timer = setInterval(
-    () => this.expire(),
-    5 * 60 * 1000,
-  ).unref();
+export class TeachingWorkbookUploadService
+  implements OnModuleInit, OnModuleDestroy
+{
+  private readonly logger = new Logger(TeachingWorkbookUploadService.name);
+  private stopped = false;
   private reading = false;
+  private timer?: NodeJS.Timeout;
+  private cancelStart?: () => void;
+  private maintenance?: Promise<void>;
+  private running?: Promise<void>;
+
+  onModuleInit() {
+    const tick = () => {
+      if (!this.live() || this.maintenance) return;
+      this.maintenance = this.resume()
+        .catch(() => this.logger.warn('Workbook recovery pending'))
+        .finally(() => {
+          this.maintenance = undefined;
+        });
+    };
+    this.cancelStart = whenReady(() => {
+      this.timer = setInterval(tick, 30000).unref();
+      tick();
+    });
+  }
+  private live() {
+    return !this.stopped && acceptingWork();
+  }
 
   constructor(
     private readonly storage: CourseStorageService,
     private readonly files: FilesService,
     private readonly cards: TeachingCardsService,
+    private readonly records: TeachingWorkbookStore,
   ) {}
 
-  onModuleDestroy() {
+  async onModuleDestroy() {
+    this.stopped = true;
+    this.cancelStart?.();
     clearInterval(this.timer);
+    await this.maintenance;
+    await this.running;
   }
-
   private key(session: Upload, item: string) {
-    return this.storage.stagingKey('teaching-workbook-' + session.id, item);
+    return this.storage.stagingKey(
+      'teaching-workbook-' + session.id,
+      item + '/' + randomUUID(),
+    );
   }
-
-  private async clean(session: Upload) {
+  private async clean(id: string) {
+    await this.storage.clearStagingPrefix('teaching-workbook-' + id);
+  }
+  // Only keys created by this losing reservation. A transport error alone
+  // cannot prove rollback, so only a definitive conflict permits deletion.
+  private async removeOrphan(key: string) {
     await this.storage
-      .clearStagingPrefix('teaching-workbook-' + session.id)
-      .catch(() => undefined);
+      .removeStaging(key)
+      .catch(() => this.logger.warn('Workbook orphan cleanup pending'));
   }
-
-  private expire() {
-    for (const session of this.active.values()) {
-      if (
-        Date.now() - session.updatedAt < sessionTtl ||
-        session.writes.size ||
-        ['reading', 'saving'].includes(session.state)
-      )
-        continue;
-      this.active.delete(session.id);
-      void this.clean(session);
+  private async cleanup(id: string) {
+    // Keep the terminal row for idempotent reads and a final sweep of late writes.
+    await this.clean(id).catch(() =>
+      this.logger.warn('Workbook cleanup pending'),
+    );
+  }
+  async resume() {
+    await this.readNext();
+    for (const { id } of await this.records.expired()) {
+      if (!this.live()) return;
+      try {
+        await this.clean(id);
+        await this.records.forget(id);
+      } catch {
+        this.logger.warn('Workbook cleanup pending');
+      }
     }
   }
-
-  private session(courseId: string, employeeId: string, id: string) {
-    this.expire();
-    const session = this.active.get(id);
-    if (
-      !session ||
-      session.courseId !== courseId ||
-      session.employeeId !== employeeId
-    )
-      throw new TeachingImportError([{ code: 'workbookSessionExpired' }]);
-    session.updatedAt = Date.now();
-    return session;
+  private async verified(key: string, digest: string) {
+    const bytes = await this.storage.getStaging(key);
+    if (transferHash(bytes) !== digest)
+      throw new TeachingImportError([{ code: 'workbookChunkInvalid' }]);
+    return bytes;
   }
-
+  private async stage(key: string, bytes: Buffer, digest: string) {
+    await this.storage.putStaging(key, bytes, true);
+    await this.verified(key, digest);
+  }
+  private async session(
+    courseId: string,
+    employeeId: string,
+    id: string,
+  ): Promise<Upload & Document> {
+    const s = await this.records.get({ courseId, employeeId, id });
+    if (!s.document || !s.digest) return s;
+    const bytes = await this.verified(s.document, s.digest);
+    const payload = JSON.parse(bytes.toString('utf8'), (key, value: unknown) =>
+      key === 'dependencies' && Array.isArray(value)
+        ? new Map(value as [string, string][])
+        : value,
+    ) as Document;
+    return {
+      ...s,
+      sheets: payload.sheets,
+      originalFormulas: payload.originalFormulas,
+      review: payload.review,
+      overrides: payload.overrides,
+    };
+  }
+  private async publish(s: Upload & Document) {
+    const { sheets, originalFormulas, overrides, review } = s;
+    const payload = Buffer.from(
+      JSON.stringify(
+        { sheets, originalFormulas, overrides, review },
+        (_, v: unknown) => (v instanceof Map ? [...v] : v),
+      ),
+    );
+    const document = this.key(s, 'preview'),
+      digest = transferHash(payload);
+    await this.stage(document, payload, digest);
+    // Each reviewer writes a different immutable object; only one generation wins.
+    try {
+      await this.records.change(s, { state: 'ready', document, digest });
+    } catch (error) {
+      if (error instanceof StaleWorkbook) await this.removeOrphan(document);
+      throw error;
+    }
+  }
   start(
     courseId: string,
     employeeId: string,
@@ -155,27 +212,11 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       throw new TeachingImportError([
         { code: 'fileSize', limit: TEACHING_SHEET_BYTES / (1024 * 1024) },
       ]);
-    this.expire();
-    if (
-      [...this.active.values()].filter(
-        (s) => !['failed', 'saved'].includes(s.state),
-      ).length >= 12
-    )
-      throw new ServiceUnavailableException('TEACHING_TRANSFER_BUSY');
     const kinds = selectedWorkbookKinds(requested);
     const id = randomUUID();
-    this.active.set(id, {
-      id,
-      courseId,
-      employeeId,
-      bytes,
-      kinds,
-      chunks: new Map(),
-      writes: new Set(),
-      state: 'uploading',
-      updatedAt: Date.now(),
-    });
-    return { id, chunkSize: TEACHING_CHUNK_BYTES };
+    return this.records
+      .create({ id, courseId, employeeId, bytes, kinds })
+      .then(() => ({ id, chunkSize: TEACHING_CHUNK_BYTES }));
   }
 
   async append(
@@ -185,10 +226,10 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     index: number,
     bytes: Buffer | undefined,
   ) {
-    const session = this.session(courseId, employeeId, id);
+    const s = await this.records.get({ courseId, employeeId, id });
     const expected = Math.min(
       TEACHING_CHUNK_BYTES,
-      session.bytes - index * TEACHING_CHUNK_BYTES,
+      s.bytes - index * TEACHING_CHUNK_BYTES,
     );
     if (
       !Number.isSafeInteger(index) ||
@@ -197,62 +238,100 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       bytes?.length !== expected
     )
       throw new TeachingImportError([{ code: 'workbookChunkInvalid' }]);
-    const hash = transferHash(bytes);
-    if (session.chunks.get(index) === hash)
-      return { received: session.chunks.size };
-    if (
-      session.state !== 'uploading' ||
-      session.chunks.has(index) ||
-      session.writes.has(index)
-    )
-      throw new ConflictException('TEACHING_SHEET_CHANGED');
-    session.writes.add(index);
+    const digest = transferHash(bytes),
+      parts = await this.records.parts(id);
+    const previous = parts.find((c) => c.part === index);
+    if (previous?.digest === digest) return { received: parts.length };
+    if (previous || s.state !== 'uploading') throw changed();
+    const chunk = {
+      part: index,
+      digest,
+      bytes: expected,
+      object: this.key(s, 'chunk/' + index),
+    };
+    await this.records.reserve(s, chunk);
     try {
-      await this.storage.putStaging(this.key(session, 'chunk/' + index), bytes);
-      session.chunks.set(index, hash);
-      return { received: session.chunks.size };
-    } finally {
-      session.writes.delete(index);
+      await this.stage(chunk.object, bytes, digest);
+    } catch (error) {
+      await this.records.settle(s, chunk, false);
+      throw error;
     }
-  }
-
-  finish(courseId: string, employeeId: string, id: string) {
-    const session = this.session(courseId, employeeId, id);
-    if (session.state !== 'uploading') return { state: session.state };
-    if (session.chunks.size !== Math.ceil(session.bytes / TEACHING_CHUNK_BYTES))
-      throw new TeachingImportError([{ code: 'workbookChunkMissing' }]);
-    session.state = 'waiting';
-    this.readNext();
-    return { state: session.state };
-  }
-
-  private readNext() {
-    if (this.reading) return;
-    const next = [...this.active.values()].find(
-      (session) => session.state === 'waiting',
-    );
-    if (!next) return;
-    this.reading = true;
-    next.state = 'reading';
-    setImmediate(() => {
-      void this.prepare(next).finally(() => {
-        this.reading = false;
-        this.readNext();
-      });
-    });
-  }
-
-  private async prepare(session: Upload) {
+    // If the acknowledgement is lost, the immutable object may already be committed.
     try {
-      const bytes = Buffer.allocUnsafe(session.bytes);
-      for (let i = 0; i < session.chunks.size; i++) {
-        const key = this.key(session, 'chunk/' + i);
-        const chunk = await this.storage.getStaging(key);
-        if (transferHash(chunk) !== session.chunks.get(i))
+      await this.records.settle(s, chunk, true);
+    } catch (error) {
+      if (error instanceof StaleWorkbook) await this.removeOrphan(chunk.object);
+      throw error;
+    }
+    return { received: (await this.records.parts(id)).length };
+  }
+  async finish(courseId: string, employeeId: string, id: string) {
+    const s = await this.records.get({ courseId, employeeId, id });
+    if (s.state === 'uploading') {
+      if (
+        (await this.records.parts(id)).length !==
+        Math.ceil(s.bytes / TEACHING_CHUNK_BYTES)
+      )
+        throw new TeachingImportError([{ code: 'workbookChunkMissing' }]);
+      try {
+        await this.records.change(s, { state: 'waiting' });
+      } catch (error) {
+        if (
+          !(error instanceof StaleWorkbook) ||
+          (await this.records.get(s)).state === 'uploading'
+        )
+          throw error;
+      }
+    }
+    if (['uploading', 'waiting', 'reading'].includes(s.state))
+      await this.readNext();
+    return { state: (await this.records.get(s)).state };
+  }
+  private async readNext() {
+    if (this.reading || !this.live()) return;
+    this.reading = true;
+    let next: Upload | undefined;
+    try {
+      next = await this.records.claim();
+    } finally {
+      if (!next) this.reading = false;
+    }
+    if (!next || !this.live()) return;
+    const job = next;
+    this.running = new Promise<void>((resolve) => setImmediate(resolve))
+      .then(() => (this.live() ? this.prepare(job) : undefined))
+      .catch(() => this.logger.warn('Workbook lease pending recovery'))
+      .finally(() => {
+        this.reading = false;
+        void this.readNext().catch(() =>
+          this.logger.warn('Workbook queue retry pending'),
+        );
+      });
+  }
+  private async prepare(session: Upload & Document) {
+    const images: string[] = [];
+    try {
+      const chunks = await this.records.parts(session.id);
+      if (chunks.length !== Math.ceil(session.bytes / TEACHING_CHUNK_BYTES))
+        throw new TeachingImportError([{ code: 'workbookChunkMissing' }]);
+      const bytes = Buffer.alloc(session.bytes);
+      for (const [i, c] of chunks.entries()) {
+        if (!this.live()) return;
+        const chunk = await this.verified(c.object, c.digest);
+        if (
+          c.part !== i ||
+          chunk.length !== c.bytes ||
+          c.bytes !==
+            Math.min(
+              TEACHING_CHUNK_BYTES,
+              session.bytes - i * TEACHING_CHUNK_BYTES,
+            )
+        )
           throw new TeachingImportError([{ code: 'workbookChunkInvalid' }]);
         chunk.copy(bytes, i * TEACHING_CHUNK_BYTES);
-        await this.storage.removeStaging(key);
       }
+      if (!this.live()) return;
+      await this.records.assertReading(session);
       const { sheets, skippedSheets } = await readTeachingWorkbookSheets(
         bytes,
         session.kinds,
@@ -260,70 +339,75 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       for (const sheet of sheets)
         for (const row of sheet.rows) {
           if (!row.image?.bytes) continue;
+          if (!this.live()) return;
           const staged = this.key(session, 'image/' + row.row);
-          await this.storage.putStaging(staged, row.image.bytes);
+          images.push(staged);
+          await this.stage(staged, row.image.bytes, row.image.hash);
           row.image = { ...row.image, bytes: undefined, staged };
         }
-      if (session.state !== 'reading') return;
+      if (!this.live()) return;
+      await this.records.assertReading(session);
       session.sheets = sheets;
-      session.originalFormulas = sheets.find((sheet) => sheet.kind === 'latex');
+      session.originalFormulas = sheets.find((s) => s.kind === 'latex');
       session.review = {
         version: 0,
         formulas: formulaSources(sheets),
         ...(await this.cards.previewTeachingWorkbook(session.courseId, sheets)),
         skippedSheets,
       };
-      if (session.state === 'reading') session.state = 'ready';
+      if (this.live()) await this.publish(session);
     } catch (error) {
-      if (session.state !== 'cancelled') {
-        session.state = 'failed';
-        session.issues =
-          error instanceof TeachingImportError
-            ? error.issues
-            : [{ code: 'workbookPreviewFailed' }];
+      if (!this.live()) return;
+      if (error instanceof StaleWorkbook) {
+        for (const key of images) await this.removeOrphan(key);
+      } else if (error instanceof HttpException || session.readAttempts >= 2) {
+        await this.records.change(session, {
+          state: 'failed',
+          issues:
+            error instanceof TeachingImportError
+              ? error.issues
+              : [{ code: 'workbookPreviewFailed' }],
+        });
+      } else {
+        // Keep the manifest and originals for another reader after a transient I/O failure.
+        throw error;
       }
-    } finally {
-      if (session.state === 'cancelled' || session.state === 'failed')
-        await this.clean(session);
-      if (session.state === 'cancelled') this.active.delete(session.id);
-      session.updatedAt = Date.now();
     }
   }
 
-  status(courseId: string, employeeId: string, id: string) {
-    const session = this.session(courseId, employeeId, id);
+  async status(courseId: string, employeeId: string, id: string) {
+    const session = await this.session(courseId, employeeId, id);
+    if (session.state === 'waiting' || session.state === 'reading')
+      await this.readNext();
     return {
       state: session.state,
       review: session.review,
-      issues: session.issues,
-      saved: session.saved,
+      issues: session.issues ?? undefined,
+      saved: session.saved ?? undefined,
       saveUnconfirmed: session.unconfirmed ? true : undefined,
     };
   }
-
   async image(courseId: string, employeeId: string, id: string, row: number) {
-    const session = this.session(courseId, employeeId, id);
-    const image = session.sheets
+    const s = await this.session(courseId, employeeId, id);
+    const image = s.sheets
       ?.find((sheet) => sheet.kind === 'image')
-      ?.rows.find((candidate) => candidate.row === row)?.image;
-    if (!image?.staged || !['ready', 'saving'].includes(session.state))
+      ?.rows.find((r) => r.row === row)?.image;
+    if (!image?.staged || !['ready', 'saving'].includes(s.state))
       throw new NotFoundException();
     return {
-      bytes: await this.storage.getStaging(image.staged),
+      bytes: await this.verified(image.staged, image.hash),
       extension: image.extension,
     };
   }
-
   async cancel(courseId: string, employeeId: string, id: string) {
-    const session = this.session(courseId, employeeId, id);
-    if (session.state === 'saving' || session.writes.size)
-      throw new ConflictException('TEACHING_SHEET_CHANGED');
-    const reading = session.state === 'reading';
-    session.state = 'cancelled';
-    if (!reading) {
-      this.active.delete(id);
-      await this.clean(session);
-    }
+    const s = await this.records.get({ courseId, employeeId, id });
+    if (s.state === 'saving') throw changed();
+    await this.records.change(s, {
+      state: 'cancelled',
+      document: null,
+      digest: null,
+    });
+    await this.cleanup(id);
     return { cancelled: true };
   }
 
@@ -335,7 +419,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     version?: unknown,
     correction?: unknown,
   ) {
-    const session = this.session(courseId, employeeId, id);
+    const session = await this.session(courseId, employeeId, id);
     if (session.state !== 'ready' || !session.sheets || !session.review)
       throw new ConflictException('TEACHING_SHEET_CHANGED');
     if (
@@ -417,12 +501,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       sheets,
       overrides,
     );
-    if (
-      session.state !== 'ready' ||
-      session.review !== previous ||
-      previous.stamp !== review.stamp
-    )
-      throw new ConflictException('TEACHING_SHEET_CHANGED');
+    if (previous.stamp !== review.stamp) throw changed();
     session.overrides = overrides;
     session.sheets = sheets;
     session.review = {
@@ -431,6 +510,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       version: version === undefined ? 0 : previous.version + 1,
       formulas: formulaSources(sheets, session.originalFormulas),
     };
+    await this.publish(session);
     return session.review;
   }
 
@@ -442,7 +522,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
     updatesOnly: boolean,
     version?: unknown,
   ) {
-    const session = this.session(courseId, employeeId, id);
+    const session = await this.session(courseId, employeeId, id);
     if (
       !Array.isArray(selection) ||
       !selection.length ||
@@ -521,7 +601,7 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
           },
         ]);
     }
-    session.state = 'saving';
+    const lease = await this.records.change(session, { state: 'saving' });
     const assets: string[] = [];
     let result: Awaited<
       ReturnType<TeachingCardsService['applyTransferWorkbook']>
@@ -530,21 +610,11 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
       const images =
         session.sheets.find((sheet) => sheet.kind === 'image')?.rows ?? [];
       for (const row of images) {
-        if (
-          !selected.has('image:' + row.row) ||
-          !row.image?.staged ||
-          !row.image.asset
-        )
+        const image = row.image;
+        if (!selected.has('image:' + row.row) || !image?.staged || !image.asset)
           continue;
-        // A preview binds the image name. Never replace an object that may have committed.
-        if (session.unconfirmed?.assets.has(row.image.asset)) {
-          const stored = await this.files.getImage(courseId, row.image.asset);
-          if (!stored || transferHash(stored.bytes) !== row.image.hash)
-            throw new WorkbookCommitUnconfirmed();
-          continue;
-        }
-        const data = await this.storage.getStaging(row.image.staged);
-        if (transferHash(data) !== row.image.hash)
+        const data = await this.storage.getStaging(image.staged);
+        if (transferHash(data) !== image.hash)
           throw new TeachingImportError([
             {
               code: 'imageInvalid',
@@ -552,8 +622,16 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
               cell: row.cells?.[3] ?? undefined,
             },
           ]);
-        await this.files.stageReleaseImage(courseId, row.image.asset, data);
-        assets.push(row.image.asset);
+        // A timed-out saver may already have published this immutable asset.
+        // Do not replace or discard it on a failed attempt.
+        const stored = await this.files.getImage(courseId, image.asset);
+        if (!stored)
+          await this.files.stageReleaseImage(courseId, image.asset, data);
+        const readable =
+          stored ?? (await this.files.getImage(courseId, image.asset));
+        if (!readable || transferHash(readable.bytes) !== image.hash)
+          throw new WorkbookCommitUnconfirmed();
+        assets.push(image.asset);
       }
       result = await this.cards.applyTransferWorkbook(
         courseId,
@@ -563,43 +641,49 @@ export class TeachingWorkbookUploadService implements OnModuleDestroy {
         employeeId,
         session.review.stamp,
         session.overrides,
+        async (tx, saved) => {
+          // The final generation check and the teaching writes MUST commit together.
+          await this.records.change(
+            lease,
+            {
+              state: 'saved',
+              signature,
+              saved,
+              document: null,
+              digest: null,
+              unconfirmed: false,
+            },
+            tx,
+          );
+        },
       );
     } catch (error) {
+      const uncertain =
+        error instanceof WorkbookCommitUnconfirmed || session.unconfirmed;
+      let current: Upload;
       try {
-        // A later reference sweep can reclaim orphans once the transaction settles.
-        if (error instanceof WorkbookCommitUnconfirmed) {
-          const pending = (session.unconfirmed ??= {
-            assets: new Set<string>(),
-            signatures: new Set<string>(),
-          });
-          pending.signatures.add(signature);
-          for (const asset of assets) pending.assets.add(asset);
-          throw error;
-        }
-        for (const asset of assets)
-          await this.files.discardReleaseImage(courseId, asset);
-        if (error instanceof HttpException) throw error;
-        if (session.unconfirmed?.signatures.has(signature))
-          throw new WorkbookCommitUnconfirmed();
-        throw new TeachingImportError([{ code: 'workbookSaveFailed' }]);
-      } finally {
-        // A retry shares the reserved image names with this attempt.
-        session.state = 'ready';
+        current = await this.records.get(lease);
+      } catch {
+        throw new WorkbookCommitUnconfirmed();
       }
+      if (current.state === 'saved' && current.signature === signature) {
+        await this.cleanup(id);
+        return { saved: current.saved };
+      }
+      if (current.state === 'saving' && current.revision === lease.revision)
+        await this.records.change(lease, {
+          state: 'ready',
+          unconfirmed: uncertain,
+        });
+      if (error instanceof HttpException) throw error;
+      if (uncertain) throw new WorkbookCommitUnconfirmed();
+      throw new TeachingImportError([{ code: 'workbookSaveFailed' }]);
     }
-    const { saved, usedAssets } = result;
-    session.unconfirmed = undefined;
-    session.saved = saved;
-    session.signature = signature;
-    session.state = 'saved';
-    session.sheets = undefined;
-    session.originalFormulas = undefined;
-    session.review = undefined;
-    const retained = new Set(usedAssets);
+    const retained = new Set(result.usedAssets);
     for (const asset of assets)
       if (!retained.has(asset))
         await this.files.discardReleaseImage(courseId, asset);
-    await this.clean(session);
-    return { saved };
+    await this.cleanup(id);
+    return { saved: result.saved };
   }
 }

@@ -17,6 +17,7 @@ import WordExtractor from 'word-extractor';
 import { latexToMarkdown } from './latex-to-markdown';
 import { prepareDocxMath } from './docx-math';
 import { CourseStorageService } from '../commerce-courses/storage.service';
+import { acceptingWork, whenReady } from '../common/runtime-lifecycle';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   courseInactive,
@@ -77,16 +78,8 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   private readonly markitdown = new MarkItDown();
   private cleanupTimer: NodeJS.Timeout | null = null;
   private cleanupRunning = false;
-  private readonly referencePreviews = new Map<
-    string,
-    {
-      courseId: string;
-      employeeId: string;
-      assets: string[];
-      equations: Map<number, { value: string; xml: string }>;
-      at: number;
-    }
-  >();
+  private maintenance?: Promise<void>;
+  private cancelStart?: () => void;
 
   constructor(
     private readonly storage: CourseStorageService,
@@ -94,16 +87,23 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
-    this.cleanupTimer = setInterval(
-      () => void this.cleanupUnreferencedImages(),
-      60 * 60 * 1000,
-    );
-    this.cleanupTimer.unref?.();
-    void this.cleanupUnreferencedImages();
+    const tick = () => {
+      if (!acceptingWork() || this.maintenance) return;
+      this.maintenance = this.cleanupUnreferencedImages().finally(() => {
+        this.maintenance = undefined;
+      });
+    };
+    this.cancelStart = whenReady(() => {
+      this.cleanupTimer = setInterval(tick, 60 * 60 * 1000);
+      this.cleanupTimer.unref?.();
+      tick();
+    });
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.cancelStart?.();
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+    await this.maintenance;
   }
 
   async storeImage(courseId: string, file: Express.Multer.File) {
@@ -175,14 +175,13 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     if (this.cleanupRunning) return;
     this.cleanupRunning = true;
     try {
-      for (const [token, preview] of this.referencePreviews)
-        if (preview.at < now.getTime() - 24 * 60 * 60 * 1000)
-          this.referencePreviews.delete(token);
+      await this.prisma.$executeRaw`DELETE FROM "ReferencePreview" WHERE "expiresAt" <= ${now}`;
       const pending = await this.prisma.$queryRaw<ImageReclaim[]>`
         SELECT "objectKey" FROM "KnowledgeImageReclaim" ORDER BY "queuedAt","objectKey"
         LIMIT ${IMAGE_CLEANUP_BATCH_SIZE}`;
       await this.removeClaimedImages(pending);
       const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+      if (!acceptingWork()) return;
       const assets = await this.claimImageCleanupBatch(cutoff);
       const byCourse = new Map<string, string[]>();
       for (const asset of assets) {
@@ -190,8 +189,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
         group.push(asset.storageKey);
         byCourse.set(asset.courseId, group);
       }
-      for (const [courseId, keys] of byCourse)
+      for (const [courseId, keys] of byCourse) {
+        if (!acceptingWork()) return;
         await this.removeClaimedImages(await this.claimUnreferencedImages(courseId, keys, cutoff));
+      }
     } catch (error) {
       this.logger.warn(
         `image cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -551,13 +552,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       }
       const token = assets.length || equations.size ? randomUUID() : undefined;
       if (token)
-        this.referencePreviews.set(token, {
-          courseId,
-          employeeId,
-          assets,
-          equations,
-          at: Date.now(),
-        });
+        await this.prisma.$executeRaw`
+          INSERT INTO "ReferencePreview" (token,"courseId","employeeId",assets,equations)
+          VALUES (${token},${courseId},${employeeId},${assets}::text[],
+            ${JSON.stringify(Object.fromEntries(equations))}::jsonb)`;
       return { markdown, rows, token };
     } catch (error) {
       for (const asset of assets)
@@ -570,21 +568,33 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  previewWordMath(
+  // Lock only the requested previews until the import transaction ends.
+  async previewEquations(
+    tx: Prisma.TransactionClient,
     courseId: string,
     employeeId: string,
+    requests: {token: string; index: number}[],
+  ) {
+    const rows = await tx.$queryRaw<
+      {token: string; idx: number; equation: {value: string; xml: string} | null}[]
+    >`
+      SELECT p.token, r.idx, p.equations -> r.idx::text AS equation
+      FROM "ReferencePreview" p
+      JOIN jsonb_to_recordset(${JSON.stringify(requests.map(({token,index}) => ({token,idx:index})))}::jsonb)
+        AS r(token text, idx bigint) ON p.token=r.token
+      WHERE p."courseId"=${courseId} AND p."employeeId"=${employeeId}
+        AND p."expiresAt" > statement_timestamp() FOR SHARE OF p`;
+    return new Map(rows.map(row => [row.token + ':' + String(row.idx), row.equation]));
+  }
+
+  previewWordMath(
+    equations: ReadonlyMap<string, {value: string; xml: string} | null>,
     token: string,
     index: number,
     value: unknown,
   ) {
-    const preview = this.referencePreviews.get(token);
-    const equation = preview?.equations.get(index);
-    if (
-      preview?.courseId !== courseId ||
-      preview.employeeId !== employeeId ||
-      !equation ||
-      equation.value !== value
-    )
+    const equation = equations.get(token + ':' + String(index));
+    if (!equation || equation.value !== value)
       throw new TeachingImportError(
         [{ code: 'wordPreviewExpired', field: 'Formula' }],
         'TEACHING_REFERENCE_DOCUMENT_INVALID',
@@ -597,14 +607,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     token: string,
     employeeId: string,
   ) {
-    const preview = this.referencePreviews.get(token);
-    if (
-      !preview ||
-      preview.courseId !== courseId ||
-      preview.employeeId !== employeeId
-    )
-      return;
-    this.referencePreviews.delete(token);
+    const [preview] = await this.prisma.$queryRaw<{assets: string[]}[]>`
+      DELETE FROM "ReferencePreview" WHERE token=${token} AND "courseId"=${courseId}
+        AND "employeeId"=${employeeId} RETURNING assets`;
+    if (!preview) return;
     const keys = preview.assets.map((asset) => `knowledge-pages/${courseId}/${asset}`);
     await this.removeClaimedImages(await this.claimUnreferencedImages(courseId, keys));
   }

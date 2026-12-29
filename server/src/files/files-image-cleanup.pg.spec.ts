@@ -65,7 +65,7 @@ describeDb('knowledge image cleanup across process restarts', () => {
     // suites and fixtures cannot influence the job's global candidate scan.
     try {
       await admin.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`);
-      for (const table of ['Course', 'CommerceCourse', 'Page', 'Release', 'TutorTeachingCard', 'KnowledgeImageAsset', 'backoffice_settings'])
+      for (const table of ['Course', 'CommerceCourse', 'Page', 'Release', 'TutorTeachingCard', 'KnowledgeImageAsset', 'ReferencePreview', 'backoffice_settings'])
         await admin.$executeRawUnsafe(`CREATE TABLE "${schema}"."${table}" (LIKE "${template}"."${table}" INCLUDING ALL)`);
 
       // LIKE copies column definitions but not the reference triggers or FKs.

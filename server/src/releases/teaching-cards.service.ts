@@ -1507,6 +1507,7 @@ export class TeachingCardsService {
     employeeId: string,
     stamp: string,
     overrides: Overrides = {},
+    onCommit?: (tx: Prisma.TransactionClient, saved: number, usedAssets: readonly string[]) => Promise<void>,
   ) {
     if (
       !stamp ||
@@ -1662,6 +1663,7 @@ export class TeachingCardsService {
             employeeId,
             submittedHashes,
           );
+        await onCommit?.(tx, saved, [...usedAssets]);
         readyToCommit = true;
         return { saved, usedAssets };
       },
@@ -2189,6 +2191,16 @@ export class TeachingCardsService {
         const targets = new Set<string>();
         const importedAt = new Date();
         const referenceNumbers = await this.loadReferenceNumbers(tx, courseId);
+        const requests = references.flatMap(({item}) => {
+          if (item.wordMath === undefined) return [];
+          const { token, index } = object(item.wordMath);
+          if (typeof token !== 'string' || typeof index !== 'number' || !Number.isSafeInteger(index))
+            throw new BadRequestException('INVALID_TEACHING_CARD');
+          return [{token, index}];
+        });
+        const equations = requests.length && this.files
+          ? await this.files.previewEquations(tx, courseId, employeeId, requests)
+          : new Map<string, {value: string; xml: string}>();
         for (const [
           position,
           { item, value, payload, ref },
@@ -2268,8 +2280,7 @@ export class TeachingCardsService {
               throw new BadRequestException('INVALID_TEACHING_CARD');
             try {
               wordMath = this.files.previewWordMath(
-                courseId,
-                employeeId,
+                equations,
                 location.token,
                 location.index,
                 ref.value,

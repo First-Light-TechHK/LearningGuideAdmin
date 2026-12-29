@@ -25,6 +25,7 @@ it('generates importable Word templates with the same structure as downloads', a
     } as never,
     {
       course: { findUniqueOrThrow: () => Promise.resolve({ id: 'lesson' }) },
+      $executeRaw: () => Promise.resolve(1),
       $transaction: (run: (tx: unknown) => Promise<unknown>) => run({
         knowledgeImageAsset: { create: () => Promise.resolve({}) },
         $executeRaw: () => Promise.resolve(1),

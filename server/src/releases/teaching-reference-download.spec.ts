@@ -308,6 +308,7 @@ it('offers a valid PNG when the original WebP is missing and keeps a second imag
     } as never,
     {
       course: { findUniqueOrThrow: () => Promise.resolve({ id: 'course' }) },
+      $executeRaw: () => Promise.resolve(1),
       $transaction: (run: (tx: unknown) => Promise<unknown>) => run({
         knowledgeImageAsset: { create: () => Promise.resolve({}) },
         $executeRaw: () => Promise.resolve(1),

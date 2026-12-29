@@ -8,6 +8,15 @@ import {
   teachingWorkbookExample,
   writeTeachingTransferWorkbook,
 } from './teaching-import-files';
+import {
+  type Chunk,
+  type UploadOwner,
+  type UploadStart,
+  type Upload,
+  type Update,
+  changed,
+  type TeachingWorkbookStore,
+} from './teaching-workbook.store';
 import { TeachingWorkbookUploadService } from './teaching-workbook-upload.service';
 import JSZip from 'jszip';
 import sharp from 'sharp';
@@ -278,19 +287,25 @@ it('rebuilds an invalid formula before saving, rejects a stale revision and drop
   const bytes = await writeTeachingTransferWorkbook([
     { kind: 'latex', rows: [['F1', 'One', 'Summary', '$$x^2$$']] },
   ]);
-  const { id } = uploads.start('course', 'author', 'edit.xlsx', bytes.length, [
-    'latex',
-  ]);
+  const { id } = await uploads.start(
+    'course',
+    'author',
+    'edit.xlsx',
+    bytes.length,
+    ['latex'],
+  );
   try {
     await uploads.append('course', 'author', id, 0, bytes);
-    uploads.finish('course', 'author', id);
+
+    await uploads.finish('course', 'author', id);
     for (
       let n = 0;
-      n < 80 && uploads.status('course', 'author', id).state === 'reading';
+      n < 80 &&
+      (await uploads.status('course', 'author', id)).state === 'reading';
       n++
     )
       await new Promise((resolve) => setTimeout(resolve, 25));
-    const initial = uploads.status('course', 'author', id).review!;
+    const initial = (await uploads.status('course', 'author', id)).review!;
     expect(initial.sheets[0].rows[0].status).toBe('invalid');
     const change = {
       kind: 'latex',
@@ -316,7 +331,7 @@ it('rebuilds an invalid formula before saving, rejects a stale revision and drop
     await uploads.apply('course', 'author', id, picks, false, updated.version);
     expect(committed[0].draft.approvedPayload).toMatchObject({ value: 'x^2' });
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -354,7 +369,7 @@ it('saves table blocks, question purpose and dependencies and downloads the real
         ],
       },
     ]);
-    const { id } = uploads.start(
+    const { id } = await uploads.start(
       'course',
       'author',
       'table.xlsx',
@@ -362,14 +377,16 @@ it('saves table blocks, question purpose and dependencies and downloads the real
       ['table', 'professor_qa', 'misunderstanding'],
     );
     await uploads.append('course', 'author', id, 0, bytes);
-    uploads.finish('course', 'author', id);
+
+    await uploads.finish('course', 'author', id);
     for (
       let n = 0;
-      n < 80 && uploads.status('course', 'author', id).state === 'reading';
+      n < 80 &&
+      (await uploads.status('course', 'author', id)).state === 'reading';
       n++
     )
       await new Promise((resolve) => setTimeout(resolve, 25));
-    const review = uploads.status('course', 'author', id).review!;
+    const review = (await uploads.status('course', 'author', id)).review!;
     const picks = review.sheets.flatMap((s) =>
       s.rows.map((r) => ({
         kind: s.kind,
@@ -407,7 +424,7 @@ it('saves table blocks, question purpose and dependencies and downloads the real
       after.sheets.find((s) => s.kind === 'professor_qa')?.rows[0],
     ).toMatchObject({ socraticOnly: true });
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -456,7 +473,7 @@ it('F04 F05 F07 rechecks a formula concurrently and updates only the formula lin
     const upload = await cards.downloadTeachingWorkbook('course', [
       { kind: 'latex', ids: [formula.id] },
     ]);
-    const { id } = uploads.start(
+    const { id } = await uploads.start(
       'course',
       'author',
       'recheck.xlsx',
@@ -464,14 +481,16 @@ it('F04 F05 F07 rechecks a formula concurrently and updates only the formula lin
       ['latex'],
     );
     await uploads.append('course', 'author', id, 0, upload.buffer);
-    uploads.finish('course', 'author', id);
+
+    await uploads.finish('course', 'author', id);
     for (
       let i = 0;
-      i < 80 && uploads.status('course', 'author', id).state === 'reading';
+      i < 80 &&
+      (await uploads.status('course', 'author', id)).state === 'reading';
       i++
     )
       await new Promise((resolve) => setTimeout(resolve, 25));
-    const current = uploads.status('course', 'author', id).review!;
+    const current = (await uploads.status('course', 'author', id)).review!;
     const source = current.formulas[0];
     const patch = {
       kind: 'latex',
@@ -485,7 +504,7 @@ it('F04 F05 F07 rechecks a formula concurrently and updates only the formula lin
       uploads.review('course', 'author', id, {}, 0, patch),
     ]);
     expect(race.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
-    const review = uploads.status('course', 'author', id).review!;
+    const review = (await uploads.status('course', 'author', id)).review!;
     expect(review.sheets[0].targets[0].values[3]).toBe('x^2');
     expect(review.sheets[0].rows[0].values[3]).toBe('x^3');
     await uploads.apply(
@@ -508,7 +527,7 @@ it('F04 F05 F07 rechecks a formula concurrently and updates only the formula lin
         .values[3],
     ).toBe('x^3');
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -612,7 +631,65 @@ function workbookFixture(
     { $transaction: transaction } as unknown as PrismaService,
     files,
   );
-  const uploads = new TeachingWorkbookUploadService(storage, files, cards);
+  // Fixture-only persistence for parser/selection unit cases. Multi-client races
+  // and the actual transaction callback are checked against PostgreSQL separately.
+  let state: Upload | undefined;
+  const parts: Chunk[] = [];
+  const ledger = {
+    async create(input: UploadStart) {
+      state = {
+        ...input,
+        revision: 0,
+        state: 'uploading',
+        readAttempts: 0,
+        document: null,
+        digest: null,
+        saved: null,
+        signature: null,
+        unconfirmed: false,
+        issues: null,
+      };
+    },
+    async get(owner: UploadOwner) {
+      if (
+        !state ||
+        state.employeeId !== owner.employeeId ||
+        state.courseId !== owner.courseId ||
+        state.id !== owner.id
+      )
+        throw new Error('not found');
+      return { ...state };
+    },
+    async change(s: Upload, u: Update) {
+      if (state?.revision !== s.revision) throw changed();
+      const next = { ...s, ...u, revision: s.revision + 1 };
+      // An indeterminate callback cannot be inferred from the in-memory card mock.
+      if (!(u.state === 'saved' && afterCommit)) state = next;
+      return next;
+    },
+    async assertReading() {},
+    async claim() {
+      if (state?.state !== 'waiting') return;
+      state = { ...state, revision: state.revision + 1, state: 'reading' };
+      return { ...state };
+    },
+    async parts() {
+      return parts;
+    },
+    async reserve() {},
+    async settle(_s: Upload, c: Chunk, ok: boolean) {
+      if (ok) parts.push(c);
+    },
+    async expired() {
+      return [];
+    },
+  } as unknown as TeachingWorkbookStore;
+  const uploads = new TeachingWorkbookUploadService(
+    storage,
+    files,
+    cards,
+    ledger,
+  );
   return { cards, uploads, committed, stored, assets };
 }
 
@@ -646,7 +723,7 @@ it('rechecks session targets, rolls back the last row and can retry a linked wor
       },
       { kind: 'latex', rows: [['F1', 'One', 'A small example', 'x=1']] },
     ]);
-    const { id } = uploads.start(
+    const { id } = await uploads.start(
       'course',
       'author',
       'linked.xlsx',
@@ -654,10 +731,12 @@ it('rechecks session targets, rolls back the last row and can retry a linked wor
       ['misunderstanding', 'professor_qa', 'latex'],
     );
     await uploads.append('course', 'author', id, 0, bytes);
-    uploads.finish('course', 'author', id);
+
+    await uploads.finish('course', 'author', id);
     for (
       let i = 0;
-      i < 60 && uploads.status('course', 'author', id).state === 'reading';
+      i < 60 &&
+      (await uploads.status('course', 'author', id)).state === 'reading';
       i++
     )
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -718,7 +797,7 @@ it('rechecks session targets, rolls back the last row and can retry a linked wor
     ).toBe(true);
     expect(stored.size).toBe(0);
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -829,7 +908,7 @@ it('saves both forward links and round-trips a reviewed misunderstanding workboo
       cards.downloadTeachingWorkbook('course', groups, true, digest),
     ).rejects.toThrow('TEACHING_SHEET_CHANGED');
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -848,7 +927,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     expect(() =>
       uploads.start('course', 'author', 'old.md', 10, ['latex']),
     ).toThrow();
-    const upload = uploads.start(
+    const upload = await uploads.start(
       'course',
       'author',
       'terms.xlsx',
@@ -859,17 +938,20 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
     await expect(
       uploads.append('course', 'author', upload.id, 0, bytes),
     ).resolves.toEqual({ received: 1 });
-    uploads.finish('course', 'author', upload.id);
+
+    await uploads.finish('course', 'author', upload.id);
     for (
       let attempt = 0;
       attempt < 30 &&
-      uploads.status('course', 'author', upload.id).state === 'reading';
+      (await uploads.status('course', 'author', upload.id)).state === 'reading';
       attempt++
     )
       await new Promise((resolve) => setTimeout(resolve, 30));
-    const status = uploads.status('course', 'author', upload.id);
+    const status = await uploads.status('course', 'author', upload.id);
     expect(status.state).toBe('ready');
-    expect(() => uploads.status('course', 'other', upload.id)).toThrow();
+    await expect(
+      uploads.status('course', 'other', upload.id),
+    ).rejects.toThrow();
     const qa = status.review?.sheets.find(
       (sheet) => sheet.kind === 'professor_qa',
     )?.rows[0];
@@ -968,7 +1050,7 @@ it('previews a mixed workbook, requires the referenced row, and saves in one tra
       'same',
     ]);
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
 
@@ -981,19 +1063,24 @@ it('keeps committed workbook images when the database acknowledgement is lost an
   );
   try {
     const bytes = await teachingWorkbookExample(['image']);
-    const { id } = uploads.start('course', 'author', 'one.xlsx', bytes.length, [
-      'image',
-    ]);
+    const { id } = await uploads.start(
+      'course',
+      'author',
+      'one.xlsx',
+      bytes.length,
+      ['image'],
+    );
     const session = ['course', 'author', id] as const;
     await uploads.append(...session, 0, bytes);
-    uploads.finish(...session);
+
+    await uploads.finish(...session);
     for (
       let i = 0;
-      i < 60 && uploads.status(...session).state === 'reading';
+      i < 60 && (await uploads.status(...session)).state === 'reading';
       i++
     )
       await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(uploads.status(...session).state).toBe('ready');
+    expect((await uploads.status(...session)).state).toBe('ready');
     const apply = () =>
       uploads.apply(...session, [{ kind: 'image', row: 2 }], false);
     const first = await apply().catch((error: unknown) => error);
@@ -1004,8 +1091,8 @@ it('keeps committed workbook images when the database acknowledgement is lost an
     expect(first).toMatchObject({
       issues: [{ code: 'workbookSaveUnconfirmed' }],
     });
-    expect(uploads.status(...session).saveUnconfirmed).toBe(true);
-    expect(uploads.status(...session).saved).toBeUndefined();
+    expect((await uploads.status(...session)).saveUnconfirmed).toBe(true);
+    expect((await uploads.status(...session)).saved).toBeUndefined();
     jest
       .spyOn(cards, 'applyTransferWorkbook')
       .mockRejectedValueOnce(new Error('retry unavailable'));
@@ -1024,6 +1111,6 @@ it('keeps committed workbook images when the database acknowledgement is lost an
     expect(committed).toHaveLength(1);
     expect(assets.get(payload.value)).toEqual(original);
   } finally {
-    uploads.onModuleDestroy();
+    await uploads.onModuleDestroy();
   }
 });
