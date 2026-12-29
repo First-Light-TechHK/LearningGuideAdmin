@@ -395,6 +395,7 @@ install_pgvector
             'test/course-editor-persistence.e2e-spec.ts',
             'test/course-exhibits.e2e-spec.ts',
             'test/course-code-upgrade.e2e-spec.ts',
+            'test/course-lessons.e2e-spec.ts',
             'test/course-package-learning-point-identity.e2e-spec.ts',
         ]
         self.assertEqual(list(run.COURSE_E2E), suites)

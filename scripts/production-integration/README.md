@@ -46,7 +46,7 @@ and legacy failure. A republished lesson must retain its original text anchors
 in both languages after renumbering. At least eleven tests must pass.
 A missing, failed or skipped case fails the run. The result includes `lessonDeliveryTests`.
 
-Both modes run twelve Nest E2E suites in the dedicated test
+Both modes run thirteen Nest E2E suites in the dedicated test
 database with private media and package directories. These fixtures provision
 employees and must stay separate from the browser's first-login setup.
 The command in the archived server directory is
@@ -60,15 +60,17 @@ npm run test:e2e -- --runInBand --ci --runTestsByPath \
   test/course-editor-persistence.e2e-spec.ts \
   test/course-exhibits.e2e-spec.ts \
   test/course-code-upgrade.e2e-spec.ts \
+  test/course-lessons.e2e-spec.ts \
   test/course-package-learning-point-identity.e2e-spec.ts \
   --json --outputFile "$PRIVATE_REPORT"
 ```
 
+The lessons suite checks code changes, stale revisions, uniqueness and reordering.
 The editor persistence suite checks bilingual overview limits, atomic rejection,
 chunk recovery, repeated completion and lesson video readback against PostgreSQL.
 The text learning points suite checks HTML stamps and the persisted identity
 of surviving H1 points after a title edit and H2 demotion through study save.
-The runner requires a successful process, exactly these twelve report paths,
+The runner requires a successful process, exactly these thirteen report paths,
 nonempty passing assertions in every suite and matching Jest totals. Missing,
 duplicate, interrupted, failed, pending, skipped and todo results fail the run.
 The temporary report stays private. The summary includes only the additional

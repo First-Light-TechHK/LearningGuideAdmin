@@ -34,6 +34,7 @@ COURSE_E2E = (
     'test/course-editor-persistence.e2e-spec.ts',
     'test/course-exhibits.e2e-spec.ts',
     'test/course-code-upgrade.e2e-spec.ts',
+    'test/course-lessons.e2e-spec.ts',
     'test/course-package-learning-point-identity.e2e-spec.ts',
 )
 # Same source scopes as each repository's reviewed build identity writer.
