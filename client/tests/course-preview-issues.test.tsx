@@ -275,6 +275,70 @@ describe('CourseInfoSection issue highlighting and focus', () => {
     setBusy: () => {}, onReload: async () => {}, onNotice: () => {}, onNext: () => {}, canEdit: true,
   }
 
+  test('titles and descriptions stay required without counters or clipping in either language', async () => {
+    const server = installFakeServer()
+    const path = '/api/backoffice/courses/c1/information'
+    server.on('PUT', path, { data: {} })
+    try {
+      render(<CourseInfoSection {...infoProps} course={baseCourse} />)
+      assert.equal(screen.getByTestId('info-title-en').getAttribute('aria-invalid'), 'true')
+      assert.equal(screen.getByTestId('info-desc-zh').getAttribute('aria-invalid'), 'true')
+      const copy = [
+        { side: 'en', language: 'en-GB', title: 'A'.repeat(31), shortDescription: 'a'.repeat(2955) },
+        { side: 'zh', language: 'zh-CN', title: '名'.repeat(15), shortDescription: '文'.repeat(101) },
+      ]
+      for (const { side, title, shortDescription } of copy) {
+        for (const [field, value] of [['title', title], ['desc', shortDescription]]) {
+          const input = screen.getByTestId('info-' + field + '-' + side)
+          assert.ok(!input.hasAttribute('maxlength'))
+          fireEvent.change(input, { target: { value } })
+          assert.ok(!input.hasAttribute('aria-invalid'))
+          assert.equal(within(input.parentElement!).queryAllByText(/^\d+\s*\/\s*\d+$/).length, 0)
+        }
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+      const body = server.callsTo('PUT', path)[0].body as { localizations: Record<string, Record<string, string>> }
+      for (const { language, title, shortDescription } of copy) {
+        assert.equal(body.localizations[language].title, title)
+        assert.equal(body.localizations[language].shortDescription, shortDescription)
+      }
+    } finally {
+      server.restore()
+    }
+  })
+
+  test('course information hides existing credits and omits them when saving edits', async () => {
+    const course = structuredClone(baseCourse)
+    for (const loc of course.localizations) {
+      loc.licensor = 'Institute ' + loc.language
+      loc.professorName = 'Professor ' + loc.language
+    }
+    const server = installFakeServer()
+    const path = '/api/backoffice/courses/c1/information'
+    server.on('PUT', path, { data: {} })
+    try {
+      const view = render(<CourseInfoSection {...infoProps} course={course} />)
+      for (const locale of ['zh-CN', 'en-GB']) {
+        view.rerender(<CourseInfoSection {...infoProps} course={course} locale={locale} />)
+        const panel = screen.getByTestId('info-right')
+        assert.doesNotMatch(panel.textContent ?? '', /Learning materials licensed from|Professor name|学习资料授权方|教授姓名/)
+        assert.equal(within(panel).queryAllByDisplayValue(/^(Institute|Professor) /).length, 0)
+      }
+      fireEvent.change(screen.getByTestId('info-title-en'), { target: { value: 'Edited' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => assert.equal(server.callsTo('PUT', path).length, 1))
+      const body = server.callsTo('PUT', path)[0].body as { localizations: Record<string, Record<string, unknown>> }
+      assert.equal(body.localizations['en-GB'].title, 'Edited')
+      for (const { language } of course.localizations) {
+        assert.ok(!Object.hasOwn(body.localizations[language], 'licensor'))
+        assert.ok(!Object.hasOwn(body.localizations[language], 'professorName'))
+      }
+    } finally {
+      server.restore()
+    }
+  })
+
   test('a failed save does not apply old Required and list errors to the current bilingual draft', async () => {
     const course = structuredClone(baseCourse)
     course.completeness.issues!.push(

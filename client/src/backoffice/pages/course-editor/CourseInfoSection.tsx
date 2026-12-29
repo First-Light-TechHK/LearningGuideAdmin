@@ -108,10 +108,6 @@ export function CourseInfoSection({
         : duplicateCode;
   const [titleEn, setTitleEn] = useState('');
   const [titleZh, setTitleZh] = useState('');
-  const [licensorEn, setLicensorEn] = useState('');
-  const [professorNameEn, setProfessorNameEn] = useState('');
-  const [licensorZh, setLicensorZh] = useState('');
-  const [professorNameZh, setProfessorNameZh] = useState('');
   const [descEn, setDescEn] = useState('');
   const [descZh, setDescZh] = useState('');
   const [overviewEn, setOverviewEn] = useState('');
@@ -139,10 +135,6 @@ export function CourseInfoSection({
     setCategoryId(draft.categoryId);
     setTitleEn(draft.titleEn);
     setTitleZh(draft.titleZh);
-    setLicensorEn(draft.licensorEn);
-    setProfessorNameEn(draft.professorNameEn);
-    setLicensorZh(draft.licensorZh);
-    setProfessorNameZh(draft.professorNameZh);
     setDescEn(draft.descEn);
     setDescZh(draft.descZh);
     setOverviewEn(draft.overviewEn);
@@ -151,15 +143,13 @@ export function CourseInfoSection({
     setProvidesRows(draft.providesRows);
   };
 
+  const serverDraft = infoDraftOf(course);
   const currentDraft: InfoDraft = {
+    ...serverDraft,
     code,
     categoryId,
     titleEn,
     titleZh,
-    licensorEn,
-    professorNameEn,
-    licensorZh,
-    professorNameZh,
     descEn,
     descZh,
     overviewEn,
@@ -167,7 +157,6 @@ export function CourseInfoSection({
     learnRows,
     providesRows,
   };
-  const serverDraft = infoDraftOf(course);
   // 课程信息按课程整体编辑（身份 = courseId）；只读账号不读不写不提示。
   const draftIdentity: DraftIdentity = { courseId: course.id, step: 'info' };
   const draftStorageIdentity = canEdit ? draftIdentity : null;
@@ -355,6 +344,12 @@ export function CourseInfoSection({
     }
     // 保存的是点击这一刻的草稿；保存期间新打的字与这份不同，仍会对新基线保持 dirty，不会被清除。
     const sent = currentDraft;
+    // 省略不在表单中的署名字段。传 null 会清空存量值，回传旧草稿则可能覆盖新值。
+    const { localizations, ...information } = informationBody(sent);
+    const editable = Object.fromEntries(Object.entries(localizations).map(([language, fields]) => {
+      const { licensor: _licensor, professorName: _professorName, ...visible } = fields;
+      return [language, visible];
+    }));
     setBusy(true);
     // 一个请求、一个事务：分类和两种语言的内容一起保存，要么全保存要么都不保存；
     // 失败时页面上输入的内容保持不动。
@@ -364,7 +359,7 @@ export function CourseInfoSection({
         'content-type': 'application/json',
         ...(course.revision == null ? {} : { 'If-Match': `"r${course.revision}"` }),
       },
-      body: JSON.stringify({ ...informationBody(sent), ...(changedCode ? { code: normalizedCode } : {}) }),
+      body: JSON.stringify({ ...information, localizations: editable, ...(changedCode ? { code: normalizedCode } : {}) }),
     });
     try {
       if (result.success) {
@@ -693,17 +688,11 @@ export function CourseInfoSection({
               <>
                 <div>
                   <label style={labelStyle}>{courseText(locale, 'course.info.english')}</label>
-                  <Field label={courseText(locale, 'course.info.licensorOptional')}>
-                    <input data-testid="info-licensor-en" value={licensorEn} onChange={(event) => setLicensorEn(event.target.value)} style={inputStyle} />
-                  </Field>
-                  <Field label={courseText(locale, 'course.info.professorOptional')}>
-                    <input data-testid="info-professor-en" value={professorNameEn} onChange={(event) => setProfessorNameEn(event.target.value)} style={inputStyle} />
-                  </Field>
-                  <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleEn.length} / 30`}>
+                  <Field label={courseText(locale, 'course.info.courseTitle')}>
                     <input value={titleEn} onChange={(event) => setTitleEn(event.target.value)} aria-invalid={titleEnIssue ? true : undefined} style={{ ...inputStyle, ...(titleEnIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-title-en" />
                     <IssueText>{titleEnIssue}</IssueText>
                   </Field>
-                  <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descEn.length} / 225`}>
+                  <Field label={courseText(locale, 'course.info.shortDescription')}>
                     <textarea rows={4} value={descEn} onChange={(event) => setDescEn(event.target.value)} aria-invalid={descEnIssue ? true : undefined} style={{ ...inputStyle, ...(descEnIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-desc-en" />
                     <IssueText>{descEnIssue}</IssueText>
                   </Field>
@@ -714,17 +703,11 @@ export function CourseInfoSection({
                 </div>
                 <div>
                   <label style={labelStyle}>{courseText(locale, 'course.info.chinese')}</label>
-                  <Field label={courseText(locale, 'course.info.licensorOptional')}>
-                    <input data-testid="info-licensor-zh" value={licensorZh} onChange={(event) => setLicensorZh(event.target.value)} style={inputStyle} />
-                  </Field>
-                  <Field label={courseText(locale, 'course.info.professorOptional')}>
-                    <input data-testid="info-professor-zh" value={professorNameZh} onChange={(event) => setProfessorNameZh(event.target.value)} style={inputStyle} />
-                  </Field>
-                  <Field label={courseText(locale, 'course.info.courseTitle')} hint={`${titleZh.length} / 14`}>
+                  <Field label={courseText(locale, 'course.info.courseTitle')}>
                     <input value={titleZh} onChange={(event) => setTitleZh(event.target.value)} aria-invalid={titleZhIssue ? true : undefined} style={{ ...inputStyle, ...(titleZhIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-title-zh" />
                     <IssueText>{titleZhIssue}</IssueText>
                   </Field>
-                  <Field label={courseText(locale, 'course.info.shortDescription')} hint={`${descZh.length} / 100`}>
+                  <Field label={courseText(locale, 'course.info.shortDescription')}>
                     <textarea rows={4} value={descZh} onChange={(event) => setDescZh(event.target.value)} aria-invalid={descZhIssue ? true : undefined} style={{ ...inputStyle, ...(descZhIssue ? { border: '1px solid #b42318' } : {}) }} data-testid="info-desc-zh" />
                     <IssueText>{descZhIssue}</IssueText>
                   </Field>
