@@ -250,6 +250,15 @@ describe('exhibitCardPositions', () => {
     ).toEqual([1]);
   });
 
+  it('reads links after quoted angle brackets and ignores references inside ordinary attributes', () => {
+    const html = '<h1>First</h1>' +
+      '<img alt="chart > table" data-exhibit-id="id-1">' +
+      '<h1>Second</h1><span title="Example data-exhibit-id=\'id-1\'">Example</span>' +
+      "<figure title='a > b' data-exhibit-code='E001'><figcaption>Caption</figcaption></figure>";
+    expect(exhibitCardPositions(html, exhibit)).toEqual([1, 2]);
+    expect(parseTextStructure('<h1>First</h1><figure title="a > b" data-exhibit-id="id-1">Caption</figure>')[0].hasBody).toBe(false);
+  });
+
   it('finds nothing in empty text or text without the exhibit', () => {
     expect(exhibitCardPositions(null, exhibit)).toEqual([]);
     expect(exhibitCardPositions('<h1>A</h1><p>E001</p>', exhibit)).toEqual([]);

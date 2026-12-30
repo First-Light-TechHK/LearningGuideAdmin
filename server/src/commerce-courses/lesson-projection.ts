@@ -8,7 +8,7 @@ import {
   previewCutoffHeading,
   previewTextThroughPoint,
   splitTextPointSegments,
-  textExhibitReference,
+  projectTextExhibits,
 } from './text-structure';
 import type { VersionSnapshot } from './version-snapshot';
 
@@ -97,35 +97,14 @@ class LessonProjection {
     );
     // The saved row ID and the published node ID are different identifiers.
     // Codes remain authoritative for old snapshots and package references.
-    const resolve = (tag: string) => {
-      const { id, code } = textExhibitReference(tag);
-      if (code) return byCode.get(code);
-      const savedCode = codeByRowId.get(id);
-      return savedCode ? byCode.get(savedCode) : byPublishedId.get(id);
-    };
-
     return (html: string) => {
       const references = new Set<string>();
-      const cards = html.replace(
-        /(<figure\b[^>]*\sdata-exhibit-(?:id|code)\s*=[^>]*>)[\s\S]*?<\/figure>/gi,
-        (markup, startTag: string) => {
-          const exhibit = resolve(startTag);
-          if (!exhibit) return markup;
-          references.add(exhibit.id);
-          return '<div data-exhibit-card="' + exhibit.id + '"></div>';
-        },
-      );
-      const output = cards.replace(
-        /<[a-z][^>]*\sdata-exhibit-(?:id|code)\s*=[^>]*>/gi,
-        (tag) => {
-          if (/^<figure\b/i.test(tag)) return tag;
-          const exhibit = resolve(tag);
-          const markup = tag.replace(/\sdata-exhibit-(?:id|code)\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
-          if (!exhibit) return markup;
-          references.add(exhibit.id);
-          return markup.replace(/\s*(\/?)>$/, ' data-exhibit-card="' + exhibit.id + '"$1>');
-        },
-      );
+      const output = projectTextExhibits(html, ({ id, code }) => {
+        const savedCode = code || codeByRowId.get(id);
+        const exhibit = savedCode ? byCode.get(savedCode) : byPublishedId.get(id);
+        if (exhibit) references.add(exhibit.id);
+        return exhibit?.id;
+      });
       const images = inlineImageIds(output, courseId).map((id) => ({
         id: 'inline-' + id,
         title: 'Image',

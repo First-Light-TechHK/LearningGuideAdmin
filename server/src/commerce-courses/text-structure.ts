@@ -41,9 +41,6 @@ function withoutStamps(attributes: string): string {
 }
 
 const SAFE_CODE = /^[\w.-]+$/;
-/** 编辑器插入的展品卡片（TextEditor.tsx）；卡片里的标题和说明不是正文。 */
-const EXHIBIT_CARD =
-  /<figure\b[^>]*\sdata-exhibit-(?:code|id)\s*=[^>]*>[\s\S]*?<\/figure>/gi;
 
 export function stripHtml(value: string): string {
   return value
@@ -60,7 +57,7 @@ export function stripHtml(value: string): string {
 
 const HEADING_NON_TEXT =
   /<!--[\s\S]*?-->|<(script|style)\b(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi;
-const HEADING_TAG = /<\/?([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+const HTML_TAG = /<\/?([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
 
 // Inline formatting may split a single word across runs. Only a line
 // break separates their text; decode escaped text exactly once.
@@ -68,7 +65,7 @@ export function headingText(html: string): string {
   const source = html.replace(HEADING_NON_TEXT, '');
   let start = 0;
   let title = '';
-  for (const tag of source.matchAll(HEADING_TAG)) {
+  for (const tag of source.matchAll(HTML_TAG)) {
     title += decodeHTML(source.slice(start, tag.index));
     if (tag[1].toLowerCase() === 'br') title += ' ';
     start = tag.index! + tag[0].length;
@@ -89,7 +86,7 @@ export function parseTextStructure(
       index + 1 < matches.length
         ? (matches[index + 1].index ?? html.length)
         : html.length;
-    const body = stripHtml(html.slice(start, end).replace(EXHIBIT_CARD, ' '));
+    const body = stripHtml(mapExhibitFigures(html.slice(start, end), () => ' '));
     const title = headingText(match[2] ?? '');
     const legacyTitle = stripHtml(match[2] ?? '');
     return {
@@ -268,21 +265,61 @@ export function previewTextThroughPoint(
   return html.slice(0, matches[cutoff + 1]?.index ?? html.length);
 }
 
-/** 一个 H1 开头标签，或任何带展品 id / 编号的标签（编辑器插入的展品卡片）。 */
-const HEADING_OR_EXHIBIT_REF =
-  /<h1\b[^>]*>|<[a-z][a-z0-9]*\b[^>]*\bdata-exhibit-(?:code|id)\s*=[^>]*>/gi;
-const exhibitAttribute = (name: 'code' | 'id') =>
-  new RegExp(`\\sdata-exhibit-${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-const EXHIBIT_CODE_ATTRIBUTE = exhibitAttribute('code');
-const EXHIBIT_ID_ATTRIBUTE = exhibitAttribute('id');
+type ExhibitReference = { id: string; code: string };
 
-export function textExhibitReference(tag: string): { id: string; code: string } {
-  const id = EXHIBIT_ID_ATTRIBUTE.exec(tag);
-  const code = EXHIBIT_CODE_ATTRIBUTE.exec(tag);
-  return {
-    id: (id?.[1] ?? id?.[2] ?? '').trim(),
-    code: (code?.[1] ?? code?.[2] ?? '').trim(),
-  };
+// As with data-lp, consume complete quoted values. Text such as
+// alt="a > b data-exhibit-id='example'" is part of the caption, not a link.
+const EXHIBIT_OR_QUOTED =
+  /"[^"]*"|'[^']*'|[\t\n\f\r ]data-exhibit-(id|code)\s*=\s*(?:"([^"]*)"|'([^']*)')?/gi;
+
+function exhibitTag(tag: string) {
+  if (!/data-exhibit-(?:code|id)/i.test(tag)) return null;
+  let id: string | undefined;
+  let code: string | undefined;
+  let found = false;
+  const markup = tag.replace(EXHIBIT_OR_QUOTED, (text, field, double, single) => {
+    if (!field) return text;
+    found = true;
+    const value = double ?? single;
+    // Leave malformed references visible to save validation, never resolve them.
+    if (value === undefined) return text;
+    if (field.toLowerCase() === 'id') id ??= value.trim();
+    else code ??= value.trim();
+    return '';
+  });
+  return found ? { id: id ?? '', code: code ?? '', markup } : null;
+}
+
+function mapExhibitFigures(
+  html: string,
+  render: (ref: ExhibitReference) => string | undefined,
+) {
+  return html.replace(
+    /(<figure\b(?:[^<>"']|"[^"]*"|'[^']*')*>)[\s\S]*?<\/figure>/gi,
+    (figure, tag: string) => {
+      const ref = exhibitTag(tag);
+      return ref ? render(ref) ?? figure : figure;
+    },
+  );
+}
+
+export function projectTextExhibits(
+  html: string,
+  resolve: (ref: ExhibitReference) => string | undefined,
+) {
+  const cards = mapExhibitFigures(html, (ref) => {
+    const id = resolve(ref);
+    return id ? `<div data-exhibit-card="${id}"></div>` : undefined;
+  });
+  return cards.replace(HTML_TAG, (tag, name: string) => {
+    if (tag[1] === '/' || name.toLowerCase() === 'figure') return tag;
+    const ref = exhibitTag(tag);
+    if (!ref) return tag;
+    const id = resolve(ref);
+    return id
+      ? ref.markup.replace(/\s*(\/?)>$/, ` data-exhibit-card="${id}"$1>`)
+      : ref.markup;
+  });
 }
 
 /**
@@ -303,13 +340,14 @@ export function exhibitCards(html: string | null | undefined) {
   if (!html) return [];
   const cards: Array<{ id: string; code: string; position: number }> = [];
   let headings = 0;
-  for (const match of html.matchAll(HEADING_OR_EXHIBIT_REF)) {
-    const tag = match[0];
-    if (/^<h1\b/i.test(tag)) {
+  for (const [tag, name] of html.matchAll(HTML_TAG)) {
+    if (tag[1] === '/') continue;
+    if (name.toLowerCase() === 'h1') {
       headings += 1;
       continue;
     }
-    cards.push({ ...textExhibitReference(tag), position: headings });
+    const ref = exhibitTag(tag);
+    if (ref) cards.push({ id: ref.id, code: ref.code, position: headings });
   }
   return cards;
 }
@@ -365,7 +403,7 @@ export function matchTextPoints<
 
 /** 去掉所有学习点章：内容指纹不看章，只盖章不会让草稿变成"有改动"。 */
 export function stripLearningPointStamps(html: string): string {
-  return html.replace(HEADING_TAG, withoutStamps);
+  return html.replace(HTML_TAG, withoutStamps);
 }
 
 /**

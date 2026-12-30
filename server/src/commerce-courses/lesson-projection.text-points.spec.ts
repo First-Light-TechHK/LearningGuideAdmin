@@ -388,6 +388,36 @@ describe('text learning point projection (BUG-0471)', () => {
     expect(duplicateStamps.map((item) => item.previewHtml)).toEqual(['', '']);
   });
 
+  it.each([
+    'alt="a > b" data-exhibit-id="saved-g"',
+    'data-exhibit-code="E007" alt="a > b"',
+    "alt='a > b' DATA-EXHIBIT-ID = 'saved-g'",
+  ])('preserves the linked image and its caption in full text and trial: %s', (attrs) => {
+    const src = '/api/backoffice/courses/course-1/media/diagram';
+    const ordinary = `<img alt="example data-exhibit-id='saved-g' > end" src="${src}">`;
+    const { snapshot, lesson } = makeSnapshot({
+      textHtml: `<h1 data-lp="T1">Map</h1><p><img ${attrs} src="${src}"/></p>` +
+        `<h1 data-lp="T2">Next</h1>${ordinary}`,
+      learningPoints: [textPoint('T1', 'Map', 0), textPoint('T2', 'Next', 1)],
+    });
+    lesson.exhibits = [{
+      id: 'saved-g', code: 'E007', type: 'IMAGE', mediaAssetId: 'asset-g',
+      thumbnailAssetId: null, sourceText: null, localized: {},
+    }];
+    const { exhibits: [expected] } = lessonProjection.resources(lesson, 'en-GB', 'course-1');
+    const [first, second] = lessonProjection.rebuildContents(
+      lesson, snapshot, 'course-1', 'en-GB', 'T1',
+    ) as ProjectedContent[];
+    expect(first.html).toContain(`data-exhibit-card="${expected.id}"`);
+    expect(first.html).toMatch(/alt=(["'])a > b\1/);
+    expect(first.html).toContain(`src="${src}"`);
+    expect(first.nodes).toContainEqual(expected);
+    expect(first.previewHtml).toBe(first.html);
+    expect(second.html).toContain(ordinary);
+    expect(second.nodes).not.toContainEqual(expected);
+    expect(second.previewHtml).toBe('');
+  });
+
   it('resolves text links and figure cards by the exhibit row ID captured in this lesson', () => {
     const first = '<h1 data-lp="T1">Introduction</h1>' +
       '<p><span data-exhibit-id="saved-g">Map</span></p>' +
