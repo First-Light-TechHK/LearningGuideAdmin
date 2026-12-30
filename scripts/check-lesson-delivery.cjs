@@ -52,7 +52,7 @@ function fixture() {
 }
 
 // Use the real published projection, supplying only its persistent rows in memory.
-async function readPublished(snapshot, language) {
+async function publishedCourse(snapshot) {
   const projection = new PortalProjectionService({
     commerceCourse: { findUnique: async () => ({
       id: courseId, liveStatus: 'ONLINE', liveVersionId: 'v1', trialEnabled: false, trialRows: [], plans: [],
@@ -62,7 +62,41 @@ async function readPublished(snapshot, language) {
     courseMediaAsset: { findFirst: async () => ({storageKey: 'cover'}) },
   });
   const wire = JSON.parse(JSON.stringify(await projection.getCourseById(courseId)));
-  const course = toProductCourseDetail(wire, '2026-12-13');
+  return toProductCourseDetail(wire, '2026-12-13');
+}
+
+test('BUG-0477: a Chinese outline keeps its lesson copy when only English study text is enabled', async () => {
+  const snapshot = fixture();
+  snapshot.course.learningMode = 'TEXT_ONLY';
+  snapshot.course.learningLanguages = ['en-GB'];
+  const source = snapshot.course.lessons[0];
+  source.localizations = [
+    { language: 'en-GB', title: 'The Enlightenment', description: 'English summary',
+      textHtml: '<h1 data-lp="T1">Read</h1><p>English study text</p>' },
+    { language: 'zh-CN', title: '启蒙运动', description: '中文课时简介' },
+  ];
+  source.learningPoints = source.learningPoints.filter(point => point.language === 'en-GB' && point.code === 'T1');
+  source.exhibits = [];
+  source.triggers = [];
+
+  const course = await publishedCourse(snapshot);
+  const lesson = course.sections[0].lessons[0];
+  const english = lessonForLanguage(lesson, 'en-GB', course.defaultContentLanguage);
+  const outline = lessonForLanguage(lesson, 'zh-CN', course.defaultContentLanguage);
+  const preview = lessonForLanguage(lesson, 'en-GB', course.defaultContentLanguage, 'zh-CN');
+  assert.deepEqual(course.learningLanguages, ['en-GB']);
+  assert.equal(english.title, 'The Enlightenment');
+  assert.equal(english.summary, 'English summary');
+  assert.ok(english.contents.some(item => item.html?.includes('English study text')));
+  for (const localized of [outline, preview]) {
+    assert.equal(localized.title, '启蒙运动');
+    assert.equal(localized.summary, '中文课时简介');
+    assert.deepEqual(localized.contents, english.contents);
+  }
+});
+
+async function readPublished(snapshot, language) {
+  const course = await publishedCourse(snapshot);
   const lesson = lessonForLanguage(course.sections[0].lessons[0], language);
   const { contents } = buildTextLessonPreview(lesson, course.id, true, course);
   assert.deepEqual(contents.map(content => content.type), ['video', 'video', 'text', 'text']);
