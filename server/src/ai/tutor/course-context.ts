@@ -1,5 +1,8 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { retainConcept } from './lecture-concept-retrieval';
+import { imageWikiGap, type ImageWikiFocus } from './lecture-image-gaps';
+import { prioritizeFact, type FactRetrieval } from './lecture-fact-retrieval';
 import {
   beforePublishedQuestions,
   type PublishedQuestion,
@@ -14,6 +17,11 @@ const CONTEXT_TOKEN_BUDGET = 8000;
 const MAX_CONTEXT_CHUNKS = 5;
 const SNAPSHOT_TOKEN_BUDGET = 6000;
 type ContextFormat = 'structured' | 'wiki';
+type ContextKnowledge = Pick<KnowledgeClient, 'retrieveChunks'> & {
+  imageFocus?: ImageWikiFocus;
+  /** 本轮普通 Lecture 实际使用的检索词（含已有译文）。 */
+  lectureSearches?: ReadonlyMap<string, string>;
+};
 
 export function boundedQuestionExcerpt(body: string) {
   const byteLimit = CONTEXT_TOKEN_BUDGET * 4;
@@ -40,8 +48,10 @@ export function passageSource(
   pageTitle: string,
   heading: string | null,
   content: string,
+  pageId?: string | null,
 ) {
   return {
+    ...(pageId ? { pageId } : {}),
     pageTitle,
     heading,
     sourceLevel: sourceLevel(pageTitle),
@@ -126,7 +136,7 @@ export async function publishedQuestionContext(
   const heading = [...question.headings, question.title].join(' › ');
   const passages = [excerpt];
   const blocks = ['# ' + question.page + '\n' + heading + '\n\n' + excerpt];
-  sources.push(passageSource(question.page, heading, excerpt));
+  sources.push(passageSource(question.page, heading, excerpt, question.pageId));
   const needsBackground =
     !question.body.trim().includes('\n') ||
     /\b(?:why|explain|derive|justify|compare|proof)\b|为什么|为何|解释|推导|证明|比较/iu.test(
@@ -134,15 +144,18 @@ export async function publishedQuestionContext(
     );
   if (needsBackground) {
     const pages = release.pages.map((p) => ({
+      pageId: p.id,
       title: p.title,
       text: p.contentMd ?? '',
     }));
     const backgrounds = pages.map((p) => ({
+      pageId: p.pageId,
       pageTitle: p.title,
       heading: null,
       content: beforePublishedQuestions(p.text),
     }));
     let candidates: Array<{
+      pageId?: string | null;
       pageTitle: string;
       heading: string | null;
       content: string;
@@ -175,7 +188,14 @@ export async function publishedQuestionContext(
         passages.includes(body)
       )
         continue;
-      sources.push(passageSource(candidate.pageTitle, candidate.heading, body));
+      sources.push(
+        passageSource(
+          candidate.pageTitle,
+          candidate.heading,
+          body,
+          candidate.pageId,
+        ),
+      );
       passages.push(body);
       blocks.push(
         JSON.stringify({
@@ -207,7 +227,7 @@ export function assertTutorReleaseReady(
 
 /** 小包沿用母版完整 Release；大包保留有预算的检索与来源回归。 */
 export async function buildTutorContext(
-  knowledge: Pick<KnowledgeClient, 'retrieveChunks'>,
+  knowledge: ContextKnowledge,
   release: KnowledgeRelease,
   query: string,
   summaryTopics: string[] = [],
@@ -215,6 +235,7 @@ export async function buildTutorContext(
   selectedSources?: ReturnType<typeof passageSource>[],
   gapTerms?: string[],
   referenceOffset = 0,
+  factRetrieval?: FactRetrieval,
 ): Promise<{
   text: string | null;
   strategy: 'snapshot' | 'retrieval';
@@ -226,7 +247,7 @@ export async function buildTutorContext(
       for (const page of release.pages) {
         const body = page.contentMd?.trim();
         if (body) {
-          selectedSources.push(passageSource(page.title, null, body));
+          selectedSources.push(passageSource(page.title, null, body, page.id));
         }
       }
     }
@@ -236,13 +257,14 @@ export async function buildTutorContext(
   return {
     text: await buildRetrievedContext(
       knowledge,
-      release.id,
+      release,
       query,
       summaryTopics,
       passages,
       selectedSources,
       gapTerms,
       referenceOffset,
+      factRetrieval,
     ),
     strategy: 'retrieval',
     passages,
@@ -270,15 +292,17 @@ export async function loadTutorRelease(
 }
 
 async function buildRetrievedContext(
-  knowledge: Pick<KnowledgeClient, 'retrieveChunks'>,
-  releaseId: string,
+  knowledge: ContextKnowledge,
+  release: KnowledgeRelease,
   query: string,
   summaryTopics: string[] = [],
   passages: string[] = [],
   selectedSources?: ReturnType<typeof passageSource>[],
   gapTerms: string[] = [],
   referenceOffset = 0,
+  factRetrieval?: FactRetrieval,
 ): Promise<string | null> {
+  const releaseId = release.id;
   if (!releaseId) {
     throw new BadRequestException(
       '该课程尚未发布知识库版本，请先在 Knowledge 模块 Releases 页创建版本',
@@ -311,17 +335,41 @@ async function buildRetrievedContext(
     knowledge.retrieveChunks(releaseId, searchQuery),
     ...summaryTopics.map((topic) => knowledge.retrieveChunks(releaseId, topic)),
   ]);
-  const primaryAnchor = primaryChunks.find(
-    (chunk) => chunk.tokenCount <= CONTEXT_TOKEN_BUDGET,
-  );
+  const image =
+    knowledge.imageFocus &&
+    !factRetrieval &&
+    !summaryTopics.length &&
+    searchQuery === query &&
+    !sirQuestion &&
+    !eigenQuestion &&
+    !stabilityScopeQuestion
+      ? imageWikiGap(
+          knowledge.imageFocus,
+          gapTerms,
+          primaryChunks.filter(
+            (chunk) =>
+              chunk.tokenCount <= CONTEXT_TOKEN_BUDGET &&
+              !isApplicationAssessmentPage(chunk.pageTitle),
+          ),
+        )
+      : undefined;
+  const primaryAnchor =
+    image?.retained ??
+    primaryChunks.find(
+      (chunk) =>
+        chunk.tokenCount <= CONTEXT_TOKEN_BUDGET &&
+        (!factRetrieval || !isApplicationAssessmentPage(chunk.pageTitle)),
+    );
   const firstPass = primaryChunks
     .slice(0, MAX_CONTEXT_CHUNKS)
     .map((c) => c.content.toLowerCase())
     .join('\n');
-  const gap = gapTerms.find(
-    (term) => term.trim() && !firstPass.includes(term.toLowerCase()),
-  );
-  if (gap && !summaryTopics.includes(gap)) {
+  const gap = image
+    ? image.gap
+    : gapTerms.find(
+        (term) => term.trim() && !firstPass.includes(term.toLowerCase()),
+      );
+  if (gap && (!image || gap !== searchQuery) && !summaryTopics.includes(gap)) {
     const extra = await knowledge
       .retrieveChunks(releaseId, gap)
       .catch(() => []);
@@ -345,7 +393,14 @@ async function buildRetrievedContext(
       remaining -= selected.tokenCount;
     }
   }
-  let chunks = [...supplemental, ...primaryChunks];
+  const retained = image?.retained;
+  let chunks = retained
+    ? [
+        retained,
+        ...supplemental,
+        ...primaryChunks.filter((c) => c !== retained),
+      ]
+    : [...supplemental, ...primaryChunks];
   if (sirQuestion) {
     const digest = await knowledge.retrieveChunks(
       releaseId,
@@ -427,20 +482,61 @@ async function buildRetrievedContext(
           /eigenvalue|eigenvector|特征值|特征向量/i.test(chunk.content),
         )
       : chunks;
-  if (relevantChunks.length === 0) return null;
+  const ranked =
+    factRetrieval && !replicator && !eigenQuestion
+      ? await prioritizeFact(
+          release,
+          factRetrieval,
+          relevantChunks,
+          primaryAnchor,
+          summaryResults.flat(),
+          [searchQuery, ...summaryTopics, ...(gap ? [gap] : [])],
+          CONTEXT_TOKEN_BUDGET,
+          MAX_CONTEXT_CHUNKS,
+        )
+      : relevantChunks;
+  if (ranked.length === 0) return null;
 
   // 保持检索排名，在预算内选择完整片段，避免截断定义或公式。
-  const blocks: string[] = [];
+  const selected: typeof ranked = [];
   const seen = new Set<string>();
   let totalTokens = 0;
-  for (const r of relevantChunks) {
-    if (blocks.length >= MAX_CONTEXT_CHUNKS) break;
+  for (const r of ranked) {
+    if (selected.length >= MAX_CONTEXT_CHUNKS) break;
     if (totalTokens + r.tokenCount > CONTEXT_TOKEN_BUDGET) continue;
     const source = r.heading ? `${r.pageTitle} - ${r.heading}` : r.pageTitle;
     const key = `${source}\n${r.content}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    selectedSources?.push(passageSource(r.pageTitle, r.heading, r.content));
+    selected.push(r);
+    totalTokens += r.tokenCount;
+  }
+  const conceptQuery = knowledge.lectureSearches?.get(searchQuery);
+  if (
+    conceptQuery &&
+    !factRetrieval &&
+    !summaryTopics.length &&
+    !gapTerms.length &&
+    searchQuery === query &&
+    !sirQuestion &&
+    !eigenQuestion &&
+    !stabilityScopeQuestion
+  ) {
+    retainConcept(
+      release,
+      conceptQuery,
+      ranked,
+      selected,
+      CONTEXT_TOKEN_BUDGET,
+      MAX_CONTEXT_CHUNKS,
+    );
+  }
+  const blocks: string[] = [];
+  for (const r of selected) {
+    const source = r.heading ? `${r.pageTitle} - ${r.heading}` : r.pageTitle;
+    selectedSources?.push(
+      passageSource(r.pageTitle, r.heading, r.content, r.pageId),
+    );
     passages.push(r.content);
     blocks.push(
       JSON.stringify({
@@ -450,7 +546,6 @@ async function buildRetrievedContext(
         evidence: r.content,
       }),
     );
-    totalTokens += r.tokenCount;
   }
 
   if (blocks.length === 0) return null;

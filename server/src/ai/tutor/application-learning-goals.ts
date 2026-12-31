@@ -83,6 +83,22 @@ export type ProbeRecord = {
   revision?: number;
   help?: boolean;
 };
+type ProbeContext = {
+  candidate: string;
+  previous?: string;
+  known: string;
+  assisted?: boolean;
+  contribution?: string;
+};
+
+import {
+  changedObject,
+  probeFocus,
+  changedNotation,
+  changedRestriction,
+  smallerScope,
+} from './socratic-probe';
+
 export function duplicateProbe(
   records: ProbeRecord[],
   purpose: string | undefined,
@@ -90,9 +106,91 @@ export function duplicateProbe(
   gap: string,
   revision: number,
   help: boolean,
+  context?: ProbeContext,
 ) {
+  if (context?.candidate && context.previous) {
+    const { candidate, previous, known, assisted, contribution } = context;
+    if (
+      changedNotation(previous, candidate) ||
+      changedRestriction(previous, candidate) ||
+      smallerScope(previous, candidate)
+    )
+      return false;
+    const normalize = (s: string) =>
+      s
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[\s\p{P}]/gu, '');
+    if (normalize(previous) === normalize(candidate)) return true;
+    const before = probeFocus(previous, known),
+      after = probeFocus(candidate, known);
+    const newTopic =
+      after.topics.some(
+        (topic) =>
+          !before.topics.includes(topic) &&
+          !normalize(previous).includes(normalize(topic)),
+      ) ||
+      (before.task === after.task && changedObject(previous, candidate, known));
+    // Asking which evidence would test a claim is more specific than
+    // asking how to test it. This also applies after the learner revises it.
+    if (
+      after.task === 'verify' &&
+      before.task === 'verify' &&
+      /(?:证据|依据|\b(?:evidence|proof)\b)/iu.test(candidate) &&
+      !/(?:证据|依据|\b(?:evidence|proof)\b)/iu.test(previous)
+    )
+      return false;
+    // A saved same-task record without a revision predates task tracking.
+    // Keep the earlier evidence unless the question adds an actual focus.
+    if (
+      !newTopic &&
+      !assisted &&
+      purpose &&
+      purpose !== 'none' &&
+      records.some(
+        (p) =>
+          p.key === key &&
+          p.purpose === purpose &&
+          p.gap === gap &&
+          p.revision === undefined,
+      )
+    )
+      return true;
+    if (
+      contribution &&
+      /(?:\d\s*[-+*/×÷=]\s*\d|(?:乘以|除以|相乘|相加|求和)|\b(?:divided|multiplied|added|subtracted)\b)/iu.test(
+        contribution,
+      ) &&
+      /(?:列出|展示|写出).{0,12}(?:计算过程|算式)|\b(?:show|share|write out)\s+(?:me\s+)?your (?:calculations?|working|arithmetic)\b/iu.test(
+        candidate,
+      ) &&
+      !newTopic
+    )
+      return true;
+    if (after.task && before.task && after.task === before.task) {
+      if (newTopic) return false;
+      if (
+        contribution &&
+        !previous.includes(contribution) &&
+        candidate.includes(contribution)
+      )
+        return false;
+      return true;
+    }
+    if (after.task && before.task && after.task !== before.task) return false;
+    if (newTopic || (after.task && !before.task) || assisted) return false;
+    if (
+      contribution ||
+      records.some(
+        (p) =>
+          p.key === key && p.revision !== undefined && p.revision !== revision,
+      )
+    )
+      return false;
+  }
   if (!purpose || purpose === 'none') return false;
-  if (purpose === 'repeat') return true;
+  if (purpose === 'repeat')
+    return !!context?.previous || revision > 0 || records.length > 0;
   return records.some(
     (p) =>
       p.key === key &&

@@ -1,6 +1,7 @@
 import { buildPlan } from '../../ks/contract/application-plan';
 import {
   applicationDialogue,
+  recordWithdrawals,
   type ApplicationDialogueState,
   type TutorDecision,
 } from './application-dialogue';
@@ -19,6 +20,7 @@ import {
 } from './application-guidance';
 import { readAnalysis } from './student-response-analysis';
 import { teachingLanguage } from './teaching-language';
+import { summaryFacts, closeSummary } from './application-summary';
 import { readDiagnosis } from './application-diagnosis';
 
 const question =
@@ -253,6 +255,48 @@ it('B07 B08 removes only the withdrawn goal and preserves other work', async () 
     result.state?.progress?.some((p) => p.contribution === 'withdrawn'),
   ).toBe(false);
 });
+it('L03 H04 keeps withdrawals through retry and accepts only new proof on the same goal', async () => {
+  const key = 'goal:c2';
+  const original = {
+    ...state,
+    progress: [
+      { key, question: 'Why?', verified: true, contribution: 'Old reasoning.' },
+    ],
+  };
+  const withdrawn: ApplicationDialogueState = { ...state, progress: [] };
+  recordWithdrawals(withdrawn, original, key);
+  expect(withdrawn.retracted).toEqual([key]);
+  const replacement = {
+    key,
+    question: 'Why?',
+    verified: true,
+    contribution: 'I divided the travelled length by elapsed time.',
+  };
+  const retry = { ...withdrawn, retryable: true, progress: [replacement] };
+  recordWithdrawals(retry, withdrawn);
+  expect(retry.retracted).toEqual([key]);
+  const tentative = {
+    ...withdrawn,
+    progress: [{ ...replacement, verified: false }],
+  };
+  recordWithdrawals(tentative, withdrawn);
+  expect(tentative.retracted).toEqual([key]);
+  const proven = {
+    ...state,
+    progress: [replacement],
+    completed: [{ key, outcome: 'independent' as const }],
+    retracted: tentative.retracted,
+  };
+  recordWithdrawals(proven, tentative);
+  expect(proven.retracted).toEqual([]);
+  const saved = structuredClone(proven);
+  const facts = summaryFacts('scope', '', saved.progress, saved.completed);
+  const summary = await closeSummary(facts, false, {}, () =>
+    Promise.resolve({ unavailable: true }),
+  );
+  expect(summary?.text).toContain(replacement.contribution.replace(/\.$/u, ''));
+  expect(summary?.text).not.toContain('Old reasoning');
+});
 it('C01 C02 C04 discards cross-language repeated purposes and separates feedback from the question', async () => {
   const message = 'I used the time and distance.';
   const test = replay(
@@ -297,7 +341,8 @@ function replay(
     Parameters<Parameters<typeof applicationDialogue>[5]>
   >((_rules, _context, fields) =>
     Promise.resolve(
-      fields.includes('verdict')
+      fields.includes('verdict') ||
+        (fields.includes('hint') && result.verdict === 'insufficient')
         ? result
         : fields.includes('summary')
           ? {
@@ -778,7 +823,12 @@ it('B16 preserves a verified part of the first attempt without carrying an unsup
     ...state,
     prompted: true,
     firstAttempt: quote + ' but then guessed the units.',
-    observation: { kind: 'partial' as const, key: state.key, quote },
+    observation: {
+      verified: true,
+      kind: 'partial' as const,
+      key: state.key,
+      quote,
+    },
   };
   const reply = await replay(
     message,
@@ -895,7 +945,7 @@ it('D07 a bare number cannot prove how the original answer was obtained', async 
   });
   const reply = await test.turn;
   expect(reply.state?.completed).toEqual([]);
-  expect(reply.state?.prompted).toBe(true);
+  expect(reply.state?.prompted).toBe(false);
 });
 it('D08 R17 accepts verified formula evidence even if unsafe to repeat in prose', async () => {
   const message = 'v=\\frac{s}{t}';

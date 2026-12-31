@@ -2,7 +2,7 @@ import './support/dom'
 
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { EditorState } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
@@ -43,7 +43,7 @@ test('understanding drafts survive parent renders and reset on lesson/language c
   assert.equal(screen.queryByDisplayValue('Question one'), null)
 })
 
-test('per-question criteria can be edited, validated and explicitly reset to the default', async () => {
+test('legacy overrides take priority and clearing switches only this question to AI assessment', async () => {
   const server = installFakeServer()
   const path = '/api/backoffice/courses/course/lessons/overrides/application-test'
   server.on('PUT', path, { data: { enabled: true } })
@@ -55,13 +55,18 @@ test('per-question criteria can be edited, validated and explicitly reset to the
       canEdit setBusy={() => {}} onSaved={() => Promise.resolve()} onNotice={() => {}} />)
     const override = screen.getByDisplayValue('Three')
     const save = () => act(async () => { fireEvent.click(screen.getByText('Save Application Test')) })
-    fireEvent.change(override, {target: {value: ' '}})
+    assert.equal(screen.queryByLabelText('Use the default criteria for this test'), null)
+    assert.equal(screen.queryByDisplayValue('Shared'), null)
+    fireEvent.change(override, {target: {value: '-'}})
+    await save()
+    assert.equal(override.getAttribute('aria-invalid'), 'true')
+    fireEvent.change(override, {target: {value: 'item\n'.repeat(101)}})
     await save()
     assert.equal(server.callsTo('PUT', path).length, 0)
     fireEvent.change(override, {target: {value: 'Three out of ten'}})
     await save()
-    fireEvent.click(screen.getByLabelText('Use the default criteria for this test'))
-    assert.equal(screen.queryByTestId('application-question-criteria'), null)
+    fireEvent.change(override, {target: {value: '  \n '}})
+    assert.ok(screen.getByText(/Leave blank for AI/))
     await save()
     const rows = server.callsTo('PUT', path).map(call => (call.body as {questions: unknown[]}).questions)
     assert.deepEqual(rows, [[{ ...row, assessmentCriteria: 'Three out of ten' }], [{ ...row, assessmentCriteria: null }]])
@@ -81,31 +86,56 @@ test('application criteria are optional free text, isolated by language and save
   }
   try {
     const view = render(<UnderstandingPanel {...props} />)
-    const input = () => screen.getByRole('textbox', {name: '评估准则（选填）'}) as HTMLTextAreaElement
+    const input = () => screen.getByRole('textbox', {name: '评分标准（选填）'}) as HTMLTextAreaElement
     assert.equal(input().required, false)
-    assert.ok(screen.getByText(/建议每行填写一条评判标准/))
+    assert.ok(within(screen.getByRole('region', {name:'应用测试'})).getByText(/自主评估/))
     const text = '说明假设\n\n接受等价表达 $x^2$'
     fireEvent.change(input(), {target: {value: text}})
     view.rerender(<UnderstandingPanel {...props} language="en-GB" locale="en-GB" />)
-    assert.equal((screen.getByLabelText('Assessment criteria (optional)') as HTMLTextAreaElement).value, '')
+    assert.equal((screen.getByLabelText('Marking criteria (optional)') as HTMLTextAreaElement).value, '')
     view.rerender(<UnderstandingPanel {...props} />)
     assert.equal(input().value, text)
     const save = async () => act(async () => { fireEvent.click(screen.getByText('保存应用测试')) })
     await save()
     assert.deepEqual(server.callsTo('PUT', path)[0].body, {
-      language: 'zh-CN', enabled: true, scenario: 'Scenario criteria', referenceAnswer: 'Application criteria', assessmentCriteria: text,
+      language: 'zh-CN', enabled: true, gradingPolicy: 'per-question-v1', expectedApplication: first.applicationTest,
+      questions: [{id: 'legacy', question: 'Scenario criteria', referenceAnswer: 'Application criteria', assessmentCriteria: text}],
     })
     const saved = {...first, applicationTest: {...first.applicationTest!, assessmentCriteria: text}}
     view.rerender(<UnderstandingPanel {...props} lesson={saved} />)
     assert.equal(input().value, text)
     fireEvent.change(input(), {target: {value: ''}})
     await save()
-    assert.equal((server.callsTo('PUT', path)[1].body as {assessmentCriteria: string}).assessmentCriteria, '')
+    assert.equal((server.callsTo('PUT', path)[1].body as {questions: {assessmentCriteria: string | null}[]}).questions[0].assessmentCriteria, null)
     view.rerender(<UnderstandingPanel {...props} />)
     assert.equal(input().value, '')
   } finally {
     server.restore()
   }
+})
+
+test('application export is scoped to a saved, enabled lesson and respects read-only access', () => {
+  const current = lesson('export')
+  const props = {
+    locale: 'en-GB', courseId: 'course', lesson: current, language: 'en-GB', busy: false, canEdit: true,
+    setBusy: () => {}, onSaved: () => Promise.resolve(), onNotice: () => {},
+  }
+  const view = render(<UnderstandingPanel {...props} />)
+  const application = () => within(screen.getByRole('region', {name:'Application Test'}))
+  const button = () => application().queryByRole('button', {name:'Export Excel'})
+  assert.match(button()!.title, /Unsaved changes are excluded/)
+  assert.ok(button()!.parentElement?.contains(screen.getByTestId('application-enabled')))
+  view.rerender(<UnderstandingPanel {...props} canEdit={false} />)
+  assert.ok(!button())
+  assert.equal((screen.getByTestId('application-scenario') as HTMLTextAreaElement).readOnly, true)
+  assert.ok(!application().queryByText('Save Application Test'))
+  view.rerender(<UnderstandingPanel {...props} lesson={{...current, applicationTest:{...current.applicationTest!,enabled:false}}} />)
+  assert.ok(!button())
+  view.rerender(<UnderstandingPanel {...props} lesson={{...lesson('new'), applicationTest:null}} />)
+  fireEvent.click(screen.getByTestId('application-enabled'))
+  assert.ok(!button())
+  assert.equal((screen.getByTestId('application-question-criteria') as HTMLTextAreaElement).value, '')
+  assert.ok(!application().queryByRole('button', {name:'Delete question'}))
 })
 
 test('Markdown toolbar subscribes to the current editor and detaches the previous one', () => {

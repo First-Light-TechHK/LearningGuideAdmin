@@ -39,10 +39,16 @@ function decodeCsvBuffer(buffer: Buffer): string {
 }
 
 /** 读不出来就抛错；调用方换成自己的 400。 */
-export function readSheetTable(buffer: Buffer): SheetTable {
+export function readSheetTable(
+  buffer: Buffer,
+  preserveCsvText = false,
+): SheetTable {
   const workbook = isBinaryWorkbook(buffer)
     ? XLSX.read(buffer, { type: 'buffer' })
-    : XLSX.read(withoutBom(decodeCsvBuffer(buffer)), { type: 'string' });
+    : XLSX.read(withoutBom(decodeCsvBuffer(buffer)), {
+        type: 'string',
+        raw: preserveCsvText,
+      });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   if (!sheet) throw new Error('No sheet');
   const grid = XLSX.utils.sheet_to_json<unknown[]>(sheet, {

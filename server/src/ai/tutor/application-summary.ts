@@ -43,8 +43,11 @@ export function summaryFacts(
     facts.push({ id, text, role });
   };
   for (const row of (progress ?? []).slice(-10)) {
+    // A completed objective is a route marker, not proof that each earlier
+    // observation was correct. Apply the same gate before generation and fallback.
+    if (row.verified !== true) continue;
     const done = completed.find((d) => d.key === row.key);
-    if (done && done.outcome !== 'explained')
+    if (done && (done.outcome === 'independent' || done.outcome === 'prompted'))
       for (const line of row.contribution.split('\n')) add(line, done.outcome);
   }
   if (result) add(result, 'result');

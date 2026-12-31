@@ -1,5 +1,61 @@
 # AI Tutor Feedback 分阶段交付
 
+## Portal 联调契约
+
+Portal 服务端验证登录、课程权益和对话归属，根据起止回答 ID 提取同一会话的 1–10 个完整问答。学员可反馈目标回答或整段范围，原因必选、说明可选，提交后只读。反馈保存独立快照，New Chat 或重试不会修改已提交证据。首轮支持接入后生成且已保存的回答，旧消息仍显示，缺少标识的历史段不能提交。服务端保留最近 40 条消息，模型请求仍按现有窗口裁剪。
+
+Portal 的 POST /api/ai-tutor/feedback 通过服务间鉴权调用 Backoffice POST /api/integration/ai-tutor/feedback。Backoffice 数据库按学员、会话、范围及目标类型去重，返回同一案例编号。员工通过 GET /api/ai/feedback、GET /api/ai/feedback/:id、PATCH /api/ai/feedback/:id 操作，沿用 aiTutor 权限与版本校验。
+
+测试环境通过服务端部署开关启用提交。输入栏完整匹配 [feedback:on] 或 [feedback:off] 切换当前页面入口。Portal 提交接口仍检查登录、课程权益及归属。Backoffice AI Tutor 配置和试聊页面沿用现状。
+
+### 测试环境准备
+
+1. 确认 Backoffice 的 `DATABASE_URL` 指向测试库。在 Backoffice `server` 目录运行 `npx prisma migrate status` 检查待应用的迁移，通过现有测试环境发布流程执行 `npx prisma migrate deploy`，其中包含 `20261120000000_ai_tutor_feedback`。
+2. 在 Portal 测试服务设置 `TUTOR_FEEDBACK_ENABLED=true`、`TUTOR_FEEDBACK_BACKOFFICE_URL` 和 `TUTOR_FEEDBACK_SERVICE_TOKEN`，在 Backoffice 接收端设置同一 `TUTOR_FEEDBACK_SERVICE_TOKEN`，启动或重启两端。`TUTOR_FEEDBACK_BACKOFFICE_URL` 为 Portal 服务能够访问的 Backoffice 后端地址。服务端开关未启用时 Portal 拒绝提交。
+3. 使用拥有 Modeling Life 课程权益的测试学员，核对该课程在 Backoffice 的 External ID 与 Portal 课程 slug 一致。准备可编辑 AI Tutor 的员工账号，另用 VIEW 账号验收只读行为。
+
+### 本地 PowerShell 启动
+
+在 Portal 仓库根目录运行 `node scripts/local-tutor-feedback.mjs`，同一个终端会启动 Portal 和 Backoffice，并给两个进程注入同一个临时 Feedback 令牌。运行前先在原终端停止占用端口的旧服务。使用 Stripe Sandbox 时，运行 `node scripts/local-tutor-feedback.mjs --stripe`。两种方式都沿用已有构建。按 Ctrl+C 停止本次启动的两端服务。
+
+### 分开启动两端
+
+当前工作区的 Portal 在 `3014`，Backoffice 后端在 `3038`。本地 `APP_ENV=DEV` 时，Feedback 默认复用 Portal 的回环 `KS_TUTOR_BASE_URL`，和 Backoffice Vite 的 `/api` 代理都指向 `3038`。只有服务拆分时才需显式设置 `TUTOR_FEEDBACK_BACKOFFICE_URL`。在两个终端输入同一个新生成的本地测试令牌。令牌仅存在于当前终端进程及其子进程。若该端口已有服务运行，先在原终端停止旧进程。
+
+在 Backoffice 的 `server` 目录运行：
+
+```powershell
+$env:TUTOR_FEEDBACK_SERVICE_TOKEN = Read-Host 'Local feedback token' -MaskInput
+npm run start:dev
+```
+
+在 Portal 仓库根目录运行：
+
+```powershell
+$env:TUTOR_FEEDBACK_SERVICE_TOKEN = Read-Host 'Local feedback token' -MaskInput
+$env:TUTOR_FEEDBACK_ENABLED = 'true'
+npm run dev -- --hostname 127.0.0.1 --port 3014
+```
+
+如果 Portal 的 `.env.local` 已设 `TUTOR_FEEDBACK_ENABLED=true`，终端只需补令牌。如果用 `npm run stripe:local` 提供 `3014`，在同一个 Portal 终端设置变量后执行原有 Stripe 启动命令。该启动方式使用生产构建，代码更新后需先 `npm run build`。同一次启动只使用其中一种 Portal 启动命令。
+
+### 页面验收
+
+1. 进入 Portal 的 Modeling Life 课时，连续提问三轮。在输入栏发送 `[feedback:on]`，确认聊天里没有新增提问。选择第二条回答，通过自定义范围从第一轮开始，预览两轮。分别验证「目标回答」与「整段」的选择能够清楚区分。
+2. 选择原因并提交，记下案例编号。确认反馈原文进入只读状态。关闭再打开并提交相同范围和目标类型，核对返回同一编号。输入 `[feedback:off]`，确认入口隐藏。
+3. 在 Backoffice 的 AI Tutor → Feedback 按案例编号查找，核对映射课程、原问答、选定范围、每轮 Mode 与可用的 Runtime Trace。保存专家建议和 Use As，完成 Triage 后核对处理历史及 Resolved On。
+4. 在 Portal 执行 New Chat，确认 Backoffice 中的快照仍可查。用 VIEW 账号查看同一案例，确认只能读取。
+
+### 联调改动清单
+
+- Portal 页面与 API：`components/portal/TutorChat.tsx`、`components/portal/TutorFeedbackDialog.tsx`、`app/api/ai-tutor/route.ts`、`app/api/ai-tutor/feedback/route.ts`、`modules/tutor-feedback/{feedback,service}.ts`。
+- Portal 存储、测试与接口说明：`services/{productStore,ksTutorClient}.ts`、`tests/unit/{ai-tutor-feedback,ai-tutor-new-chat,ks-tutor-client}.test.ts`、`docs/phase1/{api-contracts,requirements-map}.md`。
+- Backoffice 页面：`client/src/pages/{AITutorWorkspace,AITutorFeedback}.tsx`、`client/src/components/ai/{FeedbackTriage,FeedbackExpertForm}.tsx`、`client/src/api/feedback.ts`、`client/src/backoffice/messages/{en-GB,zh-CN}.json`、`client/tests/ai-tutor-feedback.test.tsx`。
+- Backoffice 服务与数据库：`server/src/ai/{feedback.controller,ai.module,ai.controller,ai-chat.service,ai-chat-yong.service,sse-stream}.ts`、`server/src/backoffice/nest/{route-access,backoffice-access.guard}.ts`、`server/prisma/schema.prisma`、`server/prisma/migrations/20261120000000_ai_tutor_feedback/migration.sql`。
+- Backoffice 验证与文档：`server/src/ai/feedback.controller.spec.ts`、`server/test/feedback.pg.e2e-spec.ts`、本文和 `docs/AI_Collaboration_Log.md`。
+
+以下为 Portal 联调之前的历史交付记录。
+
 依据：用户 2026-11-12 的设计截图与范围确认，以及 2026-11-13 的分阶段测试要求。
 范围：只做 Backoffice 管理页面，Portal 暂不接入。沿用 AI Tutor 工作区、aiTutor 权限和中英文。原始问题、回答、专家建议、知识用途、上下文和提报人独立保留。参考 Excel 位于工作区 outputs/01a1cf37-4382-7051-a5c8-0c358c446c62/。
 

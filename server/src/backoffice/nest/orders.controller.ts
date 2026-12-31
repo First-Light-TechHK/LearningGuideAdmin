@@ -44,11 +44,28 @@ export class BackofficeOrdersController {
     @Optional() private readonly prisma?: PrismaService,
   ) {}
 
+  private query(raw: Record<string, unknown>, keys: string[]) {
+    const query = new URLSearchParams();
+    for (const key of keys) {
+      const value = raw[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'string' || value.length > 254) {
+        throw new HttpException({ code: 'ORDER_INVALID_INPUT' }, 400);
+      }
+      query.set(key, value);
+    }
+    return query.toString();
+  }
+
   @Get()
   @Header('Cache-Control', 'private, no-store')
   async list(@Query() raw: Record<string, unknown>) {
-    const query = new URLSearchParams();
-    for (const key of [
+    const query = this.query(raw, [
+      'version',
+      'orderStatus',
+      'orderType',
+      'syncStatus',
+      'issuesOnly',
       'search',
       'status',
       'product',
@@ -57,14 +74,7 @@ export class BackofficeOrdersController {
       'dateBasis',
       'page',
       'pageSize',
-    ]) {
-      const value = raw[key];
-      if (value === undefined) continue;
-      if (typeof value !== 'string' || value.length > 254) {
-        throw new HttpException({ code: 'ORDER_INVALID_INPUT' }, 400);
-      }
-      query.set(key, value);
-    }
+    ]);
     const catalogRequest = this.prisma
       ? listCourseCategories(this.prisma).catch(() => {
           this.logger.warn('Course categories unavailable for order filters');
@@ -90,10 +100,21 @@ export class BackofficeOrdersController {
     return { ...orders, categories };
   }
 
+  @Get('reconciliation/issues')
+  @Header('Cache-Control', 'private, no-store')
+  issues(@Query() raw: Record<string, unknown>) {
+    const query = this.query(raw, ['page', 'pageSize']);
+    return this.portal.request(`/reconciliation/issues?${query}`);
+  }
+
   @Get(':orderId')
   @Header('Cache-Control', 'private, no-store')
-  detail(@Param('orderId') orderId: string) {
-    return this.portal.request(orderPath(orderId));
+  detail(
+    @Param('orderId') orderId: string,
+    @Query() raw: Record<string, unknown>,
+  ) {
+    const query = this.query(raw, ['version']);
+    return this.portal.request(orderPath(orderId) + (query ? `?${query}` : ''));
   }
 
   @Get(':orderId/receipt')
@@ -118,7 +139,41 @@ export class BackofficeOrdersController {
     response.redirect(302, url.href);
   }
 
-  // Both actions require EDIT_EXISTING. Ordinary order readers never initiate a Stripe lookup.
+  // These actions require EDIT_EXISTING. Ordinary order readers never initiate a Stripe lookup.
+  @Post(':orderId/sync')
+  @HttpCode(202)
+  @Header('Cache-Control', 'private, no-store')
+  sync(@Req() request: BackofficeRequest, @Param('orderId') orderId: string) {
+    return this.portal.request(
+      `${orderPath(orderId)}/sync`,
+      signedInEmployee(request).employeeId,
+    );
+  }
+
+  @Post(':orderId/resolve-payment')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  resolvePayment(
+    @Req() request: BackofficeRequest,
+    @Param('orderId') orderId: string,
+    @Body('action') action: unknown,
+    @Body('revision') revision: unknown,
+  ) {
+    if (
+      (action !== 'accept_historical' && action !== 'verify_refund') ||
+      typeof revision !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(revision)
+    ) {
+      throw new HttpException({ code: 'ORDER_INVALID_INPUT' }, 400);
+    }
+    return this.portal.request(
+      `${orderPath(orderId)}/resolve-payment`,
+      signedInEmployee(request).employeeId,
+      revision,
+      action,
+    );
+  }
+
   @Post(':orderId/refund-preview')
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')

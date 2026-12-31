@@ -1,6 +1,7 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 
 type Phase = 'release' | 'teaching' | 'context' | 'generation';
+const CHAT_DEADLINE_MS = 90_000;
 type Activity = 'translation' | 'retrieval' | 'matching';
 export type LearnerTiming = Partial<
   Record<Phase | Activity | 'firstDelta' | 'firstContent', number>
@@ -32,6 +33,10 @@ export class LearnerChatBudget {
       this.deadline.signal.aborted &&
       this.signal.reason === this.deadline.signal.reason
     );
+  }
+
+  get remainingMs() {
+    return Math.max(0, this.start + CHAT_DEADLINE_MS - Date.now());
   }
 
   enter(phase: Phase) {
@@ -91,7 +96,7 @@ export class LearnerChatBudget {
           HttpStatus.GATEWAY_TIMEOUT,
         ),
       );
-    }, 90_000);
+    }, CHAT_DEADLINE_MS);
     let interrupt: ((reason: unknown) => void) | undefined;
     const abort = () => {
       interrupt?.(this.signal.reason);

@@ -10,6 +10,8 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { toggleWrap } from '../src/components/knowledge/markdownCommands'
 import { MarkdownSourceEditor } from '../src/components/knowledge/MarkdownSourceEditor'
 import { MarkdownToolbar } from '../src/components/knowledge/MarkdownToolbar'
+import { AssessmentLinks } from '../src/components/knowledge/AssessmentLinks'
+import { teachingCardsApi, type TeachingEntry } from '../src/api/teachingCards'
 import { extractWikiSources } from '../src/components/knowledge/wikiSources'
 import { KnowledgeMarkdown } from '../src/components/knowledge/KnowledgeMarkdown'
 
@@ -65,6 +67,55 @@ test('only the card editor links applications, without copying question text int
   fireEvent.click(screen.getByRole('checkbox'))
   assert.deepEqual(changes, [[link], []])
   assert.equal(ui.container.textContent?.includes('hidden-id'), false)
+})
+
+test('assessment links are staged per question and applied together only on confirmation', async t => {
+  t.mock.method(teachingCardsApi, 'list', async () => [{
+    id: 'sign', revision: 1,
+    draft: { type: 'misunderstanding', approvedPayload: { misunderstandingName: 'Signs', answerMd: 'Check losses' } },
+  } as TeachingEntry])
+  const tags = { 'application:first': ['First?'], other: ['untouched'] }
+  const content = 'Q1: First?\nA1: Answer\nQ2: Second?\nA2: Another answer'
+  let saved: Record<string, string[]> | undefined
+  let closed = 0
+  const dialog = (md: string) => <MemoryRouter><AssessmentLinks courseId="c" content={md} tags={tags}
+    change={next => { saved = next }} onClose={() => { closed++ }} /></MemoryRouter>
+  const ui = render(dialog(content))
+  const select = async (name: string, option: string) => {
+    const input = screen.getByRole('combobox', { name })
+    await waitFor(() => assert.equal((input as HTMLInputElement).disabled, false))
+    fireEvent.mouseDown(input)
+    fireEvent.click(await screen.findByText(option, { selector: '.ant-select-item-option-content *' }))
+    fireEvent.blur(input)
+  }
+  await select('Misunderstandings', 'Signs · v1 · Check losses')
+  await select('Select question', 'Q2 · 0 · Second?')
+  await select('Misunderstandings', 'Signs · v1 · Check losses')
+  assert.equal(saved === undefined, true)
+  const apply = screen.getByRole('button', { name: 'Apply links' }) as HTMLButtonElement
+  ui.rerender(dialog(content + ' changed'))
+  assert.equal(apply.disabled, true)
+  ui.rerender(dialog(content))
+  fireEvent.click(apply)
+  assert.equal(closed, 1)
+  assert.deepEqual(saved?.['application:first'], ['First?', 'sign'])
+  assert.deepEqual(saved?.other, ['untouched'])
+  assert.equal(Object.values(saved ?? {}).some(row => row[0] === 'Second?' && row[1] === 'sign'), true)
+})
+
+test('cancelling the link dialog preserves stale links and unrelated tags', async t => {
+  t.mock.method(teachingCardsApi, 'list', async () => [])
+  let saved = false
+  let closed = false
+  const tags = { 'application:old': ['Old?', 'sign'], other: ['keep'] }
+  render(<MemoryRouter><AssessmentLinks courseId="c" content="Q1: New?" tags={tags}
+    change={() => { saved = true }} onClose={() => { closed = true }} /></MemoryRouter>)
+  await screen.findByText('This course has no misunderstandings yet.')
+  fireEvent.click(screen.getByRole('button', { name: 'Remove old links' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  assert.equal(closed, true)
+  assert.equal(saved, false)
+  assert.equal(tags['application:old'].length, 2)
 })
 
 test('the source summary lists web links separately from images and course references', () => {

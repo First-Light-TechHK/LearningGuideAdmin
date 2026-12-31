@@ -1,25 +1,38 @@
 import { useState } from 'react'
-import { Alert, Button, Input, Select } from 'antd'
+import { Alert, Button, Input } from 'antd'
+import { OverflowSelect as Select } from '../ui'
 import type { FeedbackRecord, FeedbackStatus } from '../../api/feedback'
 import { blankTriage, issues, outcomes, transitionTriage, type TriageDraft, type TriageState } from '../../api/feedbackTriage'
 import { useAiText } from './i18n'
 
 export function FeedbackTriage({ record, state, actor, canEdit, disabled, save, dirty }: {
   record: FeedbackRecord; state?: TriageState; actor: string; canEdit: boolean; disabled: boolean
-  save: (state: TriageState) => void; dirty: (value: boolean) => void
+  save: (state: TriageState) => void | Promise<unknown>; dirty: (value: boolean) => void
 }) {
   const { text } = useAiText()
   const [draft, setDraft] = useState<TriageDraft>({ ...blankTriage, ...state, note: ['Applied', 'Dismissed'].includes(state?.status ?? record.status) ? '' : state?.note ?? '' })
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  disabled ||= saving
   const status = state?.status ?? record.status
   const closed = status === 'Applied' || status === 'Dismissed'
   const update = (patch: Partial<TriageDraft>) => { setDraft((current) => ({ ...current, ...patch })); dirty(true) }
   const submit = (target: FeedbackStatus) => {
+    const fail = (cause: unknown) => setError(text(`feedback.triage.errors.${cause instanceof Error ? cause.message : 'storage'}`))
     try {
       const next = transitionTriage(record, state, draft, target, actor)
-      save(next)
-      setDraft({ ...next, note: target === 'Applied' || target === 'Dismissed' ? '' : next.note }); dirty(false); setError('')
-    } catch (cause) { setError(text(`feedback.triage.errors.${cause instanceof Error ? cause.message : 'storage'}`)) }
+      const result = save(next)
+      const success = () => {
+        setDraft({ ...next, note: target === 'Applied' || target === 'Dismissed' ? '' : next.note })
+        dirty(false)
+        setError('')
+      }
+      if (!result) success()
+      else {
+        setSaving(true)
+        void result.then(success, fail).finally(() => setSaving(false))
+      }
+    } catch (cause) { fail(cause) }
   }
   return <section>
     <h3>{text('feedback.triage.title')}</h3>

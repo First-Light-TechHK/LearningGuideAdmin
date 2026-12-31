@@ -34,6 +34,7 @@ import { TrialService } from './trial.service';
 import { snapshotContentHash, versionWithContentHash } from './content-hash';
 import { employeeNames, operatorName } from './employee-names';
 import { oneOf } from './input';
+import { requirePublishedCourseware } from './courseware-lifecycle';
 import { checkPublishedIdentity } from './published-title';
 import {
   disablePublishedDiscoveryBanner,
@@ -329,6 +330,7 @@ export class PublishingService {
             issues: lockedCompleteness.issues,
           });
         }
+        await requirePublishedCourseware(tx, snapshot.course.lessons);
         snapshot.visibleStudyLessonIds = lockedCompleteness.steps.content.lessons
           .filter((lesson) => lesson.studyComplete)
           .map((lesson) => lesson.lessonId);
@@ -656,76 +658,93 @@ export class PublishingService {
     actorEmployeeId: string | null,
   ) {
     const { status, reason } = parseChangeStatusBody(body);
-    const transition = await courseMutation(this.prisma, courseId, async (tx) => {
-      await lockCourse(tx, courseId);
-      const course = await tx.commerceCourse.findUnique({
-        where: { id: courseId },
-        select: { liveVersionId: true, liveStatus: true, archivedAt: true },
-      });
-      if (!course) {
-        throw new NotFoundException({
-          code: 'COURSE_NOT_FOUND',
-          message: 'Course not found',
+    const transition = await courseMutation(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        await lockCourse(tx, courseId);
+        const course = await tx.commerceCourse.findUnique({
+          where: { id: courseId },
+          select: { liveVersionId: true, liveStatus: true, archivedAt: true },
         });
-      }
-      if (course.archivedAt) {
-        throw new ConflictException({
-          code: 'COURSE_ARCHIVED',
-          message: 'Unarchive the course before changing its status.',
+        if (!course) {
+          throw new NotFoundException({
+            code: 'COURSE_NOT_FOUND',
+            message: 'Course not found',
+          });
+        }
+        if (course.archivedAt) {
+          throw new ConflictException({
+            code: 'COURSE_ARCHIVED',
+            message: 'Unarchive the course before changing its status.',
+          });
+        }
+        if (!course.liveVersionId) {
+          throw new ConflictException({
+            code: 'NOT_PUBLISHED',
+            message: 'Publish the course first.',
+          });
+        }
+        if (status === 'ONLINE') {
+          const version = await tx.courseVersion.findUnique({
+            where: { id: course.liveVersionId },
+            select: { snapshotData: true },
+          });
+          if (version) {
+            const snapshot = version.snapshotData as unknown as VersionSnapshot;
+            await requirePublishedCourseware(tx, snapshot.course.lessons);
+          }
+        }
+        const from = course.liveStatus;
+        if (status === 'ONLINE' && from !== 'ONLINE') {
+          await checkPublishedIdentity(
+            tx,
+            courseId,
+            (body as Record<string, unknown>).confirmDuplicateTitle,
+          );
+        }
+        const priorOnlineCount =
+          status === 'ONLINE' && from !== 'ONLINE'
+            ? await tx.courseAuthoringActivity.count({
+                where: {
+                  courseId,
+                  action: HISTORY_ACTIONS.CHANGE_STATUS,
+                  detail: { path: ['to'], equals: 'ONLINE' },
+                },
+              })
+            : 0;
+        await tx.commerceCourse.update({
+          where: { id: courseId },
+          data: { liveStatus: status },
         });
-      }
-      if (!course.liveVersionId) {
-        throw new ConflictException({
-          code: 'NOT_PUBLISHED',
-          message: 'Publish the course first.',
+        // Also cover courses already hidden/offline when this rule was introduced.
+        if (status !== 'ONLINE' || from !== 'ONLINE') {
+          await disablePublishedDiscoveryBanner(tx, courseId);
+        }
+        await tx.courseAuthoringActivity.create({
+          data: {
+            courseId,
+            actorEmployeeId,
+            action: HISTORY_ACTIONS.CHANGE_STATUS,
+            detail: { from, to: status, reason },
+            reason,
+          },
         });
-      }
-      const from = course.liveStatus;
-      if (status === 'ONLINE' && from !== 'ONLINE') {
-        await checkPublishedIdentity(
-          tx,
-          courseId,
-          (body as Record<string, unknown>).confirmDuplicateTitle,
-        );
-      }
-      const priorOnlineCount =
-        status === 'ONLINE' && from !== 'ONLINE'
-          ? await tx.courseAuthoringActivity.count({
-              where: {
-                courseId,
-                action: HISTORY_ACTIONS.CHANGE_STATUS,
-                detail: { path: ['to'], equals: 'ONLINE' },
-              },
-            })
-          : 0;
-      await tx.commerceCourse.update({
-        where: { id: courseId },
-        data: { liveStatus: status },
-      });
-      // Also cover courses already hidden/offline when this rule was introduced.
-      if (status !== 'ONLINE' || from !== 'ONLINE') {
-        await disablePublishedDiscoveryBanner(tx, courseId);
-      }
-      await tx.courseAuthoringActivity.create({
-        data: {
-          courseId,
-          actorEmployeeId,
-          action: HISTORY_ACTIONS.CHANGE_STATUS,
-          detail: { from, to: status, reason },
-          reason,
-        },
-      });
-      return {
-        from,
-        liveVersionId: course.liveVersionId,
-        firstOnlineTransition:
-          status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
-      };
-    }, {
-      activation: true,
-      launch: async (result, tx) => result.firstOnlineTransition
-        ? this.courseNewLaunch(courseId, result.liveVersionId, tx) : null,
-    });
+        return {
+          from,
+          liveVersionId: course.liveVersionId,
+          firstOnlineTransition:
+            status === 'ONLINE' && from !== 'ONLINE' && priorOnlineCount === 0,
+        };
+      },
+      {
+        activation: true,
+        launch: async (result, tx) =>
+          result.firstOnlineTransition
+            ? this.courseNewLaunch(courseId, result.liveVersionId, tx)
+            : null,
+      },
+    );
     const { from, liveVersionId, firstOnlineTransition } = transition;
     if (firstOnlineTransition && !courseSyncSource()) {
       void this.courseNewLaunch(courseId, liveVersionId).then(input => emitNotificationEvent(input)).catch((error) => {

@@ -61,6 +61,46 @@ const data = {
   demonstrated: [],
   gaps: [gap],
 };
+
+it('retains verified longer excerpts and rejects unverifiable success', () => {
+  const answer = 'A'.repeat(401);
+  const report = {
+    ...assessment,
+    dimensions: assessment.dimensions.map((row) => ({
+      ...row,
+      result: 'correct',
+      process: 'correct',
+    })),
+  };
+  const read = (quote: string) =>
+    readTeaching(
+      {
+        ...data,
+        answerCondition: 'correct',
+        demonstrated: [{ key: 'c1', goal: 'reasoning', quote }],
+        gaps: [],
+      },
+      { ...request, answer },
+      plan,
+      report,
+      'release',
+      'binding',
+      false,
+      [],
+      undefined,
+      { reference, criteria, perQuestion: true },
+    );
+  for (const length of [320, 321, 400]) {
+    const quote = answer.slice(0, length);
+    expect(read(quote)).toMatchObject({
+      answerCondition: 'correct',
+      demonstrated: [{ quote }],
+    });
+  }
+  expect(read(answer)).toBeUndefined();
+  expect(read('Not present in the original answer')).toBeUndefined();
+});
+
 function open(
   answer: string,
   diagnosis: unknown,

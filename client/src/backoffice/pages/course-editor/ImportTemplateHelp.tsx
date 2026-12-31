@@ -2,6 +2,7 @@ import { courseText } from '../../lib/i18n/courseText';
 
 // Literal values in the downloaded templates, and the cited book used in the example.
 const KNOWLEDGE_TYPE = 'Knowledge';
+const MARKING_CRITERIA_COLUMN = 'Marking criteria';
 const BOOK_TYPE = 'Book';
 const EXAMPLE_BOOK_TITLE = 'Modeling Life';
 
@@ -46,6 +47,7 @@ export function ImportTemplateHelp({ locale, kind }: { locale: string; kind: 'qu
             ? courseText(locale, 'course.importHelp.copyLessonRowEachAdditional')
             : courseText(locale, 'course.importHelp.enterReadingsNameInTitle')}
         </p>
+        {questions && <p><TemplateToken>{MARKING_CRITERIA_COLUMN}</TemplateToken> · {courseText(locale, 'course.importHelp.marking')}</p>}
         <strong>{courseText(locale, 'course.importHelp.exampleRow')}</strong>
         <dl style={{ marginBlock: 4 }}>
           {example.map(([column, value]) => <div key={column}><dt style={{ display: 'inline', fontWeight: 600 }}><TemplateToken>{column}</TemplateToken></dt>{' · '}<dd style={{ display: 'inline', margin: 0 }}>{value}</dd></div>)}

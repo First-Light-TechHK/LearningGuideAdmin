@@ -2,9 +2,15 @@
 import JSZip from 'jszip';
 import {
   validApplicationQuestionId,
-  validQuestionCriteria,
+  perQuestionRows,
   type ApplicationQuestionRow,
 } from './application-questions';
+import {
+  applicationColumn,
+  applicationHeaderError,
+  applicationText,
+  parseApplicationCriteria,
+} from './application-sheet';
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
 import { convertDocxToHtml, type DocxHtmlResult } from './docx-to-html';
@@ -274,14 +280,18 @@ type ApplicationImportRow = {
 };
 
 const applicationHeader =
-  /^(questionid|questionorder|questioncriteria|usedefault)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/;
+  /^(questionid|questionorder|questioncriteria|markingcriteria|assessmentcriteria|usedefault)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/;
 
-function applicationFields(headers: string[], fail: RowFailure) {
+function applicationFields(
+  headers: string[],
+  fail: RowFailure,
+  bilingual = false,
+) {
   const columns = new Map<string, number>();
-  headers.forEach((header, index) => {
-    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const names = headers.map((header, index) => {
+    const key = applicationColumn(header);
     const match = applicationHeader.exec(key);
-    if (!match) return;
+    if (!match) return key;
     const language = !match[2]
       ? ''
       : /^(zhcn|zh|chinese|中文)$/.test(match[2])
@@ -290,17 +300,27 @@ function applicationFields(headers: string[], fail: RowFailure) {
     const name = match[1] + language;
     if (columns.has(name)) throw fail('重复列 ' + header);
     columns.set(name, index);
+    return name;
   });
-  return (row: string[], locale: 'en' | 'zh') => {
+  const error = applicationHeaderError(names, bilingual);
+  if (error) throw fail(error);
+  const marking = names.some((key) => /^markingcriteria(en|zh)?$/.test(key));
+  return (row: string[], locale: 'en' | 'zh', bilingualRow?: number) => {
     const field = (name: string) =>
       row[columns.get(name + locale) ?? -1] ||
       row[columns.get(name) ?? -1] ||
       '';
+    if (bilingualRow && row[columns.get('markingcriteria') ?? -1])
+      throw new Error(
+        'Application test row ' +
+          bilingualRow +
+          ': use separate Marking criteria (EN) and (ZH) columns.',
+      );
     return {
-      id: field('questionid'),
-      order: field('questionorder'),
-      override: field('questioncriteria'),
-      mode: field('usedefault').toLowerCase(),
+      id: field('questionid').trim(),
+      order: field('questionorder').trim(),
+      override: field(marking ? 'markingcriteria' : 'questioncriteria'),
+      mode: field('usedefault').trim().toLowerCase(),
     };
   };
 }
@@ -313,24 +333,14 @@ function readApplicationRows(rows: ApplicationImportRow[]) {
     const { question, referenceAnswer, override, mode, order } = row;
     if (!question) continue;
     const at = 'Application test row ' + row.rowNumber;
-    const shared = row.assessmentCriteria;
-    if (shared && assessmentCriteria && shared !== assessmentCriteria)
-      throw new Error(
-        at +
-          ': conflicting Assessment criteria. Use Question criteria for each override.',
-      );
-    if (shared) assessmentCriteria = shared;
-    if (
-      !validQuestionCriteria(override || undefined) ||
-      !validQuestionCriteria(assessmentCriteria) ||
-      (mode &&
-        (override
-          ? !['no', '否'].includes(mode)
-          : !['yes', '是'].includes(mode)))
-    )
-      throw new Error(
-        at + ': invalid Question criteria or Use default selection',
-      );
+    const parsed = parseApplicationCriteria(
+      row.assessmentCriteria ?? '',
+      assessmentCriteria,
+      override,
+      mode,
+    );
+    if (parsed.error) throw new Error(at + ': ' + parsed.error);
+    assessmentCriteria = parsed.shared;
     const id = row.id || randomUUID();
     if (!validApplicationQuestionId(id) || questions.some((q) => q.id === id))
       throw new Error(at + ': invalid or duplicate Question ID');
@@ -361,19 +371,23 @@ function readApplicationRows(rows: ApplicationImportRow[]) {
     enabled: true,
     scenario: questions[0].question,
     referenceAnswer: questions[0].referenceAnswer,
-    assessmentCriteria,
-    questions,
+    questions: perQuestionRows({ questions, assessmentCriteria }),
   };
 }
 
 function parseApplications(rows: unknown[][]) {
+  const headers = (rows[0] ?? []).map(cell);
   const fields = applicationFields(
-    (rows[0] ?? []).map(cell),
-    (message) => new Error(message),
+    headers,
+    (reason) => new Error('Application test row 1: ' + reason),
   );
+  const names = headers.map(applicationColumn);
+  const shared = names.indexOf('assessmentcriteria');
+  const legacy =
+    shared < 0 && !headers[3] && !names.includes('markingcriteria');
   const groups = new Map<number, ApplicationImportRow[]>();
   for (const [index, raw] of rows.slice(1).entries()) {
-    const row = raw.map(cell);
+    const row = raw.map(applicationText);
     const match = /Lesson\s+(\d+)/i.exec(row[0]);
     if (!match || !row[1]) continue;
     const lesson = Number(match[1]);
@@ -382,7 +396,7 @@ function parseApplications(rows: unknown[][]) {
       rowNumber: index + 2,
       question: row[1],
       referenceAnswer: row[2] || '',
-      assessmentCriteria: row[3] || undefined,
+      assessmentCriteria: row[legacy ? 3 : shared] || undefined,
       ...fields(row, 'en'),
     });
     groups.set(lesson, group);
@@ -796,7 +810,9 @@ function assessmentColumns(
     zh: { question: -1, referenceAnswer: -1, assessmentCriteria: -1 },
   };
   headers.forEach((header, index) => {
-    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const key = application
+      ? applicationColumn(header)
+      : header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const match =
       /^(question|referenceanswer|answer|assessmentcriteria)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/.exec(
         key,
@@ -892,10 +908,12 @@ function groupLessonRows<T>(
   });
   const parse = columns(headers, failAt(headerIndex));
   for (let index = headerIndex + 1; index < rows.length; index++) {
-    const row = rows[index].map(cell);
+    const row = rows[index].map(
+      name === 'Application test' ? applicationText : cell,
+    );
     if (!row.some((value, column) => value && !metadata.has(column))) continue;
     const fail = failAt(index);
-    const target = resolve(row[course] || '', row[id] || '', row[label] || '');
+    const target = resolve(cell(row[course]), cell(row[id]), cell(row[label]));
     if ('error' in target) throw fail(target.error);
     const group = groups.get(target.code) ?? [];
     group.push(parse(row, fail, index + 1));
@@ -1122,13 +1140,31 @@ async function buildNewTemplatePackage(
         defaultContentLanguage,
         true,
       );
-      const fields = applicationFields(headers, fail);
+      const fields = applicationFields(headers, fail, true);
+      // Only the original bilingual layout reserves untitled G/H for shared criteria.
+      const legacyLayout = !headers.some((header) =>
+        /^(markingcriteria|assessmentcriteria)/.test(applicationColumn(header)),
+      );
       return (row, failRow, rowNumber) => {
         const { en, zh } = parse(row, failRow);
-        return {
-          en: { ...en, ...fields(row, 'en'), rowNumber },
-          zh: { ...zh, ...fields(row, 'zh'), rowNumber },
+        const localized = (locale: 'en' | 'zh', copy: typeof en) => {
+          const metadata = fields(
+            row,
+            locale,
+            en.question && zh.question ? rowNumber : undefined,
+          );
+          const legacy = locale === 'en' ? 6 : 7;
+          return {
+            ...copy,
+            ...metadata,
+            rowNumber,
+            assessmentCriteria:
+              legacyLayout && !headers[legacy]
+                ? row[legacy]
+                : copy.assessmentCriteria,
+          };
         };
+        return { en: localized('en', en), zh: localized('zh', zh) };
       };
     },
   );
@@ -1580,7 +1616,6 @@ async function buildLegacyPackage(
             questions: appTest.questions,
             scenario: appTest.scenario,
             referenceAnswer: appTest.referenceAnswer,
-            assessmentCriteria: appTest.assessmentCriteria,
           }
         : undefined,
     });

@@ -9,12 +9,21 @@ import {
   LlmStructuredResult,
   LlmTimeoutError,
 } from './llm-provider.interface';
+import {
+  categoryForStatus,
+  providerFailure,
+  type ProviderFailureCategory,
+} from './provider-failure';
 
 export class OpenRouterHttpError extends HttpException {
   constructor(
     readonly upstreamStatus: number,
     readonly diagnostic: string,
     readonly retryAfterMs?: number,
+    readonly effectiveStatus = upstreamStatus,
+    readonly failureCategory: ProviderFailureCategory = upstreamStatus === 200
+      ? 'provider_transient'
+      : categoryForStatus(upstreamStatus),
   ) {
     super(`LLM 上游返回 ${upstreamStatus}`, HttpStatus.BAD_GATEWAY);
   }
@@ -78,6 +87,7 @@ function safeDiagnostic(value: unknown): string | undefined {
 async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
   // 只保留上游机器字段；错误正文可能含用户输入或凭据，不写日志。
   let diagnostic = '';
+  let failureCategory = categoryForStatus(res.status);
   try {
     const payload = (await res.json()) as {
       error?: {
@@ -86,6 +96,10 @@ async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
         metadata?: Record<string, unknown>;
       };
     };
+    failureCategory = providerFailure(
+      res.status,
+      payload.error,
+    ).failureCategory;
     const code = payload.error?.code;
     const fields = {
       code: safeDiagnostic(
@@ -115,6 +129,8 @@ async function openRouterError(res: Response): Promise<OpenRouterHttpError> {
     res.status,
     diagnostic,
     ms && ms > 0 && Number.isFinite(ms) ? ms : undefined,
+    res.status,
+    failureCategory,
   );
 }
 
@@ -203,12 +219,29 @@ export class OpenRouterProvider implements LlmProvider {
       choices?: Array<{
         error?: unknown;
         finish_reason?: unknown;
-        message?: { content?: unknown };
+        native_finish_reason?: unknown;
+        message?: { content?: unknown; refusal?: unknown };
       }>;
     } | null;
     const choice = payload?.choices?.[0];
+    const refused =
+      !!choice?.message?.refusal ||
+      choice?.finish_reason === 'content_filter' ||
+      /^(?:SAFETY|BLOCKLIST|PROHIBITED_CONTENT|RECITATION|SPII|IMAGE_SAFETY|CONTENT_FILTER)$/i.test(
+        safeDiagnostic(choice?.native_finish_reason) ?? '',
+      );
     if (payload?.error || choice?.error) {
-      throw new OpenRouterHttpError(response.status, 'completion_error');
+      const failure = providerFailure(
+        response.status,
+        payload?.error || choice?.error,
+      );
+      throw new OpenRouterHttpError(
+        response.status,
+        'completion_error',
+        undefined,
+        failure.effectiveStatus,
+        refused ? 'provider_policy' : failure.failureCategory,
+      );
     }
     const count = (n: unknown) =>
       typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
@@ -230,6 +263,7 @@ export class OpenRouterProvider implements LlmProvider {
           ? choice.message.content
           : '',
       finishReason: safeDiagnostic(choice?.finish_reason) ?? null,
+      ...(refused && { providerRefusal: true as const }),
     };
   }
 
@@ -283,6 +317,22 @@ export class OpenRouterProvider implements LlmProvider {
       stream: true,
       usage: { include: true },
       ...generationSettings(opts),
+      // Use the same strict format as our existing structured channel only
+      // for the verified endpoint/model. Never resend on protocol failure.
+      ...(opts.socraticSchema &&
+        opts.model === 'deepseek/deepseek-v4.1-flash' &&
+        opts.baseUrl.replace(/\/+$/u, '') ===
+          'https://openrouter.ai/api/v1' && {
+          provider: { require_parameters: true },
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'socratic_decision',
+              strict: true,
+              schema: opts.socraticSchema,
+            },
+          },
+        }),
     };
     let res: Response;
     try {

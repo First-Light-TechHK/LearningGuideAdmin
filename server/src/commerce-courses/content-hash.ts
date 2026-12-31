@@ -107,6 +107,9 @@ function lessonView(lesson: SnapshotLesson, asset: AssetKey) {
   return {
     code: lesson.code,
     sortOrder: lesson.sortOrder,
+    ...(lesson.courseware && Object.keys(lesson.courseware).length
+      ? { courseware: lesson.courseware }
+      : {}),
     localizations: sorted(lesson.localizations, (l) => l.language).map(
       ({ videoSegments, ...loc }) => ({
         ...loc,

@@ -31,6 +31,8 @@ describe('OpenRouterProvider', () => {
     'data: {"choices":[{"error":{"message":"private provider detail"}}]}\n',
     'data: {broken}\n',
     'data: {"choices":[{"finish_reason":"error"}]}\n',
+    'data: {"choices":[{"finish_reason":"content_filter"}]}\n',
+    'data: {"choices":[{"error":{"code":403}}]}\n',
     'data: {"choices":[{"delta":{"content":"partial"}}]}\n',
   ])('上游错误或缺少结束标记不伪装成功：%s', async (payload) => {
     globalThis.fetch = jest.fn().mockResolvedValue(responseWith([payload]));
@@ -419,6 +421,78 @@ describe('OpenRouter structured completion', () => {
         stage: 'stream',
         codes: ['UND_ERR_BODY_TIMEOUT'],
       });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    [403, 'Not available in your region', {}, 'provider_region_unavailable'],
+    [403, 'User location is not supported', {}, 'provider_region_unavailable'],
+    [403, 'Not available in your country', {}, 'provider_region_unavailable'],
+    [
+      403,
+      '',
+      { limit_source: 'openrouter_workspace_budget' },
+      'provider_budget',
+    ],
+    [403, '', { error_type: 'permission_denied' }, 'provider_auth'],
+    [403, 'Unknown rejection', {}, 'provider_forbidden'],
+    [403, 'Moderation flag', {}, 'provider_policy'],
+    [403, 'Request violates our content policy', {}, 'provider_policy'],
+    [403, 'Guardrail budget exceeded', {}, 'provider_budget'],
+    [403, 'Guardrail blocked this request', {}, 'provider_policy'],
+    [
+      403,
+      '',
+      { raw: '{"error":{"code":"content_filter"}}' },
+      'provider_policy',
+    ],
+    [403, '', { raw: 'an essay on safety policies' }, 'provider_forbidden'],
+    [403, '', { raw: '{"error":{"message":"safety"}}' }, 'provider_forbidden'],
+    [403, 'Region unavailable', { error_type: 'refusal' }, 'provider_policy'],
+    [200, '', { error_type: 'content_policy_violation' }, 'provider_policy'],
+    [200, 'Not available in your region', {}, 'provider_region_unavailable'],
+  ] as const)(
+    'classifies %i structured refusals as safe categories (%s, %j)',
+    async (status, message, metadata, failureCategory) => {
+      const error = {
+        code: 403,
+        message: message + ' private prompt',
+        metadata: { raw: 'private detail', ...metadata },
+      };
+      const spy = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(Response.json({ error }, { status }));
+      try {
+        const failure: unknown = await new OpenRouterProvider()
+          .completeStructured(options)
+          .catch((e: unknown) => e);
+        expect(failure).toBeInstanceOf(OpenRouterHttpError);
+        expect(failure).toMatchObject({ failureCategory });
+        expect(JSON.stringify(failure)).not.toContain('private');
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    { message: { refusal: 'private refusal' } },
+    { native_finish_reason: 'SAFETY' },
+  ])('identifies a refusal even on HTTP 200 and stop', async (choice) => {
+    const spy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({
+        choices: [{ finish_reason: 'stop', ...choice }],
+      }),
+    );
+    try {
+      const result = await new OpenRouterProvider().completeStructured(options);
+      expect(result).toMatchObject({
+        finishReason: 'stop',
+        providerRefusal: true,
+      });
+      expect(JSON.stringify(result)).not.toContain('private');
     } finally {
       spy.mockRestore();
     }

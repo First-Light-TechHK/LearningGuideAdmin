@@ -10,6 +10,9 @@ export function questionImportError(locale: Locale, { row, message }: { row: num
     return t(locale, 'course.ui.readingRowLesson', { row, code: missingLesson[1] });
   }
   const duplicateApplication = message.match(/^(.+) already has an Application Test$/);
+  if (message.startsWith('Duplicate application column: ')) {
+    return t(locale, 'course.ui.readingRowOther', { row, message: t(locale, 'course.ui.duplicateApplicationColumn') });
+  }
   const text = missingLesson?.[1] === '(empty)'
     ? t(locale, 'course.ui.questionRowLessonRequired')
     : duplicateApplication

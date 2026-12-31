@@ -146,23 +146,55 @@ it('accepts overlapping legacy points while rejecting explicitly authored overla
 
 it('reports malformed localized variants and invalid application question IDs', () => {
   const payload = course(100, 30);
+  for (const test of [
+    'bad',
+    { enabled: 'false', scenario: 'Q' },
+    { enabled: true, scenario: 4 },
+    { enabled: true, scenario: 'Q', questions: null },
+    ...[null, '', '   '].map((assessmentCriteria) => ({
+      enabled: true,
+      scenario: 'Q',
+      questions: [
+        { id: 'a', question: 'Q', referenceAnswer: 'A', assessmentCriteria },
+      ],
+    })),
+  ]) {
+    payload.lessons[0].applicationTest = test as never;
+    expect(
+      validateCourseContent(payload).errors.map((issue) => issue.code),
+    ).toContain('UNDERSTANDING_INVALID');
+  }
+  payload.lessons[0].applicationTest = undefined;
   payload.lessons[0].understandingByLanguage = { 'zh-CN': null } as never;
-  expect(validateCourseContent(payload).errors.map(issue => issue.code)).toContain('UNDERSTANDING_INVALID');
+  expect(
+    validateCourseContent(payload).errors.map((issue) => issue.code),
+  ).toContain('UNDERSTANDING_INVALID');
   for (const id of ['', ' padded', 'padded ', 'x'.repeat(101)]) {
     payload.lessons[0].understandingByLanguage = undefined;
-    payload.lessons[0].applicationTest = { enabled: true, scenario: 'Q', referenceAnswer: 'A',
-      questions: [{ id, question: 'Q', referenceAnswer: 'A' }] };
-    expect(validateCourseContent(payload).errors.map(issue => issue.code)).toContain('UNDERSTANDING_INVALID');
+    payload.lessons[0].applicationTest = {
+      enabled: true,
+      scenario: 'Q',
+      referenceAnswer: 'A',
+      questions: [{ id, question: 'Q', referenceAnswer: 'A' }],
+    };
+    expect(
+      validateCourseContent(payload).errors.map((issue) => issue.code),
+    ).toContain('UNDERSTANDING_INVALID');
   }
 });
 
 it('rejects a non-text professor in a course package while accepting legacy data', () => {
   const fixture = course(80, 4);
-  expect(validateCourseContent(fixture).errors).not.toContainEqual(expect.objectContaining({ code: 'COURSE_PROFESSOR_INVALID' }));
+  expect(validateCourseContent(fixture).errors).not.toContainEqual(
+    expect.objectContaining({ code: 'COURSE_PROFESSOR_INVALID' }),
+  );
   Object.assign(fixture.localized['en-GB'], { professorName: ['bad'] });
-  expect(validateCourseContent(fixture).errors).toContainEqual(expect.objectContaining({
-    code: 'COURSE_PROFESSOR_INVALID', path: 'course.localized.en-GB.professorName',
-  }));
+  expect(validateCourseContent(fixture).errors).toContainEqual(
+    expect.objectContaining({
+      code: 'COURSE_PROFESSOR_INVALID',
+      path: 'course.localized.en-GB.professorName',
+    }),
+  );
 });
 
 describe('default content language gates', () => {

@@ -403,7 +403,14 @@ describe('Discovery Banner eligibility changes', () => {
         update: jest.fn(({ data }: { data: Partial<PopularCourse> }) =>
           Promise.resolve(Object.assign(featured, data))),
       });
-      Object.assign(prisma, { trialSetting: { deleteMany: jest.fn() } });
+      Object.assign(prisma, {
+        trialSetting: { deleteMany: jest.fn() },
+        courseVersion: {
+          findUnique: jest.fn().mockResolvedValue({
+            snapshotData: { course: { lessons: featured.lessons } },
+          }),
+        },
+      });
       Object.assign(prisma.courseAuthoringActivity, { count: jest.fn().mockResolvedValue(1) });
       const change = async (eligible: boolean) => {
         if (reason === 'trial disabled') {

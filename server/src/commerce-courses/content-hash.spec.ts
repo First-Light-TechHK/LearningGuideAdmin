@@ -182,6 +182,35 @@ describe('contentHash', () => {
     expect(contentHash(filled, byId)).not.toBe(contentHash(blank, byId));
   });
 
+  it('separates an explicit autonomous assessment from an old unconfigured plan', () => {
+    const hash = (policy?: 'per-question-v1', criteria?: string) =>
+      contentHash(
+        snapshot([
+          lesson({
+            applicationTest: {
+              enabled: true,
+              scenario: 'Q',
+              referenceAnswer: 'A',
+              questions: [
+                {
+                  id: 'legacy',
+                  question: 'Q',
+                  referenceAnswer: 'A',
+                  ...(policy && { gradingPolicy: policy }),
+                  ...(criteria && { assessmentCriteria: criteria }),
+                },
+              ],
+            },
+          }),
+        ]),
+        byId,
+      );
+    expect(hash()).not.toBe(hash('per-question-v1'));
+    expect(hash('per-question-v1')).not.toBe(
+      hash('per-question-v1', 'Check reasoning'),
+    );
+  });
+
   it('changes the published fingerprint when only a question override changes', () => {
     const capture = (assessmentCriteria: string) =>
       snapshot([

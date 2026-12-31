@@ -77,7 +77,7 @@ type Plan = {
   method: string[];
   goals: string[];
   links: string[];
-  source: 'criteria' | 'general';
+  source: 'criteria' | 'general' | 'ai';
   ratio: boolean;
 };
 type Plans = Record<Profile, Record<'en-GB' | 'zh-CN', Plan>>;
@@ -344,6 +344,7 @@ export function planFor(
     bindingId?: string;
     contentMarkdown: string | null;
     assessmentCriteria?: string;
+    gradingPolicy?: 'per-question-v1';
     cardIds?: string[];
   },
   release?: KnowledgeRelease,
@@ -365,6 +366,7 @@ export function planFor(
           input.question,
           binding.contentMarkdown,
           binding.assessmentCriteria,
+          binding.gradingPolicy,
         ]),
       )
       .digest('hex');
@@ -379,6 +381,20 @@ export function planFor(
       profile,
       input.locale === 'zh-CN',
     );
+    // Keep the tutor's route separate from the single whole-answer evidence key.
+    if (
+      binding.gradingPolicy === 'per-question-v1' &&
+      !binding.assessmentCriteria
+    ) {
+      plan.source = 'ai';
+      plan.dimensions = [
+        {
+          key: 'd1',
+          name:
+            input.locale === 'zh-CN' ? '整体作答评价' : 'Overall assessment',
+        },
+      ];
+    }
     if (coursePlans.size >= 128)
       coursePlans.delete(coursePlans.keys().next().value!);
     coursePlans.set(key, plan);

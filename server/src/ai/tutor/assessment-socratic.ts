@@ -9,6 +9,7 @@ import type {
   SocraticPackage,
 } from '../../ks/contract/socratic-package';
 import type { ApplicationTutorDto } from '../dto/application-assessment.dto';
+import type { Teaching } from './application-teaching';
 import type {
   LlmProvider,
   LlmStreamOptions,
@@ -18,7 +19,7 @@ import type {
   TutorDecision,
 } from './application-dialogue';
 import { tableAnswer } from './table-answer';
-import { exposesSolution } from './application-evidence';
+import { assessClue } from './socratic-assistance';
 import {
   asksForDefinition,
   chineseDefinitionTerm,
@@ -38,12 +39,19 @@ import {
   type SocraticState,
 } from './socratic-dialogue';
 import {
+  attemptKey,
   guidanceRules,
   isOpenPrompt,
   guidedReply,
   type GuidanceState,
 } from './socratic-guidance';
+import {
+  disclosureRules,
+  leadingQuestion,
+  unsafeExplanation,
+} from './socratic-disclosure';
 import { withSocraticOpening } from './socratic-opening';
+import { coursewareForTurn, coursewareRules } from './courseware-context';
 
 export interface AssessmentSession {
   version: 2;
@@ -76,6 +84,7 @@ interface Resources {
   knowledge: KnowledgeClient;
   release?: KnowledgeRelease;
   reference: string;
+  teaching?: Teaching;
   candidates: string[];
   provider: LlmProvider;
   runtime: Pick<LlmStreamOptions, 'model' | 'apiKey' | 'baseUrl'>;
@@ -151,7 +160,59 @@ export function assessmentSocratic(
       topic,
     );
   };
+  const known = [
+    input.question,
+    input.answer,
+    input.message,
+    prior?.question,
+    prior?.firstAttempt,
+    session.firstAttempt,
+    session.returnTo?.pending.question,
+    session.returnTo?.firstAttempt,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  // Only the validated diagnosis from the service is eligible here. Never
+  // read the raw DTO teaching object or turn the diagnosis into a prompt.
+  const unresolved = (active?: string) => {
+    if (session.learning) return '';
+    const { teaching } = resources;
+    if (!teaching) return reference;
+    const checks = teaching.diagnosis?.checks ?? [];
+    const completed = new Set(prior?.completed.map(({ key }) => key));
+    const gaps = teaching.gaps.filter((gap) => gap.kind !== 'propagated');
+    const local = active && gaps.find((gap) => gap.cardId === active);
+    const remaining = gaps.filter(
+      (gap) =>
+        gap !== local &&
+        !completed.has(checks.length ? 'goal:' + gap.key : gap.goal) &&
+        !completed.has(gap.cardId),
+    );
+    const anchors = checks.filter(
+      ({ key }) =>
+        (!local || key !== local.key) && !completed.has('goal:' + key),
+    );
+    return [
+      local && checks.some(({ key }) => key === local.key) ? '' : reference,
+      ...anchors.map(({ anchor }) => anchor),
+      ...remaining.flatMap((gap) => [
+        gap.cause,
+        pack.misunderstandings.find((entry) => entry.id === gap.cardId)
+          ?.answerMd,
+      ]),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+  const future = unresolved();
+  const attemptFor = (key?: string) =>
+    key &&
+    [input.message, session.firstAttempt].find(
+      (attempt) => attempt && attemptKey(attempt) === key,
+    );
   const base = {
+    known,
+    future,
     pack:
       session.card?.cardId === practiceId
         ? {
@@ -187,25 +248,27 @@ export function assessmentSocratic(
     safeFallback: fallback,
     completion: undefined,
   });
-  function unsafe(text: string) {
-    if (session.learning) return false;
-    const numbers = text.match(/[-−]?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?%?/gu) ?? [];
-    return (
-      (reference.trim().length >= 6 && text.includes(reference.trim())) ||
-      numbers.some(
-        (n) =>
-          !input.question.includes(n) &&
-          reference.includes(n) &&
-          /[/%]|\d{2}/.test(n),
-      ) ||
-      text
-        .split(/\r?\n/)
-        .some(
-          (line) =>
-            line.length >= 22 &&
-            reference.includes(line) &&
-            !input.question.includes(line),
-        )
+  function unsafe(
+    text: string,
+    question?: string,
+    helped = false,
+    closed = '',
+  ) {
+    const target =
+      closed || !question
+        ? unresolved(session.card?.cardId ?? session.origin)
+        : future;
+    if (unsafeExplanation(text, known, target)) return true;
+    if (!question || !text.endsWith(question)) return false;
+    // A verified explanation is now known, but only after checking it
+    // against the rest of the unfinished assignment above.
+    return leadingQuestion(
+      question,
+      known + '\n' + closed,
+      future,
+      text.slice(0, -question.length).trim(),
+      undefined,
+      helped ? 'L2' : 'L1',
     );
   }
   const cardTurn = (
@@ -228,7 +291,28 @@ export function assessmentSocratic(
     if (log.practiceEnd) decision.fallback = log.practiceEnd;
     decision.depth = log.nextDepth ?? log.depth;
     const text = blocks?.join('\n\n');
-    if (!text || unsafe(text) || text.length + prefix.length > 15990) {
+    const lastBlock = blocks?.at(-1);
+    const delivered = [prefix && !blocks?.includes(prefix) ? prefix : '', text]
+      .filter(Boolean)
+      .join('\n\n');
+    const followUp =
+      (card || turn.resumeGuidance) && lastBlock && /[?？]$/u.test(lastBlock)
+        ? lastBlock
+        : undefined;
+    const closed =
+      log.outcome || card?.correctionCheck
+        ? blocks?.slice(0, -1).join('\n')
+        : undefined;
+    if (
+      !text ||
+      unsafe(
+        delivered,
+        followUp,
+        !!(card?.clarified || turn.resumeGuidance?.firstAttempt),
+        closed,
+      ) ||
+      delivered.length > 15990
+    ) {
       decision.fallback = 'unverified_card';
       return reply(state, unavailable, {}, true);
     }
@@ -253,7 +337,7 @@ export function assessmentSocratic(
     const question = blocks?.at(-1) ?? state.question;
     const clarified = !!card?.clarified;
     const recap =
-      blocks && blocks.length > 1
+      log.outcome && !clarified && blocks && blocks.length > 1
         ? blocks.slice(0, -1).join('\n\n')
         : session.recap;
     return reply(
@@ -268,11 +352,13 @@ export function assessmentSocratic(
         prompted: clarified,
         followUpId: card?.questionId,
         depth: log.nextDepth ?? state.depth,
-        hint: clarified ? text : undefined,
+        hint: clarified
+          ? log.decision === 'insufficient'
+            ? text
+            : question
+          : undefined,
       },
-      [prefix && !blocks?.includes(prefix) ? prefix : '', text]
-        .filter(Boolean)
-        .join('\n\n'),
+      delivered,
       {
         card,
         support,
@@ -281,9 +367,7 @@ export function assessmentSocratic(
             ? session.anchor
             : (card?.cardId ?? session.anchor),
         recap,
-        firstAttempt: clarified
-          ? (session.firstAttempt ?? input.message)
-          : undefined,
+        firstAttempt: attemptFor(card?.firstAttempt),
         asked: card?.asked ?? session.asked,
         generatedAsked: card?.generatedAsked ?? session.generatedAsked,
       },
@@ -402,16 +486,27 @@ export function assessmentSocratic(
     const definition = definitionFor(topic);
     const material = definition ? undefined : await context(topic);
     const knowledge = definition ?? material?.text ?? published ?? '';
-    if (!knowledge)
+    const coursewareContext = coursewareForTurn(input.coursewareContext);
+    if (!knowledge && !coursewareContext)
       return reply(state, unavailable, { ...prior?.session }, true);
     const raw = await requestJson(
       provider,
       runtime,
       turnInstructions(
-        guidanceRules(session.guidance, session.firstAttempt),
+        [
+          guidanceRules(session.guidance, session.firstAttempt),
+          coursewareContext ? coursewareRules('SOCRATIC') : '',
+        ].join('\n'),
         prompts,
       ),
-      { message, knowledge, locale: input.locale },
+      {
+        message,
+        knowledge,
+        locale: input.locale,
+        ...(coursewareContext && {
+          courseware: JSON.parse(coursewareContext) as unknown,
+        }),
+      },
       signal,
     );
     const turn = guidedReply({
@@ -420,6 +515,7 @@ export function assessmentSocratic(
       knowledge,
       state: session.guidance,
       zh,
+      coursewareContext,
       history: [
         ...(session.firstAttempt
           ? [{ role: 'user', content: session.firstAttempt }]
@@ -431,12 +527,12 @@ export function assessmentSocratic(
     });
     decision.socratic = turn.log;
     decision.action = turn.log.action;
+    const question = turn.text.split('\n\n').at(-1);
+    const followUp =
+      turn.state && question && /[?？]$/u.test(question) ? question : undefined;
     if (
       turn.log.action === 'decision_unavailable' ||
-      unsafe(turn.text) ||
-      (!session.learning &&
-        turn.state &&
-        exposesSolution(turn.state.question, input.question, reference))
+      unsafe(turn.text, followUp, !!turn.state?.firstAttempt, turn.explanation)
     )
       return reply(state, unavailable, {}, true);
     if (turn.log.action === 'stop' || turn.log.action === 'summary_stop')
@@ -448,10 +544,13 @@ export function assessmentSocratic(
         : turn.text;
     return reply(state, text, {
       guidance: turn.state,
-      firstAttempt: turn.state?.firstAttempt
-        ? (session.firstAttempt ?? message)
-        : undefined,
-      recap: turn.log.action === 'conclude' ? turn.text : session.recap,
+      firstAttempt: attemptFor(
+        turn.state?.firstAttempt ?? turn.state?.clarification,
+      ),
+      recap:
+        turn.log.action === 'conclude'
+          ? (turn.explanation ?? turn.text)
+          : session.recap,
     });
   }
   function savePending(state: State) {
@@ -505,7 +604,8 @@ export function assessmentSocratic(
         prior.hint &&
         session.card &&
         !session.paused &&
-        input.regenerate === prior.hint
+        (input.regenerate === prior.hint ||
+          input.regenerate.endsWith('\n\n' + prior.hint))
       ) {
         const target = pack.misunderstandings.find(
           (c) => c.id === session.card?.cardId,
@@ -513,15 +613,34 @@ export function assessmentSocratic(
         const answer = target?.questions.find(
           (q) => q.id === session.card?.questionId,
         )?.answerMd;
+        const prefix = input.regenerate.slice(0, -prior.hint.length);
+        const context = [known, prior.hint].join('\n');
+        const protectedAnswer = [answer, future].filter(Boolean).join('\n');
+        const parts = prior.hint.split('\n\n');
+        const previous = parts.pop()!;
+        const lead = prefix + parts.join('\n');
+        if (
+          prefix &&
+          leadingQuestion(
+            previous,
+            context,
+            protectedAnswer,
+            lead,
+            undefined,
+            'L2',
+          )
+        )
+          return reply(current, prior.hint);
         if (answer) {
           const raw = await requestJson(
             provider,
             runtime,
             turnInstructions(
-              'Rephrase the last clue as one short open question. Return JSON with question only. Preserve its meaning and language. No new facts, values, explanations or answers.',
+              'Rephrase the last clue as one short open question. Return JSON with question and disclosure. Preserve its meaning and language. No new facts, values, explanations or answers.' +
+                disclosureRules,
               prompts,
             ),
-            { question: prior.question, clue: prior.hint.split('\n\n').at(-1) },
+            { question: prior.question, clue: previous },
             signal,
           );
           const clue =
@@ -531,15 +650,26 @@ export function assessmentSocratic(
           if (
             typeof clue === 'string' &&
             clue.length <= 200 &&
-            isOpenPrompt(clue, answer) &&
-            !exposesSolution(clue, prior.question, reference) &&
-            !unsafe(clue)
-          ) {
-            const revised = [
-              ...prior.hint.split('\n\n').slice(0, -1),
+            isOpenPrompt(clue, answer, context, 'L2') &&
+            assessClue({
+              previous: prior.question,
+              candidate: clue,
+              known,
+              help: true,
+            }) === 'clue' &&
+            !leadingQuestion(
               clue,
-            ].join('\n\n');
-            return reply({ ...current, hint: revised }, revised);
+              context,
+              protectedAnswer,
+              lead,
+              raw && typeof raw === 'object' && 'disclosure' in raw
+                ? raw.disclosure
+                : undefined,
+              'L2',
+            )
+          ) {
+            const revised = [...parts, clue].join('\n\n');
+            return reply({ ...current, hint: revised }, prefix + revised);
           }
         }
       }
@@ -663,7 +793,9 @@ export function assessmentSocratic(
       if (turn.resumeGuidance && !result.safeFallback) {
         result.state.session.guidance = turn.resumeGuidance;
         result.state.session.card = undefined;
-        result.state.session.firstAttempt = undefined;
+        result.state.session.firstAttempt = attemptFor(
+          turn.resumeGuidance.firstAttempt ?? turn.resumeGuidance.clarification,
+        );
         return result;
       }
       if (
@@ -724,7 +856,10 @@ export function assessmentSocratic(
           if (!result.safeFallback) {
             result.state.session.guidance = turn.resumeGuidance;
             if (turn.resumeGuidance)
-              result.state.session.firstAttempt = message;
+              result.state.session.firstAttempt = attemptFor(
+                turn.resumeGuidance.firstAttempt ??
+                  turn.resumeGuidance.clarification,
+              );
           }
           return result;
         }

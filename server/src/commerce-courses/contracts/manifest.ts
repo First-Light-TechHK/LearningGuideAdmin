@@ -92,6 +92,7 @@ export interface PackageLesson {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
     enabled: boolean;
     scenario: string;

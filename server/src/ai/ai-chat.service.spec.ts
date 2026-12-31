@@ -1,3 +1,5 @@
+import { compileMotherbaseDialogue as compileCoursewareTurn } from './tutor/motherbase-dialogue';
+import { completedActivity } from './tutor/courseware-context';
 import { withSocraticOpening } from './tutor/socratic-opening';
 import { assertedMistake } from './tutor/student-response.fixture';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
@@ -27,6 +29,7 @@ import type { KnowledgeClient } from '../ks/contract/knowledge-client';
 import { compileTeachingPackage } from './tutor/teaching-package-publication';
 import { AiModule } from './ai.module';
 import { AiChatService } from './ai-chat.service';
+import { LearnerChatBudget } from './tutor/learner-chat-budget';
 
 const COURSE_ID = '11111111-1111-4111-8111-111111111111';
 const TEST_RELEASE = 'release-test';
@@ -62,6 +65,7 @@ function setup(
     text: string,
     target: 'en' | 'zh',
   ) => string | undefined = () => undefined,
+  hasImage?: (courseId: string, asset: string) => Promise<boolean>,
 ) {
   const knowledge = {
     getCourse: jest.fn().mockResolvedValue({
@@ -166,10 +170,19 @@ function setup(
     registry,
     rateLimit,
     chatLogger,
+    hasImage ? { hasImage, getImage: jest.fn() } : undefined,
   );
   const write = chatLogger.write as jest.MockedFunction<AiChatLogger['write']>;
   const entryOf = (): AiChatLogEntry => write.mock.calls[0][0];
-  return { service, write, entryOf, knowledge, configs, rateLimit };
+  return {
+    service,
+    write,
+    entryOf,
+    knowledge,
+    configs,
+    rateLimit,
+    progress: jest.mocked(chatLogger.writeProgress),
+  };
 }
 
 it('answers reading requests from the selected release without involving the model', async () => {
@@ -185,16 +198,27 @@ it('answers reading requests from the selected release without involving the mod
     ...(id === LIVE_RELEASE && { teachingPackage: bookPackage }),
   }));
   const request = { ...dto(), message: 'What books do you recommend?' };
+  const done = jest.fn<void, [TutorRunMetadata]>();
   const answer = await collect(
-    service.streamLearnerChat({
-      message: request.message,
-      history: [],
-      locale: 'en-GB',
-      mode: 'LECTURE',
-      externalCourseId: 'modeling-life',
-      userId: 'student',
-    }),
+    service.streamLearnerChat(
+      {
+        message: request.message,
+        history: [],
+        locale: 'en-GB',
+        mode: 'LECTURE',
+        externalCourseId: 'modeling-life',
+        userId: 'student',
+      },
+      undefined,
+      done,
+    ),
   );
+  const runtime = done.mock.calls[0][0];
+  expect(runtime.trace?.run).toMatchObject({
+    provider: 'local',
+    modelCalls: [],
+  });
+  expect(runtime.trace?.run).not.toHaveProperty('usage');
   expect(answer).toContain('**Modeling for Beginners** · A. Author');
   expect(
     answer
@@ -208,6 +232,32 @@ it('answers reading requests from the selected release without involving the mod
     'The course reading list has no matching recommendations.',
   );
   expect(response).not.toHaveBeenCalled();
+});
+
+it('separates a published release without a reading list from a topic without a match', async () => {
+  const env = setup(async function* () {
+    throw new Error('unexpected provider request');
+  });
+  const request = {
+    ...dto(),
+    message: 'Which book on the reading list is about volcanoes?',
+  };
+  const release = {
+    id: TEST_RELEASE,
+    courseId: COURSE_ID,
+    versionTag: 'test',
+    pages: [],
+  };
+  jest
+    .mocked(env.knowledge.getRelease)
+    .mockResolvedValueOnce({ ...release, teachingPackage: { cards: [] } })
+    .mockResolvedValueOnce({ ...release, teachingPackage: bookPackage });
+  expect(await collect(env.service.streamChat(request))).toContain(
+    'no course reading list',
+  );
+  expect(await collect(env.service.streamChat(request))).toContain(
+    'no matching recommendations',
+  );
 });
 
 it('L07 L10 L19 translates the ordinary Socratic question and reads only its signed original', async () => {
@@ -249,16 +299,278 @@ it('L07 L10 L19 translates the ordinary Socratic question and reads only its sig
     },
   }));
   const send = socraticChat(service, 'portal');
-  expect((await send(claim)).text).toMatch(
-    /^我们先[^？]+\n\n余额会朝哪个方向变化？$/u,
-  );
+  expect((await send(claim)).text).toMatch(/^余额会朝哪个方向变化？$/u);
   expect((await send('查看原文')).text).toBe(q);
   expect((await send('查看答案原文')).text).not.toContain('It falls.');
 });
 
+describe('personal Socratic classification', () => {
+  const claim = '减少一定会让余额变大。';
+  const question = '余额会朝哪个方向变化？';
+  function decisionCase(stream: StreamFn) {
+    const calls = jest.fn(stream);
+    const env = setup(calls);
+    jest.mocked(env.knowledge.getRelease).mockImplementation(async (id) => ({
+      id,
+      courseId: COURSE_ID,
+      versionTag: 'v1',
+      pages: [
+        { title: 'Balance', contentMd: 'A decrease lowers the balance.' },
+      ],
+      socraticPackage: {
+        version: 1,
+        references: [],
+        misunderstandings: [
+          {
+            id: 'loss',
+            name: 'Sign',
+            description: claim,
+            answerMd: 'A decrease lowers the balance.',
+            definitions: [],
+            questions: [
+              { id: 'q', depth: 'low', question, answerMd: 'It falls.' },
+            ],
+          },
+        ],
+      },
+    }));
+    const complete = jest.fn<void, [TutorRunMetadata]>();
+    const run = (signal?: AbortSignal) =>
+      collect(
+        env.service.streamLearnerChat(
+          {
+            message: claim,
+            conversationId: 'decision',
+            mode: 'SOCRATIC',
+            locale: 'zh-CN',
+            history: [],
+            externalCourseId: 'modeling-life',
+            userId: 'student',
+          },
+          signal,
+          complete,
+        ),
+      );
+    return { ...env, calls, complete, run };
+  }
+
+  it.each([
+    ['response_headers', 504],
+    ['first_token', 504],
+    ['stream', 504],
+    ['gateway', 504],
+    ['provider', 502],
+    ['truncated', 502],
+    ['malformed', 502],
+    ['unknown', 502],
+    ['oversized', 502],
+    ['analysis', 502],
+  ] as const)(
+    'stops after a %s failure without a second generation',
+    async (failure, status) => {
+      const env = decisionCase(async function* (opts) {
+        if (!opts.messages[0].content.includes('You classify a Socratic'))
+          yield JSON.stringify({ kind: 'ask', question });
+        else if (failure === 'provider')
+          throw new Error('private provider diagnostic');
+        else if (failure === 'gateway')
+          throw new OpenRouterHttpError(504, 'private');
+        else if (failure === 'malformed') yield '{';
+        else if (failure === 'unknown') yield '{"kind":"unrecognised"}';
+        else if (failure === 'oversized') yield 'x'.repeat(3001);
+        else if (failure === 'analysis')
+          yield '{"kind":"none","analysis":"invalid"}';
+        else if (failure === 'truncated') {
+          yield '{"kind":"none"}';
+          opts.onEvent?.({ type: 'finish', reason: 'length' });
+        } else throw new LlmTimeoutError(failure);
+      });
+      await expect(env.run()).rejects.toMatchObject({ status });
+      expect(env.calls).toHaveBeenCalledTimes(1);
+      expect(env.complete).not.toHaveBeenCalled();
+      expect(env.entryOf().status).toBe('error');
+      expect(JSON.stringify(env.entryOf())).not.toContain(
+        'private provider diagnostic',
+      );
+    },
+  );
+
+  it('M02 rejects a wrapped classification without spending another call', async () => {
+    const env = decisionCase(async function* () {
+      yield JSON.stringify({
+        decision: {
+          kind: 'match',
+          cardId: 'loss',
+          depth: 'low',
+          evidence: claim,
+        },
+        ...assertedMistake(claim),
+      });
+    });
+    await expect(env.run()).rejects.toMatchObject({ status: 502 });
+    expect(env.calls).toHaveBeenCalledTimes(1);
+    expect(env.calls.mock.calls[0][0].messages[0].content).toContain(
+      'at the top level',
+    );
+    expect(env.entryOf().socraticDecision?.decisionFailureStage).toBe('kind');
+  });
+
+  it('uses staged timeouts and waits for the complete personal decision', async () => {
+    const deadlines = jest.spyOn(AbortSignal, 'timeout');
+    try {
+      const env = decisionCase(async function* (opts) {
+        yield '{"kind":"match",';
+        yield JSON.stringify({
+          cardId: 'loss',
+          depth: 'low',
+          evidence: claim,
+          ...assertedMistake(claim),
+        }).slice(1);
+        opts.signal?.throwIfAborted();
+      });
+      expect(await env.run()).toContain(question);
+      expect(env.calls).toHaveBeenCalledTimes(1);
+      expect(env.calls.mock.calls[0][0]).toMatchObject({
+        connectionTimeoutMs: 5000,
+        firstTokenTimeoutMs: 8000,
+        idleTimeoutMs: 5000,
+      });
+      expect(deadlines).toHaveBeenCalledWith(20000);
+      expect(env.entryOf()).toMatchObject({
+        socraticDecision: {
+          modelCallCount: 1,
+          decisionOutcome: 'match',
+        },
+      });
+      expect(
+        env.entryOf().socraticDecision?.decisionDurationMs,
+      ).toBeGreaterThanOrEqual(0);
+      expect(env.complete).toHaveBeenCalledTimes(1);
+    } finally {
+      deadlines.mockRestore();
+    }
+  });
+
+  it('links the decision-only usage and terminal stage to the same logged turn', async () => {
+    const usage = { inputTokens: 126, outputTokens: 34 };
+    const env = decisionCase(async function* (opts) {
+      yield JSON.stringify({
+        kind: 'match',
+        cardId: 'loss',
+        depth: 'low',
+        evidence: claim,
+        ...assertedMistake(claim),
+      });
+      opts.onEvent?.({ type: 'usage', usage });
+      opts.onEvent?.({ type: 'finish', reason: 'stop' });
+    });
+    expect(await env.run()).toContain(question);
+    expect(env.write).toHaveBeenCalledTimes(1);
+    const entry = env.entryOf();
+    expect(entry.attempts).toHaveLength(0);
+    expect(entry.modelCalls).toMatchObject([
+      {
+        purpose: 'socratic_decision',
+        model: 'openai/gpt-x',
+        finishReason: 'stop',
+        usage,
+      },
+    ]);
+    expect(entry.modelCalls?.[0].latencyMs).toBeGreaterThanOrEqual(0);
+    const runtime = env.complete.mock.calls[0][0];
+    expect(runtime.trace?.run).toMatchObject({
+      requestId: entry.requestId,
+      modelCalls: entry.modelCalls,
+    });
+    const progress = env.progress.mock.calls.map(([event]) => ({
+      stage: event.stage,
+      elapsedMs: event.elapsedMs,
+    }));
+    expect(runtime.trace?.progress).toEqual(progress);
+    expect(progress.map((event) => event.stage).slice(-3)).toEqual([
+      'socratic_decision_start',
+      'socratic_decision_end',
+      'ok',
+    ]);
+    expect(JSON.stringify(runtime.trace)).not.toContain(claim);
+  });
+
+  it('does not renew the idle deadline for empty chunks or metadata', async () => {
+    jest.useFakeTimers();
+    try {
+      const env = decisionCase(async function* (opts) {
+        yield '{';
+        jest.advanceTimersByTime(4000);
+        opts.onEvent?.({ type: 'usage', usage: { inputTokens: 8 } });
+        yield '';
+        jest.advanceTimersByTime(1001);
+        opts.signal?.throwIfAborted();
+        yield '"kind":"none"}';
+      });
+      await expect(env.run()).rejects.toMatchObject({ status: 504 });
+      expect(env.calls).toHaveBeenCalledTimes(1);
+      expect(env.entryOf()).toMatchObject({
+        socraticDecision: { decisionFailureStage: 'stream' },
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('cancels a still-active partial stream at the decision deadline', async () => {
+    const deadline = new AbortController();
+    const deadlines = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(deadline.signal);
+    try {
+      const env = decisionCase(async function* (opts) {
+        yield '{';
+        deadline.abort();
+        opts.signal?.throwIfAborted();
+      });
+      await expect(env.run()).rejects.toMatchObject({ status: 504 });
+      expect(env.calls).toHaveBeenCalledTimes(1);
+      expect(env.complete).not.toHaveBeenCalled();
+      expect(env.entryOf()).toMatchObject({
+        socraticDecision: { decisionFailureStage: 'total' },
+      });
+    } finally {
+      deadlines.mockRestore();
+    }
+  });
+
+  it('continues ordinary guidance after a valid negative decision', async () => {
+    const env = decisionCase(async function* (opts) {
+      yield opts.messages[0].content.includes('You classify a Socratic')
+        ? '{"kind":"none"}'
+        : JSON.stringify({ kind: 'ask', question });
+    });
+    await env.run();
+    expect(env.calls).toHaveBeenCalledTimes(2);
+    expect(env.complete).toHaveBeenCalledTimes(1);
+    expect(env.entryOf().modelCalls).toMatchObject([
+      { purpose: 'socratic_decision' },
+      { purpose: 'generation' },
+    ]);
+  });
+
+  it('does not fall through after the learner cancels', async () => {
+    const controller = new AbortController();
+    const env = decisionCase(async function* () {
+      controller.abort();
+      yield '{';
+    });
+    await expect(env.run(controller.signal)).rejects.toBeDefined();
+    expect(env.calls).toHaveBeenCalledTimes(1);
+    expect(env.complete).not.toHaveBeenCalled();
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.entryOf().status).toBe('aborted');
+  });
+});
+
 function socraticChat(service: AiChatService, channel: string) {
   const history: NonNullable<ChatStreamDto['history']> = [];
-  return async function send(message: string) {
+  return async function send(message: string, regenerate = false) {
     const dto = {
       message,
       mode: 'SOCRATIC' as const,
@@ -273,7 +585,12 @@ function socraticChat(service: AiChatService, channel: string) {
     const chunks: string[] = [];
     for await (const part of channel === 'portal'
       ? service.streamLearnerChat(
-          { ...dto, externalCourseId: 'modeling-life', userId: 'student' },
+          {
+            ...dto,
+            externalCourseId: 'modeling-life',
+            userId: 'student',
+            regenerate,
+          },
           undefined,
           done,
         )
@@ -293,9 +610,594 @@ function socraticChat(service: AiChatService, channel: string) {
   };
 }
 
-it.each(['portal', 'backoffice'])(
-  'guides a definition without cards and explains only the second miss on %s',
-  async (channel) => {
+describe('ordinary Socratic recovery', () => {
+  it.each(
+    ['portal', 'backoffice'].flatMap((channel) =>
+      [
+        ['', 'stop', 'empty_output'],
+        ['  ', 'stop', 'empty_output'],
+        ['', 'length', 'truncated_output'],
+        ['{"kind":"ask","question":"What', 'length', 'truncated_output'],
+        [
+          '{"kind":"ask","question":"What changed?"}',
+          'length',
+          'truncated_output',
+        ],
+      ].map(([content, finish, issue]) => ({
+        channel,
+        content,
+        finish,
+        issue,
+      })),
+    ),
+  )(
+    'R01 R02 rejects $issue ($finish) on $channel with "$content"',
+    async ({ channel, content, finish, issue }) => {
+      const requests = jest.fn();
+      const { service, entryOf } = setup(async function* (opts) {
+        requests();
+        if (content) yield await Promise.resolve(content);
+        opts.onEvent?.({ type: 'finish', reason: finish });
+      });
+      await expect(
+        socraticChat(service, channel)('I think the area is eleven.'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(requests).toHaveBeenCalledTimes(1);
+      expect(entryOf()).toMatchObject({
+        status: 'error',
+        answer: '',
+        socratic: { action: 'decision_unavailable', outputIssue: issue },
+      });
+    },
+  );
+  it.each([true, false])(
+    'tries one focused lookup after translation and native recall both miss (hit=%s)',
+    async (hit) => {
+      const request = '我想学习“光合作用”，这种过程需要什么条件？';
+      const source = 'Leaves use light to make sugars.';
+      const generation = jest.fn();
+      const env = setup(
+        async function* (opts) {
+          generation();
+          expect(opts.messages[0].content).toContain(source);
+          expect(opts.messages.at(-1)?.content).toBe(request);
+          yield JSON.stringify({
+            kind: 'ask',
+            question: '植物进行光合作用需要哪种能量？',
+          });
+        },
+        (key) => (key === '光合作用' ? 'photosynthesis' : undefined),
+      );
+      const search = jest.mocked(env.knowledge.retrieveChunks);
+      const passage = {
+        pageTitle: 'Plants',
+        heading: null,
+        content: source,
+        tokenCount: 30,
+        score: 0.67,
+      };
+      search.mockResolvedValueOnce([]);
+      search.mockResolvedValueOnce(hit ? [passage] : []);
+      const response = await socraticChat(env.service, 'portal')(request);
+      expect(search.mock.calls.map(([id, query]) => [id, query])).toEqual([
+        [LIVE_RELEASE, request],
+        [LIVE_RELEASE, 'photosynthesis'],
+      ]);
+      expect(env.entryOf().retrieval?.focusedLookup).toBe(
+        hit ? 'hit' : 'empty',
+      );
+      expect(generation).toHaveBeenCalledTimes(hit ? 1 : 0);
+      if (hit) {
+        expect(response.text).toContain('光合作用');
+        expect(response.trace).toBeTruthy();
+      } else {
+        expect(response.text).toContain('没能核实');
+        expect(response.trace).toBeUndefined();
+        expect(env.entryOf().socratic?.skipReason).toBe('no_context');
+      }
+    },
+  );
+
+  it('keeps pending progress when even the focused search fails', async () => {
+    let calls = 0;
+    const env = setup(async function* () {
+      calls++;
+      yield JSON.stringify({
+        kind: 'ask',
+        question: 'Which measurements would help?',
+      });
+    });
+    const send = socraticChat(env.service, 'portal');
+    const first = await send('How do we describe the state of a system?');
+    expect(first.trace).toBeTruthy();
+    jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue([]);
+    const second = await send('我想知道“状态变量”的含义。');
+    expect(second.text).toContain('没能核实');
+    expect(second.trace).toBeTruthy();
+    expect(calls).toBe(1);
+  });
+
+  const question =
+    '我对欧洲历史不是很了解，能跟我解释一下项链事件与European Enlightenment历史课程的背景知识或者相关性吗';
+  const onTopic =
+    '项链事件中，王室要求公开审判。你觉得公众会怎样看待这次审判？';
+  const valid = JSON.stringify({
+    kind: 'ask',
+    topic: '项链事件',
+    question: onTopic,
+  });
+  const invalid = JSON.stringify({
+    kind: 'ask',
+    question: onTopic,
+    analysis: {
+      intent: 'request_explanation',
+      answerForm: 'no_attempt',
+      stance: 'question',
+      certainty: 'unclear',
+      claimedCalculation: false,
+      claim: '我对欧洲历史不是很了解',
+      reasoning: '',
+      correctPart: '',
+      incorrectPart: '',
+      missingPart: '',
+      confusionTarget: '',
+    },
+  });
+
+  it.each([
+    ['invalid_analysis', invalid],
+    ['invalid_json', 'not a JSON response'],
+    ['model_unavailable', '{"kind":"unavailable"}'],
+    [
+      'topic_mismatch',
+      JSON.stringify({
+        kind: 'new_topic',
+        question: '你觉得国王出逃为何在瓦雷讷失败？',
+      }),
+    ],
+  ])(
+    'keeps the English source through fallback and repairs %s once',
+    async (reason, draft) => {
+      const calls: LlmStreamOptions[] = [];
+      const env = setup(
+        async function* (opts) {
+          if (!opts.messages[0].content.includes('SOCRATIC TURN')) {
+            yield JSON.stringify({ coverage: 'none', missingRequirements: [] });
+            return;
+          }
+          calls.push(opts);
+          yield calls.length === 1 ? draft : valid;
+        },
+        () =>
+          'I do not know the context of the Necklace Affair and the European Enlightenment.',
+      );
+      const source = 'The Diamond Necklace Affair led to a public trial.';
+      const chunks = (content: string) => ({
+        pageTitle: 'History',
+        heading: null,
+        content,
+        tokenCount: 800,
+        score: 0,
+      });
+      const other = Array.from({ length: 6 }, (_, i) =>
+        chunks('Political news ' + i),
+      );
+      jest
+        .mocked(env.knowledge.retrieveChunks)
+        .mockResolvedValueOnce([chunks(source), ...other.slice(0, 5)])
+        .mockResolvedValueOnce(other);
+      const result = await socraticChat(env.service, 'portal')(question);
+      expect(result.text).toContain(onTopic);
+      expect(result.text).not.toContain('瓦雷讷');
+      expect(result.trace).toBeTruthy();
+      expect(calls).toHaveLength(2);
+      expect(
+        env
+          .entryOf()
+          .modelCalls?.filter((call) => call.purpose === 'generation'),
+      ).toHaveLength(2);
+      for (const call of calls) {
+        expect(call.messages[0].content).toContain(source);
+        expect(call.messages.at(-1)?.content).toBe(question);
+      }
+      expect(JSON.stringify(calls[1].messages)).not.toContain(draft);
+      if (reason === 'invalid_analysis') {
+        expect(env.entryOf().socratic?.analysisIssue).toBe(
+          'no_attempt_with_answer',
+        );
+        expect(calls[1].messages[0].content).toContain(
+          'Use no_attempt only without claims',
+        );
+      }
+      expect(env.entryOf()).toMatchObject({
+        status: 'ok',
+        socratic: { action: 'ask', failure: reason, recovery: 'recovered' },
+        attempts: [
+          { attempt: 1, answerChars: 0 },
+          { attempt: 2, answerChars: result.text.length },
+        ],
+      });
+    },
+  );
+
+  it.each([
+    [
+      '珊瑚为何呈现不同颜色？',
+      'missing_category',
+      undefined,
+      'Name the category',
+    ],
+    [
+      '珊瑚和动物有什么联系？还有呢？',
+      undefined,
+      'multiple_questions',
+      'Choose just one gap',
+    ],
+  ])(
+    'repairs the specific ordinary opening issue once for %s',
+    async (clue, topicIssue, questionIssue, correction) => {
+      const prompts: string[] = [];
+      const validQuestion = '珊瑚能捕食。它符合动物的哪些特征？';
+      const env = setup(async function* (opts) {
+        prompts.push(opts.messages[0].content);
+        yield JSON.stringify({
+          kind: 'ask',
+          topic: '珊瑚',
+          question: prompts.length === 1 ? clue : validQuestion,
+        });
+      });
+      const result = await socraticChat(
+        env.service,
+        'portal',
+      )('珊瑚看起来像石头，为什么也能成为动物的一种？');
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain(correction);
+      expect(prompts[1]).not.toContain(clue);
+      expect(result.text).toContain(validQuestion);
+      expect(result.trace).toBeTruthy();
+      expect(env.entryOf().socratic).toMatchObject({
+        recovery: 'recovered',
+        action: 'ask',
+        ...(topicIssue ? { topicIssue } : { questionIssue }),
+      });
+    },
+  );
+
+  it('reconsiders a previously omitted passage inside the same budget without extra lookups', async () => {
+    const prompts: string[] = [];
+    const env = setup(async function* (opts) {
+      prompts.push(opts.messages[0].content);
+      yield prompts.length === 1
+        ? '{"kind":"unavailable"}'
+        : JSON.stringify({
+            kind: 'ask',
+            topic: 'evaporation',
+            question: 'How might evaporation change the temperature?',
+          });
+    });
+    jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => ({
+        pageTitle: 'Energy',
+        heading: null,
+        content: 'Course passage ' + i,
+        tokenCount: 800,
+        score: 0,
+      })),
+    );
+    const result = await socraticChat(
+      env.service,
+      'portal',
+    )('Explain evaporation.');
+    expect(result.text).toContain('evaporation');
+    expect(env.knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).not.toContain('Course passage 5');
+    expect(prompts[1]).toContain('Course passage 5');
+    for (const prompt of prompts) {
+      expect(prompt).toContain('Course passage 0');
+      expect(prompt.match(/Course passage/g)).toHaveLength(5);
+    }
+  });
+
+  it('repairs overlooked observations before spending the assist and concludes with evidence on the next miss', async () => {
+    const text =
+      'A sample can expand when heated while retaining its mass. Density falls because mass is divided by a larger volume.';
+    const claim = 'Mass stays constant';
+    const clue =
+      'Compare the amount of matter with the space it occupies. How can mass stay constant while volume increases?';
+    const explanation =
+      'The same mass occupies a larger volume, so density falls.';
+    const prompts: string[] = [];
+    const env = setup(async function* (opts) {
+      const prompt = opts.messages[0].content;
+      prompts.push(prompt);
+      const source = prompt.match(/\[(E-[a-f0-9]{12})\]\nA sample/)?.[1];
+      const analysis = {
+        intent: 'confusion',
+        answerForm: 'no_attempt',
+        claim: '',
+        reasoning: '',
+        stance: 'question',
+        certainty: 'unclear',
+        claimedCalculation: false,
+        correctPart: '',
+        incorrectPart: '',
+        missingPart: '',
+        confusionTarget: '',
+      };
+      yield JSON.stringify(
+        [
+          {
+            kind: 'ask',
+            question: 'How are mass and volume related to density?',
+          },
+          {
+            kind: 'insufficient',
+            analysis,
+            question: 'What did the textbook say?',
+          },
+          {
+            kind: 'hint',
+            evidence: claim,
+            question: clue,
+            analysis: {
+              ...analysis,
+              claim,
+              correctPart: claim,
+              answerForm: 'mixed_response',
+              stance: 'assertion',
+              certainty: 'asserted',
+              confusionTarget: 'compatibility',
+            },
+          },
+          { kind: 'direct', resolved: true, source, explanation },
+        ][prompts.length - 1],
+      );
+    });
+    jest.mocked(env.knowledge.getRelease).mockImplementation(async (id) => ({
+      id,
+      courseId: COURSE_ID,
+      versionTag: 'v1',
+      pages: [{ title: 'Physics', contentMd: text }],
+    }));
+    const send = socraticChat(env.service, 'portal');
+    await send('Explain density changes during heating.');
+    const hint = await send(
+      claim + ', but volume increases. Can both be true?',
+    );
+    expect(hint.text).toContain(claim);
+    expect(hint.text).toContain(clue);
+    expect(hint.trace).toBeTruthy();
+    expect(prompts[1]).toContain('two observations');
+    expect(prompts[2]).toContain('Separate observations');
+    expect(prompts[2]).not.toContain('What did the textbook say?');
+    expect(env.write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      action: 'hint',
+      decision: 'partial',
+      failure: 'overlooked_claim',
+      recovery: 'recovered',
+    });
+    const done = await send('I still do not understand');
+    expect(done.text).toBe(explanation);
+    expect(env.write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      action: 'conclude',
+      outcome: 'explained',
+      sourceCheck: 'id',
+    });
+    expect(prompts).toHaveLength(4);
+  });
+
+  it.each(['goal_mismatch', 'repeated_question'])(
+    'rechecks %s without spending the learner turn before a sourced conclusion',
+    async (failure) => {
+      const definition =
+        'Diffusion is the net movement down a concentration gradient.';
+      const claim = 'Particles spread from higher to lower concentration';
+      const prompts: string[] = [];
+      const env = setup(async function* (opts) {
+        const prompt = opts.messages[0].content;
+        const source = prompt.match(/\[(E-[a-f0-9]{12})\]\nDiffusion/)?.[1];
+        prompts.push(prompt);
+        const analysis = {
+          intent: 'answer',
+          answerForm: 'conceptual_reasoning',
+          stance: 'assertion',
+          certainty: 'asserted',
+          claim,
+          reasoning: claim,
+          correctPart: claim,
+          incorrectPart: '',
+          missingPart: '',
+          confusionTarget: '',
+          claimedCalculation: false,
+        };
+        const first = 'Which way do particles spread?';
+        const repeated = 'Think of dye in water. ' + first;
+        yield JSON.stringify(
+          [
+            { kind: 'ask', question: first },
+            {
+              kind: 'partial',
+              goalStatus: 'met',
+              analysis,
+              evidence: claim,
+              question:
+                failure === 'repeated_question'
+                  ? repeated
+                  : 'Who discovered diffusion?',
+            },
+            {
+              kind: 'correct',
+              goalStatus: 'met',
+              analysis,
+              evidence: claim,
+              resolved: true,
+              explanation: definition,
+              source,
+            },
+          ][prompts.length - 1],
+        );
+      });
+      jest.mocked(env.knowledge.getRelease).mockImplementation(async (id) => ({
+        id,
+        courseId: COURSE_ID,
+        versionTag: 'v1',
+        pages: [{ title: 'Physics', contentMd: definition }],
+      }));
+      const send = socraticChat(env.service, 'portal');
+      expect((await send('What is diffusion?')).trace).toBeTruthy();
+      const reply = await send(claim);
+      expect(reply.text).toContain(definition);
+      expect(reply.text).not.toContain('?');
+      expect(reply.trace).toBeUndefined();
+      expect(prompts).toHaveLength(3);
+      expect(prompts[1]).toContain('For this meaning question');
+      expect(env.write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+        failure,
+        recovery: 'recovered',
+        action: 'conclude',
+        decision: 'correct',
+        retrySourceCheck: 'id',
+      });
+    },
+  );
+
+  it('confirms a pending step using only a source ID provided in this prompt', async () => {
+    const definition = 'Evaporation carries energy away from a liquid.';
+    let count = 0;
+    const env = setup(async function* (opts) {
+      const prompt = opts.messages[0].content;
+      const id = prompt.match(/\[(E-[a-f0-9]{12})\]\nEvaporation/)?.[1];
+      expect(id).toBeDefined();
+      count++;
+      yield JSON.stringify(
+        count === 1
+          ? { kind: 'ask', question: 'What changes as water evaporates?' }
+          : count === 2
+            ? { kind: 'hint', question: 'Which particles escape the surface?' }
+            : {
+                kind: 'direct',
+                source: count === 3 ? 'E-unknown' : id,
+                explanation: definition,
+                resolved: true,
+              },
+      );
+    });
+    jest.mocked(env.knowledge.getRelease).mockImplementation(async (id) => ({
+      id,
+      courseId: COURSE_ID,
+      versionTag: 'v1',
+      pages: [{ title: 'Physics', contentMd: definition }],
+    }));
+    const send = socraticChat(env.service, 'portal');
+    expect((await send('Explain evaporation')).trace).toBeTruthy();
+    expect((await send('Hint')).text).toContain('Which particles escape');
+    expect((await send('Tell me the answer')).text).toBe(definition);
+    expect(count).toBe(4);
+    expect(env.write.mock.calls.at(-1)?.[0].socratic).toMatchObject({
+      failure: 'source_not_found',
+      sourceCheck: 'unknown_source_id',
+      recovery: 'recovered',
+      retrySourceCheck: 'id',
+      action: 'conclude',
+    });
+  });
+
+  it('never reveals a rejected draft, grants credit or calls a third time', async () => {
+    let calls = 0;
+    const env = setup(async function* () {
+      ++calls;
+      yield calls === 1 ? invalid : 'private malformed response';
+    });
+    const result = await socraticChat(env.service, 'portal')(question);
+    expect(calls).toBe(2);
+    expect(result.text).toBe('这次没能核实这一步，进度已保留，请重试。');
+    expect(result.trace).toBeUndefined();
+    expect(env.entryOf().socratic).toMatchObject({
+      action: 'decision_unavailable',
+      failure: 'invalid_analysis',
+      retryFailure: 'invalid_json',
+      recovery: 'failed',
+    });
+    expect(JSON.stringify(env.entryOf())).not.toContain('private malformed');
+  });
+
+  it('does not deliver a partial second response, even if it parses', async () => {
+    let calls = 0;
+    const env = setup(async function* (opts) {
+      ++calls;
+      yield calls === 1 ? invalid : valid;
+      opts.onEvent?.({
+        type: 'finish',
+        reason: calls === 1 ? 'stop' : 'length',
+      });
+    });
+    const result = await socraticChat(env.service, 'portal')(question);
+    expect(result.text).toContain('没能核实');
+    expect(result.trace).toBeUndefined();
+    expect(env.entryOf().socratic?.recovery).toBe('failed');
+  });
+
+  it('keeps the pending question if the recovery provider times out', async () => {
+    let calls = 0;
+    const env = setup(async function* () {
+      calls++;
+      if (calls === 3) throw new LlmTimeoutError('response_headers');
+      if (calls === 4) yield '{"kind":"summary"}';
+      else yield calls === 1 ? valid : '{';
+    });
+    const send = socraticChat(env.service, 'portal');
+    await send(question);
+    const failed = await send('我还是不明白');
+    expect(failed.text).toContain('没能核实');
+    expect(failed.trace).toBeTruthy();
+    expect(env.write.mock.calls[1][0].socratic).toMatchObject({
+      action: 'decision_unavailable',
+      failure: 'invalid_json',
+      recovery: 'provider_error',
+      retryError: 'timeout',
+    });
+    expect((await send('请总结学习进度')).text).toContain(onTopic);
+    expect(calls).toBe(4);
+  });
+
+  it('cancels repair with the original turn without delivering or saving it', async () => {
+    const controller = new AbortController();
+    const done = jest.fn();
+    let calls = 0;
+    const env = setup(async function* () {
+      if (++calls === 2) controller.abort();
+      yield calls === 1 ? invalid : valid;
+    });
+    await expect(
+      collect(
+        env.service.streamLearnerChat(
+          {
+            message: question,
+            mode: 'SOCRATIC',
+            locale: 'zh-CN',
+            externalCourseId: 'history',
+            userId: 'student',
+            conversationId: 'cancel',
+            history: [],
+          },
+          controller.signal,
+          done,
+        ),
+      ),
+    ).rejects.toBeDefined();
+    expect(calls).toBe(2);
+    expect(done).not.toHaveBeenCalled();
+  });
+});
+
+it.each([
+  ['portal', false],
+  ['backoffice', false],
+  ['portal', true],
+] as const)(
+  'M02 guides a definition without cards and explains only the second miss on %s (regenerate=%s)',
+  async (channel, regenerate) => {
     const definition = 'A state space is the set of possible states.';
     const prompt =
       'How could you describe together every reading a thermometer could have?';
@@ -305,6 +1207,7 @@ it.each(['portal', 'backoffice'])(
       { kind: 'hint', question: hint, explanation: definition },
       { kind: 'summary' },
       { kind: 'unavailable' },
+      { kind: 'unavailable' }, // Failed repair must not spend another learner turn.
       {
         kind: 'direct',
         explanation: definition,
@@ -345,15 +1248,19 @@ it.each(['portal', 'backoffice'])(
       }),
     );
     expect(first.trace).toBeTruthy();
-    expect((await send('Hint')).text).toBe(
+    const deliveredHint = await send('Hint', regenerate);
+    expect(deliveredHint.trace).toBeTruthy();
+    expect(deliveredHint.text).toBe(
       'Let’s break this into a smaller step.\n\n' + hint,
     );
     expect((await send('What books do you recommend?')).text).not.toContain(
       bookReason,
     );
     expect((await send('Summarize our progress')).text).toContain(prompt);
-    expect((await send('Tell me')).text).toContain('could not verify');
-    expect(await send('Tell me')).toEqual({
+    const rejected = await send('Tell me', regenerate);
+    expect(rejected.text).toContain('could not verify');
+    expect(rejected.trace).toBeTruthy();
+    expect(await send('Tell me', regenerate)).toEqual({
       text: definition,
       trace: undefined,
     });
@@ -644,6 +1551,29 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
       }),
     );
     expect(second).toBe(`Correct.\n\n${lowAnswer}\n\n${mediumQuestion}`);
+    if (channel === 'portal') {
+      // Replay against the same pre-answer history, then resume the returned card.
+      const regenerated = await collect(
+        service.streamLearnerChat(
+          {
+            message: testReply,
+            mode: 'SOCRATIC',
+            conversationId: 'chat-1',
+            history,
+            locale: 'en-GB',
+            regenerate: true,
+            externalCourseId: 'modeling-life',
+            userId: 'student',
+          },
+          undefined,
+          (runtime) => {
+            mediumTrace = runtime.socraticTrace;
+          },
+        ),
+      );
+      expect(regenerated).toBe(second);
+      expect(mediumTrace).toBeTruthy();
+    }
     const gradedHistory = [
       ...history,
       { role: 'user' as const, content: testReply },
@@ -694,9 +1624,7 @@ it('continues an approved Socratic exercise on Portal and Backoffice using compl
           { role: 'assistant', content: 'Lecture answer' },
         ]),
       ),
-    ).toBe(
-      'Let’s identify the key conditions, then work through the reasoning.\n\nWhat observation could you use?',
-    );
+    ).toBe('What observation could you use?');
     const onAbort = jest.fn();
     const interrupted = send(statement, [], onAbort);
     await interrupted.next();
@@ -745,6 +1673,7 @@ describe('Backoffice Lecture teaching priorities', () => {
     citeWiki = false,
     localize?: (source: string) => string,
     generationFailure?: Error,
+    supplement?: string[],
   ) {
     const card = (
       cardId: string,
@@ -808,6 +1737,12 @@ describe('Backoffice Lecture teaching priorities', () => {
         },
       });
     const decisions: string[] = [];
+    const assessments: Record<string, unknown>[] = [];
+    const coverageVerdict = jest.fn<
+      Record<string, unknown> | null | undefined,
+      []
+    >();
+    const generationSettings: Partial<LlmStreamOptions>[] = [];
     const prompts: LlmStreamOptions['messages'][] = [];
     const translatedInputs: string[] = [];
     const searchTranslations: string[] = [];
@@ -840,6 +1775,13 @@ describe('Backoffice Lecture teaching priorities', () => {
             requiredRole?: string;
           };
           decisions.push(data.currentQuestion);
+          assessments.push(data);
+          const verdict = coverageVerdict();
+          if (verdict === null) return;
+          if (verdict) {
+            yield JSON.stringify(verdict);
+            return;
+          }
           if (
             /what is state variable|什么是状态变量/iu.test(data.currentQuestion)
           ) {
@@ -895,8 +1837,17 @@ describe('Backoffice Lecture teaching priorities', () => {
           });
           return;
         }
+        generationSettings.push({
+          reasoningEnabled: opts.reasoningEnabled,
+          reasoningEffort: opts.reasoningEffort,
+          maxOutputTokens: opts.maxOutputTokens,
+        });
         prompts.push(opts.messages);
         if (generationFailure) throw generationFailure;
+        if (supplement) {
+          yield* supplement;
+          return;
+        }
         yield opts.messages[0].content.includes(
           'The same path can be travelled in 5 years or in 10 years.',
         )
@@ -940,6 +1891,9 @@ describe('Backoffice Lecture teaching priorities', () => {
       ask,
       recall,
       decisions,
+      assessments,
+      coverageVerdict,
+      generationSettings,
       prompts,
       translatedInputs,
       searchTranslations,
@@ -996,7 +1950,27 @@ describe('Backoffice Lecture teaching priorities', () => {
     expect(env.knowledge.retrieveChunks).not.toHaveBeenCalled();
     const different =
       'Can two systems follow the same path at different speeds if the speed is fixed at 3 m/s?';
-    expect(await env.ask(different)).toBe(wikiAnswer);
+    const shown = await env.ask(different);
+    expect(shown).toBe(wikiAnswer);
+    // V1.2 freezes the pre-change business payloads, including the model requests.
+    const routing = env.write.mock.lastCall?.[0].teaching?.orderedLecture;
+    const business = JSON.stringify(
+      [
+        paraphrase,
+        different,
+        shown,
+        env.recall.mock.calls,
+        jest.mocked(env.knowledge.retrieveChunks).mock.calls,
+        env.prompts,
+        env.generationSettings,
+        routing,
+      ],
+      (name, value: unknown) =>
+        ['durationMs', 'firstContentMs'].includes(name) ? 0 : value,
+    );
+    expect(createHash('sha256').update(business).digest('hex')).toBe(
+      '8afc81f90408ad147088c2e80ef7540e0a5007ce50933b64718d811507a603e5',
+    );
     expect(env.decisions).toEqual([paraphrase, different]);
     expect(env.write.mock.lastCall?.[0].teaching?.orderedLecture).toMatchObject(
       { matches: [], gapCount: 1, wiki: 'used' },
@@ -1089,6 +2063,182 @@ describe('Backoffice Lecture teaching priorities', () => {
       gapCount: 1,
       wiki: 'used',
     });
+  });
+
+  it('removes a streamed copy of an approved paragraph before either entry displays it', async () => {
+    for (const entry of ['backoffice', 'portal'] as const) {
+      const env = fixture(false, undefined, undefined, [
+        state.slice(0, 9),
+        state.slice(9) + '\n',
+        '\n' + wikiAnswer,
+      ]);
+      const result = await parityTurn(
+        env,
+        entry,
+        'What is a state? ' + wikiAsk,
+      );
+      expect(result.reply).toBe(state + '\n\n' + wikiAnswer);
+    }
+  });
+
+  it('keeps an implicit continuation in the coverage decision and Wiki search', async () => {
+    const env = fixture();
+    const first = await parityTurn(env, 'backoffice', alias);
+    const next = 'Would that same explanation apply to a pendulum?';
+    const result = await parityTurn(env, 'backoffice', next, [
+      { role: 'user', content: alias },
+      {
+        role: 'assistant',
+        content: first.reply,
+        lectureTrace: first.lectureTrace,
+      },
+    ]);
+    expect(env.assessments.at(-1)).toMatchObject({
+      currentQuestion: next,
+      previousQuestion: alias,
+    });
+    const lookup = jest.mocked(env.knowledge.retrieveChunks).mock.lastCall?.[1];
+    expect(lookup).toContain(alias);
+    expect(lookup).toContain(next);
+    expect(env.prompts.at(-1)?.at(-1)?.content).toBe(next);
+    expect(result.teaching?.orderedLecture).toMatchObject({
+      matches: [],
+      decisions: [{ status: 'coverage_unconfirmed' }],
+      wiki: 'used',
+    });
+    expect(env.prompts.at(-1)?.[0].content).not.toContain(answer);
+  });
+
+  it.each(['backoffice', 'portal'] as const)(
+    'uses a verified excerpt for a changed setting without displaying it as a complete answer on %s',
+    async (entry) => {
+      const generated = 'Compare the elapsed times over the same lap.';
+      const env = fixture(false, undefined, undefined, [generated]);
+      const previous =
+        'Why can two cars on the same road have different speeds?';
+      const next = 'Would that same explanation work for runners on a track?';
+      const excerpt = 'The shape alone does not determine speed.';
+      env.coverageVerdict.mockReturnValueOnce({
+        cardId: 'speed',
+        conditionsMatch: true,
+        coverage: 'partial',
+        continuation: 'changed_conditions',
+        scope: next,
+        missingRequirements: [],
+        support: [
+          {
+            cardId: 'speed',
+            part: 'runners on a track',
+            need: 'reason',
+            provides: 'reason',
+            excerpts: [excerpt],
+            usage: 'supporting_evidence',
+          },
+        ],
+        remainingRequirements: [
+          {
+            type: 'comparison',
+            anchor: 'that same explanation',
+            context: 'previous_question',
+          },
+        ],
+      });
+      const result = await parityTurn(env, entry, next, [
+        { role: 'user', content: previous },
+        { role: 'assistant', content: 'The cars may take different times.' },
+      ]);
+      expect(env.decisions).toEqual([next]);
+      expect(env.knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
+      const query = jest.mocked(env.knowledge.retrieveChunks).mock
+        .lastCall?.[1];
+      expect(query).toContain(previous);
+      expect(query).toContain(next);
+      expect(env.prompts).toHaveLength(1);
+      const system = env.prompts[0][0].content;
+      expect(system).toContain(excerpt);
+      expect(system).not.toContain('The same path can be travelled in 5 years');
+      expect(result.reply).toBe(generated);
+      expect(result.teaching?.orderedLecture).toMatchObject({
+        supportingEvidenceIds: ['speed'],
+        wiki: 'used',
+      });
+    },
+  );
+
+  it('limits Flash reasoning changes to the verdict and logs an empty decision before Wiki fallback', async () => {
+    const env = fixture(false, undefined, undefined, ['Course explanation.']);
+    const model = 'deepseek/deepseek-v4.1-flash';
+    (env.configs.resolveRuntime as jest.Mock).mockResolvedValue({
+      model,
+      provider: 'openrouter',
+      apiKey: 'unused',
+      baseUrl: 'https://example.invalid',
+    });
+    env.coverageVerdict.mockReturnValueOnce(null);
+    const result = await parityTurn(
+      env,
+      'backoffice',
+      'Would that same explanation work for runners on a track?',
+      [
+        { role: 'user', content: 'Why can two cars have different speeds?' },
+        { role: 'assistant', content: 'They may take different times.' },
+      ],
+    );
+    expect(env.decisions).toHaveLength(1);
+    expect(result.teaching?.orderedLecture).toMatchObject({
+      decisions: [
+        {
+          model,
+          reasoningEnabled: false,
+          status: 'invalid_verdict',
+          failureReason: 'empty_content',
+          contentChars: 0,
+        },
+      ],
+      supportingEvidenceIds: [],
+      matches: [],
+      wiki: 'used',
+    });
+    expect(env.generationSettings).toEqual([
+      {
+        reasoningEnabled: undefined,
+        reasoningEffort: 'low',
+        maxOutputTokens: 8192,
+      },
+    ]);
+    expect(result.reply).toContain('Course explanation.');
+  });
+
+  it('records why a fabricated excerpt was rejected without passing it to the answer model', async () => {
+    const env = fixture();
+    const message = 'Could I estimate speed from a drawing of the route?';
+    const fabricated = 'The curve always gives an exact speed.';
+    env.coverageVerdict.mockReturnValueOnce({
+      cardId: 'speed',
+      conditionsMatch: true,
+      coverage: 'full',
+      missingRequirements: [],
+      support: [
+        {
+          part: message,
+          need: 'fact',
+          provides: 'fact',
+          excerpts: [fabricated],
+        },
+      ],
+    });
+    const result = await parityTurn(env, 'backoffice', message);
+    expect(result.teaching?.orderedLecture).toMatchObject({
+      matches: [],
+      decisions: [{ status: 'unsupported_evidence' }],
+      wiki: 'used',
+    });
+    expect(JSON.stringify(result.teaching?.orderedLecture)).not.toContain(
+      fabricated,
+    );
+    expect(env.prompts[0][0].content).not.toContain(fabricated);
+    expect(env.prompts[0][0].content).not.toContain(answer);
+    expect(result.reply).toBe(wikiAnswer);
   });
 
   it('preserves a published answer when Wiki does not return evidence', async () => {
@@ -1432,9 +2582,21 @@ describe('Backoffice Lecture teaching priorities', () => {
       ).toContain('Which part');
       expect(env.knowledge.retrieveChunks).not.toHaveBeenCalled();
       expect(env.prompts).toHaveLength(1);
+      const routing = mixed.teaching?.orderedLecture;
+      const decisions = routing?.decisions?.map(
+        ({ durationMs, firstContentMs, ...decision }) => {
+          expect(Number.isFinite(durationMs)).toBe(true);
+          expect(durationMs).toBeGreaterThanOrEqual(0);
+          expect(firstContentMs).toBeGreaterThanOrEqual(0);
+          expect(firstContentMs).toBeLessThanOrEqual(durationMs);
+          expect(decision.contentChars).toBeGreaterThan(0);
+          return decision;
+        },
+      );
+      expect(decisions).toHaveLength(1);
       return [
         mixed.reply,
-        mixed.teaching?.orderedLecture,
+        { ...routing, decisions },
         speedSource.reply,
         allSources.reply,
         ambiguous.reply,
@@ -1457,6 +2619,7 @@ describe('Backoffice Lecture teaching priorities', () => {
       { role: 'user', content: 'Can you guide me?' },
       { role: 'assistant', content: 'What do you already know?' },
     ];
+    const adminStart = env.prompts.length;
     const admin = await parityTurn(
       env,
       'backoffice',
@@ -1464,9 +2627,13 @@ describe('Backoffice Lecture teaching priorities', () => {
       history,
       'SOCRATIC',
     );
+    const learnerStart = env.prompts.length;
     const learner = await parityTurn(env, 'portal', alias, history, 'SOCRATIC');
     expect(admin.reply).toBe(learner.reply);
-    expect(env.prompts.at(-1)).toEqual(env.prompts.at(-2));
+    const adminPrompts = env.prompts.slice(adminStart, learnerStart);
+    expect(adminPrompts).toHaveLength(2);
+    expect(env.prompts.slice(learnerStart)).toEqual(adminPrompts);
+    expect(adminPrompts[1][0].content).toContain(adminPrompts[0][0].content);
     expect(learner.teaching?.orderedLecture).toBeUndefined();
   });
 
@@ -1512,12 +2679,278 @@ describe('Backoffice Lecture teaching priorities', () => {
     expect(env.prompts[0].at(-1)).toEqual({ role: 'user', content: wikiAsk });
   });
 
+  function missingDateFixture(response = ['Yes, by 1721 [2].']) {
+    const env = fixture(false, undefined, undefined, response);
+    const dates = 'The Enlightenment extended from the 1680s to 1815.';
+    env.cards[0].approvedPayload = {
+      question: 'When did the Enlightenment happen?',
+      answerMd: dates,
+    };
+    env.publish();
+    const hits = [
+      'The Enlightenment began earlier.',
+      'Other ideas.',
+      'Other writers.',
+      'Other books.',
+      'Other events.',
+      'Montesquieu wrote _Persian Letters_ (1721).',
+    ];
+    const search = jest.mocked(env.knowledge.retrieveChunks);
+    search.mockResolvedValue(
+      hits.map((content) => ({
+        content,
+        pageId: 'p',
+        pageTitle: 'Study',
+        heading: null,
+        score: 0.5,
+        tokenCount: 12,
+      })),
+    );
+    env.coverageVerdict.mockReturnValueOnce({
+      bindings: [
+        {
+          questionPartId: 'Q1',
+          conditionStatus: 'matched',
+          cardId: 'speed',
+          evidenceIds: ['E1'],
+        },
+        { questionPartId: 'Q2', conditionStatus: 'missing_fact' },
+        { questionPartId: 'Q3', conditionStatus: 'missing_fact' },
+      ],
+    });
+    return { env, search, dates, hits };
+  }
+
+  it.each(['portal', 'backoffice'] as const)(
+    'keeps the sixth Wiki hit for a missing fact alongside professor dates on %s',
+    async (entry) => {
+      const { env, search, dates, hits } = missingDateFixture([
+        'Yes. The Enlightenment began in the 1680s [6]. The book appeared in 1721 [2].',
+      ]);
+      const question =
+        'Had the Enlightenment already begun by the time the Persian Letters were published?';
+      const { reply } = await parityTurn(env, entry, question);
+      expect(reply).toContain('1721 [2]');
+      expect(reply).toContain('[1] Professor Q&A');
+      expect(reply).toContain('[2] Study');
+      expect(env.entryOf().retrieval?.factStatus).toBe('supported');
+      expect(env.prompts).toHaveLength(1);
+      const system = env.prompts[0][0].content;
+      expect(system).toContain(dates);
+      expect(system).toContain(hits[0]);
+      expect(system).toContain(hits[5]);
+      expect(system).toContain('"status":"supported"');
+      expect(system).toContain('"wikiReference":2');
+      expect(system).not.toContain(hits[4]);
+      expect(search).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['budget', 'failed'] as const)(
+    'preserves the primary Wiki and professor answers on optional fact lookup %s',
+    async (outcome) => {
+      const { env, search, hits, dates } = missingDateFixture();
+      const remaining = jest
+        .spyOn(LearnerChatBudget.prototype, 'remainingMs', 'get')
+        .mockReturnValue(outcome === 'budget' ? 44000 : 80000);
+      search
+        .mockResolvedValueOnce([
+          {
+            content: hits[0],
+            pageTitle: 'Study',
+            heading: null,
+            score: 0.5,
+            tokenCount: 12,
+          },
+        ])
+        .mockRejectedValueOnce(new Error('Optional lookup unavailable'));
+      const request =
+        'Did the Age of Reason begin with the fall of the Bastille?';
+      try {
+        await parityTurn(env, 'portal', request);
+        expect(env.entryOf().retrieval?.factLookup).toBe(outcome);
+        expect(env.entryOf().retrieval?.factStatus).toBe('unavailable');
+        expect(env.prompts[0][0].content).toContain('"status":"unavailable"');
+        expect(search.mock.calls.map((call) => call.slice(0, 2))).toEqual(
+          outcome === 'budget'
+            ? [[TEST_RELEASE, request]]
+            : [
+                [TEST_RELEASE, request],
+                [TEST_RELEASE, 'Bastille'],
+              ],
+        );
+        expect(env.prompts[0][0].content).toContain(hits[0]);
+        expect(env.prompts[0][0].content).toContain(dates);
+      } finally {
+        remaining.mockRestore();
+      }
+    },
+  );
+
+  it.each(['portal', 'backoffice'] as const)(
+    'does not stream a missing date or a verdict from unrelated evidence on %s',
+    async (entry) => {
+      const { env, search, dates } = missingDateFixture([
+        'No. The Bastille fell in July 17',
+        '89 [1]. The evidence is limited.',
+      ]);
+      search
+        .mockResolvedValueOnce([
+          {
+            content: 'The French Revolution began in 1789.',
+            pageTitle: 'Study',
+            heading: null,
+            score: 0.5,
+            tokenCount: 12,
+          },
+        ])
+        .mockResolvedValueOnce([]);
+      const { reply } = await parityTurn(
+        env,
+        entry,
+        'Did the Age of Reason begin with the fall of the Bastille?',
+      );
+      expect(reply).not.toMatch(/1789|July|^No\b|Study/iu);
+      expect(reply).toContain(dates);
+      expect(reply).toContain('Bastille');
+      expect(reply).toContain('Professor Q&A');
+      expect(env.entryOf().retrieval?.factStatus).toBe('not_found');
+      expect(env.prompts[0][0].content).toContain('"status":"not_found"');
+      expect(env.prompts).toHaveLength(1);
+      expect(env.assessments).toHaveLength(1);
+      expect(search).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['portal', 'backoffice'] as const)(
+    'retains verified dates alongside cited Wiki evidence and traces only used passages on %s',
+    async (entry) => {
+      const original =
+        'I keep seeing the Enlightenment described as an eighteenth-century movement. Is 1789 a sensible date for its beginning?';
+      const dates =
+        'The Enlightenment extended from the 1680s to 1815. Some trace its start to 1637.';
+      const title = 'When did the Enlightenment happen?';
+      const env = fixture(false, undefined, undefined, [
+        'Earlier, from the 1680s to 1815, or even 1637 [4]. Revolution [3][1].',
+        '\n\n**Sources**: [2] Not actually used',
+      ]);
+      env.cards[0].approvedPayload = { question: title, answerMd: dates };
+      env.publish();
+      jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue(
+        ['First passage.', 'Uncited passage.', 'Third passage.'].map(
+          (content) => ({
+            content,
+            pageId: 'p',
+            pageTitle: 'Study',
+            heading: null,
+            score: 1,
+            tokenCount: 8,
+          }),
+        ),
+      );
+      env.coverageVerdict.mockReturnValueOnce({
+        cardId: 'speed',
+        coverage: 'partial',
+        conditionsMatch: true,
+        equivalent: false,
+        missingRequirements: [],
+        support: [
+          {
+            questionPartId: 'Q1',
+            cardId: 'speed',
+            evidenceIds: ['E1', 'E2'],
+            need: 'criterion',
+            provides: 'fact',
+            usage: 'supporting_evidence',
+          },
+        ],
+        remainingRequirements: [
+          {
+            questionPartId: 'Q1',
+            type: 'conclusion',
+            context: 'current_question',
+          },
+        ],
+      });
+      const result = await parityTurn(env, entry, original);
+      const system = env.prompts[0][0].content;
+      expect(system).toContain(
+        'The Enlightenment extended from the 1680s to 1815.',
+      );
+      expect(system).toContain('Some trace its start to 1637.');
+      expect(system).toContain('[4] Professor Q&A — ' + title);
+      expect(result.reply).toBe(
+        'Earlier, from the 1680s to 1815, or even 1637 [1]. Revolution [2].\n\nSources\n[1] Professor Q&A — ' +
+          title +
+          '\n[2] Study',
+      );
+      const history: ChatStreamDto['history'] = [
+        { role: 'user', content: original },
+        {
+          role: 'assistant',
+          content: result.reply,
+          lectureTrace: result.lectureTrace,
+        },
+      ];
+      const source = await parityTurn(
+        env,
+        entry,
+        'What is the source?',
+        history,
+      );
+      expect(source.reply).toContain('Professor QA · ' + title);
+      expect(source.reply.match(/Course material · Study/g)).toHaveLength(1);
+      const quote = await parityTurn(
+        env,
+        entry,
+        'Please quote the lecture notes',
+        history,
+      );
+      expect(quote.reply).toBe(
+        'First passage.\n\nThird passage.\n\nCourse material · Study',
+      );
+      expect(env.prompts).toHaveLength(1);
+    },
+  );
+
+  it.each(['backoffice', 'portal'] as const)(
+    'uses one fresh retrieval scope per %s answer for QA and Wiki',
+    async (entry) => {
+      const env = fixture(true);
+      const create = jest.fn(() => ({
+        retrieveProfessorQa: jest.fn().mockResolvedValue({
+          status: 'ready',
+          cardIds: [],
+        }),
+        retrieveChunks: jest.fn(
+          env.knowledge.retrieveChunks.bind(env.knowledge),
+        ),
+      }));
+      env.knowledge.forTutorTurn = create;
+      for (let i = 0; i < 2; i++) {
+        const result = await parityTurn(env, entry, wikiAsk);
+        expect(result.reply).toContain(wikiAnswer);
+        expect(create).toHaveBeenCalledTimes(i + 1);
+        const scope = create.mock.results[i].value as ReturnType<typeof create>;
+        expect(scope.retrieveProfessorQa).toHaveBeenCalled();
+        expect(scope.retrieveChunks).toHaveBeenCalled();
+      }
+      expect(env.recall).not.toHaveBeenCalled();
+    },
+  );
+
   it('quotes the original cited Wiki passage on either entry', async () => {
     for (const entry of ['backoffice', 'portal'] as const) {
       const env = fixture(true);
       const mixed = 'What is a state? ' + wikiAsk;
       const first = await parityTurn(env, entry, mixed);
-      expect(first.reply).toBe([state, wikiAnswer + ' [1]'].join('\n\n'));
+      expect(first.reply).toBe(
+        [
+          state,
+          wikiAnswer + ' [1]',
+          'Sources\n[1] Modeling Life — State variables',
+        ].join('\n\n'),
+      );
       const history: ChatStreamDto['history'] = [
         { role: 'user', content: mixed },
         {
@@ -1791,6 +3224,97 @@ async function collect(gen: AsyncGenerator<string>): Promise<string> {
 }
 
 describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
+  it.each([true, false])(
+    'numbers only cited pages in first-use order, model footer=%s',
+    async (footer) => {
+      const env = setup(async function* () {
+        yield* 'Before 1789 [3][4]. Earlier still [1, 5]. False [999].';
+        if (footer)
+          yield* '\n\nSources\n[1] Wrong\n[3] Duplicate\n[4] Duplicate\n[5] Duplicate';
+      });
+      jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue(
+        [1, 2, 3, 4, 5].map((n) => ({
+          pageId: 'lecture-5',
+          pageTitle: 'The Enlightenment',
+          heading: null,
+          content: 'Passage ' + n,
+          tokenCount: 12,
+          score: 0.9,
+        })),
+      );
+      const response = await portalAsk(env)(
+        'Is 1789 a sensible date for its beginning?',
+      );
+      expect(response).toBe(
+        'Before 1789 [1]. Earlier still [1]. False.\n\nSources\n[1] The Enlightenment',
+      );
+      expect(env.entryOf().evidence?.sources).toHaveLength(5);
+    },
+  );
+
+  it.each([
+    '**Sources**: [2] Wrong',
+    '来源：[2] 伪造',
+    '### Sources\n[2] Wrong',
+  ])(
+    'suppresses split model footer %s and retains bracketed title text',
+    async (footer) => {
+      const env = setup(async function* () {
+        yield* 'Two passages [1] [2].\n\n' + footer;
+      });
+      jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue(
+        ['Early', 'Late'].map((content) => ({
+          pageId: 'p',
+          pageTitle: 'Study [2] Notes',
+          heading: null,
+          content,
+          tokenCount: 12,
+          score: 1,
+        })),
+      );
+      expect(await portalAsk(env)('Explain the chronology.')).toBe(
+        'Two passages [1].\n\nSources\n[1] Study ［2］ Notes',
+      );
+    },
+  );
+
+  it('lists the same cited page once when the question also requests sources', async () => {
+    const env = setup(async function* () {
+      yield 'An earlier event [1].';
+    });
+    jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue([
+      {
+        pageId: 'p',
+        pageTitle: 'Study',
+        heading: null,
+        content: 'Earlier.',
+        tokenCount: 8,
+        score: 1,
+      },
+    ]);
+    expect(
+      await portalAsk(env)('Explain the chronology? What is the source?'),
+    ).toBe('An earlier event [1].\n\nSources\n[1] Study');
+  });
+
+  it('keeps distinct pages and sections; protects math, code and links across stream boundaries', async () => {
+    const env = setup(async function* () {
+      yield* 'See [S2, 3][2]. Use $[2,3]$ and \x60[3]\x60 or [2](https://example.org).\n\nThen [1].';
+    });
+    jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue(
+      ['a', 'b', 'b'].map((pageId, i) => ({
+        pageId,
+        pageTitle: 'Study',
+        heading: i === 2 ? 'Time' : null,
+        content: 'Claim ' + i,
+        score: 1,
+        tokenCount: 3,
+      })),
+    );
+    expect(await portalAsk(env)('Please explain the chronology.')).toBe(
+      'See [1, 2]. Use $[2,3]$ and \x60[3]\x60 or [2](https://example.org).\n\nThen [3].\n\nSources\n[1] Study\n[2] Study — Time\n[3] Study',
+    );
+  });
   it('uses only an unambiguous published number and preserves ordinary searches', () => {
     const pages = [
       {
@@ -1997,13 +3521,305 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       'Notes',
     ]);
   });
+  it.each([true, false, 'error'] as const)(
+    'keeps the relevant sixth Wiki image summary with a four-item budget (available %s)',
+    async (available) => {
+      const prompts: string[] = [];
+      const hasImage = jest.fn();
+      if (available === 'error') hasImage.mockRejectedValue(new Error('I/O'));
+      else hasImage.mockResolvedValue(available);
+      const env = setup(
+        async function* (opts) {
+          prompts.push(opts.messages[0].content);
+          yield 'They landed at Calais.\n\n[[ref:image-5]]';
+        },
+        undefined,
+        hasImage,
+      );
+      const cards = Array.from({ length: 7 }, (_, index) => {
+        const id = `image-${index}`;
+        const code = `E0${index}`;
+        const name = index === 5 ? 'The crossing' : `Portrait ${index}`;
+        const summary =
+          index === 5
+            ? 'Map of the passage from Dover to Calais.'
+            : `Portrait of passenger ${index}.`;
+        return {
+          cardId: id,
+          type: 'ref_obj',
+          conceptId: id,
+          topic: '*',
+          canonicalPoint: summary,
+          bilingual: {
+            conceptLabel: { zh: '', en: name },
+            summary: { zh: '', en: summary },
+            triggers: { zh: [], en: [] },
+          },
+          approvedPayload: {
+            code,
+            refObjects: [
+              {
+                id,
+                code,
+                label: `${code} · ${name}`,
+                kind: 'image',
+                value: `11111111-1111-4111-8111-11111111111${index}.png`,
+                requires: [],
+              },
+            ],
+          },
+          evidence: [],
+          useWhen: ['*'],
+          doNotUseWhen: [],
+          links: [],
+          priority: 10,
+          reviewerId: 'prof',
+        };
+      });
+      const snapshot = {
+        pages: [
+          {
+            id: 'lesson',
+            title: 'The voyage',
+            contentMd: cards
+              .slice(0, 6)
+              .map((card) => `[Exhibit](refobj:${card.cardId})`)
+              .join('\n'),
+          },
+        ],
+      };
+      const teachingPackage = compileTeachingPackage({
+        courseId: COURSE_ID,
+        releaseId: TEST_RELEASE,
+        snapshot,
+        authored: {
+          cards,
+          glossary: cards.map((card) => ({
+            conceptId: card.conceptId,
+            label: card.bilingual.conceptLabel,
+            aliases: { en: [], zh: [] },
+          })),
+        },
+      });
+      jest.mocked(env.knowledge.getRelease).mockResolvedValue({
+        id: TEST_RELEASE,
+        courseId: COURSE_ID,
+        versionTag: 'test',
+        ...snapshot,
+        teachingPackage,
+      });
+      const answer = await collect(
+        env.service.streamChat({
+          ...dto(),
+          message:
+            'Can I see the route map from Dover to Calais? Where did they land?',
+        }),
+      );
+      expect(prompts).toHaveLength(1);
+      const prompt = prompts[0];
+      expect(prompt).toContain(cards[5].canonicalPoint);
+      expect(prompt.match(/"kind":"image"/g)).toHaveLength(4);
+      expect(prompt).not.toContain('image-6');
+      expect(hasImage).toHaveBeenCalledTimes(1);
+      expect(answer).toContain('They landed at Calais.');
+      if (available === true) {
+        expect(prompt).toContain('[[ref:image-5]]');
+        expect(prompt).toContain('image with ID image-5 is available');
+        expect(answer).toContain('![E05 · The crossing]');
+      } else {
+        expect(prompt).not.toContain('[[ref:image-5]]');
+        expect(prompt).toContain('image with ID image-5 could not be loaded');
+        expect(env.entryOf().teaching?.imageRecovery).toMatchObject({
+          missingIds: available === false ? ['image-5'] : [],
+          failedIds: available === 'error' ? ['image-5'] : [],
+        });
+        expect(answer).not.toContain('![');
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'keeps the requested image with Professor coverage %s',
+    async (covered) => {
+      const question = 'How long did Ann and John correspond?';
+      const message = 'Show L2_E03. ' + question;
+      const fact = 'Ann and John corresponded for about ten years.';
+      const summary = 'A picture of two writers.';
+      const label = { en: 'The writers', zh: '' };
+      const card = {
+        conceptId: 'writers',
+        topic: '*',
+        canonicalPoint: summary,
+        evidence: [],
+        useWhen: ['*'],
+        doNotUseWhen: [],
+        links: [],
+        priority: 1,
+        reviewerId: 'teacher',
+        bilingual: {
+          conceptLabel: label,
+          summary: { en: summary, zh: '' },
+          triggers: { en: [], zh: [] },
+        },
+      };
+      const pages = [
+        {
+          id: 'lesson',
+          title: 'Lesson',
+          contentMd: '[Writers](refobj:portrait)\n' + 'x'.repeat(40000),
+        },
+      ];
+      const teachingPackage = compileTeachingPackage({
+        courseId: COURSE_ID,
+        releaseId: TEST_RELEASE,
+        snapshot: { pages },
+        authored: {
+          glossary: [
+            { conceptId: 'writers', label, aliases: { en: [], zh: [] } },
+          ],
+          cards: [
+            {
+              ...card,
+              cardId: 'portrait',
+              type: 'ref_obj',
+              approvedPayload: {
+                code: 'L2_E03',
+                refObjects: [
+                  {
+                    id: 'portrait',
+                    code: 'L2_E03',
+                    label: label.en,
+                    kind: 'image',
+                    value: '11111111-1111-4111-8111-111111111111.png',
+                    requires: [],
+                  },
+                ],
+              },
+            },
+            {
+              ...card,
+              cardId: 'letters',
+              type: 'professor_qa',
+              approvedPayload: {
+                question: 'Who exchanged letters?',
+                answerMd: fact,
+              },
+            },
+          ],
+        },
+      });
+      const assessed: string[] = [];
+      let prompt = '';
+      let student = '';
+      const env = setup(
+        async function* ({ messages }) {
+          if (
+            messages[0].content.includes('Select a single published answer')
+          ) {
+            const { currentQuestion } = JSON.parse(messages[1].content) as {
+              currentQuestion: string;
+            };
+            assessed.push(currentQuestion);
+            yield JSON.stringify(
+              covered
+                ? {
+                    cardId: 'letters',
+                    coverage: 'full',
+                    conditionsMatch: true,
+                    missingRequirements: [],
+                    support: [
+                      {
+                        part: currentQuestion,
+                        need: 'conclusion',
+                        provides: 'conclusion',
+                        excerpts: [fact],
+                      },
+                    ],
+                  }
+                : { coverage: 'none', missingRequirements: [currentQuestion] },
+            );
+            return;
+          }
+          prompt = messages[0].content;
+          student = messages.at(-1)?.content ?? '';
+          yield fact;
+        },
+        undefined,
+        jest.fn().mockResolvedValue(true),
+      );
+      jest.mocked(env.knowledge.getRelease).mockResolvedValue({
+        id: TEST_RELEASE,
+        courseId: COURSE_ID,
+        versionTag: 'test',
+        pages,
+        teachingPackage,
+      });
+      env.knowledge.retrieveProfessorQa = jest
+        .fn()
+        .mockResolvedValue({ status: 'ready', cardIds: ['letters'] });
+      const wiki = jest.mocked(env.knowledge.retrieveChunks).mockResolvedValue([
+        {
+          pageTitle: 'Lesson',
+          heading: null,
+          content: fact,
+          score: 1,
+          tokenCount: 12,
+        },
+      ]);
+      const ask = portalAsk(env);
+      let lectureTrace: string | undefined;
+      const answer = await collect(
+        env.service.streamLearnerChat(
+          {
+            externalCourseId: 'test-course',
+            message,
+            mode: 'LECTURE',
+            locale: 'en-GB',
+            history: covered
+              ? [
+                  { role: 'user', content: 'Which course is this?' },
+                  { role: 'assistant', content: 'History.' },
+                ]
+              : [],
+          },
+          undefined,
+          (runtime) => {
+            lectureTrace = runtime.lectureTrace;
+          },
+        ),
+      );
+      expect(assessed).toEqual([question]);
+      expect(wiki.mock.calls.map((call) => call[1])).toEqual(
+        covered ? [] : [question],
+      );
+      expect(prompt).toContain(fact);
+      expect(prompt).toContain(summary);
+      expect(student).toContain(message);
+      expect(answer).toContain(fact);
+      expect(answer).toContain('![The writers]');
+      if (covered) {
+        const source = await ask('What is the source?', [
+          { role: 'user', content: message },
+          { role: 'assistant', content: answer, lectureTrace },
+        ]);
+        expect(source).toContain('Who exchanged letters?');
+        expect(wiki).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it('grounds natural questions and successive image follow-ups in the active release', async () => {
     const prompts: string[] = [];
     let reply = '这里是讲解。';
-    const env = setup(async function* (opts) {
-      prompts.push(opts.messages[0].content);
-      for (const chunk of reply.split('|')) yield chunk;
-    });
+    const hasImage = jest.fn().mockResolvedValue(true);
+    const env = setup(
+      async function* (opts) {
+        prompts.push(opts.messages[0].content);
+        for (const chunk of reply.split('|')) yield chunk;
+      },
+      undefined,
+      hasImage,
+    );
     const cards = [
       [
         'coffee',
@@ -2120,11 +3936,57 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       { collect: collectCandidates },
     );
     expect(candidateTurn.trace.exhibitCandidateIds).toContain('coffee');
+    const translated = prepareReviewedLecture(
+      {
+        courseId: COURSE_ID,
+        id: TEST_RELEASE,
+        versionTag: 'test',
+        ...snapshot,
+        teachingPackage,
+      },
+      '请展示课程中的咖啡因饮料图。',
+      undefined,
+      undefined,
+      [],
+      'zh-CN',
+      { exhibitQuery: 'Show the picture of coffee state variables.' },
+    );
+    expect(translated.trace.exhibitCandidateIds).toEqual(['coffee']);
     expect(collectCandidates).toHaveBeenCalledWith(
       [expect.objectContaining({ cardId: 'coffee-qa' })],
       expect.any(String),
       [],
     );
+    for (const failure of [false, new Error('image store unavailable')]) {
+      if (failure === false) hasImage.mockResolvedValueOnce(false);
+      else hasImage.mockRejectedValueOnce(failure);
+      const missing = await collect(
+        env.service.streamChat({
+          ...dto(),
+          message: '请展示咖啡杯的状态变量图，并解释 T 的含义。',
+        }),
+      );
+      expect(missing).toContain(reply);
+      expect(missing).toContain('暂时无法显示');
+      expect(missing).not.toContain('![');
+      expect(prompts.at(-1)).toContain('Do not emit exhibit markers');
+    }
+    const changed = await collect(
+      env.service.streamChat({
+        ...dto([
+          { role: 'user', content: 'Show me Exhibit 1.2' },
+          {
+            role: 'assistant',
+            content: '[exhibit:release-test:coffee]: #focus',
+          },
+        ]),
+        message: 'Which quantities describe coffee?',
+      }),
+    );
+    expect(changed).toBe('We can record temperature and mass.');
+    expect(
+      env.write.mock.lastCall?.[0].teaching?.orderedLecture?.gapCount,
+    ).toBe(0);
     const history: NonNullable<ChatStreamDto['history']> = [];
     for (const message of [
       '衰减公式中的 k(1-k) 是什么？',
@@ -2191,7 +4053,11 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       'In one sentence, define a one-dimensional state space without examples or a diagram.',
     ]) {
       const result = await ask(question);
-      expect(result.trim()).toBe('它描述两种鱼的数量 [1]。');
+      expect(result.trim()).toBe(
+        '它描述两种鱼的数量 [1]。 \n\n' +
+          (question.startsWith('鲨') ? '来源' : 'Sources') +
+          '\n[1] Lesson 1',
+      );
       expect(prompts.at(-1)).toContain(
         'Omit coordinate tuples, variable symbols and math delimiters',
       );
@@ -2838,7 +4704,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       const system = opts.messages[0].content;
       generationPrompt = system;
       yield system.includes(answer)
-        ? 'For small swings the period stays about the same.'
+        ? 'Calibration still needs a known reference.'
         : 'Course material';
     });
     jest.mocked(env.knowledge.getRelease).mockResolvedValue({
@@ -2865,7 +4731,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     ).toBe(answer);
     expect(search.mock.calls[0]).toEqual(expect.arrayContaining([['swing']]));
     expect(await ask('Does the period change, and calibration?')).toBe(
-      answer + '\n\nCourse material',
+      answer + '\n\nCalibration still needs a known reference.',
     );
     expect(env.write.mock.lastCall?.[0].teaching?.orderedLecture).toMatchObject(
       {
@@ -2875,7 +4741,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
       },
     );
     expect(generationPrompt).toContain('Pendulum course material.');
-    expect(generationPrompt).not.toContain(answer);
+    expect(generationPrompt).toContain(answer);
     expect(generationPrompt).not.toContain('Optional example about a clock.');
     expect(await ask('What is the price of a pendulum?')).toBe(
       'Course material',
@@ -3059,6 +4925,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
     expect(await ask('对照样本有什么用？')).toBe('对照样本可以检测污染。');
     expect(await ask(compare)).toBe(application + '\n\ngenerated');
     expect(generation).toContain(testUse);
+    expect(generation).toContain(application);
     expect(generation).not.toContain(prerequisite);
     for (const question of [
       define,
@@ -3247,9 +5114,7 @@ describe('AiChatService 对话日志（§4.4.2 第 7 步）', () => {
             history: [],
           }),
         ),
-      ).resolves.toBe(
-        '我们先理清问题的关键条件，再梳理推理过程。\n\n你会先检查哪个条件？',
-      );
+      ).resolves.toBe('你会先检查哪个条件？');
       expect(configs.resolveTutorRun).toHaveBeenCalledWith(
         COURSE_ID,
         LIVE_RELEASE,
@@ -3661,6 +5526,43 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
       expect(JSON.stringify(entryOf())).not.toContain('rule-312');
       return prompts[0];
     }
+    it.each(['LECTURE', 'SOCRATIC'] as const)(
+      'sends one validated snapshot as user data in %s',
+      (mode) => {
+        const coursewareContext = JSON.stringify(context);
+        const { messages } = compileCoursewareTurn({
+          basePrompt: 'Tutor',
+          modePrompt: mode,
+          knowledgeMarkdown: '',
+          history: [],
+          mode,
+          message: 'What changed?',
+          coursewareContext,
+        });
+        expect(messages.filter((m) => m.content.includes('rule-312'))).toEqual([
+          { role: 'user', content: coursewareContext },
+        ]);
+        expect(messages[0].content).toContain('Apply');
+        if (mode === 'SOCRATIC') {
+          expect(messages[0].content).toContain('resolved=true');
+          expect(messages[0].content).not.toContain('<courseware>');
+        }
+      },
+    );
+    it('only permits changes for the selected experiment and bounded inputs', () => {
+      const raw = JSON.stringify(context);
+      const suggestion = { targetInstanceId: 'chosen-22', inputs: { flow: 8 } };
+      expect(completedActivity(suggestion, raw)).toBe(
+        '<courseware>' + JSON.stringify(suggestion) + '</courseware>',
+      );
+      expect(
+        completedActivity({ ...suggestion, targetInstanceId: 'flow-71' }, raw),
+      ).toBe('');
+      expect(
+        completedActivity({ ...suggestion, inputs: { flow: 9 } }, raw),
+      ).toBe('');
+      expect(completedActivity(suggestion, '{')).toBe('');
+    });
     it('delivers only the selected turn to generation, with no system authority', async () => {
       const messages = await ask(context);
       const student = messages
@@ -3753,14 +5655,15 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
   });
   it('logs personal Lecture timing and forwards the request ID', async () => {
     const requestId = 'd571c915-d8f4-4e1a-bf3e-3644475b87e8';
-    const complete = jest.fn();
-    const { service, entryOf } = setup(async function* (opts) {
+    const complete = jest.fn<void, [TutorRunMetadata]>();
+    const { service, entryOf, write } = setup(async function* (opts) {
       expect(opts).toMatchObject({
         connectionTimeoutMs: 30_000,
         firstTokenTimeoutMs: 40_000,
         idleTimeoutMs: 20_000,
       });
       yield 'A model has state variables.';
+      opts.onEvent?.({ type: 'usage', usage: { outputTokens: 7 } });
     });
     await collect(
       service.streamLearnerChat(learnerDto(), undefined, complete, requestId),
@@ -3769,6 +5672,16 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
       expect.objectContaining({ requestId }),
     );
     expect(entryOf()).toMatchObject({ status: 'ok', requestId });
+    expect(write).toHaveBeenCalledTimes(1);
+    const runtime = complete.mock.calls[0][0];
+    expect(runtime.trace?.run).toMatchObject({
+      requestId,
+      mode: 'LECTURE',
+      status: 'ok',
+      usage: { outputTokens: 7 },
+      modelCalls: entryOf().modelCalls,
+    });
+    expect(runtime.trace?.progress.at(-1)?.stage).toBe('ok');
     for (const key of [
       'release',
       'teaching',
@@ -3779,6 +5692,26 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     ] as const) {
       expect(entryOf().timingMs?.[key]).toBeGreaterThanOrEqual(0);
     }
+  });
+
+  it('does not expose a feedback trace to study groups or Admin testing', async () => {
+    const env = setup(async function* () {
+      yield 'A model has state variables.';
+    });
+    const done = jest.fn();
+    await collect(
+      env.service.streamLearnerChat(
+        learnerDto({ channel: 'study-group', groupSessionId: 'group' }),
+        undefined,
+        done,
+      ),
+    );
+    await collect(env.service.streamChat(dto(), undefined, done));
+    expect(done).toHaveBeenCalledTimes(2);
+    for (const [value] of done.mock.calls)
+      expect(value).not.toHaveProperty('trace');
+    for (const [entry] of env.write.mock.calls)
+      expect(entry).not.toHaveProperty('modelCalls');
   });
 
   it('bounds stalled release lookup and ignores late completion', async () => {
@@ -4304,9 +6237,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
         message: 'Is (3,7) a location in the ocean?',
       }),
     );
-    expect(answer).toBe(
-      'Let’s identify the key conditions, then work through the reasoning.\n\nWhich quantity changes?',
-    );
+    expect(answer).toBe('Which quantity changes?');
     expect(knowledge.retrieveChunks).toHaveBeenCalledTimes(1);
     expect(knowledge.retrieveChunks).toHaveBeenCalledWith(
       TEST_RELEASE,
@@ -4470,7 +6401,7 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
     expect(prompts.at(-1)).not.toContain('Chapter 1 - Newton cooling');
   });
 
-  it('Lecture 保留 Sources，Socratic 不透传未经校验的原文与引文', async () => {
+  it('Lecture 丢弃未引用的模型来源，Socratic 不透传未经校验的原文与引文', async () => {
     const orphan = '哪个变量更合适？\n\nSources\n[1] Chapter 1 — State space';
     const { service } = setup(async function* () {
       yield orphan;
@@ -4479,13 +6410,18 @@ describe('AiChatService 学员端对话（2026-10-22）', () => {
       service.streamChat({ ...dto(), mode: 'SOCRATIC' }),
     );
     expect(socratic).not.toContain('Sources');
-    expect(await collect(service.streamChat(dto()))).toBe(orphan);
+    expect(await collect(service.streamChat(dto()))).toBe(
+      '哪个变量更合适？\n\n无法核实这段原文。',
+    );
 
     const cited =
       '状态空间是一维的[1]。\n\nSources\n[1] Chapter 1 — State space';
     const { service: citedService } = setup(async function* () {
       yield cited;
     });
+    expect(await collect(citedService.streamChat(dto()))).toBe(
+      '状态空间是一维的[1]。\n\n来源\n[1] Modeling Life — State variables',
+    );
     expect(
       await collect(citedService.streamChat({ ...dto(), mode: 'SOCRATIC' })),
     ).not.toContain('一维');

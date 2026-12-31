@@ -1,5 +1,30 @@
 import type { LlmStreamOptions } from '../providers/llm-provider.interface';
 
+export function shortStructuredSettings(model: string) {
+  if (model === 'deepseek/deepseek-v4.1-flash')
+    return { reasoningEnabled: false };
+  return undefined;
+}
+
+export function professorCoveragePolicy(
+  model: string,
+  ordered: boolean,
+): Pick<
+  LlmStreamOptions,
+  'temperature' | 'maxOutputTokens' | 'reasoningEnabled' | 'reasoningEffort'
+> {
+  // Keep the structured verdict budget separate from teaching generation.
+  // Do not send effort alongside enabled:false on the Flash decision path.
+  const policy =
+    (ordered ? shortStructuredSettings(model) : undefined) ??
+    tutorModelPolicy(model, 'LECTURE');
+  return {
+    ...policy,
+    maxOutputTokens: 1600,
+    ...(model === 'anthropic/claude-haiku-5.5' ? {} : { temperature: 0 }),
+  };
+}
+
 export function tutorModelPolicy(model: string, mode: 'LECTURE' | 'SOCRATIC') {
   const socratic = mode === 'SOCRATIC';
   const policies: Record<

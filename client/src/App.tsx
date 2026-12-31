@@ -85,7 +85,7 @@ function KnowledgeWorkspace() {
   const [params, setParams] = useSearchParams()
   const session = useWorkspace()
   const selected = params.get('tab')
-  const knowledgeTab: KnowledgeTabKey = selected === 'publish' || selected === 'teaching' ? selected : 'pages'
+  const knowledgeTab: KnowledgeTabKey = selected === 'publish' || selected === 'courseware' || selected === 'teaching' ? selected : 'pages'
   const sharesCourse = knowledgeTab === 'pages' || knowledgeTab === 'teaching'
   const course = sharesCourse ? knowledgeCourseParams(params) : undefined
   const rememberedCourse = session.read<string>('knowledge.course')

@@ -4,6 +4,7 @@ import type { ApplicationDialogueState } from './application-dialogue';
 import type { ResponseAnalysis } from './student-response-analysis';
 import { excerpt } from './student-response-analysis';
 import { learnerEvidence } from './socratic-core';
+import { newRateOperation } from './socratic-disclosure';
 
 export const guidanceRules = [
   'Tutor the learner on the current question, one open question at a time. Use natural British English or Chinese. Never give a roadmap unless asked. Ground your response in their actual contribution.',
@@ -104,6 +105,9 @@ export const probeTypes = [
   'repeat',
   'none',
 ] as const;
+export const helpRules =
+  ' Generate only one short open hint question at L2. Focus on one new, concrete observation or an easier subtask. The learner needs help with the pending step. Do not ask for the target again or merely request reasons or a restatement. You may quote the given data including numbers, the learner’s expression neutrally, or an already explained condition. Never supply a new result, decisive operation, solution, options, hidden goal or confirmation. Do not evaluate the student or repeat a rejected task.';
+
 export const probeRules =
   ' Classify the question you generate (hint on judgement turns) as probe. Compare its purpose to the target, recent questions, progress and verified contributions across languages and paraphrases. Use repeat if already asked or established, even in different words. Prefer an unmet gap along the learner’s route. Use new_clue only for genuinely new help, none for no question. Write only the question, without feedback or introductory sentences.';
 
@@ -153,6 +157,44 @@ export function onlyQuestion(value: string) {
       .at(-1)
       ?.trim() ?? ''
   );
+}
+
+// Keep a grounded instruction to inspect existing data. A judgement,
+// unverified assertion or free-form preamble is never part of the hint.
+export function observationQuestion(value: string, known: string) {
+  const question = onlyQuestion(value);
+  const text = value.trim();
+  if (!question || question === text) return question;
+  const lead = text.slice(0, -question.length).trim();
+  const subject = lead.match(
+    /^(?:look at|consider|notice|observe|focus on|先?看(?:一看)?|先?观察|注意)\s*([^。!?！？;；\n]{1,100})[.。]$/iu,
+  )?.[1];
+  if (!subject) return question;
+  // A metalinguistic label need not itself occur in the exercise. The
+  // quoted span must be verbatim and the instruction must stop there.
+  const quoted = subject.match(
+    /^(?:(?:the )?(?:term|word|phrase|unit|symbol|label)|词语|短语|单位|符号)\s*[“「"]([^”」"]+)[”」"]$/iu,
+  )?.[1];
+  if (quoted && known.toLowerCase().includes(quoted.toLowerCase())) return text;
+  const words = subject
+    .normalize('NFKC')
+    .toLowerCase()
+    .match(/\d+(?:\.\d+)?|[\p{L}]+/gu)
+    ?.filter((word) => !/^(?:the|a|an)$/u.test(word));
+  const given = new Set(
+    known
+      .normalize('NFKC')
+      .toLowerCase()
+      .match(/\d+(?:\.\d+)?|[\p{L}]+/gu),
+  );
+  return words?.length &&
+    words.every(
+      (word) =>
+        given.has(word) ||
+        (/[\p{Script=Han}]/u.test(word) && known.includes(word)),
+    )
+    ? text
+    : question;
 }
 
 export const contributionsSchema = {
@@ -356,6 +398,54 @@ export function readContributions(
     valid.push({ key, quote });
   }
   return valid;
+}
+
+// Only protect a later computation when the question is about a single
+// unit of a stated numerical rate. A year or an ordinal alone is not a rate.
+export function rateMeaningStep(
+  target: string,
+  original: string,
+  reference: string,
+) {
+  if (target.trim() === original.trim()) return false;
+  const given = (original + '\n' + reference).normalize('NFKC').toLowerCase();
+  const question = target.normalize('NFKC').toLowerCase();
+  if (!/\p{N}/u.test(given)) return false;
+  for (const [, unit] of given.matchAll(/\bper\s+([a-z]+)\b/gu)) {
+    if (
+      [
+        ...question.matchAll(
+          /\b(?:one|(?:a )?single|each|per|1)\s+([a-z]+)\b/gu,
+        ),
+      ].some((m) => m[1] === unit)
+    )
+      return true;
+  }
+  for (const [, unit] of given.matchAll(/每(?:一)?([\p{Script=Han}]{1,4})/gu)) {
+    if (
+      [...question.matchAll(/(?:每一?|一|1)([\p{Script=Han}]{1,4})/gu)].some(
+        (m) => m[1][0] === unit[0],
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+const laterMethods = [
+  // A constant rate can hold in every interval. Instructing the learner
+  // to repeat the amount as many times as the duration specifies is a method.
+  /(?:^|[.!?\n]\s*|\b(?:you(?:'d| should| can| would| could| must)?(?: then)? |we(?: then)? |(?:then|now|simply) ))(?:repeat|replicate|count out)\b(?= for (?:however many|as many|the number of)|[^.!?]{0,42}\b(?:it|this|that|amount|quantity|value|number|rate|unit|distance|cost|weight|volume|mass|length|price|\d+)\b)[^.!?]{0,65}\b(?:for (?:each|every|however many|as many|the number of)|as many times as|once per|\d+ times)\b/iu,
+  /(?:按.{1,16}(?:次数|数量|时长|个数|份数).{0,12}重复|(?:你|再|把|将|就|要|应).{0,22}重复.{0,12}(?:多少次|几次|[一二三四五六七八九十\d]+次)|有多少.{1,10}就.{0,16}重复多少次)/u,
+  /(?:\b(?:each|every|next)\b[^.!?]{0,36}\b(?:adds?|contributes?)\s+\d|每.{0,10}(?:增加|加上|累积)\s*\d)/iu,
+  // Describing a sequence is safe unless it applies a quantity across groups.
+  /(?:\bfirst\b.{0,60}\d.{0,60}\bsecond\b.{0,50}(?:\d|adds?|contributes?)|第一个?.{0,50}\d.{0,40}第二.{0,40}(?:\d|增加|贡献))/iu,
+];
+export function addsRateMethod(text: string, known: string) {
+  return (
+    newRateOperation(text, known) ||
+    laterMethods.some((pattern) => pattern.test(text) && !pattern.test(known))
+  );
 }
 
 export function sameGoalPrompt(zh: boolean, method: boolean, open: boolean) {

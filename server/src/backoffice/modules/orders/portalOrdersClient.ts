@@ -4,6 +4,9 @@ const portalProblems = {
   invalid_input: { status: 400, code: 'ORDER_INVALID_INPUT' },
   order_not_found: { status: 404, code: 'ORDER_NOT_FOUND' },
   order_not_paid: { status: 409, code: 'ORDER_NOT_PAID' },
+  sync_conflict: { status: 409, code: 'ORDER_SYNC_CONFLICT' },
+  sync_rate_limited: { status: 429, code: 'ORDER_SYNC_RATE_LIMITED' },
+  orders_unavailable: { status: 503, code: 'ORDERS_UNAVAILABLE' },
   access_unresolved: { status: 409, code: 'ORDER_ACCESS_UNRESOLVED' },
   refund_changed: { status: 409, code: 'ORDER_REFUND_CHANGED' },
   refund_unverified: { status: 409, code: 'ORDER_REFUND_UNVERIFIED' },
@@ -26,6 +29,7 @@ export class PortalOrdersClient {
     path: string,
     operatorId?: string,
     revision?: string,
+    action?: 'accept_historical' | 'verify_refund',
   ): Promise<Record<string, unknown>> {
     const origin =
       process.env.PORTAL_ORDERS_BASE_URL?.trim() ||
@@ -47,7 +51,9 @@ export class PortalOrdersClient {
       response = await fetch(`${base.origin}/api/integration/orders${path}`, {
         method: operatorId ? 'POST' : 'GET',
         headers,
-        body: operatorId ? JSON.stringify({ operatorId, revision }) : undefined,
+        body: operatorId
+          ? JSON.stringify({ operatorId, revision, action })
+          : undefined,
         signal: AbortSignal.timeout(operatorId ? 25000 : 8000),
         redirect: 'error',
       });
@@ -62,7 +68,34 @@ export class PortalOrdersClient {
         'ORDERS_UNAVAILABLE',
       );
     }
-    if (response.ok) return body;
+    if (response.ok) {
+      if (action) {
+        const order = body.order;
+        if (
+          response.status !== 200 ||
+          !order ||
+          typeof order !== 'object' ||
+          !('id' in order) ||
+          order.id !== path.split('/')[1] ||
+          (action === 'accept_historical'
+            ? !('historicalPaymentAcceptedAt' in order) ||
+              typeof order.historicalPaymentAcceptedAt !== 'string' ||
+              !Number.isFinite(Date.parse(order.historicalPaymentAcceptedAt))
+            : !('orderStatus' in order) || order.orderStatus !== 'refunded')
+        ) {
+          throw ordersError(502, 'ORDERS_UNAVAILABLE');
+        }
+      }
+      if (
+        operatorId &&
+        path.endsWith('/sync') &&
+        (response.status !== 202 ||
+          (body.state !== 'queued' && body.state !== 'running'))
+      ) {
+        throw ordersError(502, 'ORDERS_UNAVAILABLE');
+      }
+      return body;
+    }
     const code = body.code;
     if (typeof code === 'string' && Object.hasOwn(portalProblems, code)) {
       const problem = portalProblems[code as keyof typeof portalProblems];

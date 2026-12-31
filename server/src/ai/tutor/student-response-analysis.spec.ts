@@ -1,4 +1,5 @@
 import {
+  type AnalysisIssue,
   readAnalysis,
   semanticIntent,
   supportsInference,
@@ -6,6 +7,61 @@ import {
 import { assertedMistake } from './student-response.fixture';
 import { questionStep } from './question-cycle';
 import { guidedReply } from './socratic-guidance';
+
+describe('readAnalysis diagnostics', () => {
+  const message = 'The balance stays constant';
+  const raw = assertedMistake(message).analysis;
+  const cases: [AnalysisIssue, unknown][] = [
+    ['missing_analysis', undefined],
+    ['invalid_analysis_type', null],
+    ['invalid_analysis_type', []],
+    ['missing_field', {}],
+    ['missing_field', { ...raw, confusionTarget: undefined }],
+    ['invalid_field_type', { ...raw, intent: 1 }],
+    ['invalid_field_type', { ...raw, certainty: false }],
+    ['invalid_field_type', { ...raw, claimedCalculation: 'false' }],
+    ['invalid_field_type', { ...raw, missingPart: null }],
+    ['invalid_intent', { ...raw, intent: 'other' }],
+    ['invalid_answer_form', { ...raw, answerForm: 'other' }],
+    ['invalid_stance', { ...raw, stance: 'other' }],
+    ['invalid_certainty', { ...raw, certainty: 'other' }],
+    ['claim_mismatch', { ...raw, claim: 'invented' }],
+    ['reasoning_mismatch', { ...raw, reasoning: 'invented' }],
+    ['correct_part_mismatch', { ...raw, correctPart: 'invented' }],
+    ['incorrect_part_mismatch', { ...raw, incorrectPart: 'invented' }],
+    ['same_parts', { ...raw, correctPart: message }],
+    [
+      'conclusion_without_claim',
+      { ...raw, answerForm: 'conclusion_only', claim: '', reasoning: '' },
+    ],
+    ['conclusion_with_reasoning', { ...raw, answerForm: 'conclusion_only' }],
+    ['no_attempt_with_answer', { ...raw, answerForm: 'no_attempt' }],
+    ['missing_reasoning', { ...raw, reasoning: '' }],
+  ];
+  it.each(cases)('reports only the static issue %s', (issue, value) => {
+    const onIssue = jest.fn();
+    expect(readAnalysis(value, message, onIssue)).toBeUndefined();
+    expect(onIssue.mock.calls).toEqual([[issue]]);
+    expect(readAnalysis(value, message)).toBeUndefined();
+  });
+
+  it('reports the first invalid quote only', () => {
+    const onIssue = jest.fn();
+    readAnalysis(
+      { ...raw, claim: 'other', reasoning: 'other' },
+      message,
+      onIssue,
+    );
+    expect(onIssue.mock.calls).toEqual([['claim_mismatch']]);
+  });
+
+  it('preserves valid analyses and reports no issue', () => {
+    const onIssue = jest.fn();
+    expect(readAnalysis(raw, message, onIssue)).toEqual(raw);
+    expect(readAnalysis(raw, message)).toEqual(raw);
+    expect(onIssue).not.toHaveBeenCalled();
+  });
+});
 
 it.each([
   '我不会写',

@@ -1,6 +1,8 @@
 import {
   createLectureReferenceStream,
+  lectureReferenceMarkdown,
   readLectureReferences,
+  suppressLectureImages,
   type LectureReference,
 } from './lecture-references';
 import { previousExhibitIds } from './lecture-exhibits';
@@ -15,6 +17,66 @@ describe('mixed exhibit and source citations', () => {
     value: '11111111-1111-4111-8111-111111111111.png',
     requires: [],
   };
+  it('respects the display restriction in direct answers without stripping formulas or ordinary links', () => {
+    const content = [
+      'A [source](https://example.com) and $[0, 1]$.',
+      lectureReferenceMarkdown(image, 'course'),
+      lectureReferenceMarkdown(image, 'course', 'external', 'release'),
+      '![another](refobj:other)',
+      '![other][picture]',
+    ].join('\n');
+    expect(suppressLectureImages(content).trim()).toBe(
+      'A [source](https://example.com) and $[0, 1]$.',
+    );
+  });
+
+  it.each(['words', 'no-image'] as const)(
+    'honours %s for chunked markers, inline URLs and appended selections',
+    (display) => {
+      const formula: LectureReference = {
+        ...image,
+        id: 'rate',
+        label: 'Rate',
+        kind: 'latex',
+        value: 'v=d/t',
+      };
+      const stream = createLectureReferenceStream(
+        [image, formula],
+        'course',
+        'external',
+        true,
+        'release',
+        new Set([1]),
+        new Set(['/api/test']),
+        display,
+      );
+      const output = 'See [1,ref:' + id + ']. ![x](/api/test) [[ref:rate]]';
+      const result =
+        [...output].map((char) => stream.write(char)).join('') +
+        stream.finish([image]);
+      expect(result).toContain('See [1].');
+      expect(result).not.toMatch(/!\[|\/api\/|咖啡杯/);
+      expect(result.includes('v=d/t')).toBe(display === 'no-image');
+      expect(stream.objectIds.has(id)).toBe(false);
+    },
+  );
+
+  it('cannot restore a missing or replaced asset through a late selection', () => {
+    const unverified = { ...image, value: 'other.png' };
+    const stream = createLectureReferenceStream(
+      [image],
+      'course',
+      'external',
+      false,
+      'release',
+    );
+    const answer = stream.finish([unverified, { ...image, id: 'expired' }]);
+    expect(answer).toContain(
+      '/api/user/courses/external/images/' + image.value,
+    );
+    expect(answer).not.toMatch(/other\.png|expired|\/api\/files/);
+    expect([...stream.objectIds]).toEqual([id]);
+  });
   it('keeps source numbers across chunk boundaries and displays the approved exhibit once', () => {
     const text = `属性[[ref:${id}]]。温度 [1, [ref:${id}]]。重量 [ref:${id}]。体积 [2，ref:unknown，3]。`;
     for (const chunks of [

@@ -136,7 +136,7 @@ function nextLabel(state) {
 
 /** kind: 'sandbox' | 'production' | 'neutral'（health 说 DEV）。 */
 async function open(kind, viewport, locale = 'en-GB', options = {}) {
-  const context = await browser.newContext({ locale, timezoneId: 'Asia/Shanghai', viewport, deviceScaleFactor: 2 })
+  const context = await browser.newContext({ locale, timezoneId: options.timezoneId ?? 'Asia/Shanghai', viewport, deviceScaleFactor: 2 })
   const page = await context.newPage()
   page.setDefaultTimeout(15000)
   page.on('pageerror', (error) => console.error('pageerror', error.message))
@@ -223,8 +223,70 @@ for (const kind of ['sandbox', 'production', 'neutral']) {
 
 const SIZES = [[1440, 900], [1280, 800]]
 
+test('Order Management uses the same Hong Kong payment day and service period in every device zone', async t => {
+  t.diagnostic(`Isolated Vite port ${server.httpServer.address().port}`)
+  const record = {
+    id: 'order-hkt', studentEmail: 'learner@example.test', product: 'Science', productScope: null,
+    createdAt: '2026-12-31T17:55:00Z', paymentDate: '2026-12-31T18:00:00Z',
+    validFrom: '2026-12-31T18:00:00Z', validTo: '2027-06-30T18:00:00Z',
+    amountMinor: 3900, currency: 'usd', status: 'paid', orderStatus: 'paid', receiptAvailable: true,
+  }
+  for (const timezoneId of ['America/Los_Angeles', 'Europe/London', 'Asia/Hong_Kong']) {
+    for (const locale of ['en-GB', 'zh-CN']) {
+      const { context, page } = await open('sandbox', { width: 1440, height: 900 }, locale, { timezoneId })
+      const failures = []
+      page.on('pageerror', error => failures.push(error.message))
+      page.on('response', response => {
+        if (response.status() >= 400) failures.push(new URL(response.url()).pathname)
+      })
+      await page.route(url => url.origin !== base, route => {
+        failures.push(new URL(route.request().url()).hostname)
+        return route.abort()
+      })
+      await page.route(url => url.pathname === '/api/orders' || url.pathname.startsWith('/api/orders/'), route => {
+        const url = new URL(route.request().url())
+        if (route.request().method() !== 'GET') { failures.push('unexpected write'); return route.abort() }
+        return route.fulfill(ok(url.pathname === '/api/orders'
+          ? { items: [record], categories: CATEGORIES, total: 1, page: 1, pageSize: 10 } : record))
+      })
+      try {
+        await page.goto(`${base}/${locale}/order`)
+        const zh = locale === 'zh-CN'
+        const created = zh ? '2027年1月1日 01:55' : '1 Jan 2027, 01:55'
+        const paid = zh ? '2027年1月1日 02:00' : '1 Jan 2027, 02:00'
+        const period = zh ? '2027年1月1日 – 2027年7月1日' : '1 Jan 2027 – 1 Jul 2027'
+        const table = page.getByRole('table')
+        await table.getByText(created, { exact: true }).waitFor()
+        assert.equal(await table.getByText(period, { exact: true }).isVisible(), true)
+        await table.getByRole('button', { name: /order-hkt/ }).click()
+        const drawer = page.getByRole('dialog')
+        await drawer.getByText(paid, { exact: true }).waitFor()
+        for (const field of [created, period, zh ? '支付日期（HKT）' : 'Payment Date (HKT)']) {
+          assert.equal(await drawer.getByText(field, { exact: true }).isVisible(), true)
+        }
+        assert.doesNotMatch(await drawer.innerText(), /UTC/)
+        if (timezoneId === 'America/Los_Angeles') {
+          await shot(page, `order-hkt-${locale}-desktop`)
+          await page.setViewportSize({ width: 390, height: 844 })
+          await drawer.getByText(paid, { exact: true }).scrollIntoViewIfNeeded()
+          assert.equal(await drawer.evaluate(el => el.scrollWidth > el.clientWidth + 1), false)
+          await shot(page, `order-hkt-${locale}-mobile`)
+        }
+        assert.deepEqual(failures, [])
+      } finally {
+        await context.close()
+      }
+    }
+  }
+})
+
 test('Order Management filters orders and confirms a refund through the detail drawer', async () => {
   const { context, page } = await open('sandbox', { width: 1440, height: 900 })
+  const external = []
+  await page.route(url => url.origin !== base, route => {
+    external.push(new URL(route.request().url()).hostname)
+    return route.abort()
+  })
   const order = {
     id: 'order-sophia', studentEmail: 'sophia@example.test', product: 'Science', productScope: null,
     paymentDate: '2026-11-02T08:30:00.000Z', amountMinor: 7800, currency: 'usd', status: 'paid',
@@ -245,9 +307,9 @@ test('Order Management filters orders and confirms a refund through the detail d
     }
     if (url.pathname === '/api/orders/' + order.id) return route.fulfill(ok(order))
     const search = url.searchParams.get('search')
-    const status = url.searchParams.get('status')
+    const status = url.searchParams.get('orderStatus')
     const items = (!search || order.studentEmail.includes(search)) && (!status || order.status === status) ? [order] : []
-    return route.fulfill(ok({ items, products, total: items.length, page: 1, pageSize: 10 }))
+    return route.fulfill(ok({ items, categories: products, total: items.length, page: 1, pageSize: 10 }))
   })
   try {
     await page.goto(`${base}/en-GB/order`)
@@ -289,9 +351,18 @@ test('Order Management filters orders and confirms a refund through the detail d
     assert.equal(attempts, 2)
 
     await page.setViewportSize({ width: 600, height: 800 })
-    await page.locator('.orderDateFilter summary').click()
-    const dateRange = await page.locator('.orderDateFilter form').boundingBox()
-    assert.ok(dateRange && dateRange.x >= 0 && dateRange.x + dateRange.width <= 600)
+    assert.equal(await page.locator('.orderDateFilter, .orderIssuesOnly').count(), 0)
+    const filters = page.locator('.orderFilters')
+    assert.equal(await filters.getByRole('combobox').count(), 2)
+    for (const control of await filters.locator('input, select, button').all()) {
+      const box = await control.boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= 600)
+    }
+    await filters.getByRole('button', { name: 'Clear' }).click()
+    await view.click()
+    await detail.getByText('Refunded', { exact: true }).waitFor()
+    assert.equal(await detail.getByRole('button', { name: 'Sync with Stripe' }).count(), 0)
+    assert.deepEqual(external, [])
   } finally {
     await context.close()
   }

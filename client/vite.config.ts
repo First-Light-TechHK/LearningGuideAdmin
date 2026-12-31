@@ -5,10 +5,10 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [react()],
   server: {
-    // dev 环境将 /api 代理到 NestJS 后端（:3000），避免跨域（§6.1 实装注记）
+    // dev 环境将 /api 代理到 NestJS 后端（:3038），避免跨域（§6.1 实装注记）
     proxy: {
       '/api': {
-        target: 'http://localhost:3000',
+        target: 'http://localhost:3038',
         changeOrigin: true,
       },
     },

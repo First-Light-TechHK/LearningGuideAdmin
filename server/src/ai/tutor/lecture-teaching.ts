@@ -20,10 +20,15 @@ import type { KnowledgeRelease } from '../../ks/contract/knowledge-client';
 import { selectPackageContext } from './package-selector';
 import { lectureLanguage } from './lecture-language';
 import {
+  imageKnowledgeRequest,
+  isImageDisplayOnly,
+} from './lecture-image-request';
+import {
   exhibitEvidence,
   exhibitDisplay,
   followUpKind,
   hasExplicitFormula,
+  isExhibitDependent,
   lectureExhibits,
   linkedExhibitPassage,
   matchExhibits,
@@ -124,6 +129,7 @@ export function prepareReviewedLecture(
   semantic?: {
     professorEvidence?: ProfessorEvidence;
     rankedCards?: string[];
+    exhibitQuery?: string;
     rankedParts?: ReadonlyMap<string, number>;
     ignoreProfessorQa?: boolean;
     collectOrdered?: (entries: LectureEntries) => void;
@@ -591,11 +597,7 @@ export function prepareReviewedLecture(
       (display === 'no-image' && ref.kind === 'latex'),
   );
   const explicitFormula = hasExplicitFormula(message);
-  const dependent =
-    !explicitFormula &&
-    /这[张幅个](?:图|公式)|那[张幅个](?:图|公式)|(?:这|那|该)(?:个|条|道)?(?:式子|等式|公式)|上图|该图|图中|图里|图上|式中|这个符号|\b(?:this|that|previous) (?:image|figure|diagram|graph|exhibit|formula|equation|expression)\b/i.test(
-      message,
-    );
+  const dependent = !explicitFormula && isExhibitDependent(message);
   const referent =
     !explicitFormula &&
     (previousObjectIds.length || dependent) &&
@@ -609,6 +611,16 @@ export function prepareReviewedLecture(
         ? '哪张图'
         : '哪个图或公式';
   let candidates = matchExhibits(exhibits, question, previousQuestion);
+  if (
+    !candidates.length &&
+    display === 'image' &&
+    semantic?.exhibitQuery &&
+    !dependent
+  ) {
+    // Reuse the same search translation. Only published images that match
+    // the translated request can become the focus of this turn.
+    candidates = matchExhibits(exhibits, semantic.exhibitQuery);
+  }
   if (
     !candidates.length &&
     !dependent &&
@@ -629,6 +641,7 @@ export function prepareReviewedLecture(
   if (mentionedFormulas.length > 1) candidates = mentionedFormulas;
   trace.exhibitCandidateIds = candidates.map((item) => item.ref.id);
   let followUp = false;
+  let imageRequest: ReturnType<typeof imageKnowledgeRequest>;
   if (!qa && matchesQa.length === 0) {
     const formulaQuestion = question.replace(/\.+$/u, '').trimEnd();
     const displayTarget = formulaQuestion.replace(
@@ -698,7 +711,7 @@ export function prepareReviewedLecture(
       const summary =
         card.bilingual.summary[language === 'zh-CN' ? 'zh' : 'en'] ||
         card.bilingual.summary.en;
-      const showOnly =
+      const legacyShowOnly =
         /^(?:(?:请|帮我|用中文|用英文|please\s+)*(?:展示|显示|看看|show\b|display\b|view\b))/i.test(
           question,
         ) &&
@@ -713,7 +726,17 @@ export function prepareReviewedLecture(
         ...(Array.isArray(payload(card).aliases)
           ? (payload(card).aliases as string[])
           : []),
-      ];
+      ].filter(
+        (code): code is string => typeof code === 'string' && !!code.trim(),
+      );
+      const showOnly =
+        ref?.kind === 'image'
+          ? isImageDisplayOnly(message, codes, [
+              ref.label,
+              ...Object.values(card.bilingual.conceptLabel),
+              ...Object.values(card.bilingual.summary),
+            ])
+          : legacyShowOnly;
       if (
         ref &&
         (formulaByName.has(card.cardId) ||
@@ -734,6 +757,12 @@ export function prepareReviewedLecture(
           references,
         };
       if (ref) candidates = exhibits.filter((item) => item.ref.id === ref.id);
+      if (ref?.kind === 'image' && candidates.length === 1)
+        imageRequest = imageKnowledgeRequest(
+          message,
+          codes,
+          candidates[0].names,
+        );
     } else if (
       referent &&
       (referent !== 'any' || previousObjectIds.length) &&
@@ -848,6 +877,7 @@ export function prepareReviewedLecture(
             : undefined,
         exhibits,
         focus,
+        imageRequest,
         followUp,
         mentionedFormulas,
         wikiReferences: wikiReferences(checked.value.cards),
@@ -1012,6 +1042,11 @@ export function prepareReviewedLecture(
   return {
     kind: 'reviewed' as const,
     linkedSource,
+    citationPages: selected.selectedSources.map(({ pageTitle, anchor }) => ({
+      pageTitle,
+      pageId: anchor.pageId,
+      heading: anchor.headingPath.join(' — '),
+    })),
     exhibits,
     focus,
     followUp,

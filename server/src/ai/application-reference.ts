@@ -6,6 +6,10 @@ import type {
   TutorCourseRef,
 } from '../ks/contract/knowledge-client';
 import type { ApplicationAssessmentRequest } from '../contracts/application-assessment';
+import {
+  markingCriteriaLines,
+  validMarkingCriteria,
+} from '../ks/contract/application-criteria';
 import { loadTutorRelease } from './tutor/course-context';
 import {
   assessmentBlocks,
@@ -18,6 +22,7 @@ import type { ApplicationReferenceAnswer } from '../contracts/application-assess
 
 type AssessmentReference = ApplicationReferenceAnswer & {
   assessmentCriteria?: string;
+  gradingPolicy?: 'per-question-v1';
   cardIds?: string[];
   bindingId?: string;
 };
@@ -160,12 +165,26 @@ export async function assessmentSource(
   )
     throw new ConflictException('ASSESSMENT_SOURCE_CHANGED');
   const row = matches?.[0];
+  const gradingPolicy = row?.gradingPolicy;
+  // A malformed or mixed snapshot must never silently change the grading source.
+  if (
+    rows?.some((q) => q.gradingPolicy !== undefined) &&
+    (published?.assessmentCriteria?.trim() ||
+      rows.some(
+        (q) =>
+          q.gradingPolicy !== 'per-question-v1' ||
+          !validMarkingCriteria(q.assessmentCriteria),
+      ))
+  )
+    throw new ConflictException('ASSESSMENT_SOURCE_INVALID');
   const test = row
     ? {
         scenario: row.question,
         referenceAnswer: row.referenceAnswer,
         assessmentCriteria:
-          row.assessmentCriteria ?? published?.assessmentCriteria,
+          gradingPolicy === 'per-question-v1'
+            ? row.assessmentCriteria
+            : (row.assessmentCriteria ?? published?.assessmentCriteria),
       }
     : published;
 
@@ -181,28 +200,33 @@ export async function assessmentSource(
     : undefined;
   const authored = test.assessmentCriteria?.trim() || undefined;
   const assessmentCriteria =
-    input.assessmentId === undefined
-      ? authored
-      : authored
-          ?.split(/\r\n?|\n/)
-          .filter((line) => line.trim())
-          .join('\n');
+    authored && (gradingPolicy || input.assessmentId !== undefined)
+      ? markingCriteriaLines(authored).join('\n')
+      : authored;
   const bindingId = createHash('sha256')
     .update(
       JSON.stringify([
-        // Existing submissions without a test identity keep their original binding.
-        ...(input.assessmentId === undefined
-          ? ['course.v1']
-          : [
-              'course.v2',
+        // Old attempts must retain the exact original v1/v2 binding.
+        ...(gradingPolicy
+          ? [
+              'course.v3',
               courseVersionId,
               input.assessmentId,
-              row?.assessmentCriteria
-                ? 'question'
-                : assessmentCriteria
-                  ? 'default'
-                  : 'general',
-            ]),
+              gradingPolicy,
+              assessmentCriteria ? 'criteria' : 'ai',
+            ]
+          : input.assessmentId === undefined
+            ? ['course.v1']
+            : [
+                'course.v2',
+                courseVersionId,
+                input.assessmentId,
+                row?.assessmentCriteria
+                  ? 'question'
+                  : assessmentCriteria
+                    ? 'default'
+                    : 'general',
+              ]),
         ref.key,
         lessonId,
         contentLanguage,
@@ -222,6 +246,7 @@ export async function assessmentSource(
     sourceTitle: 'Application Test',
     contentMarkdown: test.referenceAnswer,
     assessmentCriteria,
+    ...(gradingPolicy && { gradingPolicy }),
     bindingId,
   };
   // An old link identifies a prompt, not a particular row with that prompt.

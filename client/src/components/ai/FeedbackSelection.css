@@ -1,0 +1,75 @@
+.feedback-selection {
+  --line: #e2e8f0;
+  --muted: #52657f;
+  --blue: #1659db;
+  --wash: #f8fafc;
+  color: #1e293b;
+  overflow-wrap: anywhere;
+  container: feedback / inline-size;
+}
+.feedback-selection h2 { margin: 0; font-size: 15px; color: inherit; }
+.feedback-selection small { font-size: 12px; color: var(--muted); }
+.feedback-selection button {
+  cursor: pointer; background: transparent; border: none; font: inherit; color: inherit;
+  text-align: start; white-space: normal; padding: 0; min-width: 0;
+}
+.feedback-selection button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.feedback-selection .fs-course { color: var(--muted); margin-bottom: 12px; }
+.feedback-selection .fs-summary { border-radius: 9px; border: 1px solid var(--line); overflow: hidden; margin-bottom: 16px; }
+.feedback-selection .fs-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.feedback-selection .fs-row > small, .feedback-selection .fs-group > button small { margin-left: auto; }
+.feedback-selection .fs-summary .fs-row { padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--wash); }
+.feedback-selection .fs-note { display: grid; grid-template-columns: minmax(80px, auto) 1fr; gap: 12px; padding: 12px 14px; white-space: pre-wrap; }
+.feedback-selection .fs-columns { display: grid; grid-template-columns: 43% 57%; border-top: 1px solid var(--line); }
+.feedback-selection .fs-left { position: relative; min-width: 0; padding: 16px; border-right: 1px solid var(--line); background: var(--wash); }
+.feedback-selection .fs-right { min-width: 0; padding: 16px 0 16px 20px; }
+.feedback-selection .fs-turn {
+  display: block; margin-top: 12px; padding: 12px 14px; background: #fff;
+  border: 1px solid var(--line); border-radius: 10px; width: 100%;
+}
+.feedback-selection .fs-turn:hover { border-color: #90b7ff; }
+.feedback-selection .fs-turn[aria-pressed=true] { border-color: var(--blue); box-shadow: inset 3px 0 var(--blue); }
+.feedback-selection .fs-turn .fs-row { padding-bottom: 8px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.feedback-selection .fs-turn strong { font-size: 14px; color: #1e293b; }
+.feedback-selection .fs-message { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 8px; white-space: pre-wrap; margin-top: 10px; }
+.feedback-selection .fs-message b { font-size: 12px; color: var(--blue); }
+.feedback-selection .fs-answer b { color: #684bb6; }
+.feedback-selection .fs-hint { display: block; margin-top: 8px; text-align: right; font-size: 12px; color: var(--muted); }
+.feedback-selection .fs-turn[aria-pressed=true] :is(.fs-hint,strong) { color: var(--blue); }
+.feedback-selection .fs-tabs { display: flex; background: var(--wash); border: 1px solid var(--line); border-radius: 7px; padding: 3px; margin-left: auto; }
+.feedback-selection .fs-tabs button { padding: 4px 10px; color: var(--muted); font-size: 12px; border-radius: 5px; }
+.feedback-selection .fs-tabs button[aria-pressed=true] { background: #fff; color: var(--blue); font-weight: 600; box-shadow: 0 1px 3px var(--line); }
+.feedback-selection .fs-key { display: flex; align-items: center; gap: 6px 9px; flex-wrap: wrap; margin: 12px 0; font-size: 13px; }
+.feedback-selection .fs-key strong { color: var(--blue); }
+.feedback-selection code, .feedback-selection pre { font: 12px/1.6 Consolas, monospace; }
+.feedback-selection pre, .feedback-selection .fs-empty { white-space: pre-wrap; padding: 14px; border-radius: 8px; background: var(--wash); }
+.feedback-selection .fs-group { border-top: 1px solid var(--line); font-size: 13px; }
+.feedback-selection .fs-group > button { width: 100%; display: flex; align-items: center; gap: 8px; padding: 13px 1px; font-weight: 600; }
+.feedback-selection .fs-group > button:hover { color: var(--blue); }
+.feedback-selection .fs-group > button[aria-expanded=true] .anticon-right { transform: rotate(90deg); }
+.feedback-selection .fs-group small { font-weight: 400; text-align: end; }
+.feedback-selection dl { display: grid; grid-template-columns: minmax(92px, 32%) minmax(0, 1fr); gap: 8px 12px; margin: 0 0 12px; padding-left: 22px; }
+.feedback-selection dt { color: var(--muted); }
+.feedback-selection dd { margin: 0; white-space: pre-wrap; }
+.feedback-selection .fs-call strong { display: block; margin: 0 0 8px 22px; }
+.feedback-selection .fs-stage { display: flex; justify-content: space-between; flex-wrap: wrap; font-size: 12px; gap: 8px; padding: 4px 0 6px 22px; }
+.feedback-selection .fs-stage code { color: var(--muted); }
+@container feedback (min-width: 681px) {
+  .feedback-selection .fs-left, .feedback-selection .fs-right { max-height: 68vh; overflow: auto; scrollbar-gutter: stable; }
+}
+@container feedback (max-width: 830px) {
+  .feedback-selection .fs-message { display: block; }
+  .feedback-selection .fs-message b { display: block; }
+  .feedback-selection dl, .feedback-selection .fs-stage { padding-left: 0; }
+  .feedback-selection .fs-call strong { margin-left: 0; }
+}
+@container feedback (max-width: 680px) {
+  .feedback-selection .fs-columns { display: block; }
+  .feedback-selection .fs-left { padding: 12px; border: 0; }
+  .feedback-selection .fs-right { padding: 12px 0; }
+  .feedback-selection .fs-turn { margin-top: 8px; padding: 10px; }
+  .feedback-selection .fs-turn[aria-pressed=false] .fs-answer { display: none; }
+  .feedback-selection .fs-note { display: block; }
+  .feedback-selection .fs-note small { display: block; }
+}
+@media (pointer: coarse) { .feedback-selection button { min-height: 44px; } }

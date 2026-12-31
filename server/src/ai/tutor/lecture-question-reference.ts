@@ -16,6 +16,7 @@ const scopeWords: Record<string, string> = {
 
 export interface PublishedQuestion {
   page: string;
+  pageId?: string;
   headings: string[];
   title: string;
   body: string;
@@ -88,6 +89,7 @@ function publishedQuestions(id: string, pages: KnowledgeRelease['pages']) {
         if ((question[1] ?? question[2]) === id) {
           active = {
             page: page.title,
+            ...(page.id ? { pageId: page.id } : {}),
             headings: headings.filter(Boolean),
             title: question[3].replace(/\*+$/, '').trim(),
             body: line,

@@ -243,12 +243,8 @@ export function meanFitness(question: string, reference: string, zh: boolean) {
         hawk +
         '.',
     question: zh
-      ? '鸽子遇到鹰时收益为 0，遇到另一只鸽子时平分食物，收益为 ' +
-        dd +
-        '。你会怎样写出鸽子的平均适应度？'
-      : 'A dove receives 0 against a hawk and ' +
-        dd +
-        ' when sharing with another dove. How would you write its mean fitness?',
+      ? '考虑鸽子可能遇到的两类对手，你会怎样写出鸽子的平均适应度？'
+      : 'Considering both types of opponent, how would you write the dove’s mean fitness?',
     dove: zh
       ? '鸽子遇到鹰时收益为 0，遇到另一只鸽子时平分食物，收益为 ' +
         dd +
@@ -401,8 +397,8 @@ function equilibriumLessons(
             ? '两种鸟共存时，怎样利用两个平均适应度求出鹰的均衡比例？'
             : 'How would you use the two fitness functions to solve for the equilibrium share of hawks?',
           hint: zh
-            ? '你可以令两个平均适应度相等。把含 $x$ 的项移到同一边，会得到什么？'
-            : 'Set the two mean fitnesses equal. What do you get by collecting the terms in $x$?',
+            ? '如果一种鸟的平均适应度更高，种群比例会怎样变化？'
+            : 'How would the population shares change if one type had higher mean fitness?',
           explanation: solve,
           check: (message) =>
             grade(message) ??
@@ -419,11 +415,11 @@ function equilibriumLessons(
         {
           id: 'direction',
           question: zh
-            ? '鹰的比例略高或略低于均衡值时，分别会向哪个方向变化？为什么？'
+            ? '怎样解释鹰的比例在均衡值两侧的变化方向？'
             : 'How does the hawk share change just above and below equilibrium, and why?',
           hint: zh
-            ? '先看鹰的平均适应度减去鸽子的平均适应度。鹰的比例稍微增加时，这个差值的正负怎样变化？'
-            : 'Subtract dove fitness from hawk fitness. What sign does this difference take just above equilibrium?',
+            ? '鹰的比例稍高于均衡值时，哪种鸟更有优势？'
+            : 'Which type has an advantage when the hawk share is just above equilibrium?',
           explanation: stability,
         },
       ],
@@ -436,8 +432,8 @@ function equilibriumLessons(
             ? '回到原题，你会怎样说明两种鸟各占多少，以及为什么这个比例稳定？'
             : 'How would you justify both population shares and their stability in the original problem?',
           hint: zh
-            ? '先核对 $x$ 表示哪一种鸟的比例。把你的结果代入两个平均适应度，它们相等吗？'
-            : 'Which bird does $x$ represent? Do the two mean fitnesses agree at your proposed value?',
+            ? '核对 $x$ 的含义后，你会怎样检验得到的比例是否稳定？'
+            : 'After checking what $x$ represents, how would you test the stability of your proposed shares?',
           explanation:
             (zh
               ? '根据相遇概率加权，鹰的平均适应度为 $' +
@@ -628,8 +624,8 @@ export function encounterLessons(
           'When two hawks meet, how would you calculate one hawk’s expected payoff? Show your calculation.',
         ),
         hint: local(
-          '先分别考虑赢和输。每种结果的概率乘以相应的带符号收益后，怎样合并这两项？',
-          'What do you get by multiplying each signed payoff by its probability and adding the two terms?',
+          '先分别看赢和输。你会怎样在算式里体现这两种结果出现的机会？',
+          'Consider a win and a loss separately. How would you account for the chance of each outcome in your calculation?',
         ),
         explanation: encounterExplanation(question, reference, zh)!,
         feedback: (message) =>
@@ -684,8 +680,8 @@ export function encounterLessons(
             'Suppose 30 of 100 birds are hawks. What is the probability of meeting a hawk at random?',
           ),
           hint: local(
-            '从这 100 只鸟里随机选一只，应该用哪两个数量相除？',
-            'Which two counts would you divide for one random draw from these 100 birds?',
+            '把每只鸟看作一个等可能的选择，哪些选择符合要求？',
+            'Take each bird as an equally likely choice. Which choices count as a success?',
           ),
           explanation: local(
             '随机选择时，每只鸟机会相同。鹰占 $30/100=30\\%$，所以遇到鹰的概率也是 $30\\%$。',
@@ -710,12 +706,12 @@ export function encounterLessons(
         {
           id: 'hawk',
           question: local(
-            '怎样把鹰遇到两类对手的收益按相遇概率加权，写出鹰的平均适应度？',
-            'How would you weight the two encounter payoffs to write mean hawk fitness?',
+            '鹰面对两类对手时收益不同，你会怎样写出鹰的平均适应度？',
+            'How would you express mean hawk fitness across the two types of opponent?',
           ),
           hint: local(
-            '先看鹰遇到鹰的那一项，它的期望收益应该乘以哪个概率？',
-            'For the hawk–hawk term, which probability should multiply its expected payoff?',
+            '只看两只鹰相遇的情形，相遇的机会会怎样影响这一项？',
+            'Consider just the hawk–hawk encounter. How does its frequency affect this term?',
           ),
           explanation: fitness.hawk,
           check: (message) =>
