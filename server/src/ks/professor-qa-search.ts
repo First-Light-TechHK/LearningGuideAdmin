@@ -12,6 +12,9 @@ import type { ProfessorQaSearch } from './contract/knowledge-client';
 type Hit = { cardId: string };
 type PartHit = Hit & { part: number };
 
+// Single attempt, including connection setup and reading the response body.
+const QA_EMBEDDING_TIMEOUT_MS = 4_000;
+
 async function timedRead<T>(db: PrismaService, query: Prisma.PrismaPromise<T>) {
   const [, result] = await db.$transaction([
     db.$executeRaw`SET LOCAL statement_timeout = '900ms'`,
@@ -97,7 +100,7 @@ export async function searchProfessorQa(
       !qaGenerations(embedding.model).includes(index.generation)
     )
       throw new Error('model mismatch');
-    const values = await embedding.embedQuery(query, 1800);
+    const values = await embedding.embedQuery(query, QA_EMBEDDING_TIMEOUT_MS);
     if (values.length !== 1536 || !values.every(Number.isFinite))
       throw new Error('invalid query embedding');
     const vec = JSON.stringify(values);

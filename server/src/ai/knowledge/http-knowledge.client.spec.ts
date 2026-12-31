@@ -28,6 +28,59 @@ function client(fetchImpl: jest.Mock, timeoutMs?: number) {
 }
 
 describe('HttpKnowledgeClient（Agent 经 HTTP 读 KS）', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each<[number | undefined, number, number]>([
+    [undefined, 7000, 3000],
+    [3000, 7000, 3000],
+    [9500, 9500, 9500],
+  ])(
+    'only extends QA retrieval for KS timeout %s',
+    async (configured, qa, other) => {
+      const timeout = jest.spyOn(AbortSignal, 'timeout');
+      const ks = client(
+        jest.fn().mockImplementation(() => Promise.resolve(json(404, {}))),
+        configured,
+      );
+      await ks.retrieveProfessorQa('course', 'release', 'query', ['a']);
+      await ks.retrieveChunks('release', 'query');
+      await ks.getCourse('course');
+      expect(timeout.mock.calls).toEqual([[qa], [other], [other]]);
+    },
+  );
+
+  it('keeps invalid timer values inside the KS error boundary', async () => {
+    const fetchImpl = jest.fn();
+    await expect(
+      client(fetchImpl, -1).getCourse('course'),
+    ).rejects.toBeInstanceOf(KnowledgeUnavailableError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(['headers', 'body'])(
+    'reports the actual QA timeout during %s',
+    async (phase) => {
+      const controller = new AbortController();
+      jest.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+      const fail = () => {
+        const error = new DOMException('timeout', 'TimeoutError');
+        controller.abort(error);
+        throw error;
+      };
+      const ks = client(
+        jest.fn().mockImplementation(() => {
+          if (phase === 'headers') fail();
+          return Promise.resolve({ ok: true, status: 200, json: fail });
+        }),
+      );
+      await expect(
+        ks.retrieveProfessorQa('course', 'release', 'query', ['a']),
+      ).rejects.toThrow('超时 7000ms');
+    },
+  );
+
   it('preserves Tutor scope and distinguishes ambiguity from a missing course', async () => {
     const fetchImpl = jest
       .fn()

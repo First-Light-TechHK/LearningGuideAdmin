@@ -1,4 +1,5 @@
 import type { LectureReference } from '../../ks/contract/teaching-references';
+import type { LectureCitations } from './lecture-citations';
 export {
   readLectureReferences,
   type LectureReference,
@@ -81,6 +82,27 @@ function imageUrl(
   return base + object.value;
 }
 
+/** Direct, non-streamed course answers may also contain Markdown images. */
+export function suppressLectureImages(text: string) {
+  return text
+    .replace(/^([^\r\n]+)\r?\n\r?\n(?=!\[\1\][[(])/gm, '')
+    .replace(/!\|?\[[^\]\r\n]*\](?:\([^)\r\n]*\)|\[[^\]\r\n]*\])/g, '')
+    .replace(/^\[exhibit:[\w-]+:[\w-]+\]: \/api\/[^\r\n]*/gm, '');
+}
+
+export type ExhibitDisplay = 'auto' | 'words' | 'no-image' | 'image';
+
+export function canDisplayReference(
+  ref: LectureReference,
+  display: ExhibitDisplay,
+) {
+  return (
+    display === 'auto' ||
+    (display === 'image' && ref.kind === 'image') ||
+    (display === 'no-image' && ref.kind !== 'image')
+  );
+}
+
 export function lectureReferenceMarkdown(
   object: LectureReference,
   courseId: string,
@@ -160,9 +182,13 @@ export function createLectureReferenceStream(
   releaseId?: string,
   sourceNumbers?: ReadonlySet<number>,
   approvedImageUrls?: ReadonlySet<string>,
+  display: ExhibitDisplay = 'auto',
+  citations?: LectureCitations,
 ) {
   const objects = new Map(
-    references.map((reference) => [reference.id, reference]),
+    references
+      .filter((ref) => canDisplayReference(ref, display))
+      .map((reference) => [reference.id, reference]),
   );
   const objectIds = new Set<string>();
   const requestedObjects = new Map<string, LectureReference>();
@@ -183,13 +209,17 @@ export function createLectureReferenceStream(
   const partialImage =
     /^!\|?(?:\[[^\]\r\n]*(?:\](?:\([^)\r\n]*|\[[^\]\r\n]*)?)?)?$/;
   let pending = '';
+  let citationSpace = '';
   let proseTail = '';
   let previousOutput = '';
   let mathOpen = false;
   let lastDollar = false;
+  let code = '';
+  let mathEnd = '';
   // An inline marker can come before the sentence punctuation. Place its image after the line.
   function writeProse(text: string, chunkOutput: string) {
-    if (sourceNumbers)
+    if (/[^\t ]/u.test(text)) citations?.separate();
+    if (sourceNumbers && !code)
       for (const char of text) {
         if (char === '$' && !lastDollar) mathOpen = !mathOpen;
         lastDollar = char === '$';
@@ -225,23 +255,58 @@ export function createLectureReferenceStream(
   }
   return {
     objectIds,
-    write(chunk: string) {
+    write(chunk: string, final = false) {
       let input = pending + chunk;
       pending = '';
-      let output = '';
+      let output = citationSpace;
+      citationSpace = '';
       while (input) {
-        const start = input.search(/!|\[/);
+        const start = input.search(citations ? /[![\\\x60~]/ : /!|\[/);
         if (start < 0) {
           output += writeProse(input, output);
           break;
         }
         output += writeProse(input.slice(0, start), output);
         input = input.slice(start);
+        if (citations) {
+          const ticks = /^(\x60+|~{3,})/.exec(input)?.[0];
+          if (!final && (input === '\\' || /^(\x60+|~+)$/u.test(input))) {
+            pending = input;
+            break;
+          }
+          if (ticks) {
+            if (!code) code = ticks;
+            else if (code === ticks) code = '';
+            output += writeProse(ticks, output);
+            input = input.slice(ticks.length);
+            continue;
+          }
+          if (input.startsWith('\\')) {
+            const pair = input.slice(0, 2);
+            if (!code) {
+              if (pair === '\\(') mathEnd = '\\)';
+              if (pair === '\\[') mathEnd = '\\]';
+              if (pair === mathEnd) mathEnd = '';
+            }
+            output += writeProse(pair, output);
+            input = input.slice(pair.length);
+            continue;
+          }
+          if (code || mathEnd || input.startsWith('~')) {
+            output += writeProse(input[0], output);
+            input = input.slice(1);
+            continue;
+          }
+        }
         if (input.startsWith('!')) {
           const inline = inlineImage.exec(input);
           const image = inline ?? referenceImage.exec(input);
           if (image) {
-            if (inline && approvedImageUrls?.has(inline[1]))
+            if (
+              display === 'auto' &&
+              inline &&
+              approvedImageUrls?.has(inline[1])
+            )
               output += writeProse(inline[0], output);
             input = input.slice(image[0].length);
             continue;
@@ -264,6 +329,16 @@ export function createLectureReferenceStream(
           input = input.slice(1);
           continue;
         }
+        if (
+          citations &&
+          !final &&
+          input === match[0] &&
+          !/ref:/i.test(match[1])
+        ) {
+          // A link target can start in the next provider delta.
+          pending = input;
+          break;
+        }
         const numbers = match[1]
           .split(/[,，]/)
           .map((value) => value.trim())
@@ -274,11 +349,22 @@ export function createLectureReferenceStream(
                 sourceNumbers.has(Number(value.replace(/^s/i, '')))),
           );
         if (!/ref:/i.test(match[1])) {
+          if (citations && !mathOpen && input[match[0].length] !== '(')
+            citations.attempted = true;
           if (!sourceNumbers || mathOpen || input[match[0].length] === '(')
             output += match[0];
-          else if (numbers.length) output += '[' + numbers.join(', ') + ']';
+          else if (citations) {
+            const marker = citations.inline(numbers);
+            if (marker) output += marker;
+            else if (
+              /^(?:$|[\s.,!?，。！？])/u.test(input.slice(match[0].length))
+            )
+              output = output.replace(/[ \t]+$/u, '');
+          } else if (numbers.length) output += '[' + numbers.join(', ') + ']';
         } else {
-          if (numbers.length) output += '[' + numbers.join(', ') + ']';
+          if (numbers.length)
+            output +=
+              citations?.inline(numbers) ?? '[' + numbers.join(', ') + ']';
           for (const ref of match[1].matchAll(/ref:([a-z0-9-]+)/gi)) {
             const object = objects.get(ref[1]);
             if (
@@ -310,6 +396,11 @@ export function createLectureReferenceStream(
         lastDollar = false;
         input = input.slice(match[0].length);
       }
+      // Preserve a gap across stream boundaries until a duplicate marker can be dropped.
+      if (citations && !final && !code && !mathEnd && !mathOpen) {
+        citationSpace = /[ \t]+$/u.exec(output)?.[0] ?? '';
+        if (citationSpace) output = output.slice(0, -citationSpace.length);
+      }
       previousOutput += output;
       return output;
     },
@@ -318,8 +409,11 @@ export function createLectureReferenceStream(
       const tail = /ref:|^!\|?\[/i.test(pending) ? '' : pending;
       pending = '';
       const pendingObjects = new Map(requestedObjects);
-      for (const ref of appendUnused ? [...references, ...selected] : selected)
-        pendingObjects.set(ref.id, ref);
+      // Selection never grants access to an object outside this turn's approved set.
+      for (const ref of appendUnused ? objects.values() : selected) {
+        const approved = objects.get(ref.id);
+        if (approved) pendingObjects.set(ref.id, approved);
+      }
       const unused = [...pendingObjects.values()].filter(
         (ref) => !objectIds.has(ref.id),
       );

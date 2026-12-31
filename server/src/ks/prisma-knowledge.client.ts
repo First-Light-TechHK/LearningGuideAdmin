@@ -9,6 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchProfessorQa } from './professor-qa-search';
+import { TurnEmbeddings, type RemoteTurn } from './turn-embeddings';
 import { mergeRetrievedChunks, retrievalTerms } from './keyword-retrieval';
 import {
   APPLICATION_ASSESSMENT_PAGE_TITLE,
@@ -84,16 +85,55 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     private readonly embedding: EmbeddingQueryClient,
   ) {}
 
+  forTutorTurn(remote?: RemoteTurn) {
+    const turn = new TurnEmbeddings(this.embedding, remote);
+    let wikiDegraded = false;
+    return {
+      get wikiDegraded() {
+        return wikiDegraded;
+      },
+      get embeddingToken() {
+        return turn.token;
+      },
+      retrieveProfessorQa: (
+        courseId: string,
+        releaseId: string,
+        query: string,
+        allowed: string[],
+        teaching?: string[],
+      ) =>
+        this.retrieveProfessorQa(
+          courseId,
+          releaseId,
+          query,
+          allowed,
+          teaching,
+          turn.client(releaseId),
+        ),
+      retrieveChunks: (releaseId: string, query: string, topK?: number) =>
+        this.retrieveChunks(
+          releaseId,
+          query,
+          topK,
+          turn.client(releaseId),
+          () => {
+            wikiDegraded = true;
+          },
+        ),
+    };
+  }
+
   retrieveProfessorQa(
     courseId: string,
     releaseId: string,
     query: string,
     allowedIds: string[],
     teachingIds?: string[],
+    embedding = this.embedding,
   ) {
     return searchProfessorQa(
       this.prisma,
-      this.embedding,
+      embedding,
       courseId,
       releaseId,
       query,
@@ -311,10 +351,13 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
     releaseId: string,
     query: string,
     topK: number = RETRIEVAL_TOP_K,
+    embedding = this.embedding,
+    onKeywordOnly?: () => void,
   ): Promise<RetrievedChunk[]> {
     if (!query?.trim()) return [];
 
-    const vector = await this.embedding.embedQuery(query).catch(() => undefined);
+    const vector = await embedding.embedQuery(query).catch(() => undefined);
+    if (!vector) onKeywordOnly?.();
     const readSemantic = (queryVector: number[]) =>
       this.prisma.$queryRawUnsafe<RetrievedChunk[]>(
         `SELECT "pageId", "pageTitle", "heading", "content",
@@ -359,12 +402,12 @@ export class PrismaKnowledgeClient implements KnowledgeClient {
         topK,
         APPLICATION_ASSESSMENT_PAGE_TITLE,
       );
-    const read = (includeEnglish: boolean) => {
+    const read = async (includeEnglish: boolean) => {
       if (!terms.length) {
-        return Promise.all([vector ? readSemantic(vector) : [], []]);
+        return [vector ? await readSemantic(vector) : [], []];
       }
       if (!vector) {
-        return Promise.all([[], readLexical(includeEnglish)]);
+        return [[], await readLexical(includeEnglish)];
       }
       // A concurrent rebuild must not mix lexical and vector rows from two snapshots.
       return this.prisma.$transaction(

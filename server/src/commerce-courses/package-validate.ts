@@ -2,11 +2,15 @@ import { exhibitWindowIssues } from './exhibit-windows';
 import { overviewProblem } from './course-overview';
 import { packageTextIssues } from './package-text';
 import {
-  validApplicationQuestionId,
+  questionTestData,
   validQuestionCriteria,
 } from './application-questions';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
-import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
+import {
+  packageVideos,
+  packageVideoLearningPoints,
+  packageVideoTriggers,
+} from './contracts/manifest';
 import type {
   PackageCourse,
   PackageLesson,
@@ -119,11 +123,17 @@ export function validateCourseContent(
         exhibitOwners.set(key, lesson.code);
       }
     }
-    validateLesson(lesson, validationLanguages, course.learningMode, defaultLanguage, {
-      err,
-      warn,
-      structureErrors,
-    });
+    validateLesson(
+      lesson,
+      validationLanguages,
+      course.learningMode,
+      defaultLanguage,
+      {
+        err,
+        warn,
+        structureErrors,
+      },
+    );
   }
   if (course.trial?.enabled) {
     const knownLessons = new Set((course.lessons ?? []).map((l) => l.code));
@@ -335,28 +345,36 @@ function validateLesson(
     }
   }
 
-  if (
-    lesson.applicationTest?.assessmentCriteria != null &&
-    typeof lesson.applicationTest.assessmentCriteria !== 'string'
-  ) {
-    out.err(
-      'UNDERSTANDING_INVALID',
-      'Invalid assessment criteria.',
-      'lessons.' + lesson.code + '.applicationTest',
-    );
-  }
-  for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
-    if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
-        test.questions.some(
-          (q) =>
-            !q ||
-            !validApplicationQuestionId(q.id) ||
-            typeof q.question !== 'string' ||
-            typeof q.referenceAnswer !== 'string' ||
-            !validQuestionCriteria(q.assessmentCriteria),
-        ) ||
-      new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
-      out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
+  for (const [key, test] of [
+    ['applicationTest', lesson.applicationTest] as const,
+    ...Object.entries(lesson.understandingByLanguage ?? {}).map(
+      ([language, v]) =>
+        [
+          'understandingByLanguage.' + language + '.applicationTest',
+          v?.applicationTest,
+        ] as const,
+    ),
+  ]) {
+    if (test == null) continue;
+    try {
+      if (typeof test.scenario !== 'string')
+        throw new Error('Invalid application scenario');
+      // Package rows distinguish omitted legacy overrides from invalid explicit values.
+      if (
+        test.questions !== undefined &&
+        (!Array.isArray(test.questions) ||
+          test.questions.some(
+            (row) => !validQuestionCriteria(row?.assessmentCriteria),
+          ))
+      )
+        throw new Error('Invalid application questions');
+      questionTestData(test);
+    } catch {
+      out.err(
+        'UNDERSTANDING_INVALID',
+        'Invalid application questions.',
+        'lessons.' + lesson.code + '.' + key,
+      );
     }
   }
   for (const [language, variant] of Object.entries(

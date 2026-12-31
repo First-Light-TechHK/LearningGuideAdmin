@@ -1,6 +1,9 @@
 import { retrievalTerms } from '../../common/retrieval-terms';
 import { wikiTeachingReferenceIds } from '../../ks/contract/teaching-references';
-import { readLectureReferences } from './lecture-references';
+import {
+  readLectureReferences,
+  type ExhibitDisplay,
+} from './lecture-references';
 import type { ReviewedTeachingCard } from './reviewed-package-validator';
 
 export function lectureExhibits(cards: ReviewedTeachingCard[]) {
@@ -20,7 +23,7 @@ export function lectureExhibits(cards: ReviewedTeachingCard[]) {
 }
 
 export type LectureExhibit = ReturnType<typeof lectureExhibits>[number];
-export function exhibitDisplay(message: string) {
+export function exhibitDisplay(message: string): ExhibitDisplay {
   if (
     /\b(?:in )?one sentence\b.*\bwithout examples? or (?:a |any )?(?:diagram|image|picture)\b/i.test(
       message,
@@ -28,19 +31,22 @@ export function exhibitDisplay(message: string) {
   )
     return 'words';
   if (
-    /只(?:用|能用)文字|仅(?:用|以)文字|纯文字|只用一句话[^。]*不用配图|\b(?:in |use )?(?:words|text) only\b|\bonly (?:in |use )?(?:words|text)\b/i.test(
+    /(?:只|仅)(?:用|能用|需要?|以|给我)?(?:纯)?(?:文字|文本)|纯(?:文字|文本)|只用一句话[^。]*不用配图|\b(?:words|text)[ -]only\b|\bonly (?:in |use )?(?:words|text)\b|\bin (?:plain )?words alone\b/i.test(
       message,
     )
   )
     return 'words';
   if (
-    /(?:不用|不要|无需|不必|不需要)(?:展示|显示|使用|附|配)?(?:任何)?图|\b(?:no|without|omit|skip|do not (?:show|include)|don't (?:show|include)) (?:examples? (?:or|and) )?(?:an? |any |the )?(?:diagram|image|figure|picture|illustration)s?\b/i.test(
+    /(?:不用|不要|别|无需|不必|不需要)(?:再)?(?:展示|显示|使用|附上?|配|给我看|加载|插入|发|放|贴)?(?:任何|这[张幅]?|那[张幅]?)?(?:图|画|照片)|\b(?:no|without(?: showing| displaying| including)?|omit|skip|(?:do not|don['’]t) (?:show|include|display|load|attach|use|repeat)) (?:me )?(?:examples? (?:or|and) )?(?:an? |any |the |this |that )?(?:diagram|image|figure|picture|illustration|painting|portrait|photograph|chart|graph)s?\b/i.test(
       message,
     )
   )
     return 'no-image';
   if (
-    /(?:展示|出示|看看|显示|给我看)[^。？！\n]{0,65}(?:图|箭头)|(?:show|display|pull up|bring up|use)\b[^.?!\n]{0,95}\b(?:figure|diagram|picture|image|exhibit|plot|graph|illustration|chart)\b/i.test(
+    /(?:展示|出示|看看|显示|给我看)[^。？！\n]{0,65}(?:图|箭头|画像|画作|油画|幅画|照片)|\b(?:show|display|pull up|bring up|use)\b[^.?!\n]{0,95}\b(?:figure|diagram|picture|image|exhibit|plot|graph|illustration|chart|painting|portrait|photograph)s?\b/i.test(
+      message,
+    ) ||
+    /\b(?:show me|display|pull up|bring up)\b[^.?!\n]{1,95}[.?!]\s*[^.?!\n]{0,95}\b(?:the|this) (?:picture|image|painting|portrait|photograph|diagram|chart)\b/i.test(
       message,
     )
   )
@@ -50,18 +56,37 @@ export function exhibitDisplay(message: string) {
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase();
 const example = /举例|例子|例如|比如|为例|example|illustrat/i;
 const imageFollowUp =
-  /这[张幅个]?图|那[张幅个]?图|图中|图里|图上|上图|该图|横轴|纵轴|曲线|this (?:image|figure|diagram|graph|exhibit)|the (?:image|figure|diagram|graph|axis)|what does .+ stand for/i;
+  /(?:这|那|该|上)[张幅个]?(?:图|画|照片)|[图画][中里上]|横轴|纵轴|曲线|\b(?:this|that|previous|same|the) (?:image|figure|diagram|graph|exhibit|picture|painting|portrait|photograph|chart|axis)\b/i;
 const formulaFollowUp =
   /(?:这|那|该|上)(?:个|条|道)?(?:公式|式子|等式)|式中|式里|公式[中里]|撇号|\b(?:this|that|previous|the) (?:equation|formula|expression)\b|prime (?:symbol|mean)/i;
+const dependentObject =
+  /(?:这|那|该|上)[张幅个条道]?(?:图|画|照片|式子|等式|公式)|[图画式][中里上]|这个符号|\b(?:this|that|previous|same) (?:image|figure|diagram|graph|exhibit|picture|painting|portrait|photograph|chart|formula|equation|expression)\b/i;
+function namesCurrentImage(text: string) {
+  const first = text.split(/[。？！.?!\n]/, 1)[0];
+  return (
+    !dependentObject.test(first) &&
+    exhibitDisplay(text) === 'image' &&
+    (/\b(?:of|depicting|showing|labelled|titled)\b/i.test(first) ||
+      /\b(?:show me|display|pull up|bring up)\s+(?!the (?:picture|image|painting|portrait|photograph|diagram|chart)\b)(?:\S+\s+){2}\S+/i.test(
+        first,
+      ) ||
+      /(?:展示|出示|看看|显示|给我看).{3,}(?:图|画像|照片)/.test(first))
+  );
+}
+export function isExhibitDependent(text: string) {
+  return dependentObject.test(text) && !namesCurrentImage(text);
+}
 export function followUpKind(text: string) {
   if (formulaFollowUp.test(text)) return 'latex';
+  // A second sentence can refer to the picture named earlier in the same turn.
+  if (namesCurrentImage(text)) return undefined;
+  if (imageFollowUp.test(text)) return 'image';
   if (
-    /what does .+ stand for|这个符号|该符号|这里的|这里为什么|what about (?:the )?symbol/i.test(
+    /what does .+ (?:stand for|mean here)|这个符号|该符号|这里的|这里为什么|what about (?:the )?symbol/i.test(
       text,
     )
   )
     return 'any';
-  if (imageFollowUp.test(text)) return 'image';
   return undefined;
 }
 
@@ -104,7 +129,7 @@ export function matchExhibits(
         ...Array.from(text.matchAll(/(?=(\p{Script=Han}{2}))/gu), (m) => m[1]),
       ].filter(
         (t) =>
-          !/^(?:a|i|the|it|at|as|on|图中|课程|please|show|figure|diagram|lesson|from|for|does|are|its|this|what|can|how|which)$/.test(
+          !/^(?:a|i|the|it|at|as|on|图中|课程|展示|显示|图片|这幅|幅画|please|show|display|picture|image|painting|portrait|illustration|exhibit|figure|diagram|lesson|from|for|does|are|its|this|what|can|how|which)$/.test(
             t,
           ),
       ),
@@ -112,7 +137,11 @@ export function matchExhibits(
   const terms = [...tokenize(query)];
   const documents = items.map((item) =>
     tokenize(
-      normalize([...item.names, ...Object.values(item.summary)].join(' ')),
+      normalize(
+        [...item.names, ...Object.values(item.summary), item.ref.label].join(
+          ' ',
+        ),
+      ),
     ),
   );
   const frequencies = new Map<string, number>();
@@ -153,11 +182,16 @@ export function matchExhibits(
     /\(\s*([+−-]?\d+(?:\.\d+)?)\s*[,，]\s*([+−-]?\d+(?:\.\d+)?)\s*\)/,
   );
   const ranked = items.map((item, index) => {
+    if (requestedImage && item.ref.kind !== 'image') return { item, score: 0 };
     let score = 0;
-    for (const name of item.names) {
+    const names = requestedImage
+      ? [...item.names, ...item.ref.label.split(' · ')]
+      : item.names;
+    for (const name of names) {
       const normalized = normalize(name);
       const words = [...tokenize(normalized)];
       const hits = words.filter((term) => terms.includes(term));
+      if (requestedImage && !words.length) continue;
       if (normalized && query.includes(normalized))
         score = Math.max(score, 100);
       else if (words.length && hits.length === words.length)

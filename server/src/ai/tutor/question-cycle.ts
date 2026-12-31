@@ -9,6 +9,11 @@ import {
   semanticIntent,
   type ResponseAnalysis,
 } from './student-response-analysis';
+import {
+  unverifiedStance,
+  conflictingEvidence,
+  contradictsPrior,
+} from './socratic-evidence';
 export { learnerIntents };
 
 export const intentRules =
@@ -22,7 +27,7 @@ export const intentRules =
 export function isTechnicalFeedback(message: string, intent?: unknown) {
   return (
     intent === 'system_feedback' ||
-    /^(?:(?:你|系统|页面|程序)(?:是不是|怎么|又|好像|为什么|一直)*(?:死机|卡住|卡死|没反应|崩溃|出错|不回复)(?:了|啦|吗|啊)?|(?:are you|is (?:it|the app)) (?:frozen|stuck)|why (?:did you freeze|are you frozen))[。.!！?？\s]*$/iu.test(
+    /^(?:(?:你|系统|页面|程序)(?:是不是|怎么|又|好像|为什么|一直)*(?:死机|卡住|卡死|没反应|崩溃|出错|不回复)(?:了|啦)?(?:吗|啊)?|(?:are you|is (?:it|the app)) (?:frozen|stuck)|why (?:did you freeze|are you frozen))[。.!！?？\s]*$/iu.test(
       message.trim(),
     )
   );
@@ -47,7 +52,7 @@ export const turnRules = [
   'The server turn contract overrides any competing timing, format or disclosure instructions in course templates.',
   'Judge the active question by meaning. Combine firstAttempt and the latest contribution, accepting a correction but not unresolved contradictions. Accept equivalent justified methods. A guessed conclusion is not proof of required reasoning.',
   'Judge the requested result separately from its justification. A value can fully answer a conversion or a request for the final result. If the method was already shown for this exact goal, do not ask again. Check the latest focus (including a changed quantity or complement). Discard withdrawn reasoning. Conditions, hints, examples, corrections and tutor prose are not learner reasoning. For a verified result without a required method, quote the result in correctPart and ask only for the missing operation or quantities.',
-  'Each question allows one assist and at most two learner replies. Confusion, requests for conditions, hints or answers consume a reply but are not errors or claims. Address the requested condition. Distinguish a hypothetical from an assertion. A valid direction without the requested value is partial. First incomplete reply: give one specific clue about the gap without the result. On success or after that one assist, state the current answer and why, then ask only about a different unmet requirement or finish. Never answer the next question.',
+  'Each question allows one substantive assist. A neutral request for the learner’s own evidence, reasoning or working does not spend it. After one such clarification with no progress give a specific clue. Confusion, requests for conditions, hints or answers consume a reply but are not errors or claims. Address the requested condition. Distinguish a hypothetical from an assertion. A valid direction without the requested value is partial. If the learner needs help, give one specific clue about the gap without the result. On success or after that one assist, state the current answer and why, then ask only about a different unmet requirement or finish. Never answer the next question.',
   'Reply in the learner language without adding parenthetical foreign translations. For a missed step give a concrete clue that isolates the missing part. Never claim that the learner is close without evidence. Do not repeat the previous clue.',
   'Ask one open question at a time. Distinguish low (one concrete observation), medium (connect and apply), high (justify or check a boundary). A step is not the whole learning goal.',
 ].join(' ');
@@ -102,7 +107,7 @@ export function conversationIntent(message: string) {
     return 'new_topic';
 }
 
-function shortRequest(message: string) {
+export function shortRequest(message: string) {
   return /^(?:(?:我|我也)?(?:不知道|不清楚|不会(?:做|算)?|不确定)|(?:请)?(?:给(?:我)?(?:个|一点)?)?(?:提示|线索|直接告诉我|告诉我答案|给我答案)|(?:please )?(?:(?:give me |can i have )?(?:a )?hint|help(?: me)?|i (?:don['’]?t|do not) know|tell me(?: the answer)?|what is the answer|show me the answer))[!！。.?？\s]*$/i.test(
     message.trim(),
   );
@@ -204,6 +209,7 @@ export function questionResponse(
   detail?: string,
   part?: string,
 ) {
+  if (detail === '') return content;
   let feedback = detail;
   if (!feedback && step.verdict === 'correct')
     feedback = zh ? '答对了。' : 'Correct.';
@@ -292,6 +298,12 @@ export function scalarReply(message: string) {
 }
 
 export function asksForReason(question: string) {
+  if (
+    /依据|理由|凭什么|怎么证明|如何证明|\b(?:evidence|reasoning|what supports|on what grounds|how can you justify)\b/iu.test(
+      question,
+    )
+  )
+    return true;
   return /为什么|说明(?:理由|依据|过程)|解释原因|写出算式|(?:如何|怎么)(?:计算|算出|得到|得出)|\b(?:why|justify|show your (?:work|calculation)|explain (?:your reasoning|how)|how (?:did|do|would) you (?:calculate|get|find|derive))\b/iu.test(
     question,
   );
@@ -322,6 +334,9 @@ export function questionStep(input: {
   message: string;
   prompted: boolean;
   exposed?: boolean;
+  supportedArgument?: boolean;
+  priorReasoning?: boolean;
+  requiresReason?: boolean;
   depth?: SocraticDepth;
   intent?: unknown;
   analysis?: ResponseAnalysis;
@@ -334,16 +349,23 @@ export function questionStep(input: {
       s.normalize('NFKC').trim(),
     );
   const priorReason =
-    input.prompted &&
     input.firstAttempt &&
+    input.priorReasoning !== false &&
+    input.firstAttempt.replace(/[\s\p{P}]/gu, '').toLowerCase() !==
+      message.replace(/[\s\p{P}]/gu, '').toLowerCase() &&
+    !/^[+-]?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?\s*(?:[a-z]{1,6}(?:\/[a-z]{1,5})?|%|[\p{Script=Han}]{1,5})[。.!！]?$/iu.test(
+      input.firstAttempt.trim(),
+    ) &&
     isLearnerClaim(input.firstAttempt) &&
+    !unverifiedStance(input.firstAttempt, undefined, input.question) &&
+    !contradictsPrior(input.firstAttempt, message) &&
     !uncertainReason(input.firstAttempt) &&
     !numberOnly(input.firstAttempt) &&
     a?.stance !== 'correction' &&
     a?.stance !== 'denial';
   const missingReason =
     input.verdict === 'correct' &&
-    asksForReason(input.question ?? '') &&
+    (input.requiresReason || asksForReason(input.question ?? '')) &&
     (a ? a.answerForm === 'conclusion_only' : numberOnly(message)) &&
     !priorReason;
   // The verdict covers both contributions. A gap in the last utterance alone need not be a gap in the step.
@@ -357,7 +379,15 @@ export function questionStep(input: {
     a.certainty === 'asserted' &&
     !a.incorrectPart &&
     (!a.confusionTarget || (numberOnly(message) && message.trim() === a.claim));
+  const disputed =
+    conflictingEvidence(a?.correctPart, a?.incorrectPart) ||
+    (a?.stance !== 'correction' &&
+      contradictsPrior(input.firstAttempt ?? '', message));
   const verdict: AnswerQuality =
+    disputed ||
+    (input.verdict === 'correct' &&
+      !input.supportedArgument &&
+      unverifiedStance(message, a, input.question)) ||
     helpIntent(intent) ||
     a?.answerForm === 'no_attempt' ||
     a?.answerForm === 'unclear' ||
@@ -370,6 +400,7 @@ export function questionStep(input: {
       : a?.incorrectPart && !a.correctPart && a.stance === 'assertion'
         ? 'incorrect'
         : missingReason ||
+            (input.verdict === 'correct' && !!a?.incorrectPart) ||
             (!combined && a && intent === 'partial_answer' && !!a.correctPart)
           ? 'partial'
           : (input.verdict as AnswerQuality);
@@ -424,15 +455,19 @@ export function safeHint(
   answer: string,
   chinese: boolean,
   fallback?: string,
+  known = '',
 ) {
   const hint = typeof value === 'string' ? value.trim() : '';
   const target = answer.trim().toLowerCase();
   if (
     !hint ||
     hint.length > 240 ||
-    /[\r\n]|(?:^|\s)[A-D][.)、]|答案是|answer is/i.test(hint) ||
+    /[\r\n]|(?:^|\s)[A-D][.)、]/i.test(hint) ||
+    (!known && /答案是|answer is/i.test(hint)) ||
     (hint.match(/[?？]/g)?.length ?? 0) > 1 ||
-    (target && hint.toLowerCase().includes(target))
+    (target &&
+      hint.toLowerCase().includes(target) &&
+      !known.toLowerCase().includes(target))
   )
     return (
       fallback ??

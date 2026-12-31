@@ -17,6 +17,7 @@ import type {
 } from './contracts/manifest';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import { deliveryIssue } from './lesson-delivery';
+import { questionTestData } from './application-questions';
 import { imageSources } from './inline-images';
 import { invalidPackageImage, packageImageDigest } from './package-images';
 import { CourseStorageService } from './storage.service';
@@ -228,13 +229,7 @@ export function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest
       sortOrder: index, enabled: true,
     })),
     applicationTest: lesson.applicationTest
-      ? {
-          ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
-          scenario: lesson.applicationTest.scenario,
-          referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-          assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
-          enabled: lesson.applicationTest.enabled,
-        }
+      ? questionTestData(lesson.applicationTest)
       : null,
   };
 }
@@ -741,10 +736,18 @@ export class PackageImporter {
                   })),
               ),
               ...importedUnderstanding(lesson),
-              ...(lesson.understandingByLanguage ? {
-                understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
-                  .map(([language, variant]) => [language, importedUnderstanding(variant)])),
-              } : {}),
+              ...(lesson.understandingByLanguage
+                ? {
+                    understandingByLanguage: Object.fromEntries(
+                      Object.entries(lesson.understandingByLanguage).map(
+                        ([language, variant]) => [
+                          language,
+                          importedUnderstanding(variant),
+                        ],
+                      ),
+                    ),
+                  }
+                : {}),
             };
           }),
       },

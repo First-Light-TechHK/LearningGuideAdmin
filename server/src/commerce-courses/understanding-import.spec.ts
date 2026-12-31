@@ -72,10 +72,12 @@ function makeTxMock(options?: {
     },
     lesson: {
       findMany: jest.fn().mockResolvedValue(
-        options?.lessons ?? [
-          { id: 'l1', code: 'L001', sortOrder: 1, applicationTests: [] },
-          { id: 'l2', code: 'L002', sortOrder: 2, applicationTests: [] },
-        ],
+        (
+          options?.lessons ?? [
+            { id: 'l1', code: 'L001', sortOrder: 1, applicationTests: [] },
+            { id: 'l2', code: 'L002', sortOrder: 2, applicationTests: [] },
+          ]
+        ).map((lesson) => ({ course: { code: 'C001' }, ...lesson })),
       ),
       findFirst: jest.fn().mockResolvedValue({
         id: 'l1',
@@ -348,19 +350,29 @@ describe('spreadsheet import draft revisions', () => {
 describe('CourseAuthoringService spreadsheet identity checks', () => {
   it('rejects a reused Lesson ID from another course without touching draft metadata', async () => {
     const { prisma, tx } = makeTxMock();
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const result = await service.importReadings('course-1', {
       originalname: 'readings.csv',
-      buffer: Buffer.from([
-        'Course ID,Lesson ID,Type,Title,Author,Why',
-        'C001,L001,Book,One,Ann,Intro',
-        '',
-        'W001,L001,Book,Two,Bob,Intro',
-      ].join('\n')),
+      buffer: Buffer.from(
+        [
+          'Course ID,Lesson ID,Type,Title,Author,Why',
+          'C001,L001,Book,One,Ann,Intro',
+          '',
+          'W001,L001,Book,Two,Bob,Intro',
+        ].join('\n'),
+      ),
     });
     expect(result).toEqual({
-      rowsRead: 2, added: 0, byLesson: [],
-      errors: [{ row: 4, message: 'Row 4 · Course ID W001 does not match C001' }],
+      rowsRead: 2,
+      added: 0,
+      byLesson: [],
+      errors: [
+        { row: 4, message: 'Row 4 · Course ID W001 does not match C001' },
+      ],
     });
     expect(tx.recommendedReading.create).not.toHaveBeenCalled();
     expect(tx.commerceCourse.update).not.toHaveBeenCalled();
@@ -368,19 +380,32 @@ describe('CourseAuthoringService spreadsheet identity checks', () => {
 
   it('accepts a Lesson-only import, retaining ordinary row errors and successful rows', async () => {
     const { prisma, tx } = makeTxMock();
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const result = await service.importReadings('course-1', {
       originalname: 'readings.csv',
-      buffer: Buffer.from([
-        'Lesson,Type,Title,Author,Why',
-        'Lesson 2,Paper,One,Ann,Intro',
-        '',
-        'Lesson 1,Podcast,Two,Bob,Intro',
-      ].join('\n')),
+      buffer: Buffer.from(
+        [
+          'Lesson,Type,Title,Author,Why',
+          'Lesson 2,Paper,One,Ann,Intro',
+          '',
+          'Lesson 1,Podcast,Two,Bob,Intro',
+        ].join('\n'),
+      ),
     });
     expect(result).toEqual({
-      rowsRead: 2, added: 1, byLesson: [{ lessonCode: 'L002', added: 1 }],
-      errors: [{ row: 4, message: 'Row 4 · Type must be Book, Article, Paper or Other' }],
+      rowsRead: 2,
+      added: 1,
+      byLesson: [{ lessonCode: 'L002', added: 1 }],
+      errors: [
+        {
+          row: 4,
+          message: 'Row 4 · Type must be Book, Article, Paper or Other',
+        },
+      ],
     });
     expect(tx.recommendedReading.create).toHaveBeenCalledTimes(1);
     expect(tx.recommendedReading.create.mock.calls[0][0]).toMatchObject({
@@ -390,6 +415,122 @@ describe('CourseAuthoringService spreadsheet identity checks', () => {
 });
 
 describe('CourseAuthoringService.saveApplicationTest', () => {
+  it('converts the first legacy question once, clears old defaults and rejects stale editors', async () => {
+    const { prisma, tx, updatedApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const old = {
+      id: 'db-row',
+      scenario: 'Same',
+      referenceAnswer: 'Answer',
+      assessmentCriteria: 'Old',
+      enabled: true,
+      questions: null,
+    };
+    const request = {
+      enabled: true,
+      gradingPolicy: 'per-question-v1' as const,
+      expectedApplication: old,
+      questions: [
+        {
+          id: 'legacy',
+          question: 'Same',
+          referenceAnswer: 'Answer',
+          assessmentCriteria: null,
+        },
+        {
+          id: 'q2',
+          question: 'Same',
+          referenceAnswer: 'Other',
+          assessmentCriteria: 'Explain\nCheck',
+        },
+      ],
+    };
+    tx.applicationTest.findUnique.mockResolvedValue(old);
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        enabled: true,
+        questions: [
+          { ...request.questions[0], gradingPolicy: 'per-question-v1' },
+        ],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        ...request,
+        enabled: false,
+        questions: [],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        enabled: false,
+        questions: [],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(updatedApps).toHaveLength(0);
+    await service.saveApplicationTest('course-1', 'l1', request);
+    const saved = {
+      ...old,
+      assessmentCriteria: null,
+      questions: [
+        {
+          id: 'legacy',
+          question: 'Same',
+          referenceAnswer: 'Answer',
+          gradingPolicy: 'per-question-v1',
+        },
+        { ...request.questions[1], gradingPolicy: 'per-question-v1' },
+      ],
+    };
+    expect(updatedApps[0]).toEqual({
+      where: { id: old.id },
+      data: { ...saved, id: undefined },
+    });
+    tx.applicationTest.findUnique.mockResolvedValue(saved);
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', request),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      service.saveApplicationTest('course-1', 'l1', {
+        enabled: true,
+        assessmentCriteria: 'Old',
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    for (const assessmentCriteria of ['1.', 'a\n'.repeat(101), undefined]) {
+      await expect(
+        service.saveApplicationTest('course-1', 'l1', {
+          ...request,
+          expectedApplication: saved,
+          questions: [{ ...request.questions[1], assessmentCriteria }],
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(updatedApps).toHaveLength(1);
+    await service.saveApplicationTest('course-1', 'l1', {
+      ...request,
+      expectedApplication: saved,
+      questions: [{ ...request.questions[1], assessmentCriteria: '   ' }],
+    });
+    expect(updatedApps[1].data).toEqual({
+      enabled: true,
+      scenario: 'Same',
+      referenceAnswer: 'Other',
+      assessmentCriteria: null,
+      questions: [
+        {
+          id: 'q2',
+          question: 'Same',
+          referenceAnswer: 'Other',
+          gradingPolicy: 'per-question-v1',
+        },
+      ],
+    });
+  });
+
   const body = {
     enabled: true,
     language: 'zh-CN',
@@ -506,7 +647,7 @@ describe('CourseAuthoringService.saveApplicationTest', () => {
 });
 
 describe('CourseAuthoringService understanding template & import (BUG-0396)', () => {
-  it('downloads a UTF-8 BOM CSV with the assessment columns and one row per active lesson', async () => {
+  it('downloads a UTF-8 BOM CSV with one marking column and one row per active lesson', async () => {
     const { prisma } = makeTxMock();
     const service = new CourseAuthoringService(
       prisma as never,
@@ -518,10 +659,10 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.slice(1).trim().split('\r\n');
     expect(lines[0]).toBe(
-      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria,Question ID,Question order,Question criteria,Use default',
+      'Course ID,Lesson ID,Type,Question,Reference answer,Marking criteria,Question ID,Question order',
     );
-    expect(lines[1]).toBe('C001,L001,,,,,,,,');
-    expect(lines[2]).toBe('C001,L002,,,,,,,,');
+    expect(lines[1]).toBe('C001,L001,,,,,,');
+    expect(lines[2]).toBe('C001,L002,,,,,,');
 
     const table = readSheetTable(Buffer.from(csv, 'utf8'));
     expect(table.headers).toEqual([
@@ -530,11 +671,9 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       'Type',
       'Question',
       'Reference answer',
-      'Assessment criteria',
+      'Marking criteria',
       'Question ID',
       'Question order',
-      'Question criteria',
-      'Use default',
     ]);
     expect(table.rows).toHaveLength(2);
   });
@@ -582,6 +721,22 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
         'en-GB',
       ),
     };
+    const exported = readSheetTable(file.buffer);
+    expect(exported.headers).toEqual([
+      'Course ID',
+      'Lesson ID',
+      'Type',
+      'Question',
+      'Reference answer',
+      'Marking criteria',
+      'Question ID',
+      'Question order',
+      'Content language',
+    ]);
+    expect(exported.rows.map((row) => row['Marking criteria'])).toEqual([
+      'Count three\nDivide by ten',
+      'Shared',
+    ]);
     expect(
       (await service.importUnderstanding('course-1', 'zh-CN', file)).errors,
     ).toHaveLength(2);
@@ -596,11 +751,75 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
           scenario: 'Same',
           referenceAnswer: '30%',
           enabled: true,
-          assessmentCriteria: 'Shared',
-          questions: test.questions,
+          assessmentCriteria: null,
+          questions: [
+            { ...test.questions[0], gradingPolicy: 'per-question-v1' },
+            {
+              ...test.questions[1],
+              gradingPolicy: 'per-question-v1',
+              assessmentCriteria: 'Shared',
+            },
+          ],
         },
       },
     ]);
+  });
+
+  it('round-trips authored whitespace, literal formulas and Unicode in both sheet formats', async () => {
+    const original = {
+      id: 'q1',
+      question: '  Compare "A", B and α\n$x^2$  ',
+      referenceAnswer: '=1/2\n  $\\frac{1}{2}$\n',
+      assessmentCriteria: '  Compare α, β\n  Explain ≥ and ≤ ',
+    };
+    const test = {
+      id: 'test',
+      code: 'A001',
+      language: 'en-GB',
+      enabled: true,
+      questions: [original],
+    };
+    const lesson = {
+      id: 'l1',
+      code: 'L001',
+      course: { code: 'C001' },
+      sortOrder: 1,
+      applicationTests: [test],
+    };
+    const { prisma, updatedApps } = makeTxMock({ lessons: [lesson] });
+    Object.assign(prisma.lesson, {
+      findFirstOrThrow: jest.fn().mockResolvedValue(lesson),
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const xlsx = await service.downloadApplicationQuestions(
+      'course-1',
+      'l1',
+      'en-GB',
+    );
+    const { headers, rows } = readSheetTable(xlsx);
+    const csv = [
+      headers.join(','),
+      headers
+        .map((key) => '"' + String(rows[0][key]).replace(/"/g, '""') + '"')
+        .join(','),
+    ].join('\r\n');
+    for (const file of [
+      { originalname: 'saved.xlsx', buffer: xlsx },
+      { originalname: 'saved.csv', buffer: Buffer.from(csv) },
+    ]) {
+      const result = await service.importUnderstanding(
+        'course-1',
+        'en-GB',
+        file,
+      );
+      expect(result.errors).toEqual([]);
+      expect(updatedApps.at(-1)?.data).toMatchObject({ questions: [original] });
+    }
+    expect(updatedApps).toHaveLength(2);
   });
 
   it('validates criteria for every row before writing any part of a multi-question test', async () => {
@@ -610,9 +829,8 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       {} as never,
       config,
     );
-    const header = (
-      await service.downloadUnderstandingTemplate('course-1')
-    ).split('\r\n')[0];
+    const header =
+      'Course ID,Lesson ID,Type,Question,Reference answer,Assessment criteria,Question ID,Question order,Question criteria,Use default';
     const upload = (shared: string) =>
       service.importUnderstanding('course-1', 'en-GB', {
         originalname: 'questions.csv',
@@ -628,15 +846,272 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     expect(createdApps).toHaveLength(0);
     expect((await upload('Common')).added).toBe(2);
     expect(createdApps[0].questions).toEqual([
-      { id: 'a', question: 'Same', referenceAnswer: '70%' },
+      {
+        id: 'a',
+        question: 'Same',
+        referenceAnswer: '70%',
+        gradingPolicy: 'per-question-v1',
+        assessmentCriteria: 'Common',
+      },
       {
         id: 'b',
         question: 'Same',
         referenceAnswer: '30%',
+        gradingPolicy: 'per-question-v1',
         assessmentCriteria: 'Three',
       },
     ]);
   });
+
+  it('keeps numeric-looking question tokens, literal fractions and multiline marking text in CSV', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const data = [
+      'Lesson ID,Type,Question,Reference answer,Question ID,Marking criteria',
+      'L001,Application,Half,1/2,001,"  Explain\n  Justify "',
+    ];
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'literal.csv',
+      buffer: Buffer.from(data.join('\n')),
+    });
+    expect(result.errors).toEqual([]);
+    expect(createdApps[0]).toMatchObject({
+      questions: [
+        {
+          id: '001',
+          referenceAnswer: '1/2',
+          assessmentCriteria: '  Explain\n  Justify ',
+        },
+      ],
+    });
+  });
+
+  it('keeps prior effective criteria by ID for omitted columns but clears explicit blanks when reordering', async () => {
+    const test = {
+      id: 'test',
+      code: 'A001',
+      language: 'en-GB',
+      enabled: true,
+      assessmentCriteria: 'Shared',
+      questions: [
+        {
+          id: 'a',
+          question: 'Same',
+          referenceAnswer: 'A',
+          assessmentCriteria: 'Specific',
+        },
+        { id: 'b', question: 'Same', referenceAnswer: 'B' },
+      ],
+    };
+    const { prisma, updatedApps } = makeTxMock({
+      lessons: [
+        { id: 'l1', code: 'L001', sortOrder: 1, applicationTests: [test] },
+      ],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const upload = (data: string) =>
+      service.importUnderstanding('course-1', 'en-GB', {
+        originalname: 'test.csv',
+        buffer: Buffer.from(data),
+      });
+    const header =
+      'Lesson ID,Type,Question,Reference answer,Question ID,Question order';
+    const first = 'L001,Application,Same,B,b,1';
+    const second = 'L001,Application,Same,A,a,2';
+    expect((await upload([header, first, second].join('\n'))).added).toBe(2);
+    expect(updatedApps[0].data).toMatchObject({
+      assessmentCriteria: null,
+      questions: [
+        { id: 'b', assessmentCriteria: 'Shared' },
+        { id: 'a', assessmentCriteria: 'Specific' },
+      ],
+    });
+    expect(
+      (
+        await upload(
+          [header + ',Marking criteria', first + ', ', second + ','].join('\n'),
+        )
+      ).added,
+    ).toBe(2);
+    expect(updatedApps[1].data).toEqual({
+      enabled: true,
+      scenario: 'Same',
+      referenceAnswer: 'B',
+      assessmentCriteria: null,
+      questions: [
+        {
+          id: 'b',
+          question: 'Same',
+          referenceAnswer: 'B',
+          gradingPolicy: 'per-question-v1',
+        },
+        {
+          id: 'a',
+          question: 'Same',
+          referenceAnswer: 'A',
+          gradingPolicy: 'per-question-v1',
+        },
+      ],
+    });
+    for (const body of [
+      [first],
+      [first, second.replace(',a,', ',x,')],
+      [first, second.replace(',a,', ',,')],
+    ]) {
+      expect((await upload([header, ...body].join('\n'))).added).toBe(0);
+    }
+    expect(updatedApps).toHaveLength(2);
+  });
+
+  it('distinguishes Chinese aliases and resolves old shared criteria even when only the last row has them', async () => {
+    const { prisma, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const header = '课程编号,课时编号,类型,题目,参考答案,题目编号,题目顺序';
+    const upload = (...rows: string[]) =>
+      service.importUnderstanding('course-1', 'zh-CN', {
+        originalname: 'test.csv',
+        buffer: Buffer.from(rows.join('\n')),
+      });
+    expect(
+      (
+        await upload(
+          header + ',评估准则,本题评分标准,使用默认标准',
+          'C001,L001,应用测试,题甲,答案甲,q1,1,,,是',
+          'C001,L001,应用测试,题乙,答案乙,q2,2,说明理由,说明假设,否',
+        )
+      ).added,
+    ).toBe(2);
+    expect(createdApps[0]).toMatchObject({
+      language: 'zh-CN',
+      assessmentCriteria: null,
+      questions: [
+        { id: 'q1', assessmentCriteria: '说明理由' },
+        { id: 'q2', assessmentCriteria: '说明假设' },
+      ],
+    });
+    expect(
+      (
+        await upload(
+          header + ',评分标准',
+          'C001,L002,应用测试,题丙,答案丙,,1,说明模型',
+        )
+      ).added,
+    ).toBe(1);
+    expect(createdApps[1].questions).toEqual([
+      {
+        id: expect.any(String) as string,
+        question: '题丙',
+        referenceAnswer: '答案丙',
+        gradingPolicy: 'per-question-v1',
+        assessmentCriteria: '说明模型',
+      },
+    ]);
+  });
+
+  it.each([
+    '评分标准',
+    'Marking criteria',
+    'Assessment criteria',
+    '本题评分标准',
+    'Use default',
+  ])(
+    'rejects duplicate or mixed marking header %s before writing',
+    async (column) => {
+      const { prisma, createdApps } = makeTxMock();
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const result = await service.importUnderstanding('course-1', 'en-GB', {
+        originalname: 'test.csv',
+        buffer: Buffer.from(
+          'Lesson ID,Type,Question,Reference answer,Marking criteria,' +
+            column +
+            '\nL001,Application,Q,A,One,Two',
+        ),
+      });
+      expect(result.errors).toMatchObject([{ row: 1 }]);
+      expect(createdApps).toHaveLength(0);
+    },
+  );
+
+  it('rejects a foreign course before importing any application group', async () => {
+    const { prisma, tx, createdApps } = makeTxMock();
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    const header = (
+      await service.downloadUnderstandingTemplate('course-1')
+    ).split('\r\n')[0];
+    const result = await service.importUnderstanding('course-1', 'en-GB', {
+      originalname: 'test.csv',
+      buffer: Buffer.from(
+        [
+          header,
+          'C001,L001,Application,One,A,,a,1',
+          'Wrong,L001,Application,Two,B,Text,b,2',
+          'C001,L002,Application,Three,C,,,',
+        ].join('\n'),
+      ),
+    });
+    expect(result).toEqual({
+      added: 0,
+      byLesson: {},
+      errors: [{ row: 3, message: 'Course ID Wrong does not match C001' }],
+    });
+    expect(createdApps).toHaveLength(0);
+    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'C001,L001,Application,Two,B,-,b,2',
+    'C001,L001,Application,Two,B,Text,a,2',
+    'C001,L001,Application,Two,B,Text,b,1',
+    'C001,L001,Application,Two,B,Text,b,',
+    'C001,L001,Application,Two,,Text,b,2',
+  ])(
+    'refuses the entire invalid group while keeping a valid lesson (%s)',
+    async (invalid) => {
+      const { prisma, createdApps } = makeTxMock();
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const header = (
+        await service.downloadUnderstandingTemplate('course-1')
+      ).split('\r\n')[0];
+      const result = await service.importUnderstanding('course-1', 'en-GB', {
+        originalname: 'test.csv',
+        buffer: Buffer.from(
+          [
+            header,
+            'C001,L001,Application,One,A,,a,1',
+            invalid,
+            'C001,L002,Application,Three,C,,,',
+          ].join('\n'),
+        ),
+      });
+      expect(result.errors).toMatchObject([{ row: 3 }]);
+      expect(result.byLesson).toEqual({ L002: 1 });
+      expect(createdApps).toMatchObject([{ lessonId: 'l2' }]);
+    },
+  );
 
   it('round-trips the downloaded identifiers, 15 knowledge questions and one application without shifting fields', async () => {
     const { prisma, createdKnowledge, createdApps } = makeTxMock();
@@ -680,7 +1155,13 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
       lessonId: 'l1',
       scenario: 'Scenario',
       referenceAnswer: 'Model answer',
-      assessmentCriteria: 'Model\nCheck',
+      assessmentCriteria: null,
+      questions: [
+        {
+          gradingPolicy: 'per-question-v1',
+          assessmentCriteria: 'Model\nCheck',
+        },
+      ],
     });
   });
 
@@ -770,6 +1251,14 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
           scenario: 'New scenario',
           assessmentCriteria: null,
           referenceAnswer: 'New answer',
+          questions: [
+            {
+              id: 'legacy',
+              question: 'New scenario',
+              referenceAnswer: 'New answer',
+              gradingPolicy: 'per-question-v1',
+            },
+          ],
           enabled: true,
         },
       },
@@ -777,84 +1266,201 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
   });
 
   it('rejects a legacy import over a disabled multi-question test', async () => {
-    const { prisma, updatedApps, createdApps } = makeTxMock({ lessons: [{
-      id: 'l1', code: 'L001', sortOrder: 1,
-      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
-        questions: [{ id: 'one', question: 'One', referenceAnswer: 'A' }, { id: 'two', question: 'Two', referenceAnswer: 'B' }] }],
-    }] });
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const { prisma, updatedApps, createdApps } = makeTxMock({
+      lessons: [
+        {
+          id: 'l1',
+          code: 'L001',
+          sortOrder: 1,
+          applicationTests: [
+            {
+              id: 'app',
+              language: 'en-GB',
+              code: 'A-0101',
+              enabled: false,
+              questions: [
+                { id: 'one', question: 'One', referenceAnswer: 'A' },
+                { id: 'two', question: 'Two', referenceAnswer: 'B' },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const result = await service.importUnderstanding('course-1', 'en-GB', {
       originalname: 'legacy.csv',
-      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+      buffer: Buffer.from(
+        'Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer',
+      ),
     });
     expect(result.added).toBe(0);
-    expect(result.errors).toEqual([{ row: 2, message: 'L001 already has an Application Test' }]);
+    expect(result.errors).toEqual([
+      { row: 2, message: 'L001 already has an Application Test' },
+    ]);
     expect(updatedApps).toHaveLength(0);
     expect(createdApps).toHaveLength(0);
   });
 
   it('replaces the stored question when a legacy import re-enables a single JSON question', async () => {
-    const { prisma, updatedApps } = makeTxMock({ lessons: [{
-      id: 'l1', code: 'L001', sortOrder: 1,
-      applicationTests: [{ id: 'app', language: 'en-GB', code: 'A-0101', enabled: false,
-        questions: [{ id: 'old', question: 'Old', referenceAnswer: 'Old answer' }] }],
-    }] });
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const { prisma, updatedApps } = makeTxMock({
+      lessons: [
+        {
+          id: 'l1',
+          code: 'L001',
+          sortOrder: 1,
+          applicationTests: [
+            {
+              id: 'app',
+              language: 'en-GB',
+              code: 'A-0101',
+              enabled: false,
+              questions: [
+                { id: 'old', question: 'Old', referenceAnswer: 'Old answer' },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const result = await service.importUnderstanding('course-1', 'en-GB', {
       originalname: 'legacy.csv',
-      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer'),
+      buffer: Buffer.from(
+        'Lesson ID,Type,Question,Reference answer\nL001,Application,Replacement,Answer',
+      ),
     });
     expect(result.errors).toEqual([]);
-    expect(updatedApps[0].data).toMatchObject({ enabled: true, questions: [
-      { id: 'legacy', question: 'Replacement', referenceAnswer: 'Answer' },
-    ] });
+    expect(updatedApps[0].data).toMatchObject({
+      enabled: true,
+      questions: [
+        {
+          id: 'old',
+          question: 'Replacement',
+          referenceAnswer: 'Answer',
+          gradingPolicy: 'per-question-v1',
+        },
+      ],
+    });
   });
 
   it('imports explicit Chinese Knowledge and Application rows without modifying the English application', async () => {
-    const { prisma, createdKnowledge, createdApps, updatedApps, tx } = makeTxMock({
-      lessons: [{
-        id: 'l1', code: 'L001', sortOrder: 1,
-        applicationTests: [{ id: 'app-en', language: 'en-GB', code: 'A-0101', enabled: true }],
-      }],
-    });
-    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const { prisma, createdKnowledge, createdApps, updatedApps, tx } =
+      makeTxMock({
+        lessons: [
+          {
+            id: 'l1',
+            code: 'L001',
+            sortOrder: 1,
+            applicationTests: [
+              {
+                id: 'app-en',
+                language: 'en-GB',
+                code: 'A-0101',
+                enabled: true,
+              },
+            ],
+          },
+        ],
+      });
+    const authoring = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const file = {
       originalname: 'zh.csv',
-      buffer: Buffer.from([
-        'Course ID,Lesson ID,Type,Question,Reference answer',
-        'C001,L001,Knowledge,什么是模型？,简化表示。',
-        'C001,L001,Application,雨量建模,说明原因。',
-        'C001,L001,Application,重复场景,不得覆盖。',
-      ].join('\n')),
+      buffer: Buffer.from(
+        [
+          'Course ID,Lesson ID,Type,Question,Reference answer',
+          'C001,L001,Knowledge,什么是模型？,简化表示。',
+          'C001,L001,Application,雨量建模,说明原因。',
+          'C001,L001,Application,重复场景,不得覆盖。',
+        ].join('\n'),
+      ),
     };
-    const result = await authoring.importUnderstanding('course-1', 'zh-CN', file, 'l1');
+    const result = await authoring.importUnderstanding(
+      'course-1',
+      'zh-CN',
+      file,
+      'l1',
+    );
 
-    expect(result.added).toBe(2);
-    expect(result.errors).toEqual([{ row: 4, message: 'L001 already has an Application Test' }]);
-    expect(tx.knowledgeQuestion.count).toHaveBeenCalledWith({ where: { lessonId: 'l1', language: 'zh-CN' } });
-    expect(createdKnowledge).toMatchObject([{ language: 'zh-CN', sortOrder: 0 }]);
-    expect(createdApps).toMatchObject([{ language: 'zh-CN', scenario: '雨量建模' }]);
+    expect(result.added).toBe(1);
+    expect(result.errors).toEqual([
+      { row: 4, message: 'L001 already has an Application Test' },
+    ]);
+    expect(tx.knowledgeQuestion.count).toHaveBeenCalledWith({
+      where: { lessonId: 'l1', language: 'zh-CN' },
+    });
+    expect(createdKnowledge).toMatchObject([
+      { language: 'zh-CN', sortOrder: 0 },
+    ]);
+    expect(createdApps).toHaveLength(0);
+    const valid = await authoring.importUnderstanding(
+      'course-1',
+      'zh-CN',
+      {
+        ...file,
+        buffer: Buffer.from(
+          'Lesson ID,Type,Question,Reference answer\nL001,Application,雨量建模,先说结论',
+        ),
+      },
+      'l1',
+    );
+    expect(valid.added).toBe(1);
+    expect(createdApps).toMatchObject([
+      { language: 'zh-CN', scenario: '雨量建模' },
+    ]);
     expect(updatedApps).toEqual([]);
   });
 
   it('uses the course default for a legacy upload without a language', async () => {
-    const { prisma, createdKnowledge } = makeTxMock({ defaultContentLanguage: 'zh-CN' });
-    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
+    const { prisma, createdKnowledge } = makeTxMock({
+      defaultContentLanguage: 'zh-CN',
+    });
+    const authoring = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const result = await authoring.importUnderstanding('course-1', undefined, {
       originalname: 'legacy.csv',
-      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
+      buffer: Buffer.from(
+        'Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。',
+      ),
     });
     expect(result.added).toBe(1);
     expect(createdKnowledge).toMatchObject([{ language: 'zh-CN' }]);
   });
 
   it('refuses to append to an explicit language not enabled for study', async () => {
-    const { prisma, createdKnowledge } = makeTxMock({ learningLanguages: ['en-GB'] });
-    const authoring = new CourseAuthoringService(prisma as never, {} as never, config);
-    await expect(authoring.importUnderstanding('course-1', 'zh-CN', {
-      originalname: 'zh.csv',
-      buffer: Buffer.from('Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。'),
-    })).rejects.toMatchObject({ response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' } });
+    const { prisma, createdKnowledge } = makeTxMock({
+      learningLanguages: ['en-GB'],
+    });
+    const authoring = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
+    await expect(
+      authoring.importUnderstanding('course-1', 'zh-CN', {
+        originalname: 'zh.csv',
+        buffer: Buffer.from(
+          'Lesson ID,Type,Question,Reference answer\nL001,Knowledge,什么是模型？,简化表示。',
+        ),
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'UNDERSTANDING_LANGUAGE_NOT_AVAILABLE' },
+    });
     expect(createdKnowledge).toEqual([]);
   });
 
@@ -862,32 +1468,47 @@ describe('CourseAuthoringService understanding template & import (BUG-0396)', ()
     ['C001,L999,Lesson 1', 'L999'],
     ['E001,L001,Lesson 1', 'E001'],
     ['C001,L001,Lesson 2', 'Lesson 2'],
-  ])('checks all identifiers before writing even for a selected lesson (%s)', async (identity, problem) => {
-    const { prisma, tx, createdKnowledge } = makeTxMock();
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
-    const csv = [
-      'Course ID,Lesson ID,Lesson,Type,Question,Reference answer',
-      'C001,L001,Lesson 1,Knowledge,Q1,A1',
-      'C001,L002,Lesson 2,Knowledge,Q2,A2',
-      '',
-      identity + ',Knowledge,Q3,A3',
-    ].join('\n');
+  ])(
+    'checks all identifiers before writing even for a selected lesson (%s)',
+    async (identity, problem) => {
+      const { prisma, tx, createdKnowledge } = makeTxMock();
+      const service = new CourseAuthoringService(
+        prisma as never,
+        {} as never,
+        config,
+      );
+      const csv = [
+        'Course ID,Lesson ID,Lesson,Type,Question,Reference answer',
+        'C001,L001,Lesson 1,Knowledge,Q1,A1',
+        'C001,L002,Lesson 2,Knowledge,Q2,A2',
+        '',
+        identity + ',Knowledge,Q3,A3',
+      ].join('\n');
 
-    const result = await service.importUnderstanding(
-      'course-1',
-      'en-GB',
-      { originalname: 'template.csv', buffer: Buffer.from(csv, 'utf8') },
-      'l1',
-    );
-    expect(result).toMatchObject({ added: 0, byLesson: {}, errors: [{ row: 5 }] });
-    expect(result.errors[0].message).toContain(problem);
-    expect(createdKnowledge).toEqual([]);
-    expect(tx.commerceCourse.update).not.toHaveBeenCalled();
-  });
+      const result = await service.importUnderstanding(
+        'course-1',
+        'en-GB',
+        { originalname: 'template.csv', buffer: Buffer.from(csv, 'utf8') },
+        'l1',
+      );
+      expect(result).toMatchObject({
+        added: 0,
+        byLesson: {},
+        errors: [{ row: 5 }],
+      });
+      expect(result.errors[0].message).toContain(problem);
+      expect(createdKnowledge).toEqual([]);
+      expect(tx.commerceCourse.update).not.toHaveBeenCalled();
+    },
+  );
 
   it('selects a unique Lesson by position and still filters other valid lessons', async () => {
     const { prisma, createdKnowledge } = makeTxMock();
-    const service = new CourseAuthoringService(prisma as never, {} as never, config);
+    const service = new CourseAuthoringService(
+      prisma as never,
+      {} as never,
+      config,
+    );
     const csv = [
       'Lesson,Type,Question,Reference answer',
       'Lesson 1,Knowledge,Q1,A1',

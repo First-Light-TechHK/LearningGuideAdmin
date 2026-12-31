@@ -575,6 +575,43 @@ test('knowledge image transfers retain the previous asset on failure in both ref
   }
 })
 
+for (const ext of ['html', 'zip']) {
+  test(`knowledge courseware shows processing until the ${ext} version can be selected`, async () => {
+    const { context, page, errors } = await open()
+    const gate = Promise.withResolvers()
+    const versions = []
+    let body = ''
+    try {
+      await page.route('**/api/courseware', async route => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { success: true, data: versions } })
+        body = route.request().postDataBuffer().toString()
+        await gate.promise
+        versions.push({ id: 'version', coursewareId: 'lab', label: 'v1', status: 'DRAFT', archivedAt: null,
+          manifest: { title: 'Lab', entry: 'index.html', protocol: 0, inputs: {}, teachingNotes: '' } })
+        return route.fulfill({ json: { success: true, data: versions[0] } })
+      })
+      await page.getByRole('tab', { name: '交互式课件' }).click()
+      await page.getByRole('textbox', { name: '课件 ID' }).fill('lab')
+      await page.locator('input[type=file][accept=".html,.zip"]').setInputFiles({
+        name: 'lab.' + ext, mimeType: ext === 'html' ? 'text/html' : 'application/zip',
+        buffer: ext === 'html' ? Buffer.from('<p>Lab</p>') : Buffer.from('PK fixture'),
+      })
+      await page.locator('button').filter({ hasText: '上传课件' }).click()
+      await page.getByRole('progressbar', { name: /lab\.(html|zip)/ }).waitFor()
+      gate.resolve()
+      await page.getByRole('button', { name: 'Lab · v1' }).waitFor()
+      assert.match(body, /name="coursewareId"\r\n\r\nlab/)
+      assert.match(body, /name="label"\r\n\r\nv1/)
+      assert.ok(body.includes('filename="lab.' + ext + '"'))
+      assert.equal(await page.locator('progress').count(), 0)
+      assert.deepEqual(errors, [])
+    } finally {
+      gate.resolve()
+      await context.close()
+    }
+  })
+}
+
 test('misunderstanding download sends the exact reviewed dependency digest', async () => {
   const { context, page, errors } = await open()
   const draft = {
@@ -1300,20 +1337,26 @@ test('sign-out clears teaching drafts and a different employee cannot resume the
   } finally { await context.close() }
 })
 
-test('module links return to the selected knowledge page preview', async () => {
+test('module links return to the selected knowledge page preview and Tutor feedback filters', async () => {
   const { context, page } = await open(undefined, [], 'en-GB')
   try {
     const editorPreview = page.getByRole('button', { name: /Preview$/ })
     await editorPreview.click()
     await page.locator('.wmde-markdown').getByText('测试正文').waitFor()
     await page.waitForURL(url => url.searchParams.get('courseId') === 'k1' && url.searchParams.get('pageId') === 'p1')
+    await page.route('**/api/ai/feedback?**', route => route.fulfill({ json: { success: true, data: { items: [], courses: [], total: 0 } } }))
     await page.locator('[data-menu=aiTutor]').click()
     await page.locator('#ai-tutor-panel').waitFor()
+    await page.getByRole('tab', { name: 'Feedback', exact: true }).click()
+    const search = page.getByRole('textbox', { name: 'Search question, answer, user or feedback' })
+    await search.fill('vector addition')
     await page.locator('[data-menu=knowledge]').click()
     await page.locator('.wmde-markdown').getByText('测试正文').waitFor()
     assert.equal(new URL(page.url()).searchParams.get('pageId'), 'p1')
     await page.reload()
     await page.locator('.wmde-markdown').getByText('测试正文').waitFor()
+    await page.locator('[data-menu=aiTutor]').click()
+    assert.equal(await search.inputValue(), 'vector addition')
   } finally { await context.close() }
 })
 

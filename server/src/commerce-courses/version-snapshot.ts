@@ -20,6 +20,7 @@ import {
   temporaryLessonCode,
 } from './lesson-numbering';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
+import { lockSnapshotCourseware } from './courseware-lifecycle';
 import type {
   CompletenessInput,
   ContentLesson,
@@ -89,6 +90,7 @@ export interface SnapshotLesson {
   /** Retain the original learner content IDs when a display code changes. */
   contentIdPrefix?: string;
   sortOrder: number;
+  courseware?: Prisma.JsonValue;
   localizations: Array<{
     language: string;
     title: string;
@@ -150,6 +152,7 @@ export interface SnapshotLesson {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
     scenario: string;
     referenceAnswer: string | null;
@@ -323,6 +326,9 @@ export async function captureVersionSnapshot(
         return {
           id: lesson.id,
           code: lesson.code,
+          ...(lesson.courseware && Object.keys(lesson.courseware).length
+            ? { courseware: lesson.courseware }
+            : {}),
           sortOrder: lesson.sortOrder,
           localizations: lesson.localizations.map((loc) => ({
             language: loc.language,
@@ -516,6 +522,7 @@ export async function applyVersionSnapshotInTx(
   snapshot: VersionSnapshot,
   source: 'package' | 'version' = 'package',
 ): Promise<void> {
+  await lockSnapshotCourseware(tx, snapshot.course.lessons);
   const course = await tx.commerceCourse.findUnique({
     where: { id: courseId },
     select: {
@@ -726,11 +733,13 @@ export async function applyVersionSnapshotInTx(
         courseId,
         code: lesson.code,
         sortOrder: lesson.sortOrder,
+        courseware: lesson.courseware ?? {},
       },
       update: {
         code: lesson.code,
         sortOrder: lesson.sortOrder,
         archivedAt: null,
+        courseware: lesson.courseware ?? {},
       },
     });
 

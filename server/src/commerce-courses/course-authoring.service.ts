@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import type { ReadingType } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   allocate,
@@ -48,12 +49,13 @@ import {
   parseReadingList,
   readingTemplateWorkbook,
 } from './reading-import';
+import { readSheetTable, type SheetTable } from './sheet-table';
 import {
-  normalizeHeader,
-  readSheetTable,
-  sheetCell,
-  type SheetTable,
-} from './sheet-table';
+  applicationColumn,
+  applicationHeaderError,
+  applicationText,
+  parseApplicationCriteria,
+} from './application-sheet';
 import * as XLSX from 'xlsx';
 import {
   ImportTargetError,
@@ -72,6 +74,8 @@ import { listCourseCategories } from './course-categories';
 import { EXHIBIT_FIELDS } from './localized-fields';
 import {
   applicationQuestions,
+  perQuestionRows,
+  questionTestData,
   validApplicationQuestionId,
   validQuestionCriteria,
   type ApplicationQuestionRow,
@@ -87,14 +91,14 @@ const understandingColumns = [
   'Type',
   'Question',
   'Reference answer',
-  'Assessment criteria',
+  'Marking criteria',
   'Question ID',
   'Question order',
-  'Question criteria',
-  'Use default',
 ];
 
 export type ApplicationTestBody = {
+  gradingPolicy?: 'per-question-v1';
+  expectedApplication?: unknown;
   questions?: Array<
     Omit<ApplicationQuestionRow, 'assessmentCriteria'> & {
       assessmentCriteria?: string | null;
@@ -311,22 +315,41 @@ export class CourseAuthoringService {
     return { deleted: true };
   }
 
-  async getLessonVideoSegments(courseId: string, lessonId: string, language: unknown) {
+  async getLessonVideoSegments(
+    courseId: string,
+    lessonId: string,
+    language: unknown,
+  ) {
     const lang = parseLanguage(language, 'language');
     const lesson = await this.requireLesson(courseId, lessonId);
-    const localization = lesson.localizations.find((row) => row.language === lang);
+    const localization = lesson.localizations.find(
+      (row) => row.language === lang,
+    );
     const segments = readLessonVideoSegments(lessonId, lang, localization);
     return this.lessonVideoList(courseId, segments);
   }
 
-  private async lessonVideoList(courseId: string, segments: readonly LessonVideoSegment[]) {
-    const assets = segments.length ? await this.prisma.courseMediaAsset.findMany({
-      where: { courseId, id: { in: segments.map(({ assetId }) => assetId) } },
-      select: { id: true, originalName: true },
-    }) : [];
-    const names = new Map(assets.map((asset) => [asset.id, asset.originalName]));
+  private async lessonVideoList(
+    courseId: string,
+    segments: readonly LessonVideoSegment[],
+  ) {
+    const assets = segments.length
+      ? await this.prisma.courseMediaAsset.findMany({
+          where: {
+            courseId,
+            id: { in: segments.map(({ assetId }) => assetId) },
+          },
+          select: { id: true, originalName: true },
+        })
+      : [];
+    const names = new Map(
+      assets.map((asset) => [asset.id, asset.originalName]),
+    );
     return {
-      segments: segments.map((segment) => ({ ...segment, originalName: names.get(segment.assetId) ?? null })),
+      segments: segments.map((segment) => ({
+        ...segment,
+        originalName: names.get(segment.assetId) ?? null,
+      })),
       videoRevision: lessonVideoRevision(segments),
     };
   }
@@ -334,7 +357,11 @@ export class CourseAuthoringService {
   async setLessonVideoSegments(
     courseId: string,
     lessonId: string,
-    input: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+    input: {
+      language?: unknown;
+      expectedVideoRevision?: unknown;
+      segments?: unknown;
+    },
     revision?: LegacyRevision,
   ) {
     const lang = parseLanguage(input.language, 'language');
@@ -349,71 +376,115 @@ export class CourseAuthoringService {
       }
     }
 
-    const saved = await runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const existing = lesson.localizations.find((row) => row.language === lang);
-      const current = readLessonVideoSegments(lessonId, lang, existing);
-      if (input.expectedVideoRevision !== lessonVideoRevision(current)) {
-        throw new ConflictException({
-          code: 'LESSON_VIDEO_STALE',
-          message: 'The lesson video list changed. Reload before saving.',
-        });
-      }
-      const currentById = new Map(current.map((segment) => [segment.id, segment]));
-      const segments: LessonVideoSegment[] = requests.map(({ id, assetId }) => {
-        const previous = id ? currentById.get(id) : undefined;
-        if (id && !previous) {
-          throw new BadRequestException({
-            code: 'VIDEO_SEGMENT_NOT_IN_LESSON',
-            message: 'This video segment does not belong to the lesson and language.',
+    const saved = await runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const existing = lesson.localizations.find(
+          (row) => row.language === lang,
+        );
+        const current = readLessonVideoSegments(lessonId, lang, existing);
+        if (input.expectedVideoRevision !== lessonVideoRevision(current)) {
+          throw new ConflictException({
+            code: 'LESSON_VIDEO_STALE',
+            message: 'The lesson video list changed. Reload before saving.',
           });
         }
-        const durationSeconds = durations.get(assetId) ?? (previous?.assetId === assetId ? previous.durationSeconds : null);
-        if (durationSeconds === null && previous?.assetId !== assetId) {
-          throw new BadRequestException({
-            code: 'VIDEO_DURATION_UNREADABLE',
-            message: 'Could not read the duration of this video. Choose a playable file.',
-          });
-        }
-        return { id: id ?? randomUUID(), assetId, durationSeconds };
-      });
-      const { legacySegmentId } = planLessonVideoSegments(current, segments, [
-        ...lesson.learningPoints.filter((point) => point.language === lang && point.source === 'VIDEO'),
-        ...lesson.triggers.filter((trigger) => trigger.language === lang),
-      ].map((row) => ({ segmentId: row.videoSegmentId, timeSeconds: row.timeSeconds, ...("endTimeSeconds" in row ? { endTimeSeconds: row.endTimeSeconds } : {}) })));
+        const currentById = new Map(
+          current.map((segment) => [segment.id, segment]),
+        );
+        const segments: LessonVideoSegment[] = requests.map(
+          ({ id, assetId }) => {
+            const previous = id ? currentById.get(id) : undefined;
+            if (id && !previous) {
+              throw new BadRequestException({
+                code: 'VIDEO_SEGMENT_NOT_IN_LESSON',
+                message:
+                  'This video segment does not belong to the lesson and language.',
+              });
+            }
+            const durationSeconds =
+              durations.get(assetId) ??
+              (previous?.assetId === assetId ? previous.durationSeconds : null);
+            if (durationSeconds === null && previous?.assetId !== assetId) {
+              throw new BadRequestException({
+                code: 'VIDEO_DURATION_UNREADABLE',
+                message:
+                  'Could not read the duration of this video. Choose a playable file.',
+              });
+            }
+            return { id: id ?? randomUUID(), assetId, durationSeconds };
+          },
+        );
+        const { legacySegmentId } = planLessonVideoSegments(
+          current,
+          segments,
+          [
+            ...lesson.learningPoints.filter(
+              (point) => point.language === lang && point.source === 'VIDEO',
+            ),
+            ...lesson.triggers.filter((trigger) => trigger.language === lang),
+          ].map((row) => ({
+            segmentId: row.videoSegmentId,
+            timeSeconds: row.timeSeconds,
+            ...('endTimeSeconds' in row
+              ? { endTimeSeconds: row.endTimeSeconds }
+              : {}),
+          })),
+        );
 
-      const first = segments[0];
-      const mirror = { videoAssetId: first?.assetId ?? null, videoDurationSeconds: first?.durationSeconds ?? null };
-      const { id: localizationId } = await tx.lessonLocalization.upsert({
-        where: { lessonId_language: { lessonId, language: lang } },
-        create: { lessonId, language: lang, title: existing?.title ?? lesson.code, ...mirror },
-        update: mirror,
-        select: { id: true },
-      });
-      await tx.lessonVideoSegment.deleteMany({ where: { localizationId } });
-      if (segments.length) {
-        await tx.lessonVideoSegment.createMany({
-          data: segments.map((segment, sortOrder) => ({ ...segment, localizationId, sortOrder })),
+        const first = segments[0];
+        const mirror = {
+          videoAssetId: first?.assetId ?? null,
+          videoDurationSeconds: first?.durationSeconds ?? null,
+        };
+        const { id: localizationId } = await tx.lessonLocalization.upsert({
+          where: { lessonId_language: { lessonId, language: lang } },
+          create: {
+            lessonId,
+            language: lang,
+            title: existing?.title ?? lesson.code,
+            ...mirror,
+          },
+          update: mirror,
+          select: { id: true },
         });
-      }
-      if (legacySegmentId) {
-        await tx.learningPoint.updateMany({
-          where: { lessonId, language: lang, source: 'VIDEO', videoSegmentId: null },
-          data: { videoSegmentId: legacySegmentId },
+        await tx.lessonVideoSegment.deleteMany({ where: { localizationId } });
+        if (segments.length) {
+          await tx.lessonVideoSegment.createMany({
+            data: segments.map((segment, sortOrder) => ({
+              ...segment,
+              localizationId,
+              sortOrder,
+            })),
+          });
+        }
+        if (legacySegmentId) {
+          await tx.learningPoint.updateMany({
+            where: {
+              lessonId,
+              language: lang,
+              source: 'VIDEO',
+              videoSegmentId: null,
+            },
+            data: { videoSegmentId: legacySegmentId },
+          });
+          await tx.exhibitTrigger.updateMany({
+            where: { lessonId, language: lang, videoSegmentId: null },
+            data: { videoSegmentId: legacySegmentId },
+          });
+        }
+        // Read under the same course lock. Another editor may advance the
+        // revision before filenames are resolved after commit.
+        const head = await tx.commerceCourse.findUniqueOrThrow({
+          where: { id: courseId },
+          select: { revision: true },
         });
-        await tx.exhibitTrigger.updateMany({
-          where: { lessonId, language: lang, videoSegmentId: null },
-          data: { videoSegmentId: legacySegmentId },
-        });
-      }
-      // Read under the same course lock. Another editor may advance the
-      // revision before filenames are resolved after commit.
-      const head = await tx.commerceCourse.findUniqueOrThrow({
-        where: { id: courseId },
-        select: { revision: true },
-      });
-      return { segments, revision: head.revision };
-    }, revision);
+        return { segments, revision: head.revision };
+      },
+      revision,
+    );
     return {
       courseId,
       revision: saved.revision,
@@ -422,14 +493,25 @@ export class CourseAuthoringService {
   }
 
   private async measureVideoAsset(asset: {
-    id: string; kind: string; extension: string; storageKey: string; durationSeconds: number | null;
+    id: string;
+    kind: string;
+    extension: string;
+    storageKey: string;
+    durationSeconds: number | null;
   }): Promise<number | null> {
     if (asset.kind !== 'VIDEO') {
-      throw new BadRequestException({ code: 'VIDEO_REQUIRED', message: 'Choose a video asset.' });
+      throw new BadRequestException({
+        code: 'VIDEO_REQUIRED',
+        message: 'Choose a video asset.',
+      });
     }
-    const known = asset.durationSeconds ?? this.videoDurationCache.get(asset.id);
+    const known =
+      asset.durationSeconds ?? this.videoDurationCache.get(asset.id);
     if (known !== undefined && known !== null) return known;
-    const duration = probeVideoDurationSeconds(asset.extension.toLowerCase(), await this.storage.getMedia(asset.storageKey));
+    const duration = probeVideoDurationSeconds(
+      asset.extension.toLowerCase(),
+      await this.storage.getMedia(asset.storageKey),
+    );
     this.rememberVideoDuration(asset.id, duration);
     return duration;
   }
@@ -445,31 +527,36 @@ export class CourseAuthoringService {
     await this.requireLesson(courseId, lessonId);
     const asset = await this.requireAsset(courseId, assetId);
     const duration = await this.measureVideoAsset(asset);
-    await runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const existing = lesson.localizations.find(
-        (loc) => loc.language === language,
-      );
-      if (existing?.videoSegments?.length) {
-        throw new ConflictException({
-          code: 'VIDEO_SEGMENTS_REQUIRED',
-          message: 'Use the lesson video list to edit this lesson.',
+    await runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const existing = lesson.localizations.find(
+          (loc) => loc.language === language,
+        );
+        if (existing?.videoSegments?.length) {
+          throw new ConflictException({
+            code: 'VIDEO_SEGMENTS_REQUIRED',
+            message: 'Use the lesson video list to edit this lesson.',
+          });
+        }
+        await tx.lessonLocalization.upsert({
+          where: { lessonId_language: { lessonId, language } },
+          create: {
+            lessonId,
+            language,
+            title: existing?.title ?? lesson.code,
+            description: existing?.description ?? null,
+            videoAssetId: assetId,
+            videoDurationSeconds: duration,
+            textHtml: existing?.textHtml ?? null,
+          },
+          update: { videoAssetId: assetId, videoDurationSeconds: duration },
         });
-      }
-      await tx.lessonLocalization.upsert({
-        where: { lessonId_language: { lessonId, language } },
-        create: {
-          lessonId,
-          language,
-          title: existing?.title ?? lesson.code,
-          description: existing?.description ?? null,
-          videoAssetId: assetId,
-          videoDurationSeconds: duration,
-          textHtml: existing?.textHtml ?? null,
-        },
-        update: { videoAssetId: assetId, videoDurationSeconds: duration },
-      });
-    }, revision);
+      },
+      revision,
+    );
     return { assetId, durationSeconds: duration };
   }
 
@@ -482,12 +569,21 @@ export class CourseAuthoringService {
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseVideoPoints(input);
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const segments = readLessonVideoSegments(lessonId, lang, lesson.localizations.find((loc) => loc.language === lang));
-      for (const row of rows) validateVideoReference(segments, row);
-      return { points: await saveVideoPointsInTx(tx, lessonId, lang, rows) };
-    }, revision);
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const segments = readLessonVideoSegments(
+          lessonId,
+          lang,
+          lesson.localizations.find((loc) => loc.language === lang),
+        );
+        for (const row of rows) validateVideoReference(segments, row);
+        return { points: await saveVideoPointsInTx(tx, lessonId, lang, rows) };
+      },
+      revision,
+    );
   }
 
   async saveTriggers(
@@ -499,13 +595,25 @@ export class CourseAuthoringService {
   ) {
     const lang = parseLanguage(language, 'language');
     const rows = parseTriggers(input);
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const segments = readLessonVideoSegments(lessonId, lang, lesson.localizations.find((loc) => loc.language === lang));
-      for (const row of rows) validateVideoReference(segments, { ...row, timeSeconds: null });
-      const exhibitIds = new Set(lesson.exhibits.map((exhibit) => exhibit.id));
-      return saveTriggersInTx(tx, lessonId, lang, rows, exhibitIds, segments);
-    }, revision);
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const segments = readLessonVideoSegments(
+          lessonId,
+          lang,
+          lesson.localizations.find((loc) => loc.language === lang),
+        );
+        for (const row of rows)
+          validateVideoReference(segments, { ...row, timeSeconds: null });
+        const exhibitIds = new Set(
+          lesson.exhibits.map((exhibit) => exhibit.id),
+        );
+        return saveTriggersInTx(tx, lessonId, lang, rows, exhibitIds, segments);
+      },
+      revision,
+    );
   }
 
   /**
@@ -731,10 +839,15 @@ export class CourseAuthoringService {
   ) {
     void language;
     const rows = parseReadingList(input);
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      await this.requireLesson(courseId, lessonId, tx);
-      return writeStudyReadings(tx, lessonId, rows, expectedVersion);
-    }, revision);
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        await this.requireLesson(courseId, lessonId, tx);
+        return writeStudyReadings(tx, lessonId, rows, expectedVersion);
+      },
+      revision,
+    );
   }
 
   async saveKnowledgeTest(
@@ -746,54 +859,70 @@ export class CourseAuthoringService {
     requestedLanguage?: string,
     revision?: LegacyRevision,
   ) {
-    return runCourseWrite(this.prisma, courseId, async (tx) => {
-      const lesson = await this.requireLesson(courseId, lessonId, tx);
-      const language = await this.understandingLanguageOf(courseId, requestedLanguage, tx);
-      if (expectedVersion !== undefined) {
-        const current = await tx.knowledgeQuestion.findMany({ where: { lessonId, language } });
-        checkLessonListVersion(expectedVersion, lessonListVersion(language, current));
-      }
-      await tx.knowledgeQuestion.deleteMany({ where: { lessonId, language } });
-      if (enabled) {
-        // 过渡写法（B14 起改为 id/code 就地更新与计数器分配）：K-{课时号}{序号}，遇到本课程里已有的编号就顺延。
-        const taken = new Set(
-          (
-            await tx.knowledgeQuestion.findMany({
-              where: { courseId },
-              select: { code: true },
-            })
-          ).map((row) => row.code),
+    return runCourseWrite(
+      this.prisma,
+      courseId,
+      async (tx) => {
+        const lesson = await this.requireLesson(courseId, lessonId, tx);
+        const language = await this.understandingLanguageOf(
+          courseId,
+          requestedLanguage,
+          tx,
         );
-        const lessonNo = lessonNumber(lesson.code, lesson.sortOrder);
-        let sequence = 0;
-        for (const [index, row] of rows.entries()) {
-          let code: string;
-          do {
-            sequence += 1;
-            code = formatKnowledgeCode(lessonNo, sequence);
-          } while (taken.has(code));
-          taken.add(code);
-          await tx.knowledgeQuestion.create({
-            data: {
-              lessonId,
-              courseId,
-              language,
-              code,
-              question: required(
-                row.question,
-                `Question ${index + 1} is required.`,
-              ),
-              referenceAnswer: required(
-                row.referenceAnswer,
-                `Reference answer ${index + 1} is required.`,
-              ),
-              sortOrder: index,
-            },
+        if (expectedVersion !== undefined) {
+          const current = await tx.knowledgeQuestion.findMany({
+            where: { lessonId, language },
           });
+          checkLessonListVersion(
+            expectedVersion,
+            lessonListVersion(language, current),
+          );
         }
-      }
-      return { count: enabled ? rows.length : 0 };
-    }, revision);
+        await tx.knowledgeQuestion.deleteMany({
+          where: { lessonId, language },
+        });
+        if (enabled) {
+          // 过渡写法（B14 起改为 id/code 就地更新与计数器分配）：K-{课时号}{序号}，遇到本课程里已有的编号就顺延。
+          const taken = new Set(
+            (
+              await tx.knowledgeQuestion.findMany({
+                where: { courseId },
+                select: { code: true },
+              })
+            ).map((row) => row.code),
+          );
+          const lessonNo = lessonNumber(lesson.code, lesson.sortOrder);
+          let sequence = 0;
+          for (const [index, row] of rows.entries()) {
+            let code: string;
+            do {
+              sequence += 1;
+              code = formatKnowledgeCode(lessonNo, sequence);
+            } while (taken.has(code));
+            taken.add(code);
+            await tx.knowledgeQuestion.create({
+              data: {
+                lessonId,
+                courseId,
+                language,
+                code,
+                question: required(
+                  row.question,
+                  `Question ${index + 1} is required.`,
+                ),
+                referenceAnswer: required(
+                  row.referenceAnswer,
+                  `Reference answer ${index + 1} is required.`,
+                ),
+                sortOrder: index,
+              },
+            });
+          }
+        }
+        return { count: enabled ? rows.length : 0 };
+      },
+      revision,
+    );
   }
 
   async saveApplicationTest(
@@ -816,24 +945,100 @@ export class CourseAuthoringService {
           where: { lessonId_language: { lessonId, language } },
         });
         const supplied = body.questions;
-        if (supplied === undefined && Array.isArray(existing?.questions) && existing.questions.length > 1 &&
-          (body.scenario !== undefined || body.referenceAnswer !== undefined))
-          throw new ConflictException({ code: 'COURSE_STALE', message: 'Reload the application questions before saving.' });
+        const modern = body.gradingPolicy === 'per-question-v1';
+        if (
+          typeof body.enabled !== 'boolean' ||
+          (body.gradingPolicy !== undefined && !modern) ||
+          (Array.isArray(supplied) &&
+            !supplied.length &&
+            existing &&
+            (existing.scenario ||
+              existing.referenceAnswer ||
+              existing.assessmentCriteria ||
+              (Array.isArray(existing.questions) &&
+                existing.questions.length > 0))) ||
+          (modern &&
+            (!Array.isArray(supplied) ||
+              body.assessmentCriteria != null ||
+              supplied.some(
+                (q) =>
+                  !q ||
+                  (q.assessmentCriteria !== null &&
+                    typeof q.assessmentCriteria !== 'string'),
+              )))
+        )
+          throw new BadRequestException({
+            code: 'INVALID',
+            message: 'Invalid application test format.',
+          });
+        // The course lock is held here. A page opened before another save/import
+        // must not overwrite it, even if its course-level ETag has been refreshed.
+        if (modern) {
+          const expected = body.expectedApplication;
+          const same = existing
+            ? expected &&
+              typeof expected === 'object' &&
+              (
+                [
+                  'enabled',
+                  'scenario',
+                  'referenceAnswer',
+                  'questions',
+                  'assessmentCriteria',
+                ] as const
+              ).every((key) =>
+                isDeepStrictEqual(
+                  (expected as Record<string, unknown>)[key] ?? null,
+                  existing[key] ?? null,
+                ),
+              )
+            : expected === null;
+          if (!same)
+            throw new ConflictException({
+              code: 'COURSE_STALE',
+              message: 'Reload the application questions before saving.',
+            });
+        } else if (
+          Array.isArray(existing?.questions) &&
+          existing.questions.some(
+            (q) => q && typeof q === 'object' && 'gradingPolicy' in q,
+          )
+        ) {
+          throw new ConflictException({
+            code: 'COURSE_STALE',
+            message: 'Reload the updated application editor before saving.',
+          });
+        }
+        if (
+          supplied === undefined &&
+          Array.isArray(existing?.questions) &&
+          existing.questions.length > 1 &&
+          (body.scenario !== undefined || body.referenceAnswer !== undefined)
+        )
+          throw new ConflictException({
+            code: 'COURSE_STALE',
+            message: 'Reload the application questions before saving.',
+          });
         if (
           supplied !== undefined &&
           (!Array.isArray(supplied) ||
             supplied.some(
               (q) =>
                 !q ||
+                q.gradingPolicy !== undefined ||
                 !validApplicationQuestionId(q.id) ||
                 typeof q.question !== 'string' ||
                 typeof q.referenceAnswer !== 'string' ||
-                (q.assessmentCriteria !== null &&
+                (!modern &&
+                  q.assessmentCriteria !== null &&
                   !validQuestionCriteria(q.assessmentCriteria)),
             ) ||
             new Set(supplied.map((q) => q.id)).size !== supplied.length)
         )
-          throw new BadRequestException({ code: 'INVALID', message: 'Invalid application questions.' });
+          throw new BadRequestException({
+            code: 'INVALID',
+            message: 'Invalid application questions.',
+          });
         const prior = Array.isArray(existing?.questions)
           ? applicationQuestions(existing)
           : [];
@@ -866,39 +1071,90 @@ export class CourseAuthoringService {
             };
           },
         );
-        if (body.enabled && rows !== undefined && (!rows.length || rows.some(q => !q.question.trim() || !q.referenceAnswer.trim())))
-          throw new BadRequestException({ code: 'REQUIRED', message: 'Every application question requires a reference answer.' });
+        if (
+          body.enabled &&
+          rows !== undefined &&
+          (!rows.length ||
+            rows.some((q) => !q.question.trim() || !q.referenceAnswer.trim()))
+        )
+          throw new BadRequestException({
+            code: 'REQUIRED',
+            message: 'Every application question requires a reference answer.',
+          });
         if (body.enabled && !existing && !rows?.length)
-          throw new BadRequestException({ code: 'REQUIRED', message: 'Application question is required.' });
+          throw new BadRequestException({
+            code: 'REQUIRED',
+            message: 'Application question is required.',
+          });
         if (body.enabled && rows === undefined && existing) {
           const saved = applicationQuestions(existing);
-          if (!saved.length || saved.some(q => !q.question.trim() || !q.referenceAnswer.trim()))
-            throw new BadRequestException({ code: 'REQUIRED', message: 'Every application question requires a reference answer.' });
+          if (
+            !saved.length ||
+            saved.some((q) => !q.question.trim() || !q.referenceAnswer.trim())
+          )
+            throw new BadRequestException({
+              code: 'REQUIRED',
+              message:
+                'Every application question requires a reference answer.',
+            });
         }
-        const criteria = optionalString(body.assessmentCriteria, 'assessmentCriteria');
+        const criteria = optionalString(
+          body.assessmentCriteria,
+          'assessmentCriteria',
+        );
         if (criteria?.trim() && !validQuestionCriteria(criteria))
           throw new BadRequestException({
             code: 'INVALID',
             message: 'Invalid assessment criteria.',
           });
-        const data = {
-          enabled: body.enabled,
-          ...(rows !== undefined ? {
-            ...(supplied !== undefined || existing?.questions != null ? { questions: rows } : {}),
-            scenario: rows[0]?.question ?? '',
-            referenceAnswer: rows[0]?.referenceAnswer ?? null,
-          } : {}),
-          ...(body.assessmentCriteria !== undefined ? { assessmentCriteria: criteria?.trim() ? criteria : null } : {}),
-        };
-        if (existing) await tx.applicationTest.update({ where: { id: existing.id }, data });
-        else await tx.applicationTest.create({ data: {
-          ...data, scenario: data.scenario ?? '', lessonId, courseId, language,
-          code: await this.freeApplicationCode(courseId, lesson, tx),
-        } });
+        const data = modern
+          ? this.perQuestionData(body, supplied!)
+          : {
+              enabled: body.enabled,
+              ...(rows !== undefined
+                ? {
+                    ...(supplied !== undefined || existing?.questions != null
+                      ? { questions: rows }
+                      : {}),
+                    scenario: rows[0]?.question ?? '',
+                    referenceAnswer: rows[0]?.referenceAnswer ?? null,
+                  }
+                : {}),
+              ...(body.assessmentCriteria !== undefined
+                ? { assessmentCriteria: criteria?.trim() ? criteria : null }
+                : {}),
+            };
+        if (existing)
+          await tx.applicationTest.update({ where: { id: existing.id }, data });
+        else
+          await tx.applicationTest.create({
+            data: {
+              ...data,
+              scenario: data.scenario ?? '',
+              lessonId,
+              courseId,
+              language,
+              code: await this.freeApplicationCode(courseId, lesson, tx),
+            },
+          });
         return { enabled: body.enabled };
       },
       revision,
     );
+  }
+
+  private perQuestionData(
+    body: ApplicationTestBody,
+    questions: NonNullable<ApplicationTestBody['questions']>,
+  ) {
+    try {
+      return questionTestData({ enabled: body.enabled, questions });
+    } catch {
+      throw new BadRequestException({
+        code: 'INVALID',
+        message: 'Invalid per-question marking criteria.',
+      });
+    }
   }
 
   async parseDocx(
@@ -1102,27 +1358,29 @@ export class CourseAuthoringService {
     singleLessonId?: string,
     revision?: LegacyRevision,
   ) {
-    const table = this.readTable(file);
-    const requiredColumns = [
-      ['Lesson ID', 'LessonID', 'Lesson'],
-      ['Type'],
-      ['Question'],
-      ['Reference answer', 'Reference Answer'],
-    ];
-    const normalized = new Set(
-      table.headers.map((key) => this.normalizeHeader(key)),
-    );
-    for (const aliases of requiredColumns) {
-      if (
-        !aliases.some((alias) => normalized.has(this.normalizeHeader(alias)))
-      ) {
-        return {
-          added: 0,
-          byLesson: {},
-          errors: [{ row: 1, message: 'Use the template to import questions' }],
-        };
-      }
+    // Keep IDs like 001 and expressions like 1/2 as authored text in CSV.
+    const table = this.readTable(file, true);
+    const columns = table.headers.map(applicationColumn);
+    const headerError = applicationHeaderError(columns);
+    if (
+      headerError ||
+      (!columns.includes('lessonid') && !columns.includes('lesson')) ||
+      ['type', 'question', 'referenceanswer'].some(
+        (key) => !columns.includes(key),
+      )
+    ) {
+      return {
+        added: 0,
+        byLesson: {},
+        errors: [
+          {
+            row: 1,
+            message: headerError ?? 'Use the template to import questions',
+          },
+        ],
+      };
     }
+    const explicitMarking = columns.includes('markingcriteria');
 
     return runCourseWrite(
       this.prisma,
@@ -1138,11 +1396,37 @@ export class CourseAuthoringService {
           include: { applicationTests: true },
         });
         const course = await tx.commerceCourse.findUniqueOrThrow({
-          where: { id: courseId }, select: { code: true },
+          where: { id: courseId },
+          select: { code: true },
         });
-        const rows = prepareImportRows(table, course.code, lessons, [
-          'Type', 'Question', 'Reference answer',
-        ]);
+        // Resolve both English and Chinese identifiers before filtering a selected lesson.
+        const rows = prepareImportRows(
+          {
+            headers: columns,
+            rows: table.rows.map((row, index) => ({
+              ...Object.fromEntries(
+                Object.entries(row).map(([key, value]) => [
+                  applicationColumn(key),
+                  value,
+                ]),
+              ),
+              __rowNum__: importRowNumber(row, index) - 1,
+            })),
+          },
+          course.code,
+          lessons,
+          [
+            'type',
+            'question',
+            'referenceanswer',
+            'questionid',
+            'questionorder',
+            'markingcriteria',
+            'assessmentcriteria',
+            'questioncriteria',
+            'usedefault',
+          ],
+        );
         const lessonByUpperCode = new Map(
           lessons.map((lesson) => [lesson.code.toUpperCase(), lesson]),
         );
@@ -1154,22 +1438,31 @@ export class CourseAuthoringService {
             rows: Array<{ order: number; item: ApplicationQuestionRow }>;
             criteria?: string;
             first: number;
-            structured: boolean;
           }
         >();
         const invalid = new Set<string>();
         let added = 0;
 
-        for (const [index, row] of rows.entries()) {
-          const rowNo = importRowNumber(row, index);
-          const typeRaw = this.cell(row, 'Type');
-          const question = this.cell(row, 'Question');
-          const referenceAnswer = this.cell(
-            row,
-            'Reference answer',
-            'Reference Answer',
+        for (const [index, cells] of rows.entries()) {
+          const rowNo = importRowNumber(cells, index);
+          const row: Record<string, string> = Object.fromEntries(
+            Object.entries(cells).map(([key, value]) => {
+              const name = applicationColumn(key);
+              const text = applicationText(value);
+              return [
+                name,
+                /^(question|referenceanswer|markingcriteria|assessmentcriteria|questioncriteria)$/.test(
+                  name,
+                )
+                  ? text
+                  : text.trim(),
+              ];
+            }),
           );
-          const rawLessonCode = this.cell(row, 'Lesson ID', 'LessonID');
+          const typeRaw = row.type ?? '';
+          const question = row.question;
+          const referenceAnswer = row.referenceanswer;
+          const rawLessonCode = row.lessonid ?? '';
           const lesson = lessonByUpperCode.get(rawLessonCode.toUpperCase());
           if (singleLessonId && lesson && lesson.id !== singleLessonId)
             continue;
@@ -1182,6 +1475,7 @@ export class CourseAuthoringService {
           }
           const type = normalizeUnderstandingType(typeRaw);
           if (!type) {
+            invalid.add(lesson.code);
             errors.push({
               row: rowNo,
               message: 'Type must be Knowledge or Application',
@@ -1207,29 +1501,22 @@ export class CourseAuthoringService {
             const previousRows = existing
               ? applicationQuestions({ ...existing, id: 'legacy' })
               : [];
-            const orderText = this.cell(row, 'Question order', '题目顺序');
+            const orderText = row.questionorder ?? '';
             const order = Number(orderText);
-            const token = this.cell(row, 'Question ID', '题目编号');
-            const criteria = this.cell(row, 'Assessment criteria', '评估准则');
-            const override = this.cell(
-              row,
-              'Question criteria',
-              '本题评分标准',
-            );
-            const mode = this.cell(
-              row,
-              'Use default',
-              '使用默认标准',
-            ).toLowerCase();
+            const token = row.questionid;
+            const criteria = row.assessmentcriteria ?? '';
+            const override =
+              (explicitMarking ? row.markingcriteria : row.questioncriteria) ??
+              '';
+            const mode = (row.usedefault ?? '').toLowerCase();
             const reject = (message: string) => {
               errors.push({ row: rowNo, message });
               invalid.add(lesson.code);
             };
-            const exportedLanguage = this.cell(row, 'Content language');
+            const exportedLanguage = row.contentlanguage;
             if (
-              exportedLanguage &&
-              (exportedLanguage !== importLanguage ||
-                this.cell(row, 'Course ID') !== course.code)
+              columns.includes('contentlanguage') &&
+              (exportedLanguage !== importLanguage || !row.courseid)
             ) {
               reject(
                 'The workbook belongs to a different course or content language',
@@ -1238,7 +1525,12 @@ export class CourseAuthoringService {
             }
             if (
               group &&
-              (group.structured || orderText || token || override || mode) &&
+              (explicitMarking ||
+                orderText ||
+                token ||
+                override ||
+                mode ||
+                group.rows.some((q) => q.order)) &&
               (!orderText || group.rows.some((q) => !q.order))
             ) {
               reject(
@@ -1251,10 +1543,7 @@ export class CourseAuthoringService {
               (existing && !token && previousRows.length > 1) ||
               (group && (!orderText || group.rows.some((q) => !q.order)))
             ) {
-              errors.push({
-                row: rowNo,
-                message: `${lesson.code} already has an Application Test`,
-              });
+              reject(`${lesson.code} already has an Application Test`);
               continue;
             }
             if (
@@ -1274,29 +1563,29 @@ export class CourseAuthoringService {
               reject('Invalid or duplicate Question ID');
               continue;
             }
-            if (criteria && group?.criteria && criteria !== group.criteria) {
-              reject(
-                'Conflicting Assessment criteria. Use Question criteria for individual questions.',
-              );
+            const parsed = parseApplicationCriteria(
+              criteria,
+              group?.criteria,
+              override,
+              mode,
+            );
+            if (parsed.error) {
+              reject(parsed.error);
               continue;
             }
-            const prior = previousRows.find((q) => q.id === token);
-            const inherit = mode === 'yes' || mode === '是';
-            if (
-              (mode && !inherit && mode !== 'no' && mode !== '否') ||
-              (inherit && override) ||
-              (mode && !inherit && !override) ||
-              !validQuestionCriteria(override || undefined) ||
-              !validQuestionCriteria(criteria || undefined)
-            ) {
-              reject('Invalid Question criteria or Use default selection');
-              continue;
-            }
-            const effective = inherit
-              ? undefined
-              : override || prior?.assessmentCriteria;
+            const id =
+              token ||
+              (existing && !group
+                ? (previousRows[0]?.id ?? 'legacy')
+                : randomUUID());
+            const prior = previousRows.find((q) => q.id === id);
+            // Only the new column treats a blank cell as an explicit clear.
+            const effective =
+              explicitMarking || parsed.inherit
+                ? override
+                : override || prior?.assessmentCriteria;
             const item = {
-              id: token || (existing && !group ? 'legacy' : randomUUID()),
+              id,
               question,
               referenceAnswer,
               ...(effective && { assessmentCriteria: effective }),
@@ -1304,14 +1593,7 @@ export class CourseAuthoringService {
             groups.set(lesson.code, {
               first: group?.first ?? rowNo,
               rows: [...(group?.rows ?? []), { order, item }],
-              criteria: criteria || group?.criteria,
-              structured: !!(
-                token ||
-                order ||
-                override ||
-                mode ||
-                Array.isArray(existing?.questions)
-              ),
+              criteria: parsed.shared,
             });
             continue;
           } else {
@@ -1324,8 +1606,8 @@ export class CourseAuthoringService {
                 courseId,
                 language: importLanguage,
                 code: await this.freeKnowledgeCode(courseId, lesson, tx),
-                question,
-                referenceAnswer,
+                question: question.trim(),
+                referenceAnswer: referenceAnswer.trim(),
                 sortOrder: count,
               },
             });
@@ -1341,7 +1623,7 @@ export class CourseAuthoringService {
             lesson.applicationTests,
             importLanguage,
           );
-          const questions = group.rows
+          const ordered = group.rows
             .sort((a, b) => a.order - b.order)
             .map((row) => row.item);
           const prior = existing
@@ -1349,11 +1631,9 @@ export class CourseAuthoringService {
             : [];
           if (
             existing &&
-            (existing.enabled !== false ||
-              prior.length > 1 ||
-              prior.some((q) => q.assessmentCriteria)) &&
-            (questions.length !== prior.length ||
-              prior.some((q) => !questions.some((next) => next.id === q.id)))
+            (existing.enabled !== false || prior.length > 0) &&
+            (ordered.length !== prior.length ||
+              prior.some((q) => !ordered.some((next) => next.id === q.id)))
           ) {
             errors.push({
               row: group.first,
@@ -1362,14 +1642,25 @@ export class CourseAuthoringService {
             });
             continue;
           }
-          const data = {
-            scenario: questions[0].question,
-            referenceAnswer: questions[0].referenceAnswer,
-            enabled: true,
-            assessmentCriteria:
-              group.criteria ?? existing?.assessmentCriteria ?? null,
-            ...(group.structured && { questions }),
-          };
+          let data: ReturnType<typeof questionTestData>;
+          try {
+            data = questionTestData({
+              enabled: true,
+              questions: ordered,
+              assessmentCriteria: explicitMarking
+                ? null
+                : (group.criteria ?? existing?.assessmentCriteria),
+            });
+          } catch (error) {
+            errors.push({
+              row: group.first,
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Invalid application test.',
+            });
+            continue;
+          }
           if (existing)
             await tx.applicationTest.update({
               where: { id: existing.id },
@@ -1385,8 +1676,8 @@ export class CourseAuthoringService {
                 code: await this.freeApplicationCode(courseId, lesson, tx),
               },
             });
-          added += questions.length;
-          byLesson[code] = (byLesson[code] ?? 0) + questions.length;
+          added += data.questions.length;
+          byLesson[code] = (byLesson[code] ?? 0) + data.questions.length;
         }
         return { added, byLesson, errors };
       },
@@ -1419,21 +1710,17 @@ export class CourseAuthoringService {
     const test = lesson.applicationTests[0];
     if (!test?.enabled)
       throw new NotFoundException('Application test unavailable');
-    const rows = applicationQuestions({ ...test, id: 'legacy' }).map(
-      (q, index) => [
-        lesson.course.code,
-        lesson.code,
-        'Application',
-        q.question,
-        q.referenceAnswer,
-        test.assessmentCriteria ?? '',
-        q.id,
-        index + 1,
-        q.assessmentCriteria ?? '',
-        q.assessmentCriteria ? 'No' : 'Yes',
-        selected,
-      ],
-    );
+    const rows = perQuestionRows({ ...test, id: 'legacy' }).map((q, index) => [
+      lesson.course.code,
+      lesson.code,
+      'Application',
+      q.question,
+      q.referenceAnswer,
+      q.assessmentCriteria ?? '',
+      q.id,
+      index + 1,
+      selected,
+    ]);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(
       workbook,
@@ -1451,7 +1738,7 @@ export class CourseAuthoringService {
     const lines = [understandingColumns.join(',')];
     for (const lesson of lessons) {
       lines.push(
-        [courseCode, lesson.code, '', '', '', '', '', '', '', '']
+        [courseCode, lesson.code, '', '', '', '', '', '']
           .map(csvField)
           .join(','),
       );
@@ -1652,6 +1939,7 @@ export class CourseAuthoringService {
   /** 读上传的 .xlsx / .csv（CSV 按 UTF-8，开头的 BOM 去掉）；读不出来 400。 */
   private readTable(
     file: { originalname: string; buffer: Buffer } | undefined,
+    preserveCsvText = false,
   ): SheetTable {
     if (!file?.buffer) {
       throw new BadRequestException({
@@ -1660,21 +1948,13 @@ export class CourseAuthoringService {
       });
     }
     try {
-      return readSheetTable(file.buffer);
+      return readSheetTable(file.buffer, preserveCsvText);
     } catch {
       throw new BadRequestException({
         code: 'SHEET_INVALID',
         message: 'Could not read the spreadsheet.',
       });
     }
-  }
-
-  private normalizeHeader(value: string): string {
-    return normalizeHeader(value);
-  }
-
-  private cell(row: Record<string, unknown>, ...names: string[]): string {
-    return sheetCell(row, ...names);
   }
 }
 

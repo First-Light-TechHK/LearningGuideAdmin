@@ -20,6 +20,7 @@ export function uploadFileWithProgress<T>(
   onProgress?: (pct: number, loaded: number, total: number) => void,
   opts?: {
     field?: string
+    fields?: Record<string, string>
     method?: 'POST' | 'PUT'
     signal?: AbortSignal
     timeoutMs?: number
@@ -88,6 +89,7 @@ export function uploadFileWithProgress<T>(
     opts?.signal?.addEventListener('abort', onSignalAbort, { once: true })
     const form = new FormData()
     form.append(opts?.field ?? 'file', file)
+    for (const [key, value] of Object.entries(opts?.fields ?? {})) form.append(key, value)
     xhr.onloadend = () => opts?.signal?.removeEventListener('abort', onSignalAbort)
     xhr.send(form)
   })

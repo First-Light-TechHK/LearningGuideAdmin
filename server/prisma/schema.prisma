@@ -1207,6 +1207,7 @@ model Lesson {
   sortOrder          Int
   legacySectionId    String?
   legacySectionTitle String?
+  courseware         Json           @default("{}")
   archivedAt         DateTime?
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
@@ -1221,6 +1222,28 @@ model Lesson {
 
   @@unique([courseId, code])
   @@index([courseId, sortOrder])
+}
+
+model Courseware {
+  id        String              @id
+  versions  CoursewareVersion[]
+}
+
+model CoursewareVersion {
+  id           String     @id @default(uuid())
+  coursewareId String
+  courseware   Courseware @relation(fields: [coursewareId], references: [id])
+  label        String
+  status       String     @default("DRAFT")
+  manifest     Json
+  files        Json
+  sha256       String
+  createdAt    DateTime   @default(now())
+  archivedAt   DateTime?
+  withdrawnAt  DateTime?
+  deletedAt    DateTime?
+
+  @@unique([coursewareId, label])
 }
 
 model LessonLocalization {
@@ -1723,7 +1746,6 @@ model AiEvaluationTask {
   @@map("ai_evaluation_tasks")
 }
 
-
 /// Transactional validator for the complete enrolled catalogue. Maintained by PostgreSQL.
 model PortalCatalogueRevision {
   slot     BigInt @id @default(autoincrement())
@@ -1754,4 +1776,17 @@ model AiEvaluationSession {
 
   @@index([expiresAt], map: "ai_evaluation_sessions_expiry")
   @@map("ai_evaluation_sessions")
+}
+
+model AiTutorFeedback {
+  id          String   @id @db.Uuid
+  dedupeKey   String   @unique @map("dedupe_key")
+  courseId    String   @map("course_id")
+  record      Json
+  review      Json?
+  revision    Int      @default(0)
+  submittedAt DateTime @default(now()) @map("submitted_at") @db.Timestamptz(6)
+
+  @@index([courseId, submittedAt(sort: Desc)], map: "ai_tutor_feedback_course_time_idx")
+  @@map("ai_tutor_feedback")
 }

@@ -46,7 +46,7 @@ it('A02 A03 A04 only previews unverified learning goals, with a natural start fo
   ).toBe('接下来我们检验平衡是否稳定。\n\n' + question);
 });
 it.each(['card', 'correction'])(
-  'A05 A06 A12 A16 keeps teacher blocks and does not reveal names on %s',
+  'A05 A06 A12 A16 keeps teacher blocks without a generic preview on %s',
   (start) => {
     const body = 'What is the meaning of the term?';
     const output = withSocraticOpening(body, false, {
@@ -55,19 +55,20 @@ it.each(['card', 'correction'])(
       focus: 'private answer',
     });
     expect(output).not.toMatch(/secret|private|synthesis/);
-    expect(output.split('\n\n').slice(1)).toEqual([body]);
+    expect(output).toBe(body);
   },
 );
 it('A11 A13 C08 uses the existing decision and no free-form generated preview', () => {
   const ask = (focus: string) =>
     guidedReply({
-      message: 'Why?',
+      message: 'Compare these two accounts and explain their differences.',
       knowledge: 'A historical account.',
       zh: false,
       raw: JSON.stringify({
         kind: 'ask',
         question: 'What evidence do you have?',
         openingFocus: focus,
+        preview: true,
       }),
     });
   expect(guidanceRules()).toContain('openingFocus');

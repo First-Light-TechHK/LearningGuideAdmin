@@ -65,6 +65,9 @@ describe('EmbeddingService', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(3);
   });
   it.each([401, 403, 400])('HTTP %s 不重试', async (status) => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => {});
     globalThis.fetch = jest
       .fn()
       .mockResolvedValue(new Response('', { status }));
@@ -76,6 +79,10 @@ describe('EmbeddingService', () => {
       `Embedding 上游返回 ${status}`,
     );
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    if (status === 403)
+      expect(warn).toHaveBeenCalledWith(
+        'Embedding API status=403 query embedding_unavailable',
+      );
   });
 
   it.each([429, 503, 0])('暂时故障 %s 后重试成功', async (status) => {
@@ -185,6 +192,57 @@ describe('EmbeddingService', () => {
       'Embedding API 超时 releaseId=r1 batch=1 phase=body timeoutMs=30000 inputs=1',
     );
   });
+
+  it.each<[string, string, number, number, number]>([
+    ['ok', 'body', 2100, 120, 2220],
+    ['timeout', 'headers', 4000, 0, 4000],
+    ['timeout', 'body', 3600, 400, 4000],
+    ['http_403', 'headers', 310, 0, 310],
+    ['error', 'body', 320, 5, 325],
+  ])(
+    'QA %s in %s logs only timing and never retries',
+    async (outcome, phase, headersMs, bodyMs, totalMs) => {
+      const log = jest
+        .spyOn(Logger.prototype, 'log')
+        .mockImplementation(() => {});
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+      const timeout = jest.spyOn(AbortSignal, 'timeout');
+      const service = new EmbeddingService({
+        get: (key: string) =>
+          key === 'OPENROUTER_API_KEY' ? 'private-token' : undefined,
+      } as unknown as ConfigService);
+      const reply = Response.json(
+        { data: [{ embedding: [1, 2] }] },
+        { status: outcome === 'http_403' ? 403 : 200 },
+      );
+      jest.useFakeTimers();
+      const error = new DOMException('timeout', 'TimeoutError');
+      const read = reply.json.bind(reply);
+      jest.spyOn(reply, 'json').mockImplementation(() => {
+        jest.advanceTimersByTime(bodyMs);
+        if (outcome === 'timeout') return Promise.reject(error);
+        if (outcome === 'error')
+          return Promise.reject(new SyntaxError('bad response'));
+        return read();
+      });
+      globalThis.fetch = jest.fn().mockImplementation(() => {
+        jest.advanceTimersByTime(headersMs);
+        if (phase === 'headers' && outcome === 'timeout')
+          return Promise.reject(error);
+        return Promise.resolve(reply);
+      });
+      const result = service.embedQuery('private text', 4000);
+      if (outcome === 'ok') await expect(result).resolves.toEqual([1, 2]);
+      else await expect(result).rejects.toThrow();
+      expect(timeout.mock.calls).toEqual([[4000]]);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls).toEqual([
+        [
+          `Embedding qa-query outcome=${outcome} phase=${phase} timeoutMs=4000 headersMs=${headersMs} bodyMs=${bodyMs} totalMs=${totalMs}`,
+        ],
+      ]);
+    },
+  );
 
   it('在线检索使用 8 秒超时，等待响应头超时最多尝试三次', async () => {
     const timeout = jest.spyOn(AbortSignal, 'timeout');

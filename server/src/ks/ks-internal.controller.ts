@@ -15,6 +15,14 @@ import {
 import { PrismaKnowledgeClient } from './prisma-knowledge.client';
 import { MAX_PUBLISHED_TEACHING_CARDS } from './contract/teaching-package-compiler';
 import { parseTutorCourseRef } from './contract/knowledge-client';
+import type { RemoteTurn } from './turn-embeddings';
+
+function readTurn(value: unknown): RemoteTurn | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { id, token } = value as Record<string, unknown>;
+  if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) return;
+  return { id, token: typeof token === 'string' ? token : undefined };
+}
 
 function found<T>(value: T | null, what: string): T {
   if (value === null) throw new NotFoundException(`${what}不存在`);
@@ -111,6 +119,7 @@ export class KsInternalController {
       query?: string;
       allowedIds?: unknown;
       teachingIds?: unknown;
+      turn?: unknown;
     },
   ) {
     const teachingIds = body?.teachingIds ?? [];
@@ -133,20 +142,36 @@ export class KsInternalController {
       )
     )
       return { status: 'missing', cardIds: [] };
-    return this.knowledge.retrieveProfessorQa(
+    const scope = readTurn(body.turn);
+    const scoped = scope && this.knowledge.forTutorTurn(scope);
+    const result = (scoped ?? this.knowledge).retrieveProfessorQa(
       body.courseId,
       id,
       body.query,
       body.allowedIds as string[],
       teachingIds as string[],
     );
+    if (!scoped) return result;
+    return result.then((hits) =>
+      scoped.embeddingToken
+        ? { ...hits, embeddingToken: scoped.embeddingToken }
+        : hits,
+    );
   }
 
   @Post('releases/:id/chunks/retrieve')
-  retrieveChunks(
+  async retrieveChunks(
     @Param('id') id: string,
-    @Body() body: { query: string; topK?: number },
+    @Body() body: { query: string; topK?: number; turn?: unknown },
   ) {
-    return this.knowledge.retrieveChunks(id, body.query, body.topK);
+    const scope = readTurn(body.turn);
+    if (!scope) return this.knowledge.retrieveChunks(id, body.query, body.topK);
+    const scoped = this.knowledge.forTutorTurn(scope);
+    const chunks = await scoped.retrieveChunks(id, body.query, body.topK);
+    return {
+      chunks,
+      embeddingToken: scoped.embeddingToken,
+      ...(scoped.wikiDegraded ? { wikiDegraded: true } : {}),
+    };
   }
 }

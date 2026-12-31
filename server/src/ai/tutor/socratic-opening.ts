@@ -4,6 +4,7 @@ export const openingRule =
   'For an opening ask or new_topic include openingFocus: concept, argument, history, calculation or general. Choose by the learning goal and course evidence. Do not put the preview or solution in question.';
 
 export interface Opening {
+  requested?: boolean;
   focus?: unknown;
   start?: string;
   route?: string[];
@@ -18,7 +19,9 @@ export function withSocraticOpening(
   zh: boolean,
   plan: Opening,
 ): string {
-  if (!text.trim()) return text;
+  // Simple openings and teacher questions already give the learner a task.
+  if (!text.trim() || (!plan.requested && !plan.ratio && !plan.condition))
+    return text;
   const local = (cn: string, en: string) => (zh ? cn : en);
   const { start, route = [], ratio, condition } = plan;
   const stages: Record<string, string> = {
@@ -88,64 +91,52 @@ export function withSocraticOpening(
     pending.pop();
   const parts = pending.slice(0, 4).map((id) => stages[id]);
   let intro = '';
-  if (start === 'card') {
+  if (start === 'basis') {
+    intro = plan.conclusionOnly
+      ? local(
+          '你已经给出了结论，我们先看看依据。',
+          'You’ve given a conclusion. Let’s look at how you reached it.',
+        )
+      : local(
+          '我们先看看你的判断依据。',
+          'Let’s examine the reasoning behind your answer.',
+        );
+  } else if (condition === 'no_attempt') {
     intro = local(
-      '我们先用一个具体问题理清这个想法，再看看它在什么条件下成立。',
-      'Let’s examine this idea with a specific question, then check when it holds.',
+      '我们可以把这道题拆成几个小问题。',
+      'We can break this down into smaller questions.',
     );
-  } else if (start === 'correction') {
+  } else if (condition === 'partially_correct' && plan.demonstrated?.length) {
     intro = local(
-      '我们先理清这里的关键区别，再用一个问题检验理解。',
-      'Let’s clarify the key distinction, then check your understanding with a question.',
+      '你已经完成了部分推理，我们接着往下看。',
+      'You’ve already shown part of the reasoning. Let’s build on it.',
     );
-  } else {
-    if (start === 'basis') {
-      intro = plan.conclusionOnly
-        ? local(
-            '你已经给出了结论，我们先看看依据。',
-            'You’ve given a conclusion. Let’s look at how you reached it.',
-          )
-        : local(
-            '我们先看看你的判断依据。',
-            'Let’s examine the reasoning behind your answer.',
-          );
-    } else if (condition === 'no_attempt') {
-      intro = local(
-        '我们可以把这道题拆成几个小问题。',
-        'We can break this down into smaller questions.',
-      );
-    } else if (condition === 'partially_correct' && plan.demonstrated?.length) {
-      intro = local(
-        '你已经完成了部分推理，我们接着往下看。',
-        'You’ve already shown part of the reasoning. Let’s build on it.',
-      );
-    }
-    if (parts.length) {
-      const lead =
-        start === 'basis'
-          ? local('接着', 'Next, we’ll ')
-          : parts.length === 1
-            ? local('接下来我们', 'Let’s ')
-            : local('我们先', 'Let’s ');
-      intro +=
-        (intro && !zh ? ' ' : '') +
-        lead +
-        parts
-          .map((s, i) =>
-            !i
-              ? s
-              : (i === parts.length - 1 && parts.length > 2
-                  ? local('，最后', ', and finally ')
-                  : local('，再', ', then ')) + s,
-          )
-          .join('') +
-        local('。', '.');
-    } else if (!intro) {
-      intro = local(
-        '我们先从一个具体问题入手，看看你的想法，再一起核对背后的理由。',
-        'Let’s start with a concrete question, explore your ideas and check the reasoning together.',
-      );
-    }
+  }
+  if (parts.length) {
+    const lead =
+      start === 'basis'
+        ? local('接着', 'Next, we’ll ')
+        : parts.length === 1
+          ? local('接下来我们', 'Let’s ')
+          : local('我们先', 'Let’s ');
+    intro +=
+      (intro && !zh ? ' ' : '') +
+      lead +
+      parts
+        .map((s, i) =>
+          !i
+            ? s
+            : (i === parts.length - 1 && parts.length > 2
+                ? local('，最后', ', and finally ')
+                : local('，再', ', then ')) + s,
+        )
+        .join('') +
+      local('。', '.');
+  } else if (!intro) {
+    intro = local(
+      '我们先从一个具体问题入手，看看你的想法，再一起核对背后的理由。',
+      'Let’s start with a concrete question, explore your ideas and check the reasoning together.',
+    );
   }
   const result = intro + '\n\n' + text;
   return result.length <= 16000 ? result : text;

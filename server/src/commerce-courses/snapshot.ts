@@ -1,5 +1,5 @@
 import { professorCredit } from './course-credits';
-import { applicationQuestions } from './application-questions';
+import { packageApplication } from './application-questions';
 import type {
   PackageCourse,
   PackageLesson,
@@ -59,6 +59,7 @@ type LessonRow = Lesson & {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
     scenario: string;
     referenceAnswer: string | null;
@@ -282,16 +283,7 @@ export function buildCourseSnapshot(agg: CourseAggregate): CourseSnapshot {
         recommendedReading: reading,
         ...(Object.keys(lesson.understandingByLanguage ?? {}).length ? { understandingByLanguage: lesson.understandingByLanguage } : {}),
         knowledgeTest: { enabled: questions.length > 0, questions },
-        applicationTest: lesson.applicationTest
-          ? {
-              ...(lesson.applicationTest.questions != null ? { questions: applicationQuestions(lesson.applicationTest) } : {}),
-              enabled: lesson.applicationTest.enabled,
-              scenario: lesson.applicationTest.scenario,
-              assessmentCriteria: lesson.applicationTest.assessmentCriteria,
-              referenceAnswer:
-                lesson.applicationTest.referenceAnswer ?? undefined,
-            }
-          : undefined,
+        applicationTest: packageApplication(lesson.applicationTest),
       };
     });
 

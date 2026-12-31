@@ -1,4 +1,5 @@
 import type { EvaluationExecution } from './evaluation-execution';
+import { riskyTranslation } from './tutor/socratic-disclosure';
 import { withSocraticOpening } from './tutor/socratic-opening';
 import { teachingContent } from './tutor/teaching-content';
 import { languageRequest, teachingLanguage } from './tutor/teaching-language';
@@ -27,6 +28,7 @@ import {
   findLearnerTutor,
   parseTutorCourseRef,
   type KnowledgeClient,
+  type TutorRetrieval,
 } from '../ks/contract/knowledge-client';
 import {
   AiChatLogger,
@@ -34,11 +36,16 @@ import {
   type AiChatStatus,
 } from './ai-chat-logger';
 import { AiConfigService } from './ai-config.service';
+import { buildFeedbackTrace } from './feedback-trace';
 import { ChatHistoryItemDto, ChatStreamDto } from './dto/chat-stream.dto';
 import { DialogueTestStreamDto } from './dto/dialogue-test-stream.dto';
 import { LearnerChatStreamDto } from './dto/learner-chat-stream.dto';
 import { LearnerChatBudget } from './tutor/learner-chat-budget';
-import { LlmTimeoutError } from './providers/llm-provider.interface';
+import {
+  LlmTimeoutError,
+  type LlmProvider,
+  type LlmStreamOptions,
+} from './providers/llm-provider.interface';
 import {
   OpenRouterHttpError,
   OpenRouterTransportError,
@@ -46,12 +53,15 @@ import {
 import { ProviderRegistry } from './providers/provider.registry';
 import { compileMotherbaseDialogue } from './tutor/motherbase-dialogue';
 import { prepareReviewedLecture } from './tutor/lecture-teaching';
+import { LectureCitations, lectureBody } from './tutor/lecture-citations';
+import { proposedValue } from './tutor/lecture-proposed-value';
 import {
   retrievalQueries,
   translateSearchText,
 } from './tutor/retrieval-language';
 import {
   resolveOrderedLecture,
+  contextualCandidates,
   type LectureEntries,
 } from './tutor/ordered-lecture';
 import {
@@ -73,9 +83,29 @@ import {
 } from './tutor/lecture-turn-source';
 import {
   followUpEvidenceMatches,
+  lectureContext,
+  lectureGapLookup,
+  lectureLookup,
   lectureFollowUpKind,
   resolveLectureFollowUp,
 } from './tutor/lecture-follow-up';
+import {
+  needsExampleSelection,
+  prepareLectureExcerpts,
+} from './tutor/lecture-excerpts';
+import {
+  lectureSupplement,
+  supplementEvidence,
+  evidenceRules,
+  lectureInstructions,
+} from './tutor/lecture-supplement';
+import { missingFactAnchor } from './tutor/lecture-fact-retrieval';
+import { hasConceptGap } from './tutor/lecture-concept-retrieval';
+import {
+  boundedChronology,
+  checkChronology,
+  chronologyRules,
+} from './tutor/lecture-chronology';
 import {
   lectureLanguage,
   translateLectureText,
@@ -88,30 +118,54 @@ import {
 } from '../common/approved-translation';
 import {
   assessProfessorAnswer,
+  type LectureDecision,
   qaRollout,
   type ProfessorAnswer,
 } from './tutor/professor-qa-coverage';
 import {
   exhibitEvidence,
   exhibitDisplay,
+  followUpKind as exhibitFollowUpKind,
   hasExplicitFormula,
   exhibitsForAnswer,
   linkedExhibitPassage,
   previousExhibitIds,
 } from './tutor/lecture-exhibits';
+import { selectWikiExhibitEvidence } from './tutor/lecture-exhibit-evidence';
+import { imageKnowledgeGaps } from './tutor/lecture-image-request';
+import type { ImageWikiFocus } from './tutor/lecture-image-gaps';
 import {
   type LectureReference,
+  canDisplayReference,
   createLectureReferenceStream,
   lectureReferenceMarkdown,
+  suppressLectureImages,
 } from './tutor/lecture-references';
 import { validateTutorTurn } from './tutor/validator';
 import { classifyLectureTopic } from './tutor/lecture-topic-classifier';
 import {
+  unavailableGuidance,
   guidanceRules,
-  guidedReply,
   studentAttempt,
   type GuidanceState,
 } from './tutor/socratic-guidance';
+import {
+  focusedLookup,
+  mergeSocraticChunks,
+  socraticContext,
+} from './tutor/socratic-retrieval';
+import {
+  conversationIntent,
+  isTechnicalFeedback,
+} from './tutor/question-cycle';
+import { ordinaryEvidence } from './tutor/ordinary-evidence';
+import {
+  ordinaryReply,
+  ordinaryRules,
+  recoveryMessages,
+  type OrdinaryDiagnostic,
+} from './tutor/ordinary-socratic';
+import { pureHelp } from './tutor/socratic-help';
 import { tableAnswer } from './tutor/table-answer';
 import { readingListAnswer } from './tutor/reading-list';
 import {
@@ -142,6 +196,8 @@ import {
  */
 
 const MAX_CONTEXT_MESSAGES = 20;
+// Allow for the existing Wiki embedding attempts (3 × 8s + backoff) and generation.
+const FACT_LOOKUP_MIN_REMAINING_MS = 25000 + 20000;
 
 /**
  * AI 对话编排（§4.4.2）：限流 → 加载配置 → 聚合知识库上下文 →
@@ -367,6 +423,7 @@ export class AiChatService {
     let promptHash: string | undefined;
     let teaching: AiChatLogEntry['teaching'];
     let socratic: AiChatLogEntry['socratic'];
+    let socraticDecision: AiChatLogEntry['socraticDecision'];
     let socraticState: SocraticState | GuidanceState | undefined;
     let socraticScope: Omit<SocraticScope, 'question' | 'answer'> | undefined;
     let followUpRouting: AiChatLogEntry['followUpRouting'];
@@ -389,59 +446,105 @@ export class AiChatService {
         }
       | undefined;
     const attempts: NonNullable<AiChatLogEntry['attempts']> = [];
+    type Call = NonNullable<AiChatLogEntry['modelCalls']>[number];
+    const modelCalls: Call[] = [];
+    const stages: { stage: string; elapsedMs: number; attempt?: number }[] = [];
+    const personalChat = input.channel === 'learner' && !!budget;
     let recorded = false;
     const progress = (stage: string, attempt?: number) => {
       if (recorded) return;
+      const event = {
+        stage,
+        elapsedMs: Date.now() - startedAt,
+        ...(attempt === undefined ? {} : { attempt }),
+      };
+      if (personalChat) stages.push(event);
       void this.chatLogger
         .writeProgress({
           requestId,
-          stage,
-          elapsedMs: Date.now() - startedAt,
+          ...event,
           courseId,
           releaseId,
           mode: input.mode,
           channel: input.quota ?? 'portal',
-          ...(attempt === undefined ? {} : { attempt }),
         })
         .catch(() => undefined);
+    };
+
+    // Observe the actual provider stream, including calls that return before
+    // generation. Never retain the request, model output or provider secrets.
+    const providerFor = (
+      name: string,
+      purpose: Call['purpose'],
+    ): LlmProvider => {
+      const provider = this.registry.get(name);
+      if (!personalChat) return provider;
+      return {
+        name: provider.name,
+        async *stream(options) {
+          const start = Date.now();
+          const call: Call = { purpose, model: options.model, latencyMs: 0 };
+          modelCalls.push(call);
+          const decision = purpose === 'socratic_decision';
+          if (decision) progress('socratic_decision_start');
+          try {
+            yield* provider.stream({
+              ...options,
+              onEvent(event) {
+                if (event.type === 'usage') call.usage = event.usage;
+                else call.finishReason = event.reason;
+                options.onEvent?.(event);
+              },
+            });
+          } finally {
+            call.latencyMs = Date.now() - start;
+            if (decision) progress('socratic_decision_end');
+          }
+        },
+      };
     };
 
     const record = () => {
       if (recorded) return;
       progress(status);
       recorded = true;
-      void this.chatLogger
-        .write({
-          requestId,
-          courseId,
-          releaseId,
-          mode: input.mode,
-          channel: input.channel,
-          ...(input.userId ? { userId: input.userId } : {}),
-          provider: providerName,
-          model,
-          historyCount: history.length,
-          latencyMs: Date.now() - startedAt,
-          ...(budget ? { timingMs: budget.snapshot() } : {}),
-          ...(budget?.expired ? { deadlineExceeded: true } : {}),
-          status,
-          promptHash,
-          teaching,
-          socratic,
-          followUpRouting,
-          evidence: evidenceLog,
-          ...(retrieval.languages.length ? { retrieval } : {}),
-          error: errorText,
-          upstreamError,
-          finishReason,
-          usage,
-          attempts: attempts.slice(),
-          question: input.message,
-          answer,
-        })
-        .catch(() => {
-          /* AiChatLogger 内部已兜底；此处防未来替换实现后 unhandled rejection */
-        });
+      const entry: AiChatLogEntry = {
+        requestId,
+        courseId,
+        releaseId,
+        mode: input.mode,
+        channel: input.channel,
+        ...(input.userId ? { userId: input.userId } : {}),
+        provider: providerName,
+        model,
+        historyCount: history.length,
+        latencyMs: Date.now() - startedAt,
+        ...(personalChat && {
+          ts: new Date().toISOString(),
+          modelCalls: modelCalls.map((call) => ({ ...call })),
+        }),
+        ...(budget ? { timingMs: budget.snapshot() } : {}),
+        ...(budget?.expired ? { deadlineExceeded: true } : {}),
+        status,
+        promptHash,
+        teaching,
+        socratic,
+        socraticDecision,
+        followUpRouting,
+        evidence: evidenceLog,
+        ...(retrieval.languages.length ? { retrieval } : {}),
+        error: errorText,
+        upstreamError,
+        finishReason,
+        usage,
+        attempts: attempts.slice(),
+        question: input.message,
+        answer,
+      };
+      void this.chatLogger.write(entry).catch(() => {
+        /* AiChatLogger 内部已兜底；此处防未来替换实现后 unhandled rejection */
+      });
+      return entry;
     };
     if (budget) {
       budget.onInterrupted = () => {
@@ -476,8 +579,10 @@ export class AiChatService {
       );
       budget?.signal.throwIfAborted();
       budget?.enter('teaching');
+      const turnKnowledge: TutorRetrieval =
+        this.knowledge.forTutorTurn?.() ?? this.knowledge;
       const readChunks: KnowledgeClient['retrieveChunks'] = (...args) =>
-        this.knowledge.retrieveChunks(...args);
+        turnKnowledge.retrieveChunks(...args);
       const retrieveChunks =
         budget?.timed('retrieval', readChunks) ?? readChunks;
       const assessEvidence =
@@ -544,7 +649,10 @@ export class AiChatService {
       const guidance = scope
         ? readSocraticTrace(trace, scope, true)
         : undefined;
-      const firstAttempt = studentAttempt(guidance?.firstAttempt, history);
+      const firstAttempt = studentAttempt(
+        guidance?.firstAttempt ?? guidance?.clarification,
+        history,
+      );
       const priorTurn = previousState ?? guidance;
       const language = teachingLanguage(
         question,
@@ -568,7 +676,7 @@ export class AiChatService {
               connect: async () => {
                 const { runtime } = await resolveDialogueRun();
                 return {
-                  provider: this.registry.get(runtime.provider),
+                  provider: providerFor(runtime.provider, 'translation'),
                   runtime: {
                     ...runtime,
                     model: input.testRoute?.model ?? runtime.model,
@@ -652,7 +760,19 @@ export class AiChatService {
       ) {
         const { runtime, dialoguePrompts } = await resolveDialogueRun();
         const decisionModel = input.testRoute?.model ?? runtime.model;
+        const dialogueProvider = providerFor(
+          runtime.provider,
+          'socratic_decision',
+        );
+        const personal = budget ? { modelCallCount: 0 } : undefined;
+        socraticDecision = personal;
+        if (personal) {
+          model = decisionModel;
+          providerName = runtime.provider;
+          promptHash = socraticPromptHash;
+        }
         const turn = await runSocraticTurn({
+          personalDecision: personal,
           pack,
           prompts: dialoguePrompts,
           state: previousState,
@@ -675,7 +795,15 @@ export class AiChatService {
               ? (context.passages ?? [])
               : undefined;
           },
-          provider: this.registry.get(runtime.provider),
+          provider: personal
+            ? {
+                name: dialogueProvider.name,
+                stream(options) {
+                  personal.modelCallCount++;
+                  return dialogueProvider.stream(options);
+                },
+              }
+            : dialogueProvider,
           runtime: {
             apiKey: runtime.apiKey,
             baseUrl: runtime.baseUrl,
@@ -684,26 +812,47 @@ export class AiChatService {
           signal: input.signal,
         });
         socratic = turn.log;
+        if (!turn.blocks && socraticDecision)
+          socraticDecision.fallbackReason = turn.log.action;
         if (turn.blocks) {
           model = decisionModel;
           providerName = runtime.provider;
           promptHash = socraticPromptHash;
-          const visible = await delivery!.present(turn.blocks);
+          const translated = await delivery!.present(
+            turn.blocks,
+            !!turn.state?.clarified,
+          );
+          const activeCard = pack.misunderstandings.find(
+            (card) => card.id === turn.state?.cardId,
+          );
+          const visible =
+            translated &&
+            !riskyTranslation(
+              turn.blocks.join('\n\n'),
+              translated.join('\n\n'),
+              [
+                question,
+                studentAttempt(previousState?.firstAttempt, history),
+                firstAttempt,
+              ]
+                .filter(Boolean)
+                .join('\n'),
+              [
+                activeCard?.answerMd,
+                ...(activeCard?.questions ?? []).map((item) => item.answerMd),
+              ]
+                .filter(Boolean)
+                .join('\n'),
+              !!turn.state?.clarified,
+            )
+              ? translated
+              : undefined;
+          if (!visible) delivery!.view.shown = priorTurn?.view?.shown;
           socraticState = remember(
             visible ? (turn.resumeGuidance ?? turn.state) : priorTurn,
           );
           answer = delivery!.render(visible?.join('\n\n') ?? delivery!.notice);
-          if (
-            visible &&
-            !guidance &&
-            !previousState?.questionId &&
-            turn.state?.questionId &&
-            ['matched', 'correction_check'].includes(turn.log.action)
-          ) {
-            answer = withSocraticOpening(answer, language.locale === 'zh-CN', {
-              start: turn.log.action === 'matched' ? 'card' : 'correction',
-            });
-          }
+
           yield answer;
           finished = true;
           return;
@@ -769,12 +918,14 @@ export class AiChatService {
           input.mode,
         )).catch(() => undefined);
       let chineseContent: boolean | undefined;
+      let translatedSubject: string | undefined;
+      const untranslated = new Set<string>();
       const queries = retrievalQueries(
         async (text, language) => {
           const runtime = await resolveQueryRuntime();
           if (!runtime?.apiKey) return;
-          return translateQuery(
-            this.registry.get(runtime.provider),
+          const translated = await translateQuery(
+            providerFor(runtime.provider, 'translation'),
             {
               apiKey: runtime.apiKey,
               baseUrl: runtime.baseUrl,
@@ -783,7 +934,13 @@ export class AiChatService {
             text,
             language,
             input.signal,
+            input.mode === 'SOCRATIC',
           );
+          if (input.mode === 'SOCRATIC' && language === 'en') {
+            if (!translated) untranslated.add(text);
+            else if (text === question) translatedSubject = translated;
+          }
+          return translated;
         },
         () =>
           (chineseContent ??=
@@ -799,6 +956,15 @@ export class AiChatService {
           retrieval.fallback ||= fallback;
         },
       );
+      const leadingPassages = new Set<string>();
+      const canFocus =
+        input.mode === 'SOCRATIC' &&
+        !isTechnicalFeedback(question) &&
+        !['stop', 'resume', 'summary', 'summary_stop'].includes(
+          conversationIntent(question) ?? '',
+        );
+      let wikiUnavailable = false;
+      const lectureSearches = new Map<string, string>();
       const retrieveWiki = async (id: string, query: string, topK?: number) => {
         const english =
           orderedQuery === query && ordered && ordered.gaps.length > 1
@@ -809,13 +975,19 @@ export class AiChatService {
               ).join('\n')
             : await queries.english(query);
         input.signal?.throwIfAborted();
+        if (usesLectureKnowledge && query === question) {
+          lectureSearches.set(query, english);
+        }
         const read = (text: string) =>
           topK === undefined
             ? retrieveChunks(id, text)
             : retrieveChunks(id, text, topK);
         const primary = await read(english).then(
           (chunks) => ({ chunks, error: undefined }),
-          (error: unknown) => ({ chunks: [], error }),
+          (error: unknown) => {
+            wikiUnavailable = true;
+            return { chunks: [], error };
+          },
         );
         input.signal?.throwIfAborted();
         const local = await queries.fallback(query, english);
@@ -823,6 +995,30 @@ export class AiChatService {
           if (primary.error instanceof Error) throw primary.error;
           if (primary.error !== undefined)
             throw new Error('Wiki retrieval failed', { cause: primary.error });
+          // Limit this to a failed English translation AND an empty native
+          // search. Reuse the per-turn cache, release, top K and timeout.
+          if (
+            canFocus &&
+            untranslated.has(query) &&
+            !primary.chunks.length &&
+            !retrieval.focusedLookup
+          ) {
+            const focus = focusedLookup(question, guidance?.goal);
+            if (!focus || focus === query) retrieval.focusedLookup = 'no_terms';
+            else if (budget && budget.remainingMs <= 20000)
+              retrieval.focusedLookup = 'budget';
+            else {
+              retrieval.focusedLookup = 'empty';
+              const key = await queries.english(focus);
+              input.signal?.throwIfAborted();
+              if (key !== query) {
+                const hits = await read(key);
+                input.signal?.throwIfAborted();
+                if (hits.length) retrieval.focusedLookup = 'hit';
+                return hits;
+              }
+            }
+          }
           return primary.chunks;
         }
         if (primary.chunks.length) {
@@ -830,7 +1026,7 @@ export class AiChatService {
           const evidence =
             runtime?.apiKey &&
             (await assessEvidence(
-              this.registry.get(runtime.provider),
+              providerFor(runtime.provider, 'qa_matching'),
               {
                 apiKey: runtime.apiKey,
                 baseUrl: runtime.baseUrl,
@@ -851,7 +1047,22 @@ export class AiChatService {
         }
         input.signal?.throwIfAborted();
         queries.usedFallback(local);
-        const extra = await read(local).catch(() => []);
+        const extra = await read(local).catch(() => {
+          wikiUnavailable = true;
+          return [];
+        });
+        if (input.mode === 'SOCRATIC') {
+          for (const hit of [primary.chunks[0], extra[0]]) {
+            if (hit) leadingPassages.add(hit.content);
+          }
+          return mergeSocraticChunks(
+            primary.chunks,
+            extra,
+            english,
+            local,
+            topK ?? 6,
+          );
+        }
         const ranked = new Map(
           [...extra, ...primary.chunks].map(
             (chunk) =>
@@ -863,7 +1074,7 @@ export class AiChatService {
         );
         return [...ranked.values()].slice(0, topK ?? 6);
       };
-      const recall = this.knowledge.retrieveProfessorQa?.bind(this.knowledge);
+      const recall = turnKnowledge.retrieveProfessorQa?.bind(turnKnowledge);
       const recallQa =
         budget && recall ? budget.timed('retrieval', recall) : recall;
       const recallQaInEnglish = async (
@@ -888,6 +1099,7 @@ export class AiChatService {
         };
         const primary = await read(english);
         return {
+          english,
           result:
             primary.cardIds.length || primary.teachingCardIds?.length
               ? primary
@@ -896,6 +1108,8 @@ export class AiChatService {
         };
       };
       let passages: string[] = [];
+      let retryContext:
+        ReturnType<typeof socraticContext>['alternate'] | undefined;
       const sources: ReturnType<typeof passageSource>[] = [];
       let contextStrategy: NonNullable<AiChatLogEntry['evidence']>['context'] =
         input.testRoute?.useKnowledge === false ? 'disabled' : 'not_requested';
@@ -903,6 +1117,7 @@ export class AiChatService {
         query: string,
         topics: string[] = [],
         referenceOffset = 0,
+        imageFocus?: ImageWikiFocus,
       ) => {
         if (input.testRoute?.useKnowledge === false) return '';
         if (resolvedQuestion) {
@@ -918,8 +1133,33 @@ export class AiChatService {
           progress('context_published_question');
           return context.text;
         }
+        const ordinaryContext =
+          input.mode === 'SOCRATIC'
+            ? socraticContext(
+                retrieveWiki,
+                release,
+                query,
+                topics,
+                leadingPassages,
+              )
+            : undefined;
+        retryContext = ordinaryContext?.alternate;
         const context = await buildTutorContext(
-          { retrieveChunks: retrieveWiki },
+          ordinaryContext ?? {
+            retrieveChunks: retrieveWiki,
+            imageFocus,
+            lectureSearches:
+              usesLectureKnowledge &&
+              !history.length &&
+              (!orderedQuery ||
+                (ordered?.gaps.length === 1 &&
+                  !ordered.clarifications.length &&
+                  hasConceptGap(supplement?.selected))) &&
+              !approvedPrefix &&
+              display === 'auto'
+                ? lectureSearches
+                : undefined,
+          },
           release,
           query,
           topics,
@@ -932,11 +1172,44 @@ export class AiChatService {
               ]
             : undefined,
           referenceOffset,
+          input.mode === 'LECTURE' && orderedQuery && factAnchor
+            ? {
+                anchor: factAnchor,
+                lookup: async (anchor) => {
+                  input.signal?.throwIfAborted();
+                  if (retrieval.factLookup) return [];
+                  if (
+                    budget &&
+                    budget.remainingMs <= FACT_LOOKUP_MIN_REMAINING_MS
+                  ) {
+                    retrieval.factLookup = 'budget';
+                    return [];
+                  }
+                  retrieval.factLookup = 'requested';
+                  const extra = await retrieveChunks(release.id, anchor).catch(
+                    () => {
+                      retrieval.factLookup = 'failed';
+                      return [];
+                    },
+                  );
+                  input.signal?.throwIfAborted();
+                  return extra;
+                },
+              }
+            : undefined,
         );
         contextStrategy =
           context.text === null ? 'retrieval_empty' : context.strategy;
         progress(`context_${context.strategy}`);
-        passages = context.passages ?? [];
+        passages =
+          context.strategy === 'snapshot' && factAnchor
+            ? release.pages
+                .map((page) => page.contentMd?.trim() ?? '')
+                .filter(Boolean)
+            : (context.passages ?? []);
+        if ([...leadingPassages].some((text) => !passages.includes(text))) {
+          retrieval.failure = 'retrieval_evidence_lost';
+        }
         return context.text;
       };
 
@@ -944,10 +1217,47 @@ export class AiChatService {
         input.mode === 'LECTURE' ? exhibitDisplay(question) : 'auto';
       const suppressImages = display === 'words' || display === 'no-image';
       const canDisplay = (ref: LectureReference) =>
-        display !== 'words' &&
-        !(suppressImages && ref.kind === 'image') &&
-        !(display === 'image' && ref.kind !== 'image');
-      const priorObjects = previousExhibitIds(history, release.id);
+        canDisplayReference(ref, display);
+      const availableImages = new Map<string, boolean>();
+      const imageTrace = (): ImageRecoveryTrace => {
+        const trace = teaching?.imageRecovery ?? {
+          allowedIds: [],
+          recoveredIds: [],
+          missingIds: [],
+          failedIds: [],
+        };
+        if (teaching) teaching.imageRecovery = trace;
+        return trace;
+      };
+      const canLoad = async (ref: LectureReference) => {
+        if (!canDisplay(ref)) return false;
+        if (ref.kind !== 'image' || !this.images?.hasImage) return true;
+        if (!availableImages.has(ref.value)) {
+          input.signal?.throwIfAborted();
+          let available = false;
+          try {
+            available = await this.images.hasImage(courseId, ref.value);
+            if (!available) imageTrace().missingIds.push(ref.id);
+          } catch {
+            input.signal?.throwIfAborted();
+            imageTrace().failedIds.push(ref.id);
+          }
+          input.signal?.throwIfAborted();
+          availableImages.set(ref.value, available);
+        }
+        return availableImages.get(ref.value) === true;
+      };
+      const priorObjects =
+        continuation?.kind !== 'quotation' && exhibitFollowUpKind(question)
+          ? previousExhibitIds(history, release.id)
+          : [];
+      const historyContext =
+        usesLectureKnowledge &&
+        !reference &&
+        !continuation &&
+        !priorObjects.length
+          ? lectureContext(history, matchingSources)
+          : undefined;
       const rollout = qaRollout(courseId);
       const orderedEnabled =
         usesLectureKnowledge &&
@@ -959,7 +1269,13 @@ export class AiChatService {
         !asksForScript.test(stripDefinitionCourseContext(question));
       let orderedEntries: LectureEntries | undefined;
       let orderedQuery: string | undefined;
+      let factAnchor: string | undefined;
       let approvedPrefix = '';
+      const displayed: Parameters<typeof lectureInstructions>[0] = [];
+      let supplement: ReturnType<typeof supplementEvidence> | undefined;
+      let selectExample = false;
+      let hasSupportingEvidence = false;
+      const deferredSources: LectureSource[] = [];
       let eligible: ProfessorAnswer[] = [];
       let eligibleTeaching: string[] = [];
       let rankedCards: string[] = [];
@@ -1021,15 +1337,24 @@ export class AiChatService {
       const answerLanguage =
         delivery?.view.locale ??
         lectureLanguage(question, previousQuestion, input.locale);
+      const missingImage =
+        answerLanguage === 'zh-CN'
+          ? '当前课程版本中的这张图片暂时无法显示。'
+          : 'This image is currently unavailable in this course version.';
       const renderApproved = async (
         text: string,
         references: LectureReference[],
         translate = true,
         published?: { cardId: string; original: string },
       ) => {
-        const allowed = new Map(
-          references.filter(canDisplay).map((ref) => [ref.id, ref]),
-        );
+        const allowed = new Map<string, LectureReference>();
+        const missing = new Set<string>();
+        for (const ref of references) {
+          if (!canDisplay(ref) || !text.includes('(refobj:' + ref.id + ')'))
+            continue;
+          if (await canLoad(ref)) allowed.set(ref.id, ref);
+          else missing.add(ref.id);
+        }
         const sourceLanguage = published
           ? approvedBodyLocale(published.original)
           : /\p{Script=Han}/u.test(text)
@@ -1053,7 +1378,7 @@ export class AiChatService {
           const runtime = await resolveQueryRuntime();
           const result = runtime?.apiKey
             ? await translateBody(
-                this.registry.get(runtime.provider),
+                providerFor(runtime.provider, 'translation'),
                 {
                   apiKey: runtime.apiKey,
                   baseUrl: runtime.baseUrl,
@@ -1083,7 +1408,7 @@ export class AiChatService {
           if (runtime?.apiKey) {
             text =
               (await translateLecture(
-                this.registry.get(runtime.provider),
+                providerFor(runtime.provider, 'translation'),
                 {
                   apiKey: runtime.apiKey,
                   baseUrl: runtime.baseUrl,
@@ -1101,7 +1426,7 @@ export class AiChatService {
           /!?\[[^\]\r\n]*\]\(refobj:([a-z0-9-]+)\)/g,
           (_link, id: string) => {
             const reference = allowed.get(id);
-            if (!reference) return '';
+            if (!reference) return missing.has(id) ? missingImage : '';
             if (!teaching?.objectIds.includes(id)) teaching?.objectIds.push(id);
             return lectureReferenceMarkdown(
               reference,
@@ -1116,7 +1441,7 @@ export class AiChatService {
             `/api/files/images/${courseId}/`,
             `/api/user/courses/${encodeURIComponent(externalCourseId)}/images/`,
           );
-        return rendered;
+        return suppressImages ? suppressLectureImages(rendered) : rendered;
       };
       const entriesFor = (part: string) => {
         let entries: LectureEntries | undefined;
@@ -1139,8 +1464,10 @@ export class AiChatService {
         Awaited<ReturnType<typeof resolveOrderedLecture>> | undefined;
       const sourceNote = () =>
         lectureSourceSummary(turnEvidence, answerLanguage === 'zh-CN');
-      const turnNotes = () =>
+      let unavailableFocus = false;
+      const turnNotes = (numbered?: ReadonlySet<string>) =>
         [
+          unavailableFocus ? missingImage : '',
           ...(ordered?.clarifications.map(
             (part) =>
               (answerLanguage === 'zh-CN'
@@ -1149,7 +1476,16 @@ export class AiChatService {
               '\n> ' +
               part,
           ) ?? []),
-          includeSource ? sourceNote() : '',
+          includeSource
+            ? lectureSourceSummary(
+                turnEvidence.filter((s) =>
+                  s.kind === 'wiki'
+                    ? !numbered
+                    : !s.cardId || !numbered?.has(s.cardId),
+                ),
+                answerLanguage === 'zh-CN',
+              )
+            : '',
         ]
           .filter(Boolean)
           .join('\n\n');
@@ -1194,7 +1530,17 @@ export class AiChatService {
               ? source.kind === 'wiki'
               : true,
         );
-        if (selected.length === 1) {
+        const sameSection =
+          selected.length > 1 &&
+          selected.every(
+            (s) =>
+              s.kind === 'wiki' &&
+              s.pageId &&
+              s.pageId === selected[0].pageId &&
+              s.title === selected[0].title &&
+              s.question === selected[0].question,
+          );
+        if (selected.length === 1 || sameSection) {
           const source = selected[0];
           const entries =
             release.teachingPackage === undefined
@@ -1202,24 +1548,31 @@ export class AiChatService {
               : entriesFor(source.question);
           let original: string | undefined;
           if (source.kind === 'wiki' && source.contentHash) {
-            original = release.pages
-              .find(
-                ({ title, contentMd }) =>
-                  title === source.title &&
-                  contentMd?.trim() &&
-                  passageSource(title, null, contentMd.trim()).contentHash ===
-                    source.contentHash,
-              )
-              ?.contentMd?.trim();
+            if (!sameSection)
+              original = release.pages
+                .find(
+                  ({ title, contentMd }) =>
+                    title === source.title &&
+                    contentMd?.trim() &&
+                    passageSource(title, null, contentMd.trim()).contentHash ===
+                      source.contentHash,
+                )
+                ?.contentMd?.trim();
             if (!original) {
               await buildContext(source.question).catch(() => null);
               input.signal?.throwIfAborted();
-              const index = sources.findIndex(
-                (item) =>
-                  [item.pageTitle, item.heading].filter(Boolean).join(' — ') ===
-                    source.title && item.contentHash === source.contentHash,
-              );
-              original = passages[index];
+              const quotes = selected.map((entry) => {
+                const index = sources.findIndex(
+                  (item) =>
+                    (!entry.pageId || entry.pageId === item.pageId) &&
+                    [item.pageTitle, item.heading]
+                      .filter(Boolean)
+                      .join(' — ') === entry.title &&
+                    item.contentHash === entry.contentHash,
+                );
+                return passages[index];
+              });
+              if (quotes.every(Boolean)) original = quotes.join('\n\n');
             }
           } else if (source.kind === 'professor_qa') {
             original = entries?.qa.find(
@@ -1233,7 +1586,7 @@ export class AiChatService {
           providerName = 'local';
           model = 'lecture-source';
           if (original) {
-            turnEvidence.push(source);
+            turnEvidence.push(...selected);
             const text = await renderApproved(
               original,
               entries?.references(original) ?? [],
@@ -1256,13 +1609,20 @@ export class AiChatService {
           finished = true;
           return;
         }
-        if (selected.length > 1 && !requestedKind) {
+        if (
+          selected.length > 1 ||
+          (previousEvidence.length && !selected.length)
+        ) {
           turnEvidence.push(...selected);
           const prompt =
             answerLanguage === 'zh-CN'
               ? '你想查看哪条内容的原文？'
               : 'Which entry would you like me to quote?';
-          answer = [prompt, sourceNote()].join('\n\n');
+          answer = selected.length
+            ? [prompt, sourceNote()].join('\n\n')
+            : answerLanguage === 'zh-CN'
+              ? '当前发布版本无法核实上一轮引用的原文。'
+              : 'I could not verify the original wording cited in the previous answer.';
           providerName = 'local';
           model = 'lecture-source';
           followUpRouting = { kind: 'quotation', result: 'clarify' };
@@ -1284,35 +1644,92 @@ export class AiChatService {
         !('exhibitClarification' in reviewed) &&
         !(reviewed.kind === 'wiki' && reviewed.focus)
       ) {
-        ordered = await resolveOrderedLecture(
+        const decisions: LectureDecision[] = [];
+        const rawOrdered = await resolveOrderedLecture(
           question,
           orderedEntries,
           entriesFor,
           recallQa,
-          async (part, candidates, requiresDefinition) => {
+          async (
+            part,
+            candidates,
+            requiresDefinition,
+            request,
+            onContinuation,
+          ) => {
             const runtime = await resolveQueryRuntime();
-            return runtime?.apiKey
-              ? assessEvidence(
-                  this.registry.get(runtime.provider),
-                  {
-                    apiKey: runtime.apiKey,
-                    baseUrl: runtime.baseUrl,
-                    model: input.testRoute?.model ?? runtime.model,
-                  },
-                  part,
-                  candidates,
-                  answerLanguage,
-                  input.signal,
-                  undefined,
-                  undefined,
-                  { checkEquivalence: true, requiresDefinition },
-                )
-              : undefined;
+            const start = Date.now();
+            const decision: LectureDecision = {
+              candidateIds: [],
+              status: 'not_configured',
+              durationMs: 0,
+            };
+            decisions.push(decision);
+            if (!runtime?.apiKey) return;
+            try {
+              return await assessEvidence(
+                providerFor(runtime.provider, 'qa_matching'),
+                {
+                  apiKey: runtime.apiKey,
+                  baseUrl: runtime.baseUrl,
+                  model: input.testRoute?.model ?? runtime.model,
+                },
+                part,
+                candidates,
+                answerLanguage,
+                input.signal,
+                historyContext?.previousQuestion,
+                (reason) => {
+                  decision.status = reason;
+                },
+                {
+                  checkEquivalence: true,
+                  decision,
+                  requiresDefinition,
+                  wholeQuestion: request,
+                  previousAnswer: historyContext?.previousAnswer,
+                  onContinuation,
+                },
+              );
+            } finally {
+              decision.durationMs = Date.now() - start;
+            }
           },
           courseId,
           release.id,
           input.signal,
           queries,
+          historyContext,
+        );
+        ordered = prepareLectureExcerpts(rawOrdered, orderedEntries.references);
+        const toExplain = ordered.approved.filter(needsExampleSelection);
+        if (toExplain.length) {
+          ordered.gaps = [
+            ...new Set([
+              ...ordered.gaps,
+              ...toExplain.map((item) => item.question),
+            ]),
+          ];
+          for (const item of toExplain) item.coverage = 'partial';
+        }
+        supplement = supplementEvidence(ordered.approved, toExplain);
+        if (
+          decisions.some(
+            (decision) =>
+              decision.conditionStatus === 'missing_fact' &&
+              decision.status === 'supporting_evidence',
+          )
+        )
+          factAnchor = missingFactAnchor(question, supplement.selected);
+        selectExample = supplement.selected.some((item) =>
+          toExplain.includes(item),
+        );
+        hasSupportingEvidence =
+          selectExample || supplement.selected.some((item) => item.supporting);
+        const hidden = (item: (typeof rawOrdered.approved)[number]) =>
+          item.supporting || toExplain.includes(item);
+        const preparedIds = new Set(
+          ordered.approved.map((item) => item.cardId),
         );
         teaching = {
           ...reviewed.trace,
@@ -1325,6 +1742,20 @@ export class AiChatService {
           sourceIds: [],
           excluded: [],
           orderedLecture: {
+            decisions,
+            finalCoverage: !ordered.approved.length
+              ? 'none'
+              : ordered.gaps.length
+                ? 'partial'
+                : 'full',
+            removedDuringPreparation: [
+              ...new Set(
+                rawOrdered.approved
+                  .map((item) => item.cardId)
+                  .filter((id) => !preparedIds.has(id)),
+              ),
+            ],
+            omittedEvidenceIds: supplement.omitted,
             matches: ordered.approved.map(({ cardId, source, coverage }) => ({
               cardId,
               source,
@@ -1335,12 +1766,17 @@ export class AiChatService {
         };
         const approved = await Promise.all(
           ordered.approved.map((part) =>
-            renderApproved(part.text, part.references, true, part),
+            hidden(part)
+              ? Promise.resolve('')
+              : renderApproved(part.text, part.references, true, part),
           ),
         );
         ordered.approved.forEach((part, index) => {
-          if (!approved[index].trim()) return;
-          turnEvidence.push({
+          if (approved[index].trim())
+            displayed.push({ question: part.question, source: part.source });
+          if (!approved[index].trim() && !supplement?.selected.includes(part))
+            return;
+          (hidden(part) ? deferredSources : turnEvidence).push({
             kind: part.source === 'definition' ? 'definition' : 'professor_qa',
             cardId: part.cardId,
             title: part.title,
@@ -1370,7 +1806,11 @@ export class AiChatService {
           finished = true;
           return;
         }
-        if (approvedPrefix || ordered.clarifications.length)
+        if (
+          approvedPrefix ||
+          ordered.clarifications.length ||
+          hasSupportingEvidence
+        )
           orderedQuery = ordered.gaps.join('\n');
         if (approvedPrefix) {
           answer = approvedPrefix + '\n\n';
@@ -1436,9 +1876,26 @@ export class AiChatService {
           (part) =>
             asksForCourseScript(part) && definitionRequest?.gaps.includes(part),
         ) ?? [];
+      const imagePlan =
+        reviewed?.kind === 'wiki' &&
+        reviewed.focus &&
+        reviewed.imageRequest &&
+        !reviewed.followUp &&
+        !ordered &&
+        !reference &&
+        !continuation &&
+        !priorObjects.length &&
+        lectureLookup(question, historyContext) === question &&
+        !scopedQa &&
+        !definitionFirst &&
+        !guidance &&
+        !comparison.length
+          ? reviewed
+          : undefined;
+      const imageRequest = imagePlan?.imageRequest;
       const qaQuestion = scopedQa
         ? scopedQa.filter((part) => !asksForCourseScript(part)).join('\n')
-        : question;
+        : (imageRequest?.query ?? question);
       const followsDefinition =
         continuation &&
         definitionRequest?.inherited &&
@@ -1482,7 +1939,7 @@ export class AiChatService {
             release.id,
             input.mode,
           );
-          const provider = this.registry.get(runtime.provider);
+          const provider = providerFor(runtime.provider, 'qa_matching');
           const settings = {
             ...runtime,
             model: input.testRoute?.model ?? runtime.model,
@@ -1591,10 +2048,31 @@ export class AiChatService {
                   if (native) anchorQa = await verify(native.cardIds);
                 }
               }
-              if (anchorQa) {
-                followUpRouting.anchorQaId = anchorQa.cardId;
-                const evidence = await assess(target, [anchorQa], assessment);
+              if (anchorQa) followUpRouting.anchorQaId = anchorQa.cardId;
+              const additional =
+                rollout === 'on' && kind !== 'quotation'
+                  ? entriesFor(question).qa
+                  : [];
+              const related = contextualCandidates(
+                question,
+                anchor,
+                additional,
+              );
+              const candidates = [
+                ...(anchorQa ? [anchorQa] : []),
+                ...related.flatMap((id) =>
+                  additional.filter(
+                    (item) => item.cardId === id && id !== anchorQa?.cardId,
+                  ),
+                ),
+              ].slice(0, 5);
+              if (candidates.length) {
+                const evidence = await assess(target, candidates, assessment);
+                const selected = candidates.find(
+                  (item) => item.cardId === evidence?.cardId,
+                );
                 if (
+                  selected &&
                   evidence?.coverage === 'full' &&
                   validateExcerpts(evidence.excerpts)
                 ) {
@@ -1609,14 +2087,14 @@ export class AiChatService {
                   );
                   if (
                     selection.kind === 'reviewed' &&
-                    selection.trace.qaId === anchorQa.cardId
+                    selection.trace.qaId === selected.cardId
                   ) {
                     reviewed = selection;
                     turnEvidence.push({
                       kind: 'professor_qa',
-                      title: anchorQa.question,
-                      cardId: anchorQa.cardId,
-                      question: anchor,
+                      title: selected.question,
+                      cardId: selected.cardId,
+                      question: selected === anchorQa ? anchor : target,
                     });
                     followUpRouting.result = 'professor_qa';
                   }
@@ -1792,7 +2270,7 @@ export class AiChatService {
                   '\nCurrent: ' +
                   qaQuestion
                 : qaQuestion;
-            const { result, fallback } = await recallQaInEnglish(
+            const { result, fallback, english } = await recallQaInEnglish(
               query,
               eligible.map((c) => c.cardId),
               eligibleTeaching,
@@ -1813,7 +2291,11 @@ export class AiChatService {
                   )
                   .map(({ cardId, part }) => [cardId, part]),
               );
-              if (rankedCards.length)
+              const exhibitQuery =
+                display === 'image' && !followUp && english !== query
+                  ? english
+                  : undefined;
+              if (rankedCards.length || exhibitQuery)
                 reviewed = prepareReviewedLecture(
                   release,
                   question,
@@ -1821,7 +2303,7 @@ export class AiChatService {
                   undefined,
                   priorObjects,
                   input.locale,
-                  { rankedCards, rankedParts },
+                  { rankedCards, rankedParts, exhibitQuery },
                 );
             }
             candidates = [...new Set(result.cardIds)]
@@ -1849,7 +2331,7 @@ export class AiChatService {
             const verify = (selected: ProfessorAnswer[]) =>
               runtime.apiKey
                 ? assessEvidence(
-                    this.registry.get(runtime.provider),
+                    providerFor(runtime.provider, 'qa_matching'),
                     {
                       apiKey: runtime.apiKey,
                       baseUrl: runtime.baseUrl,
@@ -1927,6 +2409,8 @@ export class AiChatService {
                     topicsToCheck = remaining;
                     reviewed = {
                       ...selected,
+                      linkedSource: definitionReview.linkedSource,
+                      citationPages: definitionReview.citationPages ?? [],
                       definition: { ...notes, gaps: remaining },
                       knowledge: [
                         definitionReview.knowledge,
@@ -1962,6 +2446,18 @@ export class AiChatService {
                 }
                 if (!definitionFilledQaGap) reviewed = selected;
                 qaSearch.accepted = evidence.cardId;
+                if (imageRequest) {
+                  const source = candidates.find(
+                    (candidate) => candidate.cardId === evidence.cardId,
+                  );
+                  if (source)
+                    turnEvidence.push({
+                      kind: 'professor_qa',
+                      title: source.question,
+                      cardId: source.cardId,
+                      question: imageRequest.part,
+                    });
+                }
               } else qaSearch.reason = 'selection_unavailable';
             }
           }
@@ -2002,7 +2498,20 @@ export class AiChatService {
           reviewed = undefined;
         }
       }
-      const wiki = reviewed?.kind === 'wiki' ? reviewed : undefined;
+      // A validated professor answer replaces the knowledge source, but the
+      // independently selected image must still be supplied and rendered.
+      const wiki =
+        reviewed?.kind === 'wiki'
+          ? reviewed
+          : qaSearch?.accepted
+            ? imagePlan
+            : undefined;
+      if (imageRequest && wiki?.focus)
+        topicsToCheck = imageKnowledgeGaps(
+          imageRequest,
+          topicsToCheck,
+          Object.values(wiki.focus.summary),
+        );
       const wikiReferences =
         wiki?.wikiReferences ??
         (ordered ? orderedEntries?.wikiReferences() : undefined);
@@ -2023,7 +2532,7 @@ export class AiChatService {
         if (fallback?.apiKey) {
           progress('lecture_classification_start');
           const topic = await classifyLectureTopic(
-            this.registry.get(fallback.provider),
+            providerFor(fallback.provider, 'lecture_classification'),
             {
               apiKey: fallback.apiKey,
               baseUrl: fallback.baseUrl,
@@ -2203,6 +2712,23 @@ export class AiChatService {
         };
       }
       budget?.enter('context');
+      const gapLookup =
+        orderedQuery && ordered
+          ? lectureGapLookup(
+              question,
+              ordered.gaps,
+              historyContext,
+              ordered.continuation,
+              supplement?.selected.map((item) => item.title),
+              supplement?.selected.some((item) =>
+                item.remainingRequirements?.some(
+                  (gap) =>
+                    gap.type === 'comparison' &&
+                    gap.context === 'previous_question',
+                ),
+              ),
+            )
+          : undefined;
       const [runConfig, context] = await Promise.all([
         resolveDialogueRun().catch((error: unknown) => {
           input.signal?.throwIfAborted();
@@ -2214,7 +2740,15 @@ export class AiChatService {
           : (followUpContext ??
             fallbackContext ??
             buildContext(
-              orderedQuery ??
+              imageRequest?.query ??
+                (gapLookup ||
+                  (historyContext && !definition && !courseGaps.length
+                    ? lectureLookup(
+                        question,
+                        historyContext,
+                        ordered?.continuation,
+                      )
+                    : undefined)) ??
                 (definition
                   ? [
                       ...courseGaps,
@@ -2232,13 +2766,29 @@ export class AiChatService {
                 )
                   .filter(Boolean)
                   .join(' '),
-              approvedPrefix && ordered && ordered.gaps.length > 1
+              approvedPrefix &&
+                ordered &&
+                ordered.gaps.length > 1 &&
+                gapLookup === orderedQuery
                 ? ordered.gaps
                 : [],
               reviewed?.trace.sourceIds.length,
+              imageRequest && wiki?.focus
+                ? {
+                    id: wiki.focus.ref.id,
+                    names: wiki.focus.names,
+                    part: imageRequest.part,
+                  }
+                : undefined,
             ).catch((error: unknown) => {
               input.signal?.throwIfAborted();
-              if (!definition && !definitionFilledQaGap && !approvedPrefix)
+              wikiUnavailable = true;
+              if (
+                !definition &&
+                !definitionFilledQaGap &&
+                !approvedPrefix &&
+                !hasSupportingEvidence
+              )
                 throw error;
               contextStrategy = 'retrieval_empty';
               return null;
@@ -2262,7 +2812,10 @@ export class AiChatService {
       if (context === null) progress('retrieval_context_empty');
       if (teaching?.orderedLecture)
         teaching.orderedLecture.wiki = context?.trim() ? 'used' : 'unavailable';
-      if (!runConfig || (approvedPrefix && !context?.trim())) {
+      if (
+        !runConfig ||
+        (approvedPrefix && !context?.trim() && !hasSupportingEvidence)
+      ) {
         providerName = 'local';
         model = 'approved-content';
         evidenceLog = { route: 'reviewed', context: contextStrategy, sources };
@@ -2277,6 +2830,20 @@ export class AiChatService {
         return;
       }
       const { runtime, dialoguePrompts } = runConfig;
+      const chronology =
+        usesLectureKnowledge && factAnchor && supplement && orderedQuery
+          ? checkChronology(
+              factAnchor,
+              passages,
+              supplement.selected,
+              reviewed?.trace.sourceIds.length ?? 0,
+              wikiUnavailable ||
+                !!turnKnowledge.wikiDegraded ||
+                retrieval.factLookup === 'failed' ||
+                retrieval.factLookup === 'budget',
+            )
+          : undefined;
+      if (chronology) retrieval.factStatus = chronology.status;
       providerName = runtime.provider;
       model = input.testRoute?.model ?? runtime.model;
       progress('context_ready');
@@ -2284,7 +2851,7 @@ export class AiChatService {
         (wikiReferences ?? []).map((ref) => [ref.id, ref]),
       );
       const wikiRefsInText = new Map<string, LectureReference>();
-      const wikiText = wikiReferences
+      let wikiText = wikiReferences
         ? (context ?? '').replace(
             /!?\[[^\]\r\n]*\]\(refobj:([a-z0-9-]+)\)/g,
             (_match, id: string) => {
@@ -2301,25 +2868,30 @@ export class AiChatService {
             },
           )
         : (context ?? '');
-      const evidence = wiki
-        ? exhibitEvidence(
-            wiki.focus
-              ? [wiki.focus]
-              : wiki.exhibits
-                  .filter(
-                    (item) =>
-                      wiki.mentionedFormulas.includes(item) ||
-                      wikiRefsInText.has(item.ref.id),
-                  )
-                  .slice(0, 4),
-          )
-        : '';
+      const selection =
+        wiki && !wiki.focus
+          ? selectWikiExhibitEvidence(
+              wiki.exhibits.filter(
+                (item) =>
+                  wiki.mentionedFormulas.includes(item) ||
+                  wikiRefsInText.has(item.ref.id),
+              ),
+              suppressImages || wiki.followUp
+                ? []
+                : [question, lectureSearches.get(question) ?? ''],
+            )
+          : undefined;
+      const evidence = exhibitEvidence(
+        wiki?.focus ? [wiki.focus] : (selection?.summaries ?? []),
+      );
       let linkedSource =
         reviewed && 'linkedSource' in reviewed
           ? reviewed.linkedSource
           : undefined;
       const linkedPassage =
-        wiki?.focus && !context?.includes(`(refobj:${wiki.focus.ref.id})`)
+        needsCourseContext &&
+        wiki?.focus &&
+        !context?.includes(`(refobj:${wiki.focus.ref.id})`)
           ? linkedExhibitPassage(
               release.pages,
               wiki.focus.ref.id,
@@ -2328,9 +2900,6 @@ export class AiChatService {
               },
             )
           : '';
-      const knowledgeText = [wikiText, evidence, linkedPassage]
-        .filter(Boolean)
-        .join('\n\n');
       const exhibitTurn =
         wiki ?? (reviewed?.kind === 'reviewed' ? reviewed : undefined);
       const refsForAnswer = (
@@ -2345,29 +2914,60 @@ export class AiChatService {
       if (
         wiki?.focus &&
         !wiki.followUp &&
+        canDisplay(wiki.focus.ref) &&
         !refsForAnswer.some((ref) => ref.id === wiki.focus?.ref.id)
       )
         refsForAnswer.push(wiki.focus.ref);
-      const citationNumbers =
-        input.mode === 'LECTURE' ? new Set<number>() : undefined;
-      const citationTitles: string[] = [];
-      if (citationNumbers) {
-        const reviewedText =
-          reviewed?.kind === 'reviewed' ? reviewed.knowledge : '';
-        for (const match of reviewedText.matchAll(/"reference":"S(\d+)"/g))
-          citationNumbers.add(Number(match[1]));
+      const focused = exhibitTurn?.focus?.ref;
+      const image = focused ?? selection?.priority?.ref;
+      let checkedImage: { id: string; available: boolean } | undefined;
+      if (
+        usesLectureKnowledge &&
+        image?.kind === 'image' &&
+        !exhibitTurn?.followUp &&
+        canDisplay(image) &&
+        this.images?.hasImage
+      ) {
+        const available = await canLoad(image);
+        checkedImage = { id: image.id, available };
+        if (!available) {
+          unavailableFocus = !!focused;
+          const index = refsForAnswer.findIndex((ref) => ref.id === image.id);
+          if (index >= 0) refsForAnswer.splice(index, 1);
+          wikiText = wikiText.replaceAll(' [[ref:' + image.id + ']]', '');
+        }
+      }
+      const knowledgeText = [
+        supplement?.text,
+        wikiText,
+        evidence,
+        linkedPassage,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const citations = usesLectureKnowledge
+        ? new LectureCitations(answerLanguage === 'zh-CN')
+        : undefined;
+      if (citations) {
+        if (reviewed?.kind === 'reviewed' && 'citationPages' in reviewed)
+          reviewed.citationPages?.forEach((page, i) =>
+            citations.addPage(i + 1, page),
+          );
         const offset = reviewed?.trace.sourceIds.length ?? 0;
         sources.forEach((source, index) => {
-          const number = offset + index + 1;
-          citationNumbers.add(number);
-          citationTitles.push(
-            '[' +
-              number +
-              '] ' +
-              [source.pageTitle, source.heading].filter(Boolean).join(' — '),
+          citations.addPage(offset + index + 1, source);
+        });
+        supplement?.selected.forEach((item, index) => {
+          citations.addProfessor(
+            offset + sources.length + index + 1,
+            item.cardId,
+            item.title,
           );
         });
       }
+      const citationNumbers =
+        citations?.numbers ??
+        (input.mode === 'LECTURE' ? new Set<number>() : undefined);
       const withLearnerImagePaths = (text: string) =>
         input.channel === 'learner'
           ? text.replaceAll(
@@ -2377,18 +2977,47 @@ export class AiChatService {
                 '/images/',
             )
           : text;
-      const compiled = compileMotherbaseDialogue({
+      const promptKnowledge = withLearnerImagePaths(knowledgeText);
+      const ordinarySources =
+        input.mode === 'SOCRATIC'
+          ? ordinaryEvidence(promptKnowledge)
+          : undefined;
+      const onlyHelp =
+        input.mode === 'SOCRATIC' &&
+        !!guidance &&
+        !guidance.steps &&
+        pureHelp(question);
+      const dialogueInput: Parameters<typeof compileMotherbaseDialogue>[0] = {
         model,
         basePrompt: dialoguePrompts.basePrompt,
         socraticRules:
           input.mode === 'SOCRATIC'
-            ? guidanceRules(guidance, firstAttempt) +
+            ? guidanceRules(guidance, firstAttempt, true, onlyHelp) +
+              '\n' +
+              (onlyHelp
+                ? ''
+                : ordinaryRules(
+                    question,
+                    guidance?.steps ? undefined : guidance?.goal,
+                  )) +
               ' Respond in ' +
               language.locale +
               '.'
             : undefined,
         modePrompt: [
           dialoguePrompts.modePrompt,
+          usesLectureKnowledge
+            ? lectureInstructions(
+                displayed,
+                ordered?.continuation,
+                approvedPrefix ? question : undefined,
+              )
+            : '',
+          supplement?.text ? evidenceRules : '',
+          chronology ? chronologyRules(chronology) : '',
+          selectExample
+            ? 'Use the approved excerpts as evidence. Select exactly one example, explain the requested connection and omit the other items. Do not present your explanation as a verbatim quotation.'
+            : '',
           approvedPrefix
             ? 'Answer only the remaining questions in the current message. Use the supplied course evidence, and identify any question it does not support.'
             : '',
@@ -2399,36 +3028,44 @@ export class AiChatService {
           teaching?.qaId
             ? 'Answer the question directly. Keep internal evidence labels out of the response. Identify the source if the student asks for it or requests a quotation.'
             : '',
-          citationNumbers
-            ? citationNumbers.size
-              ? 'Use only the citation numbers supplied in this turn. ' +
-                citationTitles.join('\n')
-              : 'This turn has no numbered sources. Do not add citation numbers or a Sources section.'
+          citations?.instructions ??
+            (citationNumbers
+              ? 'This turn has no numbered sources. Do not add citation numbers or a Sources section.'
+              : ''),
+          hasSupportingEvidence && proposedValue(question)?.kind === 'date'
+            ? 'Answer the proposed claim directly in ordinary teaching language. State the published value or range and its relevant qualifications and alternatives, citing the Professor Q&A number inline. Explain where the proposed value falls in relation to both endpoints. A value inside a range is neither endpoint. Preserve qualifiers such as “some”; do not infer the popularity of a view. Do not mention verification, internal labels or the selection process. Never dismiss information given in the excerpts as absent.'
             : '',
           fallbackContext && comparison.length > 1
             ? 'Use evidence for each side of the comparison. Distinguish mathematical definitions from interpretations in a particular model. Do not infer a physical interpretation beyond what the course material supports. If evidence for one side is missing, say which side and what is missing.'
             : '',
-          display === 'words'
-            ? 'Use words only. Explain directly in prose without illustrations, equations or exhibit choices. Describe quantities in ordinary words. Omit coordinate tuples, variable symbols and math delimiters. Keep numbered source citations.'
-            : display === 'no-image'
-              ? 'Answer without images or image choices. Use equations if requested.'
-              : display === 'image'
-                ? 'Use only the selected exhibit and its supplied evidence. If unavailable say you could not locate it for this answer.'
-                : '',
+          unavailableFocus
+            ? 'The image could not be loaded. Use only the supplied course evidence for the explanation. Do not claim the image was displayed or inspected.'
+            : display === 'words'
+              ? 'Use words only. Explain directly in prose without illustrations, equations or exhibit choices. Describe quantities in ordinary words. Omit coordinate tuples, variable symbols and math delimiters. Keep numbered source citations.'
+              : display === 'no-image'
+                ? 'Answer without images or image choices. Use equations if requested.'
+                : display === 'image'
+                  ? 'Use only the selected exhibit and its supplied evidence. If unavailable say you could not locate it for this answer.'
+                  : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
         coursewareContext: input.coursewareContext,
-        knowledgeMarkdown: withLearnerImagePaths(knowledgeText),
+        knowledgeMarkdown: ordinarySources?.markdown ?? promptKnowledge,
         mode: input.mode,
         exhibits: exhibitTurn
           ? {
               allowedIds: refsForAnswer.map((ref) => ref.id),
               followUp: exhibitTurn.followUp,
+              checkedImage,
             }
           : undefined,
         locale: input.locale,
-        message: orderedQuery ?? (includeSource ? question : input.message),
+        message:
+          orderedQuery && gapLookup !== orderedQuery
+            ? question
+            : (orderedQuery ?? (includeSource ? question : input.message)),
+        lectureRequest: orderedQuery ? question : undefined,
         history: history.map(({ role, content }) => ({
           role,
           content: content.slice(0, 8000),
@@ -2444,7 +3081,11 @@ export class AiChatService {
                 }),
                 knowledge: [
                   reviewed.knowledge,
-                  needsCourseContext ? knowledgeText : '',
+                  needsCourseContext
+                    ? knowledgeText
+                    : imageRequest
+                      ? evidence
+                      : '',
                 ]
                   .filter(Boolean)
                   .join('\n\n'),
@@ -2452,8 +3093,14 @@ export class AiChatService {
               },
             }
           : {}),
-      });
+      };
+      const compiled = compileMotherbaseDialogue(dialogueInput);
       const messages = compiled.messages;
+      if (teaching?.orderedLecture && supplement) {
+        teaching.orderedLecture.supportingEvidenceIds = [
+          ...new Set(supplement.selected.map((item) => item.cardId)),
+        ];
+      }
       evidenceLog = {
         route: reviewed?.kind === 'reviewed' ? 'reviewed' : 'course_context',
         context: contextStrategy,
@@ -2466,9 +3113,31 @@ export class AiChatService {
       promptHash = createHash('sha256')
         .update(JSON.stringify(messages))
         .digest('hex');
-      const provider = this.registry.get(runtime.provider);
+      if (
+        input.mode === 'SOCRATIC' &&
+        delivery &&
+        retrieval.focusedLookup &&
+        !knowledgeText.trim() &&
+        !input.coursewareContext?.trim()
+      ) {
+        input.signal?.throwIfAborted();
+        const turn = unavailableGuidance(answerLanguage === 'zh-CN', guidance);
+        socratic = {
+          ...turn.log,
+          recovery: 'skipped',
+          skipReason: 'no_context',
+        };
+        socraticState = remember(priorTurn);
+        providerName = 'local';
+        answer = delivery.render(turn.text);
+        yield answer;
+        finished = true;
+        return;
+      }
+      const provider = providerFor(runtime.provider, 'generation');
       const maxOutputTokens = compiled.maxOutputTokens;
-      const attemptStartedAt = Date.now();
+      let attemptStartedAt = Date.now();
+      let attempt = 1;
       const approvedImageUrls =
         display === 'auto' && !wiki?.focus && !refsForAnswer.length
           ? new Set(
@@ -2489,6 +3158,8 @@ export class AiChatService {
               releaseId,
               citationNumbers,
               approvedImageUrls,
+              display,
+              citations,
             )
           : undefined;
       progress('provider_start', 1);
@@ -2496,7 +3167,8 @@ export class AiChatService {
       budget?.enter('generation');
       const prefixLength = answer.length;
       try {
-        const gen = provider.stream({
+        if (socraticDecision) socraticDecision.modelCallCount++;
+        const generation: LlmStreamOptions = {
           model,
           messages,
           apiKey: runtime.apiKey,
@@ -2513,7 +3185,8 @@ export class AiChatService {
             if (event.type === 'finish') finishReason = event.reason;
             else usage = event.usage;
           },
-        });
+        };
+        const gen = provider.stream(generation);
         let stream: AsyncIterable<string> = gen;
         const images = this.images;
         if (
@@ -2524,22 +3197,30 @@ export class AiChatService {
           images?.hasImage &&
           refsForAnswer.some((ref) => ref.kind === 'image')
         ) {
-          const trace: ImageRecoveryTrace = {
-            allowedIds: [],
-            recoveredIds: [],
-            missingIds: [],
-            failedIds: [],
-          };
-          if (teaching) teaching.imageRecovery = trace;
           const hasImage = images.hasImage.bind(images);
           stream = recoverLectureImages(
             gen,
             refsForAnswer,
-            (asset) => hasImage(courseId, asset),
-            trace,
+            async (asset) =>
+              availableImages.get(asset) ?? hasImage(courseId, asset),
+            imageTrace(),
             input.signal,
           );
         }
+        if (approvedPrefix)
+          stream = lectureSupplement(stream, approvedPrefix, input.signal);
+        if (chronology && chronology.status !== 'supported') {
+          stream = boundedChronology(
+            stream,
+            chronology,
+            answerLanguage,
+            input.signal,
+            () => {
+              retrieval.factFallback = true;
+            },
+          );
+        }
+        if (citations) stream = lectureBody(stream, citations);
         let draft = '';
         for await (const chunk of stream) {
           input.signal?.throwIfAborted();
@@ -2555,19 +3236,157 @@ export class AiChatService {
           yield delta;
         }
         if (finishReason === 'length') {
+          if (input.mode === 'SOCRATIC')
+            socratic = {
+              action: 'decision_unavailable',
+              outputIssue: 'truncated_output',
+            };
           throw new ConflictException('AI 回答达到输出上限，内容未完成');
         }
+        if (renderer && citations) {
+          const last = renderer.write('', true);
+          if (last) {
+            answer += last;
+            yield last;
+          }
+        }
         if (input.mode === 'SOCRATIC' && draft.trim()) {
-          const turn = guidedReply({
-            raw: draft,
+          const turnInput = {
             state: guidance,
             message: question,
             knowledge: knowledgeText,
+            evidence: ordinarySources,
+            englishQuery: translatedSubject,
+            coursewareContext: input.coursewareContext,
             zh: answerLanguage === 'zh-CN',
             history,
-          });
-          socratic = turn.log;
-          const visible = await delivery!.message(turn.text);
+          };
+          const diagnostic: OrdinaryDiagnostic = {};
+          let turn = ordinaryReply({ ...turnInput, raw: draft }, diagnostic);
+          if (diagnostic.failure) {
+            diagnostic.recovery = 'skipped';
+            socratic = { ...turn.log, ...diagnostic };
+            if (!knowledgeText.trim()) diagnostic.skipReason = 'no_context';
+            else if (diagnostic.failure === 'trace_limit')
+              diagnostic.skipReason = 'trace_limit';
+            else if (budget && budget.remainingMs <= 5000)
+              diagnostic.skipReason = 'budget';
+            else if (finishReason && finishReason !== 'stop')
+              diagnostic.skipReason = 'finish_reason';
+            else {
+              input.signal?.throwIfAborted();
+              const additional =
+                retryContext &&
+                !wikiReferences &&
+                knowledgeText === context &&
+                [
+                  'source_not_found',
+                  'model_unavailable',
+                  'topic_mismatch',
+                ].includes(diagnostic.failure)
+                  ? await retryContext(passages)
+                  : undefined;
+              const retrySources = additional
+                ? ordinaryEvidence(withLearnerImagePaths(additional.text))
+                : undefined;
+              const retryMessages = retrySources
+                ? compileMotherbaseDialogue({
+                    ...dialogueInput,
+                    knowledgeMarkdown: retrySources.markdown,
+                  }).messages
+                : messages;
+              input.signal?.throwIfAborted();
+              attempts.push({
+                attempt,
+                finishReason,
+                usage,
+                answerChars: 0,
+                latencyMs: Date.now() - attemptStartedAt,
+                maxOutputTokens,
+              });
+              attempt = 2;
+              attemptStartedAt = Date.now();
+              usage = undefined;
+              finishReason = undefined;
+              progress('provider_start', attempt);
+              if (socraticDecision) socraticDecision.modelCallCount++;
+              let repaired = '';
+              try {
+                for await (const part of provider.stream({
+                  ...generation,
+                  messages: recoveryMessages(
+                    retryMessages,
+                    diagnostic.failure,
+                    diagnostic,
+                  ),
+                  timeoutMs: Math.min(20000, budget?.remainingMs ?? 20000),
+                })) {
+                  input.signal?.throwIfAborted();
+                  repaired += part;
+                }
+                input.signal?.throwIfAborted();
+                if (
+                  !repaired.trim() ||
+                  (finishReason && finishReason !== 'stop')
+                ) {
+                  diagnostic.retryOutputIssue =
+                    finishReason === 'length'
+                      ? 'truncated_output'
+                      : !repaired.trim()
+                        ? 'empty_output'
+                        : 'invalid_finish';
+                  diagnostic.retryFailure = 'invalid_decision';
+                } else {
+                  turn = ordinaryReply(
+                    {
+                      ...turnInput,
+                      knowledge: additional?.text ?? knowledgeText,
+                      evidence: retrySources ?? ordinarySources,
+                      raw: repaired,
+                    },
+                    diagnostic,
+                    true,
+                  );
+                  if (additional && !diagnostic.retryFailure) {
+                    sources.splice(0, sources.length, ...additional.sources);
+                  }
+                }
+                diagnostic.recovery = diagnostic.retryFailure
+                  ? 'failed'
+                  : 'recovered';
+              } catch (error) {
+                input.signal?.throwIfAborted();
+                diagnostic.recovery = 'provider_error';
+                diagnostic.retryError =
+                  error instanceof LlmTimeoutError
+                    ? 'timeout'
+                    : error instanceof OpenRouterHttpError
+                      ? 'http'
+                      : error instanceof OpenRouterTransportError
+                        ? 'transport'
+                        : 'provider';
+              }
+            }
+          }
+          socratic = { ...turn.log, ...diagnostic };
+          const translated = await delivery!.message(
+            turn.text,
+            turn.log.action === 'hint',
+          );
+          const visible =
+            translated &&
+            !riskyTranslation(
+              turn.text,
+              translated,
+              [question, guidance?.goal, guidance?.question, firstAttempt]
+                .filter(Boolean)
+                .join('\n'),
+              knowledgeText,
+              turn.log.action === 'hint',
+            )
+              ? translated
+              : undefined;
+          if (!visible) delivery!.view.shown = priorTurn?.view?.shown;
           socraticState = remember(visible ? turn.state : priorTurn);
           answer = delivery!.render(visible ?? delivery!.notice);
           if (visible && turn.opening)
@@ -2576,7 +3395,7 @@ export class AiChatService {
               answerLanguage === 'zh-CN',
               turn.opening,
             );
-          progress('first_delta', 1);
+          progress('first_delta', attempt);
           yield answer;
           input.signal?.throwIfAborted();
         }
@@ -2585,13 +3404,19 @@ export class AiChatService {
           !renderer?.requestedObjects.size &&
           !renderer?.objectIds.size
         ) {
+          if (input.mode === 'SOCRATIC')
+            socratic = {
+              action: 'decision_unavailable',
+              outputIssue: 'empty_output',
+            };
           throw new ConflictException(
             'AI 服务返回空回答，请重试或检查模型配置',
           );
         }
         const matched =
           exhibitTurn && !exhibitTurn.followUp
-            ? exhibitTurn.focus
+            ? exhibitTurn.focus &&
+              refsForAnswer.some((ref) => ref.id === exhibitTurn.focus?.ref.id)
               ? [exhibitTurn.focus]
               : display === 'image'
                 ? exhibitsForAnswer(
@@ -2617,36 +3442,59 @@ export class AiChatService {
         }
         if (renderer) teaching?.objectIds.push(...renderer.objectIds);
         if (usesLectureKnowledge) {
-          const cited = new Set(
-            [
-              ...answer
-                .slice(prefixLength)
-                .matchAll(/\[(S?\d+)(?:\s*[,，]\s*S?\d+)*\]/gi),
-            ]
-              .flatMap(([match]) => match.match(/\d+/g) ?? [])
-              .map(Number),
-          );
+          const cited = citations?.cited;
           const offset = reviewed?.trace.sourceIds.length ?? 0;
+          const citedCards = new Set(
+            supplement?.selected
+              .filter((_, i) => cited?.has(offset + sources.length + i + 1))
+              .map((item) => item.cardId),
+          );
+          turnEvidence.push(
+            ...deferredSources.filter(
+              (s) => s.cardId && citedCards.has(s.cardId),
+            ),
+          );
           sources.forEach((source, index) => {
             if (
-              followUpRouting?.result === 'course_context' ||
-              resolvedQuestion ||
-              cited.has(offset + index + 1)
+              (!cited?.size &&
+                (followUpRouting?.result === 'course_context' ||
+                  resolvedQuestion)) ||
+              cited?.has(offset + index + 1)
             ) {
               turnEvidence.push({
                 kind: 'wiki',
+                ...(source.pageId ? { pageId: source.pageId } : {}),
                 title: [source.pageTitle, source.heading]
                   .filter(Boolean)
                   .join(' — '),
                 contentHash: source.contentHash,
-                question: orderedQuery ?? continuation?.target ?? question,
+                question:
+                  gapLookup && gapLookup !== orderedQuery
+                    ? question
+                    : (orderedQuery ?? continuation?.target ?? question),
               });
             }
           });
-          const note = turnNotes();
+          const note = [
+            turnNotes(cited?.size ? citedCards : undefined),
+            citations?.attempted && !cited?.size
+              ? answerLanguage === 'zh-CN'
+                ? '无法核实这段原文。'
+                : 'I cannot verify that source.'
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
           if (note) {
-            answer += '\n\n' + note;
-            yield '\n\n' + note;
+            const extra = (answer.endsWith('\n\n') ? '' : '\n\n') + note;
+            answer += extra;
+            yield extra;
+            input.signal?.throwIfAborted();
+          }
+          const footer = citations?.footer(answer);
+          if (footer) {
+            answer += footer;
+            yield footer;
             input.signal?.throwIfAborted();
           }
         }
@@ -2666,7 +3514,7 @@ export class AiChatService {
         finished = true;
       } finally {
         attempts.push({
-          attempt: 1,
+          attempt,
           finishReason,
           usage,
           answerChars: answer.length - prefixLength,
@@ -2679,17 +3527,34 @@ export class AiChatService {
         status = 'aborted';
       } else {
         status = 'error';
+        const decisionFailed =
+          socraticDecision?.decisionOutcome === 'invalid' ||
+          socraticDecision?.decisionOutcome === 'provider_error';
+        if (socraticDecision && isGatewayTimeout(err) && decisionFailed) {
+          socraticDecision.decisionOutcome = 'timeout';
+          socraticDecision.decisionFailureStage = 'response_headers';
+        }
         if (
           err instanceof OpenRouterTransportError ||
           err instanceof LlmTimeoutError ||
-          isGatewayTimeout(err)
+          isGatewayTimeout(err) ||
+          decisionFailed
         ) {
-          const timedOut = !(err instanceof OpenRouterTransportError);
-          errorText = err.message;
+          const timedOut =
+            err instanceof LlmTimeoutError || isGatewayTimeout(err);
+          errorText = decisionFailed
+            ? 'Socratic decision unavailable'
+            : (err as Error).message;
           upstreamError =
             err instanceof OpenRouterHttpError
-              ? { stage: 'response_headers', codes: ['HTTP_504'] }
-              : { stage: err.stage, codes: err.codes };
+              ? {
+                  stage: 'response_headers',
+                  codes: ['HTTP_' + err.upstreamStatus],
+                }
+              : err instanceof OpenRouterTransportError ||
+                  err instanceof LlmTimeoutError
+                ? { stage: err.stage, codes: err.codes }
+                : undefined;
           throw new HttpException(
             {
               code: timedOut
@@ -2711,6 +3576,7 @@ export class AiChatService {
     } finally {
       // 未正常结束且未报错 → 客户端断开（生成器被提前 return）
       if (!finished && status === 'ok') status = 'aborted';
+      const entry = record();
       if (
         finished &&
         status === 'ok' &&
@@ -2729,6 +3595,9 @@ export class AiChatService {
           releaseId,
           model,
           promptHash,
+          ...(personalChat && entry
+            ? { trace: buildFeedbackTrace(entry, stages) }
+            : {}),
           ...(lectureTrace ? { lectureTrace } : {}),
           ...(socraticState && socraticScope
             ? {
@@ -2741,7 +3610,6 @@ export class AiChatService {
             : {}),
         });
       }
-      record();
     }
   }
 }

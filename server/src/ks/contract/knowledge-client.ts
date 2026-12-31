@@ -129,7 +129,17 @@ export interface ProfessorQaSearch {
   generation?: string;
 }
 
+export type TutorRetrieval = Pick<
+  KnowledgeClient,
+  'retrieveProfessorQa' | 'retrieveChunks'
+> & {
+  /** A Wiki query fell back to keyword-only retrieval during this turn. */
+  readonly wikiDegraded?: boolean;
+};
+
 export interface KnowledgeClient {
+  /** One Tutor invocation only. Cache query vectors, never ranked evidence. */
+  forTutorTurn?(): TutorRetrieval;
   getPublishedApplication?(
     courseId: string,
     versionId: string,
@@ -145,6 +155,7 @@ export interface KnowledgeClient {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
   } | null>;
   retrieveProfessorQa?(

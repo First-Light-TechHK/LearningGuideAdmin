@@ -8,6 +8,7 @@ import type {
 import type { LlmStreamFailureStage } from './providers/llm-provider.interface';
 import type { AiRateLimitChannel } from './rate-limit.service';
 import type { ImageRecoveryTrace } from './tutor/lecture-image-recovery';
+import type { LectureDecision } from './tutor/professor-qa-coverage';
 import type { LearnerTiming } from './tutor/learner-chat-budget';
 import type { passageSource } from './tutor/course-context';
 
@@ -25,6 +26,7 @@ export type AiChatStatus = 'ok' | 'error' | 'aborted';
 
 /** 单次对话日志条目（§4.4.2 第 7 步，2026-10-22 用户拍板） */
 export interface AiChatLogEntry {
+  ts?: string;
   requestId?: string;
   courseId: string;
   releaseId: string | null;
@@ -41,8 +43,18 @@ export interface AiChatLogEntry {
   timingMs?: LearnerTiming;
   deadlineExceeded?: boolean;
   promptHash?: string;
-  socratic?: import('./tutor/socratic-dialogue').SocraticLog;
-  retrieval?: { languages: Array<'en' | 'zh' | 'original'>; fallback: boolean };
+  socratic?: import('./tutor/socratic-dialogue').SocraticLog &
+    import('./tutor/ordinary-socratic').OrdinaryDiagnostic;
+  socraticDecision?: import('./tutor/socratic-dialogue').PersonalDecision;
+  retrieval?: {
+    languages: Array<'en' | 'zh' | 'original'>;
+    fallback: boolean;
+    failure?: 'retrieval_evidence_lost';
+    focusedLookup?: 'hit' | 'empty' | 'no_terms' | 'budget';
+    factLookup?: 'requested' | 'budget' | 'failed';
+    factStatus?: import('./tutor/lecture-chronology').FactStatus;
+    factFallback?: boolean;
+  };
   followUpRouting?: {
     kind:
       | 'example'
@@ -84,6 +96,11 @@ export interface AiChatLogEntry {
     qaId?: string;
     qaCoverage?: 'full' | 'partial';
     orderedLecture?: {
+      decisions?: LectureDecision[];
+      removedDuringPreparation?: string[];
+      supportingEvidenceIds?: string[];
+      omittedEvidenceIds?: string[];
+      finalCoverage?: 'full' | 'partial' | 'none';
       matches: Array<{
         cardId: string;
         source:
@@ -143,6 +160,19 @@ export interface AiChatLogEntry {
     outputTokens?: number;
     reasoningTokens?: number;
   };
+  /** Per provider call, including classification and translation before generation. */
+  modelCalls?: Array<{
+    purpose:
+      | 'socratic_decision'
+      | 'generation'
+      | 'translation'
+      | 'qa_matching'
+      | 'lecture_classification';
+    model: string;
+    latencyMs: number;
+    finishReason?: string | null;
+    usage?: AiChatLogEntry['usage'];
+  }>;
   attempts?: Array<{
     attempt: number;
     finishReason?: string | null;
@@ -187,7 +217,7 @@ export class AiChatLogger {
     try {
       await mkdir(LOG_DIR, { recursive: true });
       const line = JSON.stringify({
-        ts: new Date().toISOString(),
+        ts: entry.ts ?? new Date().toISOString(),
         ...(entry.requestId ? { requestId: entry.requestId } : {}),
         courseId: entry.courseId,
         releaseId: entry.releaseId,
@@ -203,6 +233,9 @@ export class AiChatLogger {
         status: entry.status,
         ...(entry.promptHash ? { promptHash: entry.promptHash } : {}),
         ...(entry.socratic ? { socratic: entry.socratic } : {}),
+        ...(entry.socraticDecision
+          ? { socraticDecision: entry.socraticDecision }
+          : {}),
         ...(entry.retrieval ? { retrieval: entry.retrieval } : {}),
         ...(entry.followUpRouting
           ? { followUpRouting: entry.followUpRouting }
@@ -215,6 +248,7 @@ export class AiChatLogger {
           ? {}
           : { finishReason: entry.finishReason }),
         ...(entry.usage ? { usage: entry.usage } : {}),
+        ...(entry.modelCalls ? { modelCalls: entry.modelCalls } : {}),
         ...(entry.attempts ? { attempts: entry.attempts } : {}),
         questionChars: entry.question.length,
         answerChars: entry.answer.length,

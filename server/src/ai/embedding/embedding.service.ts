@@ -142,6 +142,9 @@ export class EmbeddingService {
     timeoutMs: number,
   ): Promise<number[][]> {
     const signal = AbortSignal.timeout(timeoutMs);
+    const started = context === 'qa-query' ? performance.now() : undefined;
+    let headersAt: number | undefined;
+    let outcome = 'error';
     let res: Response;
     let phase = 'headers';
     try {
@@ -157,6 +160,7 @@ export class EmbeddingService {
           input,
         }),
       });
+      if (started !== undefined) headersAt = performance.now();
       if (res.ok) {
         phase = 'body';
         const data = (await res.json()) as {
@@ -165,8 +169,11 @@ export class EmbeddingService {
         if (!data?.data || data.data.length !== input.length) {
           throw new Error('Embedding 返回数据长度不匹配');
         }
-        return data.data.map((d) => d.embedding);
+        const vectors = data.data.map((d) => d.embedding);
+        outcome = 'ok';
+        return vectors;
       }
+      outcome = 'http_' + res.status;
     } catch (error) {
       if (
         signal.aborted ||
@@ -175,6 +182,7 @@ export class EmbeddingService {
           'name' in error &&
           (error.name === 'TimeoutError' || error.name === 'AbortError'))
       ) {
+        outcome = 'timeout';
         this.logger.warn(
           `Embedding API 超时 ${context} phase=${phase} timeoutMs=${timeoutMs} inputs=${input.length}`,
         );
@@ -190,9 +198,20 @@ export class EmbeddingService {
         `Embedding API 连接失败 ${context} code=${typeof code === 'string' && /^[A-Z_]+$/.test(code) ? code : 'unknown'}`,
       );
       throw new KnowledgeUnavailableError('向量检索无法连接');
+    } finally {
+      if (started !== undefined) {
+        const end = performance.now();
+        const totalMs = Math.round(end - started);
+        const headersMs = Math.round((headersAt ?? end) - started);
+        this.logger.log(
+          `Embedding qa-query outcome=${outcome} phase=${phase} timeoutMs=${timeoutMs} headersMs=${headersMs} bodyMs=${totalMs - headersMs} totalMs=${totalMs}`,
+        );
+      }
     }
 
-    this.logger.warn(`Embedding API status=${res.status} ${context}`);
+    this.logger.warn(
+      `Embedding API status=${res.status} ${context}${res.status === 403 ? ' embedding_unavailable' : ''}`,
+    );
     await res.body?.cancel().catch(() => undefined);
     if ([429, 500, 502, 503, 504].includes(res.status)) {
       throw new EmbeddingUpstreamError(

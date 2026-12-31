@@ -65,6 +65,45 @@ it('resolves only published visible lesson variants and exposes just question la
   expect(JSON.stringify(result)).not.toMatch(
     /referenceAnswer|assessmentCriteria|中文|判断依据/,
   );
+
+  const questions = [
+    {
+      id: 'legacy',
+      question: 'Same?',
+      referenceAnswer: 'First',
+      gradingPolicy: 'per-question-v1',
+    },
+    {
+      id: 'b',
+      question: 'Same?',
+      referenceAnswer: 'Second',
+      gradingPolicy: 'per-question-v1',
+      assessmentCriteria: 'Private criterion',
+    },
+  ];
+  findFirst.mockResolvedValue({
+    snapshotData: {
+      ...snapshotData,
+      course: {
+        ...snapshotData.course,
+        lessons: [
+          {
+            id: 'a',
+            code: 'L1',
+            applicationTest: { ...en, referenceAnswer: 'First', questions },
+          },
+        ],
+      },
+    },
+  });
+  expect((await get('a'))?.questions).toEqual(questions);
+  const links = await new TeachingCardsService(
+    prisma as never,
+  ).listApplications('ks');
+  expect(links.items).toHaveLength(2);
+  expect(JSON.stringify(links)).not.toMatch(
+    /referenceAnswer|assessmentCriteria|Private criterion|gradingPolicy/,
+  );
 });
 
 it('reconstructs legacy Study visibility without hiding lessons that only lack a non-default translation', () => {

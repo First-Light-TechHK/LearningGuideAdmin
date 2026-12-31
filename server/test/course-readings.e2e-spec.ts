@@ -301,14 +301,19 @@ describe('Recommended reading (e2e)', () => {
 
     it('resolves the Lesson-only sheet from the current course and keeps physical error rows', async () => {
       const { course: made, lessons } = await course(2);
-      const result = await imported(made.id, [
-        'Lesson,Type,Title,Author,Why',
-        'Lesson 2,Book,Alpha,Ann,Because',
-        '',
-        'Lesson 1,Podcast,Beta,Bob,Because',
-      ].join('\n'));
+      const result = await imported(
+        made.id,
+        [
+          'Lesson,Type,Title,Author,Why',
+          'Lesson 2,Book,Alpha,Ann,Because',
+          '',
+          'Lesson 1,Podcast,Beta,Bob,Because',
+        ].join('\n'),
+      );
       expect(result).toMatchObject({
-        added: 1, rowsRead: 2, errors: [{ row: 4 }],
+        added: 1,
+        rowsRead: 2,
+        errors: [{ row: 4 }],
         byLesson: [{ lessonCode: lessons[1].code, added: 1 }],
       });
       expect(await stored(lessons[0].id)).toHaveLength(0);
@@ -320,20 +325,47 @@ describe('Recommended reading (e2e)', () => {
       const another = await course();
       await saved(made.id, lessons[0].id, [book('Existing')]);
       const before = await stored(lessons[0].id);
-      const result = await imported(made.id, [
-        'Course ID,Lesson ID,Lesson,Type,Title,Author,Why',
-        [made.code, lessons[0].code, 'Lesson 1,Book,Alpha,Ann,Because'].join(','),
-        '',
-        [another.course.code, lessons[0].code, 'Lesson 1,Book,Wrong,Ann,Because'].join(','),
-        [made.code, 'L010', 'Lesson 1,Book,Missing,Ann,Because'].join(','),
-        [made.code, lessons[1].code, 'Lesson 1,Book,Conflict,Ann,Because'].join(','),
-      ].join('\n'));
+      const result = await imported(
+        made.id,
+        [
+          'Course ID,Lesson ID,Lesson,Type,Title,Author,Why',
+          [made.code, lessons[0].code, 'Lesson 1,Book,Alpha,Ann,Because'].join(
+            ',',
+          ),
+          '',
+          [
+            another.course.code,
+            lessons[0].code,
+            'Lesson 1,Book,Wrong,Ann,Because',
+          ].join(','),
+          [made.code, 'L010', 'Lesson 1,Book,Missing,Ann,Because'].join(','),
+          [
+            made.code,
+            lessons[1].code,
+            'Lesson 1,Book,Conflict,Ann,Because',
+          ].join(','),
+        ].join('\n'),
+      );
       expect(result).toEqual({
-        rowsRead: 4, added: 0, byLesson: [],
+        rowsRead: 4,
+        added: 0,
+        byLesson: [],
         errors: [
-          { row: 4, message: 'Row 4 · Course ID ' + another.course.code + ' does not match ' + made.code },
+          {
+            row: 4,
+            message:
+              'Row 4 · Course ID ' +
+              another.course.code +
+              ' does not match ' +
+              made.code,
+          },
           { row: 5, message: "Row 5 · Lesson ID L010 doesn't exist" },
-          { row: 6, message: 'Row 6 · Cannot uniquely match Lesson 1 with Lesson ID ' + lessons[1].code },
+          {
+            row: 6,
+            message:
+              'Row 6 · Cannot uniquely match Lesson 1 with Lesson ID ' +
+              lessons[1].code,
+          },
         ],
       });
       expect(await stored(lessons[0].id)).toEqual(before);
@@ -437,11 +469,22 @@ describe('Recommended reading (e2e)', () => {
       expect(template.headers['content-type']).toContain(
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      expect(template.headers['content-disposition']).toBe('attachment; filename="readings-template.xlsx"');
+      expect(template.headers['content-disposition']).toBe(
+        'attachment; filename="readings-template.xlsx"',
+      );
       const workbook = XLSX.read(template.body as Buffer);
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      expect(XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' })).toEqual([
-        ['Course ID', 'Lesson ID', 'Type', 'Title', 'Author', 'Why we recommend it'],
+      expect(
+        XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' }),
+      ).toEqual([
+        [
+          'Course ID',
+          'Lesson ID',
+          'Type',
+          'Title',
+          'Author',
+          'Why we recommend it',
+        ],
         ...lessons.map((lesson) => [made.code, lesson.code, '', '', '', '']),
       ]);
       await agent
@@ -449,7 +492,12 @@ describe('Recommended reading (e2e)', () => {
         .attach('file', template.body as Buffer, 'readings-template.xlsx')
         .expect(201)
         .expect(({ body }: SuccessResponse<ImportResult>) => {
-          expect(body.data).toEqual({ rowsRead: 0, added: 0, errors: [], byLesson: [] });
+          expect(body.data).toEqual({
+            rowsRead: 0,
+            added: 0,
+            errors: [],
+            byLesson: [],
+          });
         });
       expect(await stored(lessons[0].id)).toHaveLength(0);
     });
@@ -459,13 +507,34 @@ describe('Recommended reading (e2e)', () => {
       const template = await download(made.id);
       const workbook = XLSX.read(template.body as Buffer);
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      XLSX.utils.sheet_add_aoa(sheet, [
-        ['Book', 'Modeling Life, pp 16–23', 'Garfinkel, Shevtsov, Guo', 'Because'],
-      ], { origin: 'C2' });
-      XLSX.utils.sheet_add_aoa(sheet, [2, 3, 4, 5].map((n) => [
-        made.code, lessons[0].code, 'Article', `Reading ${n}`, `Author ${n}`, `Reason ${n}`,
-      ]), { origin: 'A3' });
-      const filled = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+      XLSX.utils.sheet_add_aoa(
+        sheet,
+        [
+          [
+            'Book',
+            'Modeling Life, pp 16–23',
+            'Garfinkel, Shevtsov, Guo',
+            'Because',
+          ],
+        ],
+        { origin: 'C2' },
+      );
+      XLSX.utils.sheet_add_aoa(
+        sheet,
+        [2, 3, 4, 5].map((n) => [
+          made.code,
+          lessons[0].code,
+          'Article',
+          `Reading ${n}`,
+          `Author ${n}`,
+          `Reason ${n}`,
+        ]),
+        { origin: 'A3' },
+      );
+      const filled = XLSX.write(workbook, {
+        type: 'buffer',
+        bookType: 'xlsx',
+      }) as Buffer;
       const response: SuccessResponse<ImportResult> = await agent
         .post(`/api/backoffice/courses/${made.id}/readings/import`)
         .attach('file', filled, 'filled.xlsx');

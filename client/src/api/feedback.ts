@@ -2,9 +2,90 @@ export type FeedbackStatus = 'New' | 'Triaged' | 'Applied' | 'Dismissed'
 export type FeedbackType = 'Student' | 'Expert'
 export type FeedbackMode = 'LECTURE' | 'SOCRATIC'
 
+export type FeedbackUsage = { inputTokens?: number; outputTokens?: number; reasoningTokens?: number }
+export interface FeedbackCall {
+  purpose?: string
+  model?: string
+  latencyMs?: number
+  finishReason?: string | null
+  usage?: FeedbackUsage
+  attempt?: number
+  maxOutputTokens?: number
+}
+
+type FeedbackSourceRef = { pageTitle?: string; heading?: string | null; pageId?: string }
+
+export interface FeedbackRun {
+  requestId?: string
+  ts?: string
+  mode?: FeedbackMode
+  status?: string
+  provider?: string
+  model?: string
+  releaseId?: string
+  promptHash?: string
+  latencyMs?: number
+  historyCount?: number
+  questionChars?: number
+  answerChars?: number
+  evidence?: { route?: string; context?: string; sources?: FeedbackSourceRef[]; linkedSource?: FeedbackSourceRef }
+  retrieval?: { languages?: string[]; fallback?: boolean; failure?: string }
+  teaching?: {
+    topic?: string | null
+    turnCategory?: string
+    selectedCardIds?: string[]
+    sourceIds?: string[]
+    qaId?: string
+    qaCoverage?: string
+    qaSearch?: { candidates?: string[]; accepted?: string; source?: string; status?: string }
+    definitionRouting?: { intent?: string; conceptOrigin?: string; mainCardIds?: string[]; courseLookup?: string }
+    outcome?: string
+  }
+  followUpRouting?: { kind?: string; anchorQaId?: string; result?: string }
+  socratic?: Partial<Record<'action' | 'cardId' | 'questionId' | 'depth' | 'decision' | 'step' | 'outcome' |
+    'nextCardId' | 'nextQuestionId' | 'nextDepth' | 'practiceSource' | 'practicePage' | 'nextPracticeSource' |
+    'nextPracticePage' | 'originCardId' | 'practiceEnd' | 'failure' | 'recovery' | 'retryFailure' | 'retryError', string>>
+  socraticDecision?: {
+    modelCallCount?: number
+    decisionDurationMs?: number
+    decisionFirstContentMs?: number
+    decisionOutcome?: string
+    decisionFailureStage?: string
+    fallbackReason?: string
+  }
+  modelCalls?: FeedbackCall[]
+  attempts?: FeedbackCall[]
+  finishReason?: string | null
+  usage?: FeedbackUsage
+}
+
+export interface FeedbackTurn {
+  id: string
+  turnNumber?: number
+  answeredAt?: string
+  question: string
+  answer: string
+  mode: FeedbackMode
+  runtime?: {
+    requestId?: string
+    releaseId?: string
+    model?: string
+    promptHash?: string
+    trace?: {
+      version: 1
+      run: FeedbackRun
+      progress?: { stage: string; elapsedMs: number; attempt?: number }[]
+      partial?: boolean
+    }
+  } | null
+}
+
 export interface FeedbackRecord {
   id: string
+  scenario?: 'assessment'
+  evaluationId?: string
   mode: FeedbackMode
+  modes?: FeedbackMode[]
   question: string
   answer: string
   suggestedAnswer: string | null
@@ -19,6 +100,12 @@ export interface FeedbackRecord {
   submittedAt: string
   status: FeedbackStatus
   resolvedAt: string | null
+  revision?: number
+  reason?: string
+  scope?: 'answer' | 'range' | 'selection'
+  turnCount?: number
+  turns?: FeedbackTurn[]
+  review?: (TriageState & { expertNote?: string }) | null
 }
 
 export interface FeedbackFilters {
@@ -70,13 +157,28 @@ export const feedbackSource = {
   list: (): FeedbackRecord[] => examples.map((record) => ({ ...record })),
 }
 
+export const feedbackApi = {
+  list: (filters: FeedbackFilters, page: number, signal: AbortSignal) => http.get<{
+    items: FeedbackRecord[]; total: number; courses: { id: string; title: string }[]
+  }>('/ai/feedback', { params: { ...filters, page }, signal }).then(({ data }) => data),
+  detail: (id: string, signal: AbortSignal) => http.get<FeedbackRecord>(`/ai/feedback/${encodeURIComponent(id)}`, { signal }).then(({ data }) => data),
+  save: (id: string, data: object) => http.patch<FeedbackRecord>(`/ai/feedback/${encodeURIComponent(id)}`, data).then((response) => response.data),
+}
+
+export function feedbackModes(record: FeedbackRecord) {
+  if (record.scenario === 'assessment') return ['ASSESSMENT']
+  if (record.scope !== 'selection') return [record.mode]
+  const modes = record.modes?.length ? record.modes : record.turns?.map((turn) => turn.mode)
+  return modes?.length ? [...new Set(modes)] : [record.mode]
+}
+
 export function filterFeedback(records: readonly FeedbackRecord[], filters: FeedbackFilters, now = Date.now()): FeedbackRecord[] {
   const search = filters.search.trim().toLocaleLowerCase()
   const cutoff = now - filters.days * 24 * 60 * 60 * 1000
   return records.filter((record) => {
     if (filters.courseId && record.courseId !== filters.courseId) return false
     if (filters.type && record.type !== filters.type) return false
-    if (filters.mode && record.mode !== filters.mode) return false
+    if (filters.mode && !feedbackModes(record).includes(filters.mode)) return false
     if (filters.status && record.status !== filters.status) return false
     if (filters.days) {
       const time = Date.parse(record.submittedAt)
@@ -86,3 +188,5 @@ export function filterFeedback(records: readonly FeedbackRecord[], filters: Feed
       record.feedback, record.reportedBy, record.course, record.lesson].some((text) => text?.toLocaleLowerCase().includes(search))
   }).sort((a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt) || a.id.localeCompare(b.id))
 }
+import { http } from './client'
+import type { TriageState } from './feedbackTriage'

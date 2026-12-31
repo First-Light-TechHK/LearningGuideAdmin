@@ -20,6 +20,7 @@ import { UnderstandingPanel } from './UnderstandingPanel';
 import { ExhibitDrawer } from './ExhibitDrawer';
 import { LessonVideoList } from './LessonVideoList';
 import type { LessonVideoSegment } from '../../lib/lessonVideoList';
+import { CoursewareSection } from './CoursewareSection';
 import { TextEditor, type TextEditorHandle } from './TextEditor';
 import { TextLearningPointList } from './TextLearningPointList';
 import { Chip, Field, IssueText, Modal, TypedTimeInput } from './shared';
@@ -1125,6 +1126,7 @@ export function CourseContentSection({
 
           {part === 'study' && (
             <>
+              <CoursewareSection key={activeLesson.id} locale={locale} courseId={course.id} lessonId={activeLesson.id} lessonCode={activeLesson.code} onReload={onReload} />
               <div style={{ ...card, marginTop: 14, padding: 16 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
                   <div>

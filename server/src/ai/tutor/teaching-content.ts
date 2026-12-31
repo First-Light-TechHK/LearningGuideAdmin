@@ -13,6 +13,7 @@ import {
 import type { TeachingLanguage } from './teaching-language';
 import { mapTeachingReferenceLinks } from '../../ks/contract/teaching-references';
 import { lectureReferenceMarkdown } from './lecture-references';
+import { riskyTranslation } from './socratic-disclosure';
 
 type Locator = [number, number, number, string];
 export interface TeachingView extends TeachingLanguage {
@@ -68,15 +69,15 @@ export function teachingContent(options: Options) {
     release?.id,
     options.version,
   ]);
-  const rules = digest(JSON.stringify([scope, glossary, 1]));
-  const sources: { body: string; question: boolean }[] = [];
-  function add(body?: string, question = false) {
-    if (body?.trim()) sources.push({ body, question });
+  const rules = digest(JSON.stringify([scope, glossary, 2]));
+  const sources: { body: string; question: boolean; target?: string }[] = [];
+  function add(body?: string, question = false, target?: string) {
+    if (body?.trim()) sources.push({ body, question, target });
   }
   for (const card of release?.socraticPackage?.misunderstandings ?? []) {
     add(card.answerMd);
     for (const item of card.questions) {
-      add(item.question, true);
+      add(item.question, true, item.answerMd);
       add(item.answerMd);
     }
     for (const item of card.definitions) add(item.answerMd);
@@ -110,6 +111,7 @@ export function teachingContent(options: Options) {
     locale: ApprovedLocale,
     locator?: Locator,
     force = false,
+    hint = false,
   ) {
     if (
       !text.trim() ||
@@ -120,7 +122,7 @@ export function teachingContent(options: Options) {
     if (!locator && !/\p{Script=Han}|[a-z]{2,}\s+[a-z]{2,}/iu.test(text))
       return text;
     const key = digest(
-      JSON.stringify([rules, locator?.slice(0, 3), text, locale]),
+      JSON.stringify([rules, locator?.slice(0, 3), text, locale, hint]),
     );
     const reusable = !!locator && !!release?.id;
     const saved = reusable && cache.get(key);
@@ -146,6 +148,15 @@ export function teachingContent(options: Options) {
       }
       const body = result.body;
       if (
+        riskyTranslation(
+          text,
+          body,
+          '',
+          locator && sources[locator[0]]?.question
+            ? [sources[locator[0]].target, reference].filter(Boolean).join('\n')
+            : '',
+          hint,
+        ) ||
         variables(text) !== variables(body) ||
         negative(text) !== negative(body) ||
         (text.match(/[?？]/gu)?.length ?? 0) !==
@@ -194,11 +205,13 @@ export function teachingContent(options: Options) {
         ? '当前没有可查看的对应原文。'
         : 'No matching original has been shown yet.';
     const parts: string[] = [];
+    const originals: string[] = [];
     for (const [index, start, size, hash] of selected) {
       const { body } = sources[index];
       if (sign(index, start, size, body) !== hash)
         return zh ? '无法核实这段原文。' : 'I cannot verify that source.';
       const text = body.slice(start, start + size);
+      originals.push(text);
       const display = original
         ? text
         : await convert(
@@ -210,25 +223,46 @@ export function teachingContent(options: Options) {
       if (!display) return notice;
       parts.push(display);
     }
-    return parts.join('\n\n');
+    const display = parts.join('\n\n');
+    if (
+      !original &&
+      riskyTranslation(originals.join('\n\n'), display, '', reference)
+    )
+      return notice;
+    return display;
   }
-  async function present(blocks: string[]) {
+  async function present(blocks: string[], hint = false) {
     const translated: string[] = [];
     const shown: Locator[] = [];
     for (const block of blocks) {
       const locator = locate(block);
-      if (locator) {
-        shown.push(locator);
-        view.shown = shown.slice(-4);
-      }
-      const text = await convert(block, language.locale, locator);
+      if (locator) shown.push(locator);
+      const text = await convert(
+        block,
+        language.locale,
+        locator,
+        false,
+        hint && translated.length === blocks.length - 1,
+      );
       if (text === undefined) return;
       translated.push(text);
     }
+    // Publish source locators only after the full reply can be delivered.
+    // A failed translation must never unlock an unseen teacher explanation.
+    if (
+      riskyTranslation(
+        blocks.join('\n\n'),
+        translated.join('\n\n'),
+        '',
+        reference,
+        hint,
+      )
+    )
+      return;
     if (shown.length) view.shown = shown.slice(-4);
     return translated;
   }
-  async function message(text: string) {
+  async function message(text: string, hint = false) {
     const blocks: string[] = [];
     let rest = text;
     // Keep a published multi-paragraph answer together. Separate a local introduction from an excerpt.
@@ -249,7 +283,7 @@ export function teachingContent(options: Options) {
       blocks.push(block);
       rest = rest.slice(block.length + 2);
     }
-    return (await present(blocks))?.join('\n\n');
+    return (await present(blocks, hint))?.join('\n\n');
   }
   // Resolve links only after looking up the exact source, including during original-text queries.
   function render(text: string) {

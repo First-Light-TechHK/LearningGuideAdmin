@@ -37,6 +37,20 @@ describe('通用 Dialogue 母版消息编译', () => {
     expect(result.maxOutputTokens).toBe(4096);
   });
 
+  it('uses the original language and count while generating a remaining Lecture task', () => {
+    const input = {
+      ...base,
+      message: 'Give two examples.',
+      lectureRequest: '请用中文回答。What is a state? Give two examples.',
+    };
+    const { messages } = compileMotherbaseDialogue(input);
+    expect(messages[0].content).toContain('Write the explanation in Chinese.');
+    expect(messages[0].content).toContain(
+      'Respect the requested number of examples',
+    );
+    expect(messages.at(-1)?.content).toBe(input.message);
+  });
+
   it.each([
     '只给定义，不要举例。',
     '请用咖啡杯举例。',

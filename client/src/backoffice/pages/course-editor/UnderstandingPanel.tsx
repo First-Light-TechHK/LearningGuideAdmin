@@ -1,6 +1,7 @@
 import { courseText } from '../../lib/i18n/courseText';
 import { courseCount } from '../../lib/courseCount';
 import { ImportTemplateHelp } from './ImportTemplateHelp';
+import { ApplicationTestEditor } from './ApplicationTestEditor';
 import { useEffect, useRef, useState } from 'react';
 
 import type { CourseIssue, Lesson } from '../../contracts/course';
@@ -15,7 +16,7 @@ import type { Locale } from '../../lib/i18n/config';
 import { t } from '../../lib/i18n/messages';
 import { questionImportError } from '../../lib/courseImportFeedback';
 import { mergeUnderstandingDraft, parseUnderstandingDraft, understandingDraftOf, type UnderstandingDraft, type UnderstandingQuestionDraft } from './drafts/understandingDraft';
-import { isDirty } from './drafts/merge';
+import { isDirty, sameValue } from './drafts/merge';
 import { restoreDraft, useDraftAutosave } from './useDraftPersistence';
 import { removeDraft, type DraftIdentity } from '../../lib/editorDraftStore';
 
@@ -51,10 +52,7 @@ export function UnderstandingPanel({
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(true);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [applicationEnabled, setApplicationEnabled] = useState(Boolean(lesson.applicationTest));
-  const [applicationQuestions, setApplicationQuestions] = useState<NonNullable<UnderstandingDraft['applicationQuestions']>>([]);
-  const [applicationScenario, setApplicationScenario] = useState(lesson.applicationTest?.scenario ?? '');
-  const [applicationAnswer, setApplicationAnswer] = useState(lesson.applicationTest?.referenceAnswer ?? '');
-  const [applicationCriteria, setApplicationCriteria] = useState(lesson.applicationTest?.assessmentCriteria ?? '');
+  const [applicationQuestions, setApplicationQuestions] = useState<UnderstandingDraft['applicationQuestions']>([]);
   const [singleImportOpen, setSingleImportOpen] = useState(false);
   const [singleFile, setSingleFile] = useState<File | null>(null);
   const [singleResult, setSingleResult] = useState<{ added: number; errors: Array<{ row: number; message: string }> } | null>(null);
@@ -120,14 +118,11 @@ export function UnderstandingPanel({
     setKnowledgeEnabled(draft.knowledgeEnabled);
     setQuestions(draft.questions);
     setApplicationEnabled(draft.applicationEnabled);
-    setApplicationQuestions(draft.applicationQuestions ?? []);
-    setApplicationScenario(draft.applicationScenario);
-    setApplicationAnswer(draft.applicationAnswer);
-    setApplicationCriteria(draft.applicationCriteria);
+    setApplicationQuestions(draft.applicationQuestions);
   };
 
   const serverDraft = understandingDraftOf(lesson);
-  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationQuestions, applicationScenario, applicationAnswer, applicationCriteria };
+  const currentDraft: UnderstandingDraft = { knowledgeEnabled, questions, applicationEnabled, applicationQuestions };
   // 身份与 Study 一致：课程 + 课时 + 内容语言。
   const draftIdentity: DraftIdentity = { courseId, step: 'understanding', lessonId: lesson.id, language };
   const draftStorageIdentity = canEdit ? draftIdentity : null;
@@ -148,7 +143,10 @@ export function UnderstandingPanel({
   } else if (draftSource.lesson !== lesson) {
     // 同身份重载（保存、导入等）：用户改过的字段保留，没改过的跟随服务器（P96）。
     setDraftSource({ ...draftSource, lesson, snapshot: serverDraft });
-    applyDraft(mergeUnderstandingDraft(currentDraft, draftSource.snapshot, serverDraft));
+    applyDraft(mergeUnderstandingDraft(currentDraft, draftSource.snapshot, serverDraft, () => {
+      setDraftRestored(true);
+      setDraftServerChanged(true);
+    }));
   }
 
   const draftBase = draftSource?.snapshot ?? serverDraft;
@@ -188,35 +186,30 @@ export function UnderstandingPanel({
   }
 
   async function saveApplication() {
-    const sentEnabled = applicationEnabled;
-    const sentQuestions = applicationQuestions;
-    const sentScenario = sentQuestions[0]?.question ?? '';
-    const sentAnswer = sentQuestions[0]?.referenceAnswer ?? '';
-    const sentCriteria = applicationCriteria;
-    if (sentQuestions.some(row => row.assessmentCriteria != null && !row.assessmentCriteria.trim())) {
-      onNotice(courseText(locale, 'course.assessment.emptyOverride'));
-      return;
-    }
-    const legacy = sentQuestions.length === 1 && sentQuestions[0].id === 'legacy' &&
-      sentQuestions[0].assessmentCriteria == null && lesson.applicationTest?.questions == null;
+    const sentQuestions = applicationQuestions.map(({ id, question, referenceAnswer, assessmentCriteria }) => ({
+      id, question, referenceAnswer, assessmentCriteria: assessmentCriteria?.trim() ? assessmentCriteria : null,
+    }));
     setBusy(true);
-    const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ language, enabled: sentEnabled, scenario: sentScenario, referenceAnswer: sentAnswer, assessmentCriteria: sentCriteria,
-        ...(!legacy && { questions: sentQuestions.map(row => ({ ...row, assessmentCriteria: row.assessmentCriteria ?? null })) }),
-      }),
-    });
-    setBusy(false);
-    if (result.success) {
-      // 服务器已接受应用测试：更新基线，这部分变 clean（知识测试的脏字段仍保留）。
-      setDraftSource((current) =>
-        current ? { ...current, snapshot: { ...current.snapshot, applicationEnabled: sentEnabled, applicationQuestions: sentQuestions, applicationScenario: sentScenario, applicationAnswer: sentAnswer, applicationCriteria: sentCriteria } } : current,
-      );
+    try {
+      const result = await boRequest(`/api/backoffice/courses/${courseId}/lessons/${lesson.id}/application-test`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          language, enabled: applicationEnabled, gradingPolicy: 'per-question-v1',
+          expectedApplication: lesson.applicationTest ?? null, questions: sentQuestions,
+        }),
+      });
+      if (!result.success) {
+        reportFailure(courseText(locale, 'course.assessment.saveFailed'), result);
+        return;
+      }
+      setDraftSource(current => current && current.lessonId === lesson.id && current.language === language
+        ? { ...current, snapshot: { ...current.snapshot, applicationEnabled, applicationQuestions } }
+        : current);
       onNotice(courseText(locale, 'course.assessment.applicationSaved'));
       await onSaved();
-    } else {
-      reportFailure(courseText(locale, 'course.assessment.saveFailed'), result);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -272,7 +265,6 @@ export function UnderstandingPanel({
   const applicationIssue = line('application');
   const applicationScenarioIssue = line('application.scenario');
   const applicationAnswerIssue = line('application.referenceAnswer');
-  const criteriaLabel = courseText(locale, 'course.assessment.criteria');
   const lessonTitle =
     lesson.localizations.find((item) => item.language === language)?.title?.trim() ||
     lesson.localizations.find((item) => item.title?.trim())?.title ||
@@ -375,70 +367,16 @@ export function UnderstandingPanel({
         )}
       </div>
 
-      <div style={card}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: 18 }}>{courseText(locale, 'course.assessment.application')}</h2>
-          <label style={{ fontSize: 14 }}>
-            <input type="checkbox" data-testid="application-enabled" checked={applicationEnabled} onChange={(event) => setApplicationEnabled(event.target.checked)} /> {courseText(locale, 'course.assessment.enabled')}
-          </label>
-        </div>
-        <IssueText>{applicationIssue}</IssueText>
-        {canEdit && serverDraft.applicationEnabled && <button type="button" style={buttonStyle} disabled={busy}
-          onClick={() => window.open(`/api/backoffice/courses/${courseId}/understanding/template?${new URLSearchParams({ lessonId: lesson.id, language })}`, '_blank')}>
-          {courseText(locale, 'course.assessment.exportQuestions')}
-        </button>}
-        {applicationEnabled && (
-          <>
-            {applicationQuestions.map((row, index) => (
-              <div key={row.id} style={{ ...card, marginTop: 10 }}>
-                <Field label={`${courseText(locale, 'course.assessment.question')} ${index + 1}`}>
-                  <textarea rows={4} data-testid="application-scenario" data-issue-field="scenario" aria-invalid={Boolean(applicationScenarioIssue && !row.question.trim())} value={row.question} style={{ ...inputStyle, ...(!row.question.trim() && applicationScenarioIssue ? { borderColor: '#b42318' } : {}) }}
-                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, question: event.target.value } : q))}/>
-                  {!row.question.trim() && <IssueText>{applicationScenarioIssue}</IssueText>}
-                </Field>
-                <Field label={courseText(locale, 'course.assessment.reference')}>
-                  <textarea rows={4} data-testid="application-answer" data-issue-field="referenceAnswer" aria-invalid={Boolean(applicationAnswerIssue && !row.referenceAnswer.trim())} value={row.referenceAnswer} style={{ ...inputStyle, ...(!row.referenceAnswer.trim() && applicationAnswerIssue ? { borderColor: '#b42318' } : {}) }}
-                    onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, referenceAnswer: event.target.value } : q))}/>
-                  {!row.referenceAnswer.trim() && <IssueText>{applicationAnswerIssue}</IssueText>}
-                </Field>
-                <label>
-                  <input type="checkbox" checked={row.assessmentCriteria == null}
-                    onChange={() => setApplicationQuestions(current => current.map(q => q.id !== row.id ? q : {
-                      ...q, assessmentCriteria: q.assessmentCriteria == null ? applicationCriteria : undefined,
-                    }))} />
-                  {courseText(locale, 'course.assessment.useDefault')}
-                </label>
-                {row.assessmentCriteria == null
-                  ? <p style={{ whiteSpace: 'pre-wrap' }}>{applicationCriteria.trim() || courseText(locale, 'course.assessment.generalCriteria')}</p>
-                  : <Field label={courseText(locale, 'course.assessment.questionCriteria')}>
-                    <textarea rows={3} style={inputStyle} data-testid="application-question-criteria"
-                      aria-label={`${courseText(locale, 'course.assessment.questionCriteria')} ${index + 1}`}
-                      value={row.assessmentCriteria} aria-invalid={!row.assessmentCriteria.trim()}
-                      onChange={event => setApplicationQuestions(current => current.map(q => q.id === row.id ? { ...q, assessmentCriteria: event.target.value } : q))} />
-                    {!row.assessmentCriteria.trim() && <IssueText>{courseText(locale, 'course.assessment.emptyOverride')}</IssueText>}
-                  </Field>}
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" style={buttonStyle} disabled={index === 0} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })}>{t(locale as Locale, 'course.ui.moveUp')}</button>
-                  <button type="button" style={buttonStyle} disabled={index === applicationQuestions.length - 1} onClick={() => setApplicationQuestions(current => { const next = [...current]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; return next; })}>{t(locale as Locale, 'course.ui.moveDown')}</button>
-                  <button type="button" style={buttonStyle} onClick={() => setApplicationQuestions(current => current.filter(q => q.id !== row.id))}>{courseText(locale, 'course.assessment.remove')}</button>
-                </div>
-              </div>
-            ))}
-            <button type="button" style={primaryBtn} onClick={() => setApplicationQuestions(current => [...current, { id: crypto.randomUUID(), question: '', referenceAnswer: '' }])}>+ {courseText(locale, 'course.assessment.add')}</button>
-            <Field label={criteriaLabel} hint={courseText(locale, 'course.assessment.criteriaHint')}>
-              <textarea
-                rows={5}
-                data-testid="application-criteria"
-                aria-label={criteriaLabel}
-                value={applicationCriteria}
-                onChange={(event) => setApplicationCriteria(event.target.value)}
-                style={inputStyle}
-              />
-            </Field>
-          </>
-        )}
-            <button type="button" style={{ ...primaryBtn, marginTop: 12 }} disabled={busy} onClick={() => void saveApplication()}>{courseText(locale, 'course.assessment.saveApplication')}</button>
-      </div>
+      <ApplicationTestEditor
+        key={JSON.stringify([courseId, lesson.id, language])}
+        locale={locale} enabled={applicationEnabled} rows={applicationQuestions} busy={busy} canEdit={canEdit}
+        issue={applicationIssue} scenarioIssue={applicationScenarioIssue} answerIssue={applicationAnswerIssue} issueFocus={issueFocus}
+        dirty={applicationEnabled !== serverDraft.applicationEnabled || !sameValue(applicationQuestions, serverDraft.applicationQuestions)}
+        exportUrl={serverDraft.applicationEnabled && serverDraft.applicationQuestions.length
+          ? `/api/backoffice/courses/${courseId}/understanding/template?${new URLSearchParams({ lessonId: lesson.id, language })}`
+          : undefined}
+        onEnabled={setApplicationEnabled} onChange={setApplicationQuestions} onSave={saveApplication}
+      />
 
       {singleImportOpen && (
         <Modal title={courseText(locale, 'course.assessment.importQuestions')} onClose={() => { setSingleImportOpen(false); setSingleFile(null); setSingleResult(null); }}>

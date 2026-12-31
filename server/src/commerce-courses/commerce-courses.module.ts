@@ -34,6 +34,13 @@ import { SandboxResetController } from './sandbox-reset.controller';
 import { SandboxWriteLock } from './sandbox-write-lock';
 import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
+import {
+  CoursewareController,
+  CoursewarePlacementController,
+  CoursewarePreviewController,
+  PortalCoursewareController,
+} from './courseware.controller';
+import { CoursewareService } from './courseware.service';
 
 /**
  * 商品课程 v2（Commerce Course）：课程管理、课程包导入/导出、Portal v1 投影。
@@ -42,6 +49,10 @@ import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
  */
 @Module({
   controllers: [
+    CoursewareController,
+    CoursewarePlacementController,
+    CoursewarePreviewController,
+    PortalCoursewareController,
     CommerceCoursesController,
     PortalCoursesController,
     OperationsController,
@@ -55,6 +66,7 @@ import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
       useFactory: (config: ConfigService) => commerceConfig(config),
     },
     CourseStorageService,
+    CoursewareService,
     {
       provide: PackageInspector,
       inject: [COMMERCE_CONFIG, CourseStorageService],

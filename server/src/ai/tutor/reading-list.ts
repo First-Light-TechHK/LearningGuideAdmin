@@ -53,6 +53,10 @@ export function readingListAnswer(
         })
       : books;
   const chinese = locale === 'zh-CN';
+  if (!titlesOnly && recommends && teachingPackage && !books.length)
+    return chinese
+      ? '当前发布版本没有可核实的课程书单，暂时无法据此推荐读物。'
+      : 'The current published version has no course reading list I can verify, so I cannot recommend an item from it.';
   if (!selected.length)
     return chinese
       ? '当前课程书单暂无相关推荐。'

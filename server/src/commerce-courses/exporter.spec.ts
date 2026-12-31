@@ -185,10 +185,15 @@ describe('lesson-scoped exhibit media', () => {
       ) as import('./contracts/manifest').PackageManifest;
       expect(manifest.course.lessons).toHaveLength(2);
       for (const lesson of manifest.course.lessons) {
-        expect(lesson.applicationTest?.assessmentCriteria).toBe('en-GB\nC');
+        expect(lesson.applicationTest?.assessmentCriteria).toBeUndefined();
+        expect(lesson.applicationTest?.questions?.[0]).toMatchObject({
+          id: 'legacy',
+          assessmentCriteria: 'en-GB\nC',
+          gradingPolicy: 'per-question-v1',
+        });
         expect(
           lesson.understandingByLanguage?.['zh-CN'].applicationTest
-            ?.assessmentCriteria,
+            ?.questions?.[0]?.assessmentCriteria,
         ).toBe('zh-CN\nC');
         const [exhibit] = lesson.exhibits!;
         expect(await zip.file(exhibit.file!)!.async('string')).toBe(

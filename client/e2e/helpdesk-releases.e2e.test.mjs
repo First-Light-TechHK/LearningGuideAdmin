@@ -193,7 +193,7 @@ const workingWithEstimate = {
 
 test('v2: the estimate shows before the check starts, and the check details open as one module with tabs', async () => {
   const { page, dialog } = await open(checkedV2, 'en-GB', workingWithEstimate)
-  await dialog.getByText('About 1696 questions (1684 single, 12 follow-ups); about 91 need asking again, about ¥0.33 (cap ¥22).').waitFor()
+  await dialog.getByText('About 1696 questions (1684 single, 12 with a card on screen); about 91 need asking again, about ¥0.33 (cap ¥22).').waitFor()
   const row = v3(page, dialog)
   await row.getByRole('button', { name: 'Check details' }).click()
   const details = dialog.getByRole('region', { name: 'Live-pipeline check details' })
@@ -235,7 +235,7 @@ test('v2: the estimate shows before the check starts, and the check details open
 
 test('zh-CN v2: 估计与检查详情', async () => {
   const { page, dialog } = await open(checkedV2, 'zh-CN', workingWithEstimate)
-  await dialog.getByText('预计问 1696 道题（单问 1684、追问 12）；约 91 道要真问，约 ¥0.33（上限 ¥22）。').waitFor()
+  await dialog.getByText('预计问 1696 道题（单问 1684、屏幕上有卡的 12）；约 91 道要真问，约 ¥0.33（上限 ¥22）。').waitFor()
   const row = v3(page, dialog)
   await row.getByRole('button', { name: '检查详情' }).click()
   const details = dialog.getByRole('region', { name: '真流程检查详情' })
