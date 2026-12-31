@@ -1573,11 +1573,23 @@ describe('application reference selection', () => {
     }
     expect(reports).toEqual([reports[0], reports[0], reports[0]]);
     // V1.2 freezes the pre-change business payloads, including the model requests.
+    // Markdown in the system prompt can be checked out with CRLF on Windows.
+    const calls = completeStructured.mock.calls.map(([request, ...rest]) => [
+      {
+        ...request,
+        messages: request.messages.map((message) =>
+          message.role === 'system'
+            ? { ...message, content: message.content.replace(/\r\n/g, '\n') }
+            : message,
+        ),
+      },
+      ...rest,
+    ]);
     expect(
       createHash('sha256')
-        .update(JSON.stringify([args, completeStructured.mock.calls, reports]))
+        .update(JSON.stringify([args, calls, reports]))
         .digest('hex'),
-    ).toBe('365c3c5d13e917fde631776bf4c9095501cdb6ff283355037c4fbd45d104c5ef');
+    ).toBe('6c924118496b12ba9fa53a6e1f478127541c3f1ef868233bf1094f6476c262da');
   });
 
   it('T08 T09 isolates two identical single-test lessons and restores the paused first attempt', async () => {
