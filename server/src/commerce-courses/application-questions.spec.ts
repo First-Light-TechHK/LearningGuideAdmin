@@ -1,4 +1,9 @@
-import { applicationQuestions, validApplicationQuestionId } from './application-questions';
+import {
+  applicationQuestions,
+  perQuestionRows,
+  validApplicationQuestionId,
+  validMarkingCriteria,
+} from './application-questions';
 import { importedUnderstanding } from './package-importer';
 import { selectApplication } from './published-applications';
 import JSZip from 'jszip';
@@ -36,7 +41,7 @@ it('preserves disabled questions through package import and respects explicit em
   ]);
 });
 
-it('preserves overrides and inheritance in a published ZIP and on reimport', async () => {
+it('preserves effective standards and IDs in a published ZIP and on reimport', async () => {
   const test = {
     enabled: true,
     scenario: 'Same',
@@ -98,9 +103,72 @@ it('preserves overrides and inheritance in a published ZIP and on reimport', asy
   const manifest = JSON.parse(
     await zip.file('manifest.json')!.async('string'),
   ) as PackageManifest;
+  const packaged = manifest.course.lessons[0];
+  expect(packaged.applicationTest).not.toHaveProperty('assessmentCriteria');
+  const expected = {
+    ...test,
+    assessmentCriteria: null,
+    questions: [
+      { ...test.questions[0], gradingPolicy: 'per-question-v1' },
+      {
+        ...test.questions[1],
+        gradingPolicy: 'per-question-v1',
+        assessmentCriteria: 'Shared',
+      },
+    ],
+  };
+  expect(importedUnderstanding(packaged).applicationTest).toEqual(expected);
   expect(
-    importedUnderstanding(manifest.course.lessons[0]).applicationTest,
-  ).toEqual(test);
+    importedUnderstanding({ applicationTest: test }).applicationTest,
+  ).toEqual(expected);
+  expect(test.questions[1]).not.toHaveProperty('assessmentCriteria');
+});
+
+it('converts old single questions once without rewriting the stored reference or ID', () => {
+  const old = {
+    scenario: 'Q',
+    referenceAnswer: 'A',
+    assessmentCriteria: ' A\r\n\n B ',
+  };
+  const rows = perQuestionRows(old);
+  expect(rows).toEqual([
+    {
+      id: 'legacy',
+      question: 'Q',
+      referenceAnswer: 'A',
+      gradingPolicy: 'per-question-v1',
+      assessmentCriteria: old.assessmentCriteria,
+    },
+  ]);
+  expect(applicationQuestions({ questions: rows })).toEqual(rows);
+  expect(
+    perQuestionRows({ ...old, assessmentCriteria: '  ' })[0],
+  ).not.toHaveProperty('assessmentCriteria');
+  expect(() => perQuestionRows({ ...old, questions: rows })).toThrow();
+  expect(() => perQuestionRows({ questions: [...rows, ...rows] })).toThrow();
+  for (const assessmentCriteria of [null, '', ' - ', {}, 123]) {
+    expect(() =>
+      applicationQuestions({ questions: [{ ...rows[0], assessmentCriteria }] }),
+    ).toThrow();
+  }
+});
+
+it('counts nonempty marking criteria and rejects empty list markers', () => {
+  expect(validMarkingCriteria('item\r\n\r\n'.repeat(100))).toBe(true);
+  expect(validMarkingCriteria('item\n'.repeat(101))).toBe(false);
+  for (const value of [
+    '\n ',
+    '1.',
+    'Explain\n*',
+    '2)',
+    '•',
+    '（1）',
+    '1）',
+    '—',
+    '...',
+  ]) {
+    expect(validMarkingCriteria(value)).toBe(false);
+  }
 });
 
 it('accepts stable question tokens that can travel unmodified in a request header', () => {

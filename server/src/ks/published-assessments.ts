@@ -103,15 +103,17 @@ export function knowledgeApplications(snapshot: unknown): Published[] {
 
 export function publishedAssessmentLinks(courseId: string, snapshot: unknown) {
   return knowledgeApplications(snapshot).flatMap(
-    ({ lessonId, language, code, test, assessmentId }) =>
-      applicationQuestions(test).map(({ question }) => ({
-        courseId,
-        lessonId,
-        language,
-        code,
-        ...(assessmentId && { assessmentId }),
-        questionHash: applicationQuestionHash(question),
-        title: question.trim().slice(0, 200),
-      })),
+    ({ lessonId, language, code, test, assessmentId, fallbackFrom }) =>
+      fallbackFrom
+        ? []
+        : applicationQuestions(test).map(({ question }) => ({
+            courseId,
+            lessonId,
+            language,
+            code,
+            ...(assessmentId && { assessmentId }),
+            questionHash: applicationQuestionHash(question),
+            title: question.trim().slice(0, 200),
+          })),
   );
 }

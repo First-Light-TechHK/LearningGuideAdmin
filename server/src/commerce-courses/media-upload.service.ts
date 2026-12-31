@@ -4,12 +4,22 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  type OnModuleDestroy,
+  type OnModuleInit,
 } from '@nestjs/common';
+import { Prisma, type MediaUploadSession } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 
+import { acceptingWork } from '../common/runtime-lifecycle';
+import { PrismaService } from '../prisma/prisma.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { CourseAuthoringService } from './course-authoring.service';
-import { CourseStorageService } from './storage.service';
+import {
+  CourseStorageService,
+  type MediaUploadObject,
+} from './storage.service';
 import {
   MediaValidationError,
   describeMediaUpload,
@@ -33,21 +43,6 @@ function uploadAssetId(sessionId: string) {
 
 type SessionPhase = 'UPLOADING' | 'PROCESSING';
 
-interface MediaUploadSession {
-  id: string;
-  courseId: string;
-  owner: string;
-  completion?: ReturnType<CourseAuthoringService['uploadMedia']>;
-  fileName: string;
-  bytesTotal: number;
-  descriptor: MediaDescriptor;
-  chunks: Map<number, number>;
-  receivedBytes: number;
-  phase: SessionPhase;
-  createdAt: number;
-  updatedAt: number;
-}
-
 export interface MediaSessionView {
   sessionId: string;
   chunkSize: number;
@@ -60,91 +55,282 @@ export interface MediaSessionView {
   chunkIndices: number[];
 }
 
+function missing() {
+  return new NotFoundException({
+    code: 'UPLOAD_SESSION_NOT_FOUND',
+    message: 'Upload session not found or expired. Upload the file again.',
+  });
+}
+
+function processing() {
+  return new BadRequestException({
+    code: 'UPLOAD_NOT_ACTIVE',
+    message: 'This upload is already being processed.',
+  });
+}
+
 /**
- * 课时媒体（视频/封面/展品）分块上传。
- *
- * 为什么需要：单次 multipart 直传 100MB+ 的视频，会在 CloudFront / App Runner
- * 出入口被中途切断或长时间无响应（前端只看到“没有任何反应”）。这里按 5MB 切块，
- * 每块都是小请求，前端能拿到真实进度、失败可重试、可取消；服务端也不再把整份
- * 视频塞进 multer 内存。
- *
- * 会话保存在进程内（服务器重启后会话失效，前端重新上传即可），分块落在
- * staging 存储（本地目录或 S3），完成时合并、校验签名并登记为媒体资产。
+ * The manifest lives in PostgreSQL so another replica can continue an upload.
+ * Bytes stay in private staging (shared S3 or a shared filesystem). Never hold
+ * a database connection across object I/O. Only one revision can enter PROCESSING.
  */
 @Injectable()
-export class MediaUploadService {
+export class MediaUploadService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MediaUploadService.name);
   static readonly CHUNK_BYTES = 5 * 1024 * 1024;
   private static readonly CHUNK_SLACK_BYTES = 1024;
   private static readonly SESSION_TTL_MS = 6 * 60 * 60 * 1000;
-  private readonly sessions = new Map<string, MediaUploadSession>();
+  private static readonly LEASE_MS = 15000;
+  // Keep cleaning terminal uploads while a chunk or final PUT may still land.
+  private static readonly STAGING_WRITE_GRACE_MS = 15 * 60 * 1000;
+  private timer?: NodeJS.Timeout;
+  private maintenance?: Promise<void>;
+  private orphanScan?: AsyncGenerator<string[]>;
+  private orphanMediaScan?: AsyncGenerator<MediaUploadObject[]>;
 
   constructor(
     private readonly authoring: CourseAuthoringService,
     private readonly storage: CourseStorageService,
     @Inject(COMMERCE_CONFIG) private readonly config: CommerceCourseConfig,
+    private readonly prisma: PrismaService,
   ) {}
 
-  private chunkKey(sessionId: string, index: number): string {
-    return this.storage.stagingKey(
-      `media-session-${sessionId}`,
-      `chunk/${index}`,
-    );
+  onModuleInit() {
+    this.timer = setInterval(() => {
+      if (!acceptingWork() || this.maintenance) return;
+      this.maintenance = this.purgeExpired()
+        .catch(() => this.logger.warn('Upload cleanup will retry.'))
+        .finally(() => {
+          this.maintenance = undefined;
+        });
+    }, 60000);
+    this.timer.unref();
   }
 
-  private chunkCountFor(session: MediaUploadSession): number {
-    return Math.max(
-      1,
-      Math.ceil(session.bytesTotal / MediaUploadService.CHUNK_BYTES),
-    );
+  async onModuleDestroy() {
+    clearInterval(this.timer);
+    await this.maintenance;
+    await this.orphanScan?.return(undefined);
+    await this.orphanMediaScan?.return(undefined);
   }
 
-  private purgeExpired(): void {
-    const now = Date.now();
-    for (const [id, session] of this.sessions) {
-      if (now - session.updatedAt < MediaUploadService.SESSION_TTL_MS) continue;
-      this.sessions.delete(id);
-      void this.storage
-        .clearStagingPrefix(`media-session-${id}`)
-        .catch(() => undefined);
-    }
+  private expiry() {
+    return new Date(Date.now() + MediaUploadService.SESSION_TTL_MS);
   }
 
-  private requireSession(
-    courseId: string,
-    sessionId: string,
-    owner: string,
-  ): MediaUploadSession {
-    this.purgeExpired();
-    const session = this.sessions.get(sessionId);
-    if (!session || session.courseId !== courseId || session.owner !== owner) {
-      throw new NotFoundException({
-        code: 'UPLOAD_SESSION_NOT_FOUND',
-        message: 'Upload session not found or expired. Upload the file again.',
+  // A revision guards both chunk replacement and transitions between phases.
+  // In particular, cancellation cannot delete the bytes of an active assembler.
+  private async change(
+    row: MediaUploadSession,
+    patch: {
+      chunkKeys?: string[];
+      phase?: 'PROCESSING' | 'CLEANING' | 'CANCELLED';
+      pendingKeys?: string[];
+      leaseUntil?: Date;
+      stagingWrites?: { increment: number } | { decrement: number };
+      stagingWriteUntil?: Date;
+    },
+  ) {
+    const cleaning = patch.phase === 'CLEANING';
+    const [next] = await this.prisma.mediaUploadSession.updateManyAndReturn({
+      where: {
+        id: row.id,
+        courseId: row.courseId,
+        owner: row.owner,
+        revision: row.revision,
+        phase: row.phase,
+        ...(patch.phase === 'PROCESSING' &&
+          row.phase === 'PROCESSING' && { leaseUntil: { lte: new Date() } }),
+        ...(!cleaning && { expiresAt: { gt: new Date() } }),
+        // A paused assembler cannot discard recoverable bytes after its lease.
+        ...(cleaning &&
+          row.phase === 'PROCESSING' &&
+          row.expiresAt.getTime() > Date.now() && {
+            leaseUntil: { gt: new Date() },
+          }),
+      },
+      data: {
+        ...patch,
+        revision: { increment: 1 },
+        expiresAt: cleaning ? new Date(Date.now() + 60000) : this.expiry(),
+      },
+    });
+    return next ?? null;
+  }
+
+  private stagingWritesSettled(
+    row: Pick<MediaUploadSession, 'stagingWrites' | 'stagingWriteUntil'>,
+  ) {
+    return row.stagingWrites === 0 ||
+      (row.stagingWriteUntil !== null && row.stagingWriteUntil.getTime() <= Date.now());
+  }
+
+  private async cleanup(id: string, pendingKeys: string[]) {
+    await this.storage.clearMediaUploadStaging(id);
+    for (const key of pendingKeys) await this.storage.removeMedia(key);
+  }
+
+  // Keep a tombstone on storage failure. A later sweep can repeat deletion
+  // after a process exit or an S3 partial failure without reopening the upload.
+  private async discard(row: MediaUploadSession) {
+    const claimed = await this.change(row, { phase: 'CLEANING' });
+    if (!claimed) return false;
+    const canRetire = this.stagingWritesSettled(claimed);
+    try {
+      await this.cleanup(claimed.id, claimed.pendingKeys);
+      if (!canRetire) return true;
+      await this.prisma.mediaUploadSession.deleteMany({
+        where: {
+          id: claimed.id,
+          courseId: claimed.courseId,
+          owner: claimed.owner,
+          revision: claimed.revision,
+          phase: 'CLEANING',
+        },
       });
+    } catch {
+      this.logger.warn('Upload staging cleanup will retry.');
     }
-    return session;
+    return true;
+  }
+
+  async purgeExpired() {
+    const now = new Date();
+    const due = await this.prisma.mediaUploadSession.findMany({
+      where: {
+        OR: [
+          { expiresAt: { lte: now } },
+          {
+            phase: { in: ['DONE', 'CANCELLED'] },
+            leaseUntil: { lte: now },
+          },
+        ],
+      },
+      orderBy: { expiresAt: 'asc' },
+      take: 32,
+    });
+    for (const row of due) {
+      if (row.expiresAt <= now) await this.discard(row);
+      else await this.cleanTerminal(row);
+    }
+    try {
+      await this.reapOrphanedStaging();
+    } finally {
+      await this.reapOrphanedMedia();
+    }
+  }
+
+  private async reapOrphanedMedia() {
+    let page = await this.orphanMediaScan?.next();
+    if (!page || page.done) {
+      this.orphanMediaScan = this.storage.mediaUploadObjectPages();
+      page = await this.orphanMediaScan.next();
+    }
+    if (page.done || page.value.length === 0) return;
+    const objects = page.value;
+
+    // A key is listed only after the writer reserved it. One statement
+    // observes either the reservation's session or the committed asset.
+    const candidates = Prisma.join(objects.map(({ sessionId, key }) =>
+      Prisma.sql`(${sessionId}, ${key})`,
+    ));
+    const protectedKeys = await this.prisma.$queryRaw<{ key: string }[]>`
+      SELECT candidate."key"
+      FROM (VALUES ${candidates}) AS candidate("sessionId", "key")
+      WHERE EXISTS (
+        SELECT 1 FROM "MediaUploadSession" WHERE id = candidate."sessionId"
+      ) OR EXISTS (
+        SELECT 1 FROM "CourseMediaAsset" WHERE "storageKey" = candidate."key"
+      )
+    `;
+    const keep = new Set(protectedKeys.map(({ key }) => key));
+    for (const { key } of objects) {
+      if (keep.has(key)) continue;
+      try {
+        await this.storage.removeMedia(key);
+      } catch {
+        this.logger.warn('Orphaned upload object cleanup will retry.');
+      }
+    }
+  }
+
+  private async reapOrphanedStaging() {
+    let page = await this.orphanScan?.next();
+    if (!page || page.done) {
+      this.orphanScan = this.storage.mediaUploadStagingPages();
+      page = await this.orphanScan.next();
+    }
+    if (page.done || page.value.length === 0) return;
+
+    // A UUID is assigned before the first PUT and never reused. Existing rows
+    // own their prefixes, including in-flight writers and terminal cleanup.
+    const ids = page.value;
+    const present = await this.prisma.mediaUploadSession.findMany({
+      where: { id: { in: ids } },
+      select: { id: true },
+    });
+    const keep = new Set(present.map(({ id }) => id));
+    for (const id of ids) {
+      if (keep.has(id)) continue;
+      try {
+        await this.storage.clearMediaUploadStaging(id);
+      } catch {
+        // Continue through the page. A future traversal will try this prefix again.
+        this.logger.warn('Orphaned upload staging cleanup will retry.');
+      }
+    }
+  }
+
+  private async active(
+    courseId: string,
+    id: string,
+    owner: string,
+    includeCancelled = false,
+  ) {
+    for (;;) {
+      const row = await this.prisma.mediaUploadSession.findUnique({
+        where: { id, courseId, owner },
+      });
+      if (!row) return null;
+      if (row.expiresAt.getTime() > Date.now())
+        return row.phase === 'CLEANING' ||
+          row.phase === 'DONE' ||
+          (row.phase === 'CANCELLED' && !includeCancelled)
+          ? null
+          : row;
+      if (await this.discard(row)) return null;
+      // A concurrent append refreshed the lease. Re-read the winning manifest.
+    }
+  }
+
+  private chunkBytes(row: MediaUploadSession, index: number) {
+    return Math.min(
+      MediaUploadService.CHUNK_BYTES,
+      row.bytesTotal - index * MediaUploadService.CHUNK_BYTES,
+    );
   }
 
   private view(session: MediaUploadSession): MediaSessionView {
-    const expected = this.chunkCountFor(session);
+    const chunkIndices = session.chunkKeys.flatMap((key, i) =>
+      key ? [i] : [],
+    );
+    const bytesReceived = chunkIndices.reduce(
+      (sum, i) => sum + this.chunkBytes(session, i),
+      0,
+    );
     return {
       sessionId: session.id,
       chunkSize: MediaUploadService.CHUNK_BYTES,
       bytesTotal: session.bytesTotal,
-      bytesReceived: session.receivedBytes,
+      bytesReceived,
       progress: Math.min(
         99,
-        Math.round(
-          (session.receivedBytes / Math.max(1, session.bytesTotal)) * 100,
-        ),
+        Math.round((bytesReceived / session.bytesTotal) * 100),
       ),
-      phase: session.phase,
+      phase: session.phase === 'PROCESSING' ? 'PROCESSING' : 'UPLOADING',
       fileName: session.fileName,
-      maxBytes: session.descriptor.maxBytes,
-      chunkIndices: [...session.chunks.keys()]
-        .sort((a, b) => a - b)
-        .slice(0, expected),
+      maxBytes: session.maxBytes,
+      chunkIndices,
     };
   }
 
@@ -166,10 +352,10 @@ export class MediaUploadService {
     body: { fileName?: string; bytesTotal?: number },
     owner: string,
   ): Promise<MediaSessionView> {
-    this.purgeExpired();
     await this.authoring.ensureCourseExists(courseId);
     const fileName = (body?.fileName ?? '').trim();
-    const bytesTotal = Number(body?.bytesTotal);
+    const size = Number(body?.bytesTotal);
+    const bytesTotal = Number.isSafeInteger(size) ? size : 0;
     let descriptor: MediaDescriptor;
     try {
       descriptor = describeMediaUpload(
@@ -184,25 +370,77 @@ export class MediaUploadService {
       }
       throw error;
     }
-    const session: MediaUploadSession = {
-      id: randomUUID(),
-      owner,
-      courseId,
-      fileName,
-      bytesTotal,
-      descriptor,
-      chunks: new Map(),
-      receivedBytes: 0,
-      phase: 'UPLOADING',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    this.sessions.set(session.id, session);
+    const session = await this.prisma.mediaUploadSession.create({
+      data: {
+        courseId,
+        owner,
+        fileName,
+        bytesTotal,
+        mimeType: descriptor.mimeType,
+        maxBytes: descriptor.maxBytes,
+        chunkKeys: Array<string>(
+          Math.ceil(bytesTotal / MediaUploadService.CHUNK_BYTES),
+        ).fill(''),
+        expiresAt: this.expiry(),
+      },
+    });
     return this.view(session);
   }
 
-  status(courseId: string, sessionId: string, owner: string): MediaSessionView {
-    return this.view(this.requireSession(courseId, sessionId, owner));
+  async status(courseId: string, sessionId: string, owner: string) {
+    const session = await this.active(courseId, sessionId, owner);
+    if (!session) throw missing();
+    return this.view(session);
+  }
+
+  private reserveStorageWrite(row: MediaUploadSession) {
+    return {
+      stagingWrites: { increment: 1 },
+      stagingWriteUntil: new Date(
+        Math.max(
+          row.stagingWriteUntil?.getTime() ?? 0,
+          Date.now() + MediaUploadService.STAGING_WRITE_GRACE_MS,
+        ),
+      ),
+    };
+  }
+
+  private async reserveChunk(session: MediaUploadSession) {
+    const { courseId, id, owner } = session;
+    let current: MediaUploadSession | null = session;
+    while (current?.phase === 'UPLOADING') {
+      const reserved = await this.change(current, this.reserveStorageWrite(current));
+      if (reserved) return reserved;
+      current = await this.active(courseId, id, owner);
+    }
+    throw current ? processing() : missing();
+  }
+
+  private async releaseStorageWrite(
+    reservation: Pick<MediaUploadSession, 'id' | 'courseId' | 'owner'>,
+  ) {
+    try {
+      await this.prisma.mediaUploadSession.updateMany({
+        where: {
+          id: reservation.id,
+          courseId: reservation.courseId,
+          owner: reservation.owner,
+          stagingWrites: { gt: 0 },
+        },
+        data: { stagingWrites: { decrement: 1 } },
+      });
+    } catch {
+      this.logger.warn('Upload storage reservation may still need cleanup.');
+    }
+  }
+
+  private async abandonChunk(reservation: MediaUploadSession, key: string) {
+    try {
+      await this.storage.removeStaging(key);
+      await this.releaseStorageWrite(reservation);
+    } catch {
+      this.logger.warn('Upload staging cleanup will retry.');
+    }
   }
 
   /** 写入单块（可重复写同一 index，用于前端重试；大小不符直接拒绝）。 */
@@ -213,13 +451,9 @@ export class MediaUploadService {
     bytes: Buffer | undefined,
     owner: string,
   ): Promise<MediaSessionView> {
-    const session = this.requireSession(courseId, sessionId, owner);
-    if (session.phase !== 'UPLOADING') {
-      throw new BadRequestException({
-        code: 'UPLOAD_NOT_ACTIVE',
-        message: 'This upload is already being processed.',
-      });
-    }
+    let session = await this.active(courseId, sessionId, owner);
+    if (!session) throw missing();
+    if (session.phase !== 'UPLOADING') throw processing();
     if (!bytes?.length) {
       throw new BadRequestException({
         code: 'CHUNK_REQUIRED',
@@ -227,7 +461,7 @@ export class MediaUploadService {
       });
     }
     const chunkIndex = Number(index);
-    const expected = this.chunkCountFor(session);
+    const expected = session.chunkKeys.length;
     if (
       !Number.isInteger(chunkIndex) ||
       chunkIndex < 0 ||
@@ -247,127 +481,348 @@ export class MediaUploadService {
         message: 'Chunk is larger than the agreed chunk size.',
       });
     }
-    const offset = chunkIndex * MediaUploadService.CHUNK_BYTES;
-    const expectedLength = Math.min(
-      MediaUploadService.CHUNK_BYTES,
-      session.bytesTotal - offset,
-    );
+    const expectedLength = this.chunkBytes(session, chunkIndex);
     if (bytes.length !== expectedLength) {
       throw new BadRequestException({
         code: 'CHUNK_SIZE_MISMATCH',
         message: `Chunk ${chunkIndex} should be ${expectedLength} bytes.`,
       });
     }
-    await this.storage.putStaging(this.chunkKey(session.id, chunkIndex), bytes);
-    const previous = session.chunks.get(chunkIndex) ?? 0;
-    session.chunks.set(chunkIndex, bytes.length);
-    session.receivedBytes += bytes.length - previous;
-    session.updatedAt = Date.now();
-    return this.view(session);
+    // Each PUT has an immutable key, including retries for the same index.
+    // A late PUT must never replace bytes already claimed for assembly.
+    const key = this.storage.mediaUploadStagingKey(
+      sessionId,
+      'chunk/' + chunkIndex + '-' + randomUUID(),
+    );
+    // Reserve before storage I/O. Cancellation and expiry may clear the
+    // prefix right away, but keep sweeping if this writer has not settled.
+    const reservation = await this.reserveChunk(session);
+    session = reservation;
+    try {
+      await this.storage.putStaging(key, bytes);
+    } catch (error) {
+      // A PUT can persist bytes even if its response is lost.
+      await this.abandonChunk(reservation, key);
+      throw error;
+    }
+    while (session?.phase === 'UPLOADING') {
+      const previous = session.chunkKeys[chunkIndex];
+      const chunkKeys = session.chunkKeys.slice();
+      chunkKeys[chunkIndex] = key;
+      const updated = await this.change(session, {
+        chunkKeys,
+        stagingWrites: { decrement: 1 },
+      });
+      if (updated) {
+        if (previous)
+          await this.storage.removeStaging(previous).catch(() => undefined);
+        return this.view(updated);
+      }
+      session = await this.active(courseId, sessionId, owner);
+    }
+    // Cancellation or completion won the race. This key was never published.
+    await this.abandonChunk(reservation, key);
+    throw session ? processing() : missing();
   }
 
-  /**
-   * 合并并登记媒体资产。视频文件较大，合并 + 校验放在这个请求里完成；
-   * 前端此时已把进度切到“处理中”，失败会给出可读错误。
-   */
+  private async receipt(courseId: string, sessionId: string, owner: string) {
+    const record = await this.prisma.mediaUploadSession.findUnique({
+      where: { id: sessionId, courseId, owner },
+    });
+    // The fallback also acknowledges successful uploads from before this migration.
+    const result = await this.authoring.findMediaUploadReceipt(
+      courseId,
+      record?.assetId ?? uploadAssetId(sessionId),
+      owner,
+      new Date(Date.now() - MediaUploadService.SESSION_TTL_MS),
+    );
+    if (result && record?.phase === 'DONE' && record.leaseUntil)
+      await this.cleanTerminal(record);
+    return result;
+  }
+
   async complete(courseId: string, sessionId: string, owner: string) {
-    this.purgeExpired();
-    const id = uploadAssetId(sessionId);
-    if (!this.sessions.has(sessionId)) {
-      // Persisted asset metadata doubles as the receipt. Expiration bounds
-      // the acknowledgement window and never removes an existing asset.
-      const receipt = await this.authoring.findMediaUploadReceipt(
-        courseId,
-        id,
-        owner,
-        new Date(Date.now() - MediaUploadService.SESSION_TTL_MS),
-      );
-      if (receipt) return receipt;
-    }
-    const session = this.requireSession(courseId, sessionId, owner);
-    if (session.completion) return session.completion;
-    const expected = this.chunkCountFor(session);
-    for (let i = 0; i < expected; i++) {
-      if (!session.chunks.has(i)) {
+    const deadline = Date.now() + 30000;
+    for (;;) {
+      const session = await this.active(courseId, sessionId, owner);
+      if (!session) {
+        const receipt = await this.receipt(courseId, sessionId, owner);
+        if (receipt) return receipt;
+        throw missing();
+      }
+      if (
+        session.phase === 'PROCESSING' &&
+        session.leaseUntil &&
+        session.leaseUntil.getTime() > Date.now()
+      ) {
+        if (Date.now() >= deadline) throw processing();
+        await wait(200);
+        continue;
+      }
+      const missingIndex = session.chunkKeys.indexOf('');
+      if (missingIndex >= 0)
         throw new BadRequestException({
           code: 'UPLOAD_INCOMPLETE',
-          message: `Missing chunk ${i + 1}/${expected}. Retry the upload.`,
+          message:
+            'Missing chunk ' +
+            (missingIndex + 1) +
+            '/' +
+            session.chunkKeys.length +
+            '. Retry the upload.',
         });
-      }
-    }
-    if (session.receivedBytes !== session.bytesTotal) {
-      throw new BadRequestException({
-        code: 'UPLOAD_INCOMPLETE',
-        message: 'Uploaded bytes do not match the file size. Retry the upload.',
+
+      // Different attempts must never write to the same final key. Clients
+      // retain one opaque session handle and use only the committed asset ID.
+      const id = session.pendingKeys.length
+        ? randomUUID()
+        : uploadAssetId(sessionId);
+      const key = this.storage.mediaUploadKey(
+        sessionId,
+        id,
+        extname(session.fileName).slice(1).toLowerCase(),
+      );
+      const claimed = await this.change(session, {
+        phase: 'PROCESSING',
+        pendingKeys: [...session.pendingKeys, key],
+        leaseUntil: this.lease(),
+        ...this.reserveStorageWrite(session),
       });
+      if (claimed) return this.assemble(claimed, id, key);
     }
-    session.phase = 'PROCESSING';
-    session.updatedAt = Date.now();
-    session.completion = this.assemble(session, id);
-    return session.completion;
   }
 
-  private async assemble(session: MediaUploadSession, id: string) {
-    const expected = this.chunkCountFor(session);
+  private lease() {
+    return new Date(Date.now() + MediaUploadService.LEASE_MS);
+  }
+
+  private async assemble(session: MediaUploadSession, id: string, key: string) {
+    const claim = {
+      id: session.id,
+      courseId: session.courseId,
+      owner: session.owner,
+      phase: 'PROCESSING',
+      revision: session.revision,
+    };
+    const renew = setInterval(() => {
+      void this.prisma.mediaUploadSession
+        .updateMany({
+          where: { ...claim, leaseUntil: { gt: new Date() } },
+          data: { leaseUntil: this.lease() },
+        })
+        .catch(() => this.logger.warn('Upload lease renewal failed.'));
+    }, MediaUploadService.LEASE_MS / 3);
+    renew.unref();
+    const previous = session.pendingKeys.filter((item) => item !== key);
+    let missingChunk: number | undefined;
+    let attemptedFinalWrite = false;
     try {
-      // 逐块拷进一整块预分配 Buffer：避免同时持有「所有分块 + 拼接结果」两倍内存。
       const buffer = Buffer.allocUnsafe(session.bytesTotal);
       let offset = 0;
-      for (let i = 0; i < expected; i++) {
-        const part = await this.storage.getStaging(
-          this.chunkKey(session.id, i),
-        );
+      for (const [i, partKey] of session.chunkKeys.entries()) {
+        const part = await this.storage.getStaging(partKey).catch(async (error) => {
+          // Only a confirmed absence reopens the slot. A temporary read failure
+          // remains a resumable completion with the same manifest.
+          if (await this.storage.hasStaging(partKey)) throw error;
+          missingChunk = i;
+          throw new BadRequestException({
+            code: 'UPLOAD_INCOMPLETE',
+            message: 'An uploaded chunk is missing. Retry the upload.',
+          });
+        });
+        if (part.length !== this.chunkBytes(session, i))
+          throw new BadRequestException({
+            code: 'UPLOAD_INCOMPLETE',
+            message: 'Assembled file size does not match. Retry the upload.',
+          });
         part.copy(buffer, offset);
         offset += part.length;
       }
-      if (offset !== session.bytesTotal) {
+      if (offset !== session.bytesTotal)
         throw new BadRequestException({
           code: 'UPLOAD_INCOMPLETE',
           message: 'Assembled file size does not match. Retry the upload.',
         });
-      }
-      const asset = await this.authoring.uploadMedia(
+      attemptedFinalWrite = true;
+      const result = await this.authoring.uploadMedia(
         session.courseId,
         {
           originalname: session.fileName,
-          mimetype: session.descriptor.mimeType,
+          mimetype: session.mimeType,
           buffer,
         },
         undefined,
-        { id, owner: session.owner },
+        {
+          id,
+          owner: session.owner,
+          storageKey: key,
+          // This runs in the asset insert transaction after all storage I/O.
+          commit: async (tx) => {
+            const now = new Date();
+            const updated = await tx.mediaUploadSession.updateMany({
+              where: {
+                ...claim,
+                leaseUntil: { gt: now },
+                expiresAt: { gt: now },
+              },
+              data: {
+                phase: 'DONE',
+                assetId: id,
+                pendingKeys: previous,
+                chunkKeys: [],
+                stagingWrites: { decrement: 1 },
+                // DONE uses this timestamp to schedule cleanup independently
+                // of the receipt TTL, including after a process exit.
+                leaseUntil: now,
+                expiresAt: this.expiry(),
+                revision: { increment: 1 },
+              },
+            });
+            if (!updated.count) throw processing();
+          },
+        },
       );
-      return asset;
-    } finally {
-      // 只清理分片。若成功响应丢失，可用同一上传标识读取已提交的媒体回执。
-      this.sessions.delete(session.id);
-      await this.storage
-        .clearStagingPrefix(`media-session-${session.id}`)
-        .catch((error: unknown) => {
-          this.logger.warn(
-            `清理上传分块失败：${error instanceof Error ? error.message : String(error)}`,
-          );
+      // This claim prevents new reservations until commit. Other workers may
+      // have settled meanwhile, so this is an upper bound on outstanding writes.
+      await this.cleanTerminal({
+        ...session,
+        phase: 'DONE',
+        revision: claim.revision + 1,
+        pendingKeys: previous,
+        stagingWrites: session.stagingWrites - 1,
+      });
+      return result;
+    } catch (error) {
+      const code =
+        error instanceof BadRequestException &&
+        (error.getResponse() as { code?: string }).code;
+      // The claim check runs after the final PUT. A lost storage or database
+      // response can leave the outcome uncertain, so let the sweep keep trying.
+      if (
+        !attemptedFinalWrite ||
+        code === 'MEDIA_INVALID' ||
+        code === 'UPLOAD_NOT_ACTIVE' ||
+        error instanceof NotFoundException
+      ) {
+        await this.releaseStorageWrite(claim);
+      }
+      if (missingChunk !== undefined) {
+        const chunkKeys = session.chunkKeys.slice();
+        chunkKeys[missingChunk] = '';
+        const now = new Date();
+        const reopened = await this.prisma.mediaUploadSession.updateMany({
+          where: {
+            ...claim,
+            leaseUntil: { gt: now },
+            expiresAt: { gt: now },
+          },
+          data: {
+            phase: 'UPLOADING',
+            chunkKeys,
+            leaseUntil: null,
+            revision: { increment: 1 },
+            expiresAt: this.expiry(),
+          },
         });
+        if (reopened.count) throw error;
+      } else if (
+        code === 'MEDIA_INVALID' ||
+        code === 'UPLOAD_INCOMPLETE' ||
+        error instanceof NotFoundException
+      ) {
+        if (await this.discard(session)) throw error;
+      } else {
+        // Release only this lease. The chunks and any unacknowledged final
+        // key stay in the manifest until another attempt can reconcile them.
+        const released = await this.prisma.mediaUploadSession.updateMany({
+          where: claim,
+          data: { leaseUntil: new Date(0) },
+        });
+        if (released.count) throw error;
+      }
+
+      // The claim may have been fenced or committed despite a lost response.
+      const current = await this.prisma.mediaUploadSession.findUnique({
+        where: {
+          id: session.id,
+          courseId: session.courseId,
+          owner: session.owner,
+        },
+      });
+      if (
+        current?.pendingKeys.includes(key) &&
+        current.revision !== session.revision &&
+        current.assetId !== id
+      )
+        await this.storage.removeMedia(key).catch(() => undefined);
+      const receipt = await this.receipt(
+        session.courseId,
+        session.id,
+        session.owner,
+      );
+      if (receipt) return receipt;
+      throw error;
+    } finally {
+      clearInterval(renew);
     }
   }
 
-  async cancel(
-    courseId: string,
-    sessionId: string,
-    owner: string,
-  ): Promise<{ cancelled: true }> {
-    const session = this.sessions.get(sessionId);
-    if (
-      !session ||
-      session.courseId !== courseId ||
-      session.owner !== owner ||
-      session.phase !== 'UPLOADING'
-    ) {
-      return { cancelled: true };
+  private async cleanTerminal(
+    row: Pick<
+      MediaUploadSession,
+      'id' | 'courseId' | 'owner' | 'revision' | 'phase' | 'pendingKeys' |
+      'stagingWrites' | 'stagingWriteUntil'
+    >,
+  ) {
+    // A writer may land after its key was swept, even if it settles or the
+    // grace period ends before cleanup returns. Schedule one more sweep then.
+    const canRetire = this.stagingWritesSettled(row);
+    try {
+      await this.cleanup(row.id, row.pendingKeys);
+      if (!canRetire) return false;
+      const result = await this.prisma.mediaUploadSession.updateMany({
+        where: {
+          id: row.id,
+          courseId: row.courseId,
+          owner: row.owner,
+          revision: row.revision,
+          phase: row.phase,
+        },
+        data: {
+          leaseUntil: null,
+          chunkKeys: [],
+          stagingWrites: 0,
+          stagingWriteUntil: null,
+        },
+      });
+      return result.count === 1;
+    } catch {
+      this.logger.warn('Terminal upload cleanup will retry.');
+      return false;
     }
-    this.sessions.delete(sessionId);
-    await this.storage
-      .clearStagingPrefix(`media-session-${sessionId}`)
-      .catch(() => undefined);
-    return { cancelled: true };
+  }
+
+  // Keep a six-hour owner-scoped tombstone for an acknowledged cancellation.
+  async cancel(courseId: string, sessionId: string, owner: string) {
+    for (;;) {
+      const session = await this.active(courseId, sessionId, owner, true);
+      // Missing, foreign, completed, or already claimed sessions cannot be
+      // acknowledged as cancelled. Never reveal which one it was.
+      if (!session || session.phase === 'PROCESSING')
+        return { cancelled: false, cleanupConfirmed: false };
+      const cancelled =
+        session.phase === 'CANCELLED'
+          ? session
+          : await this.change(session, {
+              phase: 'CANCELLED',
+              chunkKeys: [],
+              leaseUntil: new Date(),
+            });
+      if (cancelled)
+        return {
+          cancelled: true,
+          cleanupConfirmed:
+            !cancelled.leaseUntil || (await this.cleanTerminal(cancelled)),
+        };
+    }
   }
 }

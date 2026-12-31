@@ -160,8 +160,12 @@ describe('Knowledge API (e2e)', () => {
   });
 
   it('PUT /api/pages/:id 更新内容与 sectionTags', async () => {
+    const original: SuccessResponse<Page & { editStamp: string }> = await api
+      .get(`/api/pages/${pageId}`)
+      .expect(200);
     const res: SuccessResponse<Page> = await api
       .put(`/api/pages/${pageId}`)
+      .set('X-Page-Stamp', original.body.data.editStamp)
       .send({
         contentMd: '# 更新',
         sectionTags: { 'h1-geng-xin': ['Teaching Guidance'] },
@@ -304,8 +308,12 @@ describe('Knowledge API (e2e)', () => {
   });
 
   it('POST /api/courses/:id/activate-release 仅恢复快照到草稿，不改 Live 指针、置 editing（§3.4.2 二次/三次改拍）', async () => {
+    const original: SuccessResponse<Page & { editStamp: string }> = await api
+      .get(`/api/pages/${pageId}`)
+      .expect(200);
     await api
       .put(`/api/pages/${pageId}`)
+      .set('X-Page-Stamp', original.body.data.editStamp)
       .send({ contentMd: '# v2 草稿内容' })
       .expect(200);
     const v2: SuccessResponse<Release & { snapshotData: { pages: Page[] } }> =

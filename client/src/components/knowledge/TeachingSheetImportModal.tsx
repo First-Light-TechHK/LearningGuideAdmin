@@ -185,7 +185,9 @@ export function TeachingSheetImport({ courseId, kinds, canCreate, close, saved, 
         const status = await teachingCardsApi.workbookStatus(courseId, id).catch(() => null)
         if (status?.state !== 'saved' || typeof status.saved !== 'number') {
           setCheckOnly(status?.state !== 'ready')
-          setError(text(status?.state === 'ready' ? 'transfer.interrupted' : 'transfer.uncertain'))
+          setError(status?.saveUnconfirmed
+            ? t('issues.workbookSaveUnconfirmed')
+            : text(status?.state === 'ready' ? 'transfer.interrupted' : 'transfer.uncertain'))
           return
         }
         result = { saved: status.saved }

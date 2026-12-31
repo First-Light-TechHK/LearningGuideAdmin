@@ -665,6 +665,299 @@ describe('notification service', () => {
     });
   });
 
+  it('confirmed broadcast creation forwards its key with trusted employee identity only on create', async () => {
+    const creationId = '007b4bb3-9e81-44e9-a2ff-b61c4f0f1122';
+    const copy = {
+      titleEn: 'Hi',
+      bodyEn: 'Announcement',
+      audience: 'all',
+      titleZh: null,
+      bodyZh: null,
+      buttonText: null,
+      buttonLink: null,
+    };
+    const writes: unknown[] = [];
+    const { portal } = fakePortal({
+      send: (_method, _path, body) => {
+        writes.push(body);
+        return Promise.resolve({
+          ok: true,
+          broadcast: { ...copy, id: 'b1', status: 'draft' },
+        });
+      },
+    });
+    const { audit } = fakeAudit();
+    const service = createNotificationsService({ portal, audit });
+    const input = { ...copy, creationId, creatorId: 'other', operator: 'fake' };
+    await service.createBroadcast(employee, input);
+    assert.deepEqual(writes[0], {
+      ...copy,
+      creationId,
+      creatorId: employee.employeeId,
+      operator: employee.displayName,
+    });
+    await service.patchBroadcast(employee, 'b1', {
+      ...input,
+      action: 'update',
+    });
+    await service.testBroadcast(employee, { ...input, language: 'en' });
+    for (const write of writes.slice(1)) {
+      assert.ok(!Object.hasOwn(write as object, 'creatorId'));
+      assert.ok(!Object.hasOwn(write as object, 'creationId'));
+    }
+  });
+
+  it('confirmed broadcast never records successful delivery for invalid Portal receipts', async () => {
+    const copy = {
+      titleEn: 'Title',
+      bodyEn: 'Message',
+      titleZh: null,
+      bodyZh: null,
+      buttonText: null,
+      buttonLink: null,
+      audience: 'paid',
+    };
+    const sent = { ...copy, id: 'b1', status: 'sent', recipients: 1 };
+    const invalid = [
+      undefined,
+      { ...sent, id: 'other' },
+      { ...sent, status: 'draft' },
+      { ...sent, titleEn: 'Other' },
+      { ...sent, audience: 'all' },
+      { ...sent, buttonLink: '/wrong' },
+      { ...sent, recipients: 2 },
+    ];
+    for (const broadcast of invalid) {
+      const { portal } = fakePortal({
+        send: () => Promise.resolve({ ok: true, recipients: 1, broadcast }),
+      });
+      const { events, audit } = fakeAudit();
+      const service = createNotificationsService({ portal, audit });
+      await assert.rejects(
+        service.patchBroadcast(employee, 'b1', {
+          ...copy,
+          action: 'send_confirmed',
+        }),
+        (e: unknown) => e instanceof NotificationsError && e.status === 502,
+      );
+      assert.deepEqual(
+        events.map((e) => e.result),
+        ['FAILURE'],
+      );
+    }
+  });
+
+  it('keeps one draft and one send when committed broadcast receipts are lost', async () => {
+    process.env.PORTAL_NOTIFICATIONS_BASE_URL = 'https://example.invalid';
+    process.env.PORTAL_NOTIFICATIONS_TOKEN = 'fixture';
+    const copy = {
+      titleEn: 'Update',
+      bodyEn: 'Synthetic broadcast',
+      titleZh: null,
+      bodyZh: null,
+      buttonText: null,
+      buttonLink: null,
+      audience: 'paid',
+    };
+    const creationId = '007b4bb3-9e81-44e9-a2ff-b61c4f0f1122';
+    const messages = new Map<string, string>([['unrelated', 'unchanged']]);
+    const drafts = new Map<string, Record<string, unknown>>();
+    const writes: Array<{ method: string; id: unknown; action: unknown }> = [];
+    let sent = false;
+    const portal = createPortalNotificationsClient({
+      fetchImpl: (_url, init) => {
+        if (init?.method === 'GET')
+          return Promise.resolve(Response.json({ ok: true, all: 3, paid: 1 }));
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (init?.method === 'POST') {
+          const key = JSON.stringify([body.creatorId, body.creationId]);
+          writes.push({ method: 'POST', id: key, action: undefined });
+          const previous = drafts.get(key);
+          if (previous)
+            return Promise.resolve(
+              Response.json({ ok: true, broadcast: previous }),
+            );
+          drafts.set(key, { ...copy, id: 'b1', status: 'draft' });
+          return Promise.reject(
+            Object.assign(new Error('Draft reply lost'), { name: 'TimeoutError' }),
+          );
+        }
+        const id = new URL(String(_url)).pathname.split('/').at(-1);
+        writes.push({ method: 'PATCH', id, action: body.action });
+        assert.equal(id, 'b1');
+        if (!sent) {
+          // Resolve the paid audience at send time, after estimates were read.
+          sent = true;
+          messages.set('paid-a:b1', copy.bodyEn);
+          messages.set('paid-b:b1', copy.bodyEn);
+          return Promise.resolve(new Response('{truncated', { status: 200 }));
+        }
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            broadcast: { ...copy, id: 'b1', status: 'sent', recipients: 2 },
+            recipients: 2,
+          }),
+        );
+      },
+    });
+    const { audit, events } = fakeAudit();
+    const service = createNotificationsService({ portal, audit });
+    assert.equal((await service.audiences()).paid, 1);
+    const lostCreate = service.createBroadcast(employee, { ...copy, creationId });
+    await assert.rejects(lostCreate, {
+      status: 504,
+      code: 'BROADCAST_UNCONFIRMED',
+    });
+    assert.equal(writes.length, 1);
+    const saved = await service.createBroadcast(employee, { ...copy, creationId });
+    assert.equal((saved.broadcast as { id: string }).id, 'b1');
+    const confirmation = { ...copy, action: 'send_confirmed' };
+    await assert.rejects(service.patchBroadcast(employee, 'b1', confirmation), {
+      status: 502,
+      code: 'BROADCAST_UNCONFIRMED',
+    });
+    assert.equal(writes.length, 3);
+    assert.equal(
+      (await service.patchBroadcast(employee, 'b1', confirmation)).recipients,
+      2,
+    );
+
+    assert.equal(drafts.size, 1);
+    assert.deepEqual(writes[0], writes[1]);
+    assert.deepEqual(writes.slice(2), [
+      { method: 'PATCH', id: 'b1', action: 'send_confirmed' },
+      { method: 'PATCH', id: 'b1', action: 'send_confirmed' },
+    ]);
+    assert.deepEqual([...messages], [
+      ['unrelated', 'unchanged'],
+      ['paid-a:b1', copy.bodyEn],
+      ['paid-b:b1', copy.bodyEn],
+    ]);
+    assert.deepEqual(events.map((event) => event.result), [
+      'FAILURE',
+      'SUCCESS',
+      'FAILURE',
+      'SUCCESS',
+    ]);
+    for (const event of [events[0], events[2]]) {
+      assert.equal(JSON.parse(event.newValue!).outcome, 'unconfirmed');
+    }
+    assert.equal(JSON.parse(events[3].newValue!).recipients, 2);
+  });
+
+  it('confirmed broadcast maps a withdrawn draft to a conflict with failure audit', async () => {
+    const { service, events } = serviceOverPortal(409, {
+      ok: false,
+      code: 'not_draft',
+    });
+    await assert.rejects(
+      service.patchBroadcast(employee, 'b1', { action: 'send_confirmed' }),
+      (e: unknown) =>
+        e instanceof NotificationsError &&
+        e.status === 409 &&
+        e.code === 'BROADCAST_NOT_DRAFT',
+    );
+    assert.deepEqual(
+      events.map((e) => e.result),
+      ['FAILURE'],
+    );
+  });
+
+  it('forwards the confirmed broadcast snapshot only and audits the session operator', async () => {
+    const calls: Array<{ method: string; path: string; body: unknown }> = [];
+    const { portal } = fakePortal({
+      send: (method, path, body) => {
+        calls.push({ method, path, body });
+        return Promise.resolve({
+          ok: true,
+          recipients: 1,
+          broadcast: { ...body, id: 'b1', status: 'sent', recipients: 1 },
+        });
+      },
+    });
+    const { audit, events } = fakeAudit();
+    const service = createNotificationsService({ portal, audit });
+    const snapshot = {
+      action: 'send_confirmed',
+      titleEn: 'Title',
+      bodyEn: 'Body',
+      titleZh: '标题',
+      bodyZh: '正文',
+      buttonText: null,
+      buttonLink: null,
+      audience: 'paid',
+    };
+    await service.patchBroadcast(employee, 'b1', {
+      ...snapshot,
+      operator: 'untrusted',
+      creationId: 'untrusted',
+      creatorId: 'fake',
+      recipients: 100,
+    });
+    assert.deepEqual(
+      calls.filter((c) => c.method !== 'GET'),
+      [
+        {
+          method: 'PATCH',
+          path: '/broadcasts/b1',
+          body: { ...snapshot, operator: employee.displayName },
+        },
+      ],
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].eventName, 'broadcast_sent');
+    assert.equal(events[0].action, 'notification-broadcast:b1');
+    assert.equal(events[0].actorEmployeeId, employee.employeeId);
+    assert.equal(events[0].result, 'SUCCESS');
+  });
+
+  it('maps a confirmed broadcast conflict, records failure and never falls back to send', async () => {
+    process.env.PORTAL_NOTIFICATIONS_BASE_URL = 'https://example.invalid';
+    process.env.PORTAL_NOTIFICATIONS_TOKEN = 'fixture';
+    let writes = 0;
+    const portal = createPortalNotificationsClient({
+      fetchImpl: (_input, init) => {
+        if (init?.method === 'GET')
+          return Promise.resolve(Response.json({ ok: true }));
+        writes++;
+        return Promise.resolve(
+          Response.json(
+            {
+              ok: false,
+              code: 'broadcast_conflict',
+              current: { bodyEn: 'Other draft' },
+            },
+            { status: 409 },
+          ),
+        );
+      },
+    });
+    const { audit, events } = fakeAudit();
+    const service = createNotificationsService({ portal, audit });
+    await assert.rejects(
+      service.patchBroadcast(employee, 'b1', {
+        action: 'send_confirmed',
+        titleEn: 'Hi',
+        bodyEn: 'Body',
+        titleZh: null,
+        bodyZh: null,
+        buttonText: null,
+        buttonLink: null,
+        audience: 'all',
+      }),
+      (error: unknown) =>
+        error instanceof NotificationsError &&
+        error.code === 'BROADCAST_CONFLICT' &&
+        error.status === 409 &&
+        !error.details?.current,
+    );
+    assert.equal(writes, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].eventName, 'broadcast_sent');
+    assert.equal(events[0].result, 'FAILURE');
+  });
+
   it('records broadcast_sent and injects the operator', async () => {
     const { portal, calls } = fakePortal();
     const { events, audit } = fakeAudit();
@@ -900,6 +1193,12 @@ describe('notification events', () => {
 
 describe('notification broadcast timeouts', () => {
   it('allows the 20,000-recipient send more time without changing other requests', () => {
+    assert.equal(
+      notificationTimeoutMs('PATCH', '/broadcasts/abc', {
+        action: 'send_confirmed',
+      }),
+      120000,
+    );
     assert.equal(
       notificationTimeoutMs('PATCH', '/broadcasts/abc', { action: 'send' }),
       120000,

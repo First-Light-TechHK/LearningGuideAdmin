@@ -8,7 +8,6 @@
 
 .orderFilters select,
 .orderFilters input,
-.orderDateFilter summary,
 .orderSearch {
   min-height: 38px;
   padding: 0 11px;
@@ -19,27 +18,10 @@
   font: inherit;
 }
 
-.orderSearch { display: flex; align-items: center; gap: 8px; width: min(264px, 100%); color: var(--lg-muted); }
+.orderSearch { display: flex; align-items: center; gap: 8px; width: min(300px, 100%); color: var(--lg-muted); }
 .orderSearch input { width: 100%; min-width: 0; padding: 0; border: 0; }
 .orderFilters select { max-width: min(230px, 100%); }
-.orderDateFilter { position: relative; }
-.orderDateFilter summary { display: flex; align-items: center; min-width: 135px; cursor: pointer; }
-.orderDateFilter form {
-  position: absolute;
-  z-index: 4;
-  top: calc(100% + 6px);
-  left: 0;
-  display: grid;
-  gap: 10px;
-  padding: 13px;
-  min-width: 195px;
-  border: 1px solid var(--lg-line-soft);
-  border-radius: 8px;
-  background: var(--lg-white);
-  box-shadow: 0 8px 24px #182c4621;
-}
-.orderDateFilter label { display: grid; gap: 5px; }
-.orderDateFilter [role="alert"], .orderError { color: #b91c1c; }
+.orderError { color: #b91c1c; }
 
 .orderTable { border: 1px solid var(--lg-line-soft); border-radius: 8px; }
 .orderTable .table { min-width: 938px; table-layout: auto; }
@@ -64,8 +46,9 @@
 }
 .orderBadge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .orderBadge-paid { background: #e8f6ed; color: #21643c; }
-.orderBadge-processing { background: #fff5dc; color: #805713; }
-.orderBadge-failed { background: #fdf0e5; color: #963c17; }
+.orderBadge-processing, .orderBadge-pending, .orderBadge-paid_pending_activation { background: #fff5dc; color: #805713; }
+.orderBadge-failed, .orderBadge-review { background: #fdf0e5; color: #963c17; }
+.orderBadge-expired, .orderBadge-canceled { background: #f1f5f9; color: var(--lg-slate); }
 .orderBadge-refunded { background: #fcebf0; color: #a32244; }
 
 .orderDrawer, .orderConfirmation {
@@ -114,8 +97,5 @@
 
 @media (max-width: 650px) {
   .orderPage { padding-inline: 14px; }
-  .orderFilters { position: relative; }
-  .orderDateFilter { position: static; }
-  .orderDateFilter form { box-sizing: border-box; width: min(230px, 100%); min-width: 0; }
   .orderDrawer header, .orderDrawerBody, .orderDrawer footer, .orderConfirmation { padding-inline: 14px; }
 }

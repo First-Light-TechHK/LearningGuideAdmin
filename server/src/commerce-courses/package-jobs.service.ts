@@ -4,14 +4,18 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
-import type { Prisma } from '@prisma/client';
+import type { CoursePackageJob, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { appEnvName } from '../backoffice/lib/env';
 import { tryRecordAuditEvent } from '../backoffice/repositories/auditRepository';
 import { CourseStorageService } from './storage.service';
 import { COMMERCE_CONFIG, type CommerceCourseConfig } from './commerce.config';
 import { collectMediaRefs, PackageInspector, PackageError } from './package-inspector';
-import { PackageImporter, ImportError } from './package-importer';
+import {
+  PackageImporter,
+  ImportError,
+  type ImportJob,
+} from './package-importer';
 import { courseCodeReservation, nextTemporaryCode } from './code-allocator';
 import type {
   PackageManifest,
@@ -20,6 +24,38 @@ import type {
 import { runImportWorker } from './heavy-tasks';
 import { PricingService } from './pricing.service';
 import { PublishingService } from './publishing.service';
+
+import {
+  claimPackageValidation, hasUnsettledPackageStaging, reservePackageStaging,
+  settlePackageStaging, type InputStage, type ValidationLease, type ValidationStage,
+} from './package-validation-queue';
+
+type UploadStage = 'UPLOADING' | 'UPLOADING_PACKAGE';
+
+type ImportClaim = { id: string; kind: 'IMPORT'; status: 'IMPORTING'; lockedBy: string };
+
+type ImportReport = JobReport & { pendingMediaKeys?: string[] };
+const releaseImportLease = { lockedBy: null, lockedAt: null, heartbeatAt: null };
+const packageLifecycleFields = {
+  id: true, kind: true, status: true, stage: true, storageKey: true,
+  lockedBy: true, heartbeatAt: true, nextAttemptAt: true, report: true,
+} satisfies Prisma.CoursePackageJobSelect;
+type PackageLifecycleJob = Prisma.CoursePackageJobGetPayload<{ select: typeof packageLifecycleFields }>;
+
+
+
+function stagingAlreadyExists(error: unknown) {
+  const fault = error as { code?: string; $metadata?: { httpStatusCode?: number } };
+  return fault?.code === 'EEXIST' || fault?.$metadata?.httpStatusCode === 412;
+}
+
+function inactiveUpload() {
+  return new PackageError(
+    'RAW_UPLOAD_NOT_ACTIVE',
+    409,
+    'Upload is not in progress for this job.',
+  );
+}
 
 /** Postgres INTEGER 的上限；CoursePackageJob.bytesTotal 是 Int 列。 */
 const JOB_BYTE_TOTAL_MAX = 2_147_483_647;
@@ -198,23 +234,14 @@ export class PackageJobsService {
     );
   }
 
-  /** 读取一个仍处于上传中的作业；不存在 �?404，状态不�?�?409�?*/
-  private async requireUploadingJob(
-    jobId: string,
-    stage: 'UPLOADING' | 'UPLOADING_PACKAGE' = 'UPLOADING',
-  ) {
+  private async requireUploadingJob(jobId: string, stage: UploadStage) {
     const job = await this.prisma.coursePackageJob.findUnique({
       where: { id: jobId },
     });
     if (!job)
       throw new PackageError('PACKAGE_JOB_NOT_FOUND', 404, 'Job not found.');
-    if (job.stage !== stage) {
-      throw new PackageError(
-        'RAW_UPLOAD_NOT_ACTIVE',
-        409,
-        'Upload is not in progress for this job.',
-      );
-    }
+    if (job.status !== 'VALIDATING' || job.stage !== stage)
+      throw inactiveUpload();
     return job;
   }
 
@@ -266,9 +293,13 @@ export class PackageJobsService {
 
   private async writeStaging(key: string, bytes: Buffer): Promise<void> {
     try {
-      await this.storage.putStaging(key, bytes);
+      await this.storage.putStaging(key, bytes, true);
     } catch (error) {
-      throw this.storageUnavailable(error, 'put', key);
+      if (!stagingAlreadyExists(error)) throw this.storageUnavailable(error, 'put', key);
+      const stored = await this.storage.getStaging(key).catch((cause: unknown) => {
+        throw this.storageUnavailable(cause, 'get', key);
+      });
+      if (!stored.equals(bytes)) throw new PackageError('PACKAGE_CONFLICT', 409, 'Staged package differs from this upload.');
     }
   }
 
@@ -287,161 +318,112 @@ export class PackageJobsService {
     idempotencyKey?: string,
     targetCourseId?: string,
   ) {
-    if (idempotencyKey) {
-      const existing = await this.prisma.coursePackageJob.findUnique({
-        where: { idempotencyKey },
-      });
-      if (existing) return this.getJob(existing.id);
-    }
     if (file.bytes.length > this.config.packageDirectUploadBytes) {
-      throw new PackageError(
-        'VALIDATION_ERROR',
-        400,
-        `Package exceeds the direct upload limit (${formatBytes(
-          this.config.packageDirectUploadBytes,
-        )}); use the chunked upload instead.`,
-      );
+      throw new PackageError('VALIDATION_ERROR', 400,
+        `Package exceeds the direct upload limit (${formatBytes(this.config.packageDirectUploadBytes)}); use the chunked upload instead.`);
     }
-    const jobId = randomUUID();
-    const storageKey = this.storage.stagingKey(jobId, 'package.zip');
-    await this.writeStaging(storageKey, file.bytes);
-    await this.prisma.coursePackageJob.create({
-      data: {
-        id: jobId,
-        kind: 'IMPORT',
-        status: 'VALIDATING',
-        actorEmployeeId,
-        courseId: targetCourseId ?? null,
-        idempotencyKey: idempotencyKey ?? null,
-        sourceFileName: file.name,
-        bytesTotal: file.bytes.length,
-        bytesReceived: file.bytes.length,
-        packageHash: CourseStorageService.sha256(file.bytes),
-        storageKey,
-        progress: 10,
-      },
-    });
-    // 同步校验（P1a：包通常较小；大包改�?worker 处理�?
-    await this.runValidation(jobId, file.bytes);
-    return this.getJob(jobId);
+    return this.createDirectInput(file, actorEmployeeId, 'PACKAGE_INPUT', idempotencyKey, targetCourseId ?? null);
   }
 
-  /**
-   * 原始素材导入：上传含 xlsx + 媒体（docx/mp4/png）的 ZIP�?
-   * 先转换成标准课程包，再走常规「导入作�?�?校验 �?确认导入」流程�?
-   *
-   * 转换 + 校验是耗时�?CPU/内存重活：这里只把原始包落盘、建作业就立即返回，
-   * 真正的处理放到后台线程执行，前端轮询 import/:jobId。避�?~150MB 素材�?
-   * 在网关（CloudFront / App Runner）上因请求超时直�?5xx�?
-   */
   async createRawImportJob(
     file: { name: string; bytes: Buffer },
     actorEmployeeId: string | null,
     idempotencyKey?: string,
   ) {
-    const existing = await this.findJobByIdempotencyKey(idempotencyKey);
-    if (existing) return this.getJob(existing.id);
     if (file.bytes.length > this.config.packageMaxBytes) {
-      throw new PackageError(
-        'VALIDATION_ERROR',
-        400,
-        `Raw materials archive exceeds the package size limit (${formatBytes(
-          this.config.packageMaxBytes,
-        )}).`,
-      );
+      throw new PackageError('VALIDATION_ERROR', 400,
+        `Raw materials archive exceeds the package size limit (${formatBytes(this.config.packageMaxBytes)}).`);
     }
-    const jobId = randomUUID();
-    const rawKey = this.storage.stagingKey(jobId, 'raw.zip');
-    await this.writeStaging(rawKey, file.bytes);
-    const encodedTotal = encodeJobByteTotal(file.bytes.length);
-    await this.prisma.coursePackageJob.create({
-      data: {
-        id: jobId,
-        kind: 'IMPORT',
-        status: 'VALIDATING',
-        stage: 'RAW_QUEUED',
-        actorEmployeeId,
-        idempotencyKey: idempotencyKey ?? null,
-        sourceFileName: file.name,
-        bytesTotal: encodedTotal.bytesTotal,
-        requestId: encodedTotal.requestId,
-        bytesReceived: Math.min(JOB_BYTE_TOTAL_MAX, file.bytes.length),
-        progress: 5,
-      },
-    });
-    // 后台转换 + 校验（不阻塞上传请求）；结果写回同一�?jobId，由前端轮询�?
-    void this.processRawImport(jobId, rawKey).catch(() => undefined);
+    return this.createDirectInput(file, actorEmployeeId, 'RAW_INPUT', idempotencyKey, null);
+  }
+
+  private async createDirectInput(
+    file: { name: string; bytes: Buffer },
+    actorEmployeeId: string | null,
+    stage: InputStage,
+    idempotencyKey: string | undefined,
+    courseId: string | null,
+  ) {
+    const previous = await this.findJobByIdempotencyKey(idempotencyKey);
+    if (previous && (previous.stage !== stage || previous.status !== 'VALIDATING')) return this.getJob(previous.id);
+    const packageHash = CourseStorageService.sha256(file.bytes);
+    if (previous && (previous.actorEmployeeId !== actorEmployeeId || previous.courseId !== courseId ||
+      previous.packageHash !== packageHash || jobDeclaredBytes(previous) !== file.bytes.length)) {
+      throw new PackageError('PACKAGE_CONFLICT', 409, 'This upload key is already used for a different package.');
+    }
+    const raw = stage === 'RAW_INPUT';
+    const jobId = previous?.id ?? randomUUID();
+    const storageKey = this.storage.stagingKey(jobId, raw ? 'raw.zip' : 'package.zip');
+    if (!previous) {
+      // The intended bytes and destination exist before the first storage PUT.
+      await this.prisma.coursePackageJob.create({ data: {
+        id: jobId, kind: 'IMPORT', status: 'VALIDATING', stage, actorEmployeeId, courseId,
+        idempotencyKey: idempotencyKey ?? null, sourceFileName: file.name,
+        ...encodeJobByteTotal(file.bytes.length), packageHash, storageKey, progress: 0,
+        nextAttemptAt: new Date(Date.now() + this.config.jobStaleMs),
+      } });
+    }
+    await this.writePackageStaging({ id: jobId, stage }, storageKey, () => this.writeStaging(storageKey, file.bytes));
+    await this.queueDirectInput(jobId, stage, file.bytes.length);
+    if (raw) this.dispatchValidation(jobId);
+    else await this.runQueuedImport(jobId);
     return this.getJob(jobId);
   }
 
-  /** 后台把原始素材包转成课程包并校验，复用同一�?jobId，供前端轮询�?*/
-  private async processRawImport(jobId: string, rawKey: string): Promise<void> {
+  private async queueDirectInput(jobId: string, stage: InputStage, bytes: number) {
+    await this.prisma.coursePackageJob.updateMany({
+      where: { id: jobId, kind: 'IMPORT', status: 'VALIDATING', stage },
+      data: { stage: stage === 'RAW_INPUT' ? 'RAW_QUEUED' : 'PACKAGE_QUEUED',
+        nextAttemptAt: null, progress: stage === 'RAW_INPUT' ? 5 : 10,
+        bytesReceived: Math.min(JOB_BYTE_TOTAL_MAX, bytes) },
+    });
+  }
+
+  /** A direct PUT may have finished even if no request survived to queue it. */
+  private async recoverDirectInput() {
+    const now = new Date();
+    const input = await this.prisma.coursePackageJob.findFirst({
+      where: { kind: 'IMPORT', status: 'VALIDATING', stage: { in: ['RAW_INPUT', 'PACKAGE_INPUT'] }, nextAttemptAt: { lte: now } },
+      orderBy: [{ nextAttemptAt: 'asc' }, { id: 'asc' }],
+    });
+    if (!input?.storageKey || !input.packageHash) return;
+    const deferred = await this.prisma.coursePackageJob.updateMany({
+      where: { id: input.id, status: 'VALIDATING', stage: input.stage, nextAttemptAt: input.nextAttemptAt },
+      data: { nextAttemptAt: new Date(now.getTime() + Math.max(30_000, this.config.jobStaleMs)) },
+    });
+    if (!deferred.count) return;
+    if (!await this.storage.hasStaging(input.storageKey)) return;
+    const bytes = await this.storage.getStaging(input.storageKey);
+    if (bytes.length !== jobDeclaredBytes(input) || CourseStorageService.sha256(bytes) !== input.packageHash) return;
+    await this.queueDirectInput(input.id, input.stage as InputStage, bytes.length);
+  }
+
+  private async writePackageStaging<T>(owner: { id: string; stage: string; lockedBy?: string }, key: string, write: () => Promise<T>) {
+    const receipt = await reservePackageStaging(this.prisma, owner, key);
+    if (!receipt) throw inactiveUpload();
+    let settled = false;
     try {
-      const rawBytes = await this.storage.getStaging(rawKey);
-      await this.runRawProcessing(jobId, rawBytes);
+      const result = await write();
+      settled = true;
+      return result;
     } catch (error) {
-      await this.markRawFailed(jobId, error);
+      // Conditional creation rejected by the object store performed no write.
+      settled = stagingAlreadyExists(error) || (error instanceof PackageError && error.code === 'PACKAGE_CONFLICT');
+      throw error;
     } finally {
-      await this.storage.removeStaging(rawKey).catch(() => undefined);
-    }
-  }
-
-  /** 把原始素�?ZIP 的字节转成课程包并校验（转换/校验都在 worker 线程里做）�?*/
-  private async runRawProcessing(
-    jobId: string,
-    rawBytes: Buffer,
-  ): Promise<void> {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lg-raw-'));
-    try {
-      const rawPath = path.join(tmp, 'raw.zip');
-      const outPath = path.join(tmp, 'package.zip');
-      await fs.writeFile(rawPath, rawBytes);
-      // 旧模板若没有 Course ID 字段，用一个不重复的 TEMP 编号兜底（TEMP001、TEMP002…）；
-      // 若 Excel 里带了 Course ID，worker 会优先用它，忽略这里传入的兜底值。
-      const fallbackCode = await this.nextTempCourseCode();
-      const built = await runImportWorker<{
-        warnings: string[];
-        courseCode: string;
-        slug: string;
-        title: string;
-        lessonCount: number;
-        mediaCount: number;
-      }>('raw', { rawPath, outPath, courseCode: fallbackCode });
-      const pkgBytes = await fs.readFile(outPath);
-      const pkgKey = this.storage.stagingKey(jobId, 'package.zip');
-      await this.storage.putStaging(pkgKey, pkgBytes);
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
-        data: {
-          storageKey: pkgKey,
-          bytesTotal: pkgBytes.length,
-          // 原始分块上传结束后清掉大体积标记（真实包大小已写回 bytesTotal）
-          requestId: null,
-          packageHash: CourseStorageService.sha256(pkgBytes),
-          sourceFileName: `${built.courseCode}.lgcourse.zip`,
-          progress: 40,
-          stage: 'VALIDATING',
-        },
+      if (settled) await settlePackageStaging(this.prisma, receipt).catch(() => {
+        this.logger.warn(`Storage outcome remained registered for ${owner.id}`);
       });
-      await this.runValidation(jobId, pkgBytes);
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
-  private async markRawFailed(jobId: string, error: unknown): Promise<void> {
-    const message = error instanceof Error ? error.message : '原始素材解析失败';
-    await this.prisma.coursePackageJob
-      .update({
-        where: { id: jobId },
-        data: {
-          status: 'FAILED',
-          error: message,
-          progress: 100,
-          stage: 'FAILED',
-        },
-      })
-      .catch(() => undefined);
+  private async discardIfCancelled(jobId: string) {
+    const row = await this.prisma.coursePackageJob.findUnique({
+      where: { id: jobId },
+      select: { status: true },
+    });
+    if (row?.status === 'CANCELLED')
+      await this.storage.clearStagingPrefix(jobId);
   }
 
   /**
@@ -504,93 +486,203 @@ export class PackageJobsService {
     return { jobId, chunkSize: PackageJobsService.RAW_CHUNK_BYTES };
   }
 
-  /** 写入单个分块�?staging，更新进度。每块很小，走的是普通小请求�?*/
-  async appendRawChunk(
-    jobId: string,
-    index: number,
-    bytes: Buffer,
-  ): Promise<{ jobId: string; progress: number }> {
-    const job = await this.requireUploadingJob(jobId);
-    if (!Number.isInteger(index) || index < 0) {
-      throw new PackageError('INVALID_INPUT', 400, 'Invalid chunk index.');
-    }
-    if (
-      bytes.length >
-      PackageJobsService.RAW_CHUNK_BYTES +
-        PackageJobsService.RAW_CHUNK_SLACK_BYTES
-    ) {
-      throw new PackageError(
-        'VALIDATION_ERROR',
-        400,
-        `Chunk exceeds the agreed chunk size (${formatBytes(
-          PackageJobsService.RAW_CHUNK_BYTES,
-        )}).`,
-      );
-    }
-    await this.writeStaging(this.rawChunkKey(jobId, index), bytes);
-    const total = jobDeclaredBytes(job);
-    const expected = this.chunkCountFor(total);
-    const progress = Math.min(85, Math.round(((index + 1) / expected) * 85));
-    await this.prisma.coursePackageJob.update({
-      where: { id: jobId },
-      data: {
-        // Int 列封顶：4 GiB+ 的声明体积不会溢出（真实总量在 requestId 里）
-        bytesReceived: Math.min(
-          JOB_BYTE_TOTAL_MAX,
-          Math.round((total * (index + 1)) / expected),
-        ),
-        progress,
-      },
-    });
-    return { jobId, progress };
+  appendRawChunk(jobId: string, index: number, bytes: Buffer) {
+    return this.appendChunk(jobId, index, bytes, 'UPLOADING');
   }
 
-  /** 全部分块到达后：合并为原始素材包，后台转�?+ 校验�?*/
-  async completeRawUpload(jobId: string): Promise<JobView> {
-    const job = await this.requireUploadingJob(jobId);
-    const total = jobDeclaredBytes(job);
-    if (!total) {
-      throw new PackageError('INVALID_INPUT', 400, 'Missing upload size.');
-    }
-    const count = this.chunkCountFor(total);
-    for (let i = 0; i < count; i++) {
-      const present = await this.stagingExists(this.rawChunkKey(jobId, i));
-      if (!present) {
+  appendPackageChunk(jobId: string, index: number, bytes: Buffer) {
+    return this.appendChunk(jobId, index, bytes, 'UPLOADING_PACKAGE');
+  }
+
+  // A cancelled upload may finish a PUT after the prefix was cleared. A winner
+  // still assembling chunks owns them until its own finally block runs.
+  private async reconcileChunk(jobId: string, key: string, stage: UploadStage) {
+    const row = await this.prisma.coursePackageJob.findUnique({
+      where: { id: jobId },
+      select: { status: true, stage: true, progress: true },
+    });
+    if (row?.status === 'VALIDATING' && row.stage === stage) return row.progress ?? 0;
+    // Only a known terminal job can have this shared input removed. A lease or
+    // a finished validation can still own it, and an unknown row grants no cleanup.
+    if (row?.status === 'CANCELLED' || row?.status === 'FAILED') await this.storage.removeStaging(key);
+    throw inactiveUpload();
+  }
+
+  // Sequential uploads normally need no additional storage requests. For a
+  // resumed, uneven or capped prefix, use object lengths, never an estimate.
+  private async prefixLength(jobId: string, index: number): Promise<number> {
+    let length = 0;
+    for (let i = 0; i < index; i++) {
+      const key = this.rawChunkKey(jobId, i);
+      const size = await this.storage
+        .stagingSize(key)
+        .catch((error: unknown) => {
+          throw this.storageUnavailable(error, 'size', key);
+        });
+      if (size === null)
         throw new PackageError(
           'RAW_UPLOAD_INCOMPLETE',
           400,
-          `Missing chunk ${i + 1}/${count}.`,
+          'Missing previous chunk.',
         );
+      length += size;
+    }
+    return length;
+  }
+
+  // A failed follow-up read must never authorize a deletion or a second claim.
+  // This handles transient outages while the process lives, not crash recovery.
+  private retryObservation(jobId: string, check: () => Promise<void>) {
+    const retry = (attempt: number) => {
+      if (attempt === 3) {
+        this.logger.error(`Upload outcome unresolved for ${jobId}`);
+        return;
+      }
+      const timer = setTimeout(
+        () => {
+          void check().catch(() => retry(attempt + 1));
+        },
+        250 * 4 ** attempt,
+      );
+      timer.unref?.();
+    };
+    retry(0);
+  }
+
+  private async appendChunk(
+    jobId: string,
+    index: number,
+    bytes: Buffer,
+    stage: UploadStage,
+  ) {
+    const job = await this.requireUploadingJob(jobId, stage);
+    const total = jobDeclaredBytes(job);
+    const count = this.chunkCountFor(total);
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      throw new PackageError('INVALID_INPUT', 400, 'Invalid chunk index.');
+    }
+    const width = PackageJobsService.RAW_CHUNK_BYTES;
+    const offset = index * width;
+    const left = count - index - 1;
+    const limit = width + PackageJobsService.RAW_CHUNK_SLACK_BYTES;
+    if (!bytes.length || bytes.length > limit)
+      throw new PackageError('VALIDATION_ERROR', 400, 'Invalid chunk size.');
+    // Older progress estimates may equal the nominal offset by coincidence.
+    // Verify the actual lengths before accepting the last immutable slice.
+    const capped =
+      offset > JOB_BYTE_TOTAL_MAX && job.bytesReceived === JOB_BYTE_TOTAL_MAX;
+    const prefix =
+      left > 0 && (job.bytesReceived === offset || capped)
+        ? offset
+        : await this.prefixLength(jobId, index);
+    const received = prefix + bytes.length;
+    const remaining = total - received;
+    if ((!capped || !left) && (remaining < left || remaining > left * limit))
+      throw new PackageError(
+        'VALIDATION_ERROR',
+        400,
+        'Chunk does not fit the declared upload size.',
+      );
+    const key = this.rawChunkKey(jobId, index);
+    const progress = Math.min(85, Math.round(((index + 1) / count) * 85));
+    const bytesReceived = Math.min(JOB_BYTE_TOTAL_MAX, received);
+    try {
+      await this.putChunk(jobId, key, stage, bytes);
+      const updated = await this.prisma.coursePackageJob.updateMany({
+        where: {
+          id: jobId,
+          status: 'VALIDATING',
+          stage,
+          OR: [
+            { bytesReceived: null },
+            { bytesReceived: { lt: bytesReceived } },
+            { progress: { lt: progress } },
+          ],
+        },
+        data: { progress, bytesReceived },
+      });
+      return {
+        jobId,
+        progress: updated.count
+          ? progress
+          : await this.reconcileChunk(jobId, key, stage),
+      };
+    } catch (error) {
+      if (!(error instanceof PackageError))
+        this.retryObservation(jobId, () => this.discardIfCancelled(jobId));
+      throw error;
+    }
+  }
+
+  private async putChunk(
+    jobId: string,
+    key: string,
+    stage: UploadStage,
+    bytes: Buffer,
+  ) {
+    try {
+      await this.writePackageStaging({ id: jobId, stage }, key, () => this.storage.putStaging(key, bytes, true));
+    } catch (error) {
+      // Never assume that a failed acknowledgement means the object is absent.
+      await this.reconcileChunk(jobId, key, stage);
+      if (!stagingAlreadyExists(error)) throw this.storageUnavailable(error, 'put', key);
+      const prior = await this.storage
+        .getStaging(key)
+        .catch((cause: unknown) => {
+          throw this.storageUnavailable(cause, 'get', key);
+        });
+      if (!prior.equals(bytes))
+        throw new PackageError(
+          'PACKAGE_CONFLICT',
+          409,
+          'Chunk content differs from the accepted upload.',
+        );
+    }
+  }
+
+  completeRawUpload(jobId: string) {
+    return this.completeUpload(jobId, 'UPLOADING');
+  }
+
+  completePackageUpload(jobId: string) {
+    return this.completeUpload(jobId, 'UPLOADING_PACKAGE');
+  }
+
+  private async completeUpload(jobId: string, stage: UploadStage): Promise<JobView> {
+    const next = stage === 'UPLOADING' ? 'RAW_QUEUED' : 'PACKAGE_QUEUED';
+    const job = await this.prisma.coursePackageJob.findUnique({ where: { id: jobId } });
+    if (!job) throw new PackageError('PACKAGE_JOB_NOT_FOUND', 404, 'Job not found.');
+    if (job.kind === 'IMPORT' && job.status === 'VALIDATING' && job.stage === next) {
+      this.dispatchValidation(jobId);
+      return this.getJob(jobId);
+    }
+    if (job.status !== 'VALIDATING' || job.stage !== stage) throw inactiveUpload();
+    const total = jobDeclaredBytes(job);
+    if (!total) throw new PackageError('INVALID_INPUT', 400, 'Missing upload size.');
+    const count = this.chunkCountFor(total);
+    for (let i = 0; i < count; i++) {
+      if (!(await this.stagingExists(this.rawChunkKey(jobId, i)))) {
+        throw new PackageError('RAW_UPLOAD_INCOMPLETE', 400, `Missing chunk ${i + 1}/${count}.`);
       }
     }
-    await this.prisma.coursePackageJob.update({
-      where: { id: jobId },
-      data: { stage: 'RAW_QUEUED', progress: 88 },
+    const queued = await this.prisma.coursePackageJob.updateMany({
+      where: { id: jobId, kind: 'IMPORT', status: 'VALIDATING', stage },
+      data: { ...releaseImportLease, stage: next, progress: 88, nextAttemptAt: null },
+    }).catch(async (error: unknown) => {
+      const current = await this.prisma.coursePackageJob.findUnique({ where: { id: jobId } }).catch(() => null);
+      if (current?.status === 'VALIDATING' && current.stage === next) return { count: 1 };
+      throw error;
     });
-    void this.assembleAndProcessRaw(jobId, count).catch(() => undefined);
+    if (!queued.count) {
+      const current = await this.prisma.coursePackageJob.findUnique({ where: { id: jobId } });
+      if (current?.status !== 'VALIDATING' || current.stage !== next) throw inactiveUpload();
+    }
+    this.dispatchValidation(jobId);
     return this.getJob(jobId);
   }
 
-  private async assembleAndProcessRaw(
-    jobId: string,
-    count: number,
-  ): Promise<void> {
-    try {
-      const parts: Buffer[] = [];
-      for (let i = 0; i < count; i++) {
-        parts.push(await this.storage.getStaging(this.rawChunkKey(jobId, i)));
-      }
-      const rawBytes = Buffer.concat(parts);
-      await this.runRawProcessing(jobId, rawBytes);
-    } catch (error) {
-      await this.markRawFailed(jobId, error);
-    } finally {
-      for (let i = 0; i < count; i++) {
-        await this.storage
-          .removeStaging(this.rawChunkKey(jobId, i))
-          .catch(() => undefined);
-      }
-    }
+  private dispatchValidation(jobId: string) {
+    void this.runQueuedImport(jobId).catch(() => this.logger.warn(`Package ${jobId} remains queued for validation`));
   }
 
   /**
@@ -659,128 +751,6 @@ export class PackageJobsService {
     return { jobId, chunkSize: PackageJobsService.RAW_CHUNK_BYTES };
   }
 
-  /** 写入一个课程包分块。 */
-  async appendPackageChunk(
-    jobId: string,
-    index: number,
-    bytes: Buffer,
-  ): Promise<{ jobId: string; progress: number }> {
-    const job = await this.requireUploadingJob(jobId, 'UPLOADING_PACKAGE');
-    if (!Number.isInteger(index) || index < 0) {
-      throw new PackageError('INVALID_INPUT', 400, 'Invalid chunk index.');
-    }
-    if (
-      bytes.length >
-      PackageJobsService.RAW_CHUNK_BYTES +
-        PackageJobsService.RAW_CHUNK_SLACK_BYTES
-    ) {
-      throw new PackageError(
-        'VALIDATION_ERROR',
-        400,
-        `Chunk exceeds the agreed chunk size (${formatBytes(
-          PackageJobsService.RAW_CHUNK_BYTES,
-        )}).`,
-      );
-    }
-    await this.writeStaging(this.rawChunkKey(jobId, index), bytes);
-    const total = jobDeclaredBytes(job);
-    const expected = this.chunkCountFor(total);
-    const progress = Math.min(85, Math.round(((index + 1) / expected) * 85));
-    await this.prisma.coursePackageJob.update({
-      where: { id: jobId },
-      data: {
-        bytesReceived: Math.min(
-          JOB_BYTE_TOTAL_MAX,
-          Math.round((total * (index + 1)) / expected),
-        ),
-        progress,
-      },
-    });
-    return { jobId, progress };
-  }
-
-  /** 全部分块到达后：后台按顺序拼包并校验（不把整包读进内存）。 */
-  async completePackageUpload(jobId: string): Promise<JobView> {
-    const job = await this.requireUploadingJob(jobId, 'UPLOADING_PACKAGE');
-    const total = jobDeclaredBytes(job);
-    if (!total) {
-      throw new PackageError('INVALID_INPUT', 400, 'Missing upload size.');
-    }
-    const count = this.chunkCountFor(total);
-    for (let i = 0; i < count; i++) {
-      const present = await this.stagingExists(this.rawChunkKey(jobId, i));
-      if (!present) {
-        throw new PackageError(
-          'RAW_UPLOAD_INCOMPLETE',
-          400,
-          `Missing chunk ${i + 1}/${count}.`,
-        );
-      }
-    }
-    await this.prisma.coursePackageJob.update({
-      where: { id: jobId },
-      data: { stage: 'PACKAGE_QUEUED', progress: 88 },
-    });
-    void this.assembleAndValidatePackage(jobId, count, total).catch(
-      () => undefined,
-    );
-    return this.getJob(jobId);
-  }
-
-  private async assembleAndValidatePackage(
-    jobId: string,
-    count: number,
-    total: number,
-  ): Promise<void> {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lg-pkg-'));
-    const assembled = path.join(tmp, 'package.zip');
-    try {
-      const handle = await fs.open(assembled, 'w');
-      const hash = createHash('sha256');
-      try {
-        for (let i = 0; i < count; i++) {
-          const part = await this.storage.getStaging(
-            this.rawChunkKey(jobId, i),
-          );
-          hash.update(part);
-          await handle.write(part);
-        }
-      } finally {
-        await handle.close();
-      }
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
-        data: {
-          bytesTotal: Math.min(JOB_BYTE_TOTAL_MAX, total),
-          requestId:
-            total > JOB_BYTE_TOTAL_MAX
-              ? `${RAW_BYTES_TOTAL_MARKER}${total}`
-              : null,
-          packageHash: hash.digest('hex'),
-          stage: 'VALIDATING',
-          progress: 40,
-        },
-      });
-      await this.runValidationFromFile(jobId, assembled);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Package assembly failed';
-      await this.prisma.coursePackageJob
-        .update({
-          where: { id: jobId },
-          data: { status: 'FAILED', error: message, progress: 100 },
-        })
-        .catch(() => undefined);
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
-      for (let i = 0; i < count; i++) {
-        await this.storage
-          .removeStaging(this.rawChunkKey(jobId, i))
-          .catch(() => undefined);
-      }
-    }
-  }
-
   async createLocalRawImportJob(
     options: { dir?: string; courseCode?: string; slug?: string },
     actorEmployeeId: string | null,
@@ -843,120 +813,110 @@ export class PackageJobsService {
     );
   }
 
-  private async runValidation(
-    jobId: string,
-    providedBytes?: Buffer,
-  ): Promise<void> {
-    const job = await this.prisma.coursePackageJob.findUnique({
-      where: { id: jobId },
-    });
-    if (!job || !job.storageKey) return;
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lg-ins-'));
+  async runQueuedImport(jobId?: string) {
+    if (!jobId) await this.recoverDirectInput();
+    const lease = await claimPackageValidation(this.prisma, this.config.jobStaleMs, jobId);
+    if (!lease) return false;
+    const owned = { id: lease.id, kind: 'IMPORT', status: 'VALIDATING', stage: lease.stage, lockedBy: lease.lockedBy } as const;
+    const heartbeat = this.keepImportAlive(owned);
+    let tmp: string | undefined;
     try {
-      // 调用方手里已有同一份字节时直接复用，避免再从 staging 读回整包（少一份大缓冲）。
-      const zipBytes =
-        providedBytes ?? (await this.storage.getStaging(job.storageKey));
-      const packagePath = path.join(tmp, 'package.zip');
-      await fs.writeFile(packagePath, zipBytes);
-      await this.inspectAndPersist(jobId, tmp, packagePath);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Validation failed';
-      await this.prisma.coursePackageJob.updateMany({
-        where: { id: jobId, status: 'VALIDATING' },
-        data: { status: 'FAILED', error: message, progress: 100 },
-      });
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
-
-  /**
-   * 分块拼好的课程包已经落在临时文件上：校验前不再整包读入内存，
-   * 直接复制到本次校验目录（大包只多一次磁盘复制），之后与直传走同一套 inspect+persist。
-   */
-  private async runValidationFromFile(
-    jobId: string,
-    sourcePath: string,
-  ): Promise<void> {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lg-ins-'));
-    try {
-      const packagePath = path.join(tmp, 'package.zip');
-      await fs.copyFile(sourcePath, packagePath);
-      await this.inspectAndPersist(jobId, tmp, packagePath);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Validation failed';
-      await this.prisma.coursePackageJob.updateMany({
-        where: { id: jobId, status: 'VALIDATING' },
-        data: { status: 'FAILED', error: message, progress: 100 },
-      });
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
-
-  private async inspectAndPersist(
-    jobId: string,
-    tmp: string,
-    packagePath: string,
-  ): Promise<void> {
-    const outDir = path.join(tmp, 'files');
-    await fs.mkdir(outDir, { recursive: true });
-    // 解压 + 全面校验是 CPU 重活，放到 worker 线程，避免阻塞事件循环。
-    const result = await runImportWorker<{
-      manifest: PackageManifest;
-      report: PackageValidationReport;
-      files: string[];
-    }>('inspect', { packagePath, outDir, config: this.config });
-    // Confirmation reads __manifest.json immediately. Persist it and all referenced
-    // media before allowing a poller to claim the job. A write failure remains FAILED.
-    if (result.report.errors.length === 0) {
-      await this.persistExtractedFromDir(jobId, outDir, result.files, result.manifest);
-    }
-    const updated = await this.prisma.coursePackageJob.updateMany({
-      where: { id: jobId, status: 'VALIDATING' },
-      data: {
-        status: result.report.errors.length > 0 ? 'FAILED' : 'AWAITING_CONFIRM',
-        stage: 'VALIDATED',
-        progress: 100,
-        manifest: result.manifest as unknown as Prisma.InputJsonValue,
-        report: {
-          errors: result.report.errors,
-          warnings: result.report.warnings,
-        } as unknown as Prisma.InputJsonValue,
-        error:
-          result.report.errors.length > 0
-            ? result.report.errors[0].message
-            : null,
-      },
-    });
-    // Cancellation may have cleared the prefix while a final write was still in flight.
-    if (!updated.count) {
-      const job = await this.prisma.coursePackageJob.findUnique({
-        where: { id: jobId }, select: { status: true },
-      });
-      if (job?.status === 'CANCELLED') await this.storage.clearStagingPrefix(jobId);
-    }
-  }
-
-  private async persistExtractedFromDir(
-    jobId: string,
-    outDir: string,
-    names: string[],
-    manifest: PackageManifest,
-  ): Promise<void> {
-    for (const name of names) {
-      const bytes = await fs.readFile(path.join(outDir, name));
-      await this.storage.putStaging(
-        this.storage.stagingKey(jobId, name),
-        bytes,
+      tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lg-package-'));
+      const raw = lease.stage === 'RAW_QUEUED';
+      const input = path.join(tmp, raw ? 'raw.zip' : 'package.zip');
+      const receipt = await this.readValidationInput(lease, input);
+      let packagePath = input;
+      let outputName: string | undefined;
+      if (raw) {
+        packagePath = path.join(tmp, 'package.zip');
+        const converted = await runImportWorker<{ courseCode: string }>('raw', {
+          rawPath: input, outPath: packagePath, courseCode: await this.nextTempCourseCode(),
+        });
+        outputName = `${converted.courseCode}.lgcourse.zip`;
+      }
+      const outDir = path.join(tmp, 'files');
+      await fs.mkdir(outDir, { recursive: true });
+      const result = await runImportWorker<{ manifest: PackageManifest; report: PackageValidationReport; files: string[] }>(
+        'inspect', { packagePath, outDir, config: this.config },
       );
+      const failed = result.report.errors.length > 0;
+      const attemptPrefix = `validation/${lease.lockedBy}`;
+      const manifestKey = this.storage.stagingKey(lease.id, `${attemptPrefix}/__manifest.json`);
+      if (!failed) {
+        await this.writePackageStaging(lease, this.storage.stagingKey(lease.id, attemptPrefix), async () => {
+          for (const name of result.files) {
+            const bytes = await fs.readFile(path.join(outDir, name));
+            await this.storage.putStaging(this.storage.stagingKey(lease.id, `${attemptPrefix}/${name}`), bytes);
+          }
+          await this.storage.putStaging(manifestKey, Buffer.from(JSON.stringify(result.manifest)));
+        });
+      }
+      const packageReceipt = raw ? await this.hashPackageFile(packagePath) : receipt;
+      await this.prisma.coursePackageJob.updateMany({
+        where: owned,
+        data: { ...releaseImportLease, status: failed ? 'FAILED' : 'AWAITING_CONFIRM',
+          stage: 'VALIDATED', nextAttemptAt: failed ? new Date() : null, progress: 100,
+          ...(outputName ? { sourceFileName: outputName } : {}), ...encodeJobByteTotal(packageReceipt.bytes),
+          storageKey: failed ? lease.storageKey : manifestKey, packageHash: packageReceipt.hash,
+          manifest: result.manifest as unknown as Prisma.InputJsonValue,
+          report: { errors: result.report.errors, warnings: result.report.warnings } as unknown as Prisma.InputJsonValue,
+          error: result.report.errors[0]?.message ?? null },
+      });
+    } catch (error) {
+      await this.prisma.coursePackageJob.updateMany({
+        where: owned,
+        data: { ...releaseImportLease, status: 'FAILED', stage: 'FAILED', nextAttemptAt: new Date(), progress: 100,
+          error: error instanceof Error ? error.message : 'Package validation failed' },
+      });
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+      if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
     }
-    await this.storage.putStaging(
-      this.storage.stagingKey(jobId, '__manifest.json'),
-      Buffer.from(JSON.stringify(manifest)),
-    );
+    return true;
+  }
+
+  private async readValidationInput(lease: ValidationLease, file: string) {
+    const total = jobDeclaredBytes(lease);
+    const input = lease.storageKey;
+    const handle = await fs.open(file, 'w');
+    const digest = createHash('sha256');
+    try {
+      const count = input ? 1 : this.chunkCountFor(total);
+      for (let i = 0; i < count; i++) {
+        const bytes = await this.storage.getStaging(input ?? this.rawChunkKey(lease.id, i));
+        digest.update(bytes);
+        await handle.writeFile(bytes);
+      }
+      if ((await handle.stat()).size !== total) throw new Error('Package size does not match the upload.');
+    } finally {
+      await handle.close();
+    }
+    const hash = digest.digest('hex');
+    if (input && lease.packageHash && lease.packageHash !== hash) throw new Error('Package checksum does not match the upload.');
+    return { bytes: total, hash };
+  }
+
+  private async hashPackageFile(file: string) {
+    const handle = await fs.open(file, 'r');
+    const digest = createHash('sha256');
+    let bytes = 0;
+    try {
+      for await (const chunk of handle.createReadStream()) {
+        digest.update(chunk);
+        bytes += chunk.length;
+      }
+    } finally {
+      await handle.close();
+    }
+    return { bytes, hash: digest.digest('hex') };
+  }
+
+  private extractedFileKey(job: Pick<CoursePackageJob, 'id' | 'storageKey'>, name: string) {
+    const manifest = job.storageKey;
+    if (manifest?.startsWith(`${job.id}/validation/`) && manifest.endsWith('/__manifest.json')) {
+      return `${path.posix.dirname(manifest)}/${name}`;
+    }
+    return this.storage.stagingKey(job.id, name);
   }
 
   /** Admin-only Sandbox recovery entry point for an already validated import. */
@@ -986,9 +946,7 @@ export class PackageJobsService {
     actorEmployeeId: string | null,
     recoverInvalidLive = false,
   ) {
-    const job = await this.prisma.coursePackageJob.findUnique({
-      where: { id: jobId },
-    });
+    const job = await this.readImportOutcome(jobId);
     if (!job)
       throw new PackageError('PACKAGE_JOB_NOT_FOUND', 404, 'Job not found.');
 
@@ -1009,11 +967,31 @@ export class PackageJobsService {
     // 先条件认领（AWAITING_CONFIRM → IMPORTING），再读 staging manifest：
     // 双击或两人同时确认时只有一个请求能往下走；另一个明确得到 409 PACKAGE_CONFLICT，
     // 不会两个都因为"包已不在"而报错，更不会把同一个包导入两次。
-    const claimed = await this.prisma.coursePackageJob.updateMany({
-      where: { id: jobId, status: 'AWAITING_CONFIRM' },
-      data: { status: 'IMPORTING', progress: 0 },
-    });
-    if (claimed.count === 0) {
+    const owned: ImportClaim = { id: jobId, kind: 'IMPORT', status: 'IMPORTING', lockedBy: randomUUID() };
+    const claimedAt = new Date();
+    let claimed: number;
+    try {
+      ({ count: claimed } = await this.prisma.coursePackageJob.updateMany({
+        where: { id: jobId, kind: owned.kind, status: 'AWAITING_CONFIRM' },
+        data: {
+          status: owned.status,
+          lockedBy: owned.lockedBy,
+          lockedAt: claimedAt,
+          heartbeatAt: claimedAt,
+          progress: 0,
+        },
+      }));
+    } catch (error) {
+      // The claim can commit before its reply is lost. Only the caller
+      // whose attempt owns the row can apply its confirmation options.
+      const current = await this.prisma.coursePackageJob.findUnique({
+        where: { id: jobId },
+        select: { kind: true, status: true, lockedBy: true },
+      }).catch(() => null);
+      if (current?.kind !== owned.kind || current.status !== owned.status || current.lockedBy !== owned.lockedBy) throw error;
+      claimed = 1;
+    }
+    if (claimed === 0) {
       const current = await this.prisma.coursePackageJob.findUnique({
         where: { id: jobId },
         select: { status: true },
@@ -1024,6 +1002,27 @@ export class PackageJobsService {
         `Import job is already being processed (status=${current?.status ?? job.status}).`,
       );
     }
+    const heartbeat = this.keepImportAlive(owned);
+    try {
+      return await this.confirmClaimedImport(job, owned, { ...request, onConflict }, actorEmployeeId, recoverInvalidLive);
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+    }
+  }
+
+  private async confirmClaimedImport(
+    job: CoursePackageJob,
+    owned: ImportClaim,
+    request: {
+      onConflict: 'ABORT' | 'CREATE_NEW_COURSE' | 'NEW_VERSION';
+      reassignCodes?: boolean;
+      overwriteDraft?: boolean;
+    },
+    actorEmployeeId: string | null,
+    recoverInvalidLive: boolean,
+  ) {
+    const jobId = job.id;
+    const onConflict = request.onConflict;
     // 认领后在真正写库前发现"不该继续"（包丢失/冲突/已上线）时，把作业放回
     // AWAITING_CONFIRM，用户才能换冲突策略、取消或重新上传。
     let claimReleased = false;
@@ -1032,8 +1031,8 @@ export class PackageJobsService {
       claimReleased = true;
       await this.prisma.coursePackageJob
         .updateMany({
-          where: { id: jobId, status: 'IMPORTING' },
-          data: { status: 'AWAITING_CONFIRM', progress: job.progress ?? 100 },
+          where: owned,
+          data: { ...releaseImportLease, status: 'AWAITING_CONFIRM', progress: job.progress ?? 100 },
         })
         .catch(() => undefined);
     };
@@ -1042,7 +1041,7 @@ export class PackageJobsService {
     let manifest: PackageManifest;
     try {
       const manifestBytes = await this.storage.getStaging(
-        this.storage.stagingKey(jobId, '__manifest.json'),
+        this.extractedFileKey(job, '__manifest.json'),
       );
       manifest = JSON.parse(manifestBytes.toString('utf8')) as PackageManifest;
     } catch {
@@ -1142,8 +1141,50 @@ export class PackageJobsService {
         );
       }
     }
+    const currentReport = (job.report as JobReport | null) ?? { errors: [], warnings: [] };
+    const pendingMediaKeys: string[] = [];
+    const receipt: ImportJob = {
+      draftOnly: !job.courseId && !recoverInvalidLive,
+      reserveMedia: async (storageKey) => {
+        pendingMediaKeys.push(storageKey);
+        await this.prisma.coursePackageJob.update({
+          where: owned,
+          data: { report: { ...currentReport, pendingMediaKeys } as unknown as Prisma.InputJsonValue },
+        });
+      },
+      commit: async (tx, result) => {
+        const warningKeys = new Set(
+          (currentReport.warnings ?? []).map(
+            (warning) => `${warning.code}|${warning.path ?? ''}`,
+          ),
+        );
+        const report: JobReport = {
+          errors: currentReport.errors ?? [],
+          warnings: [...(currentReport.warnings ?? [])],
+        };
+        for (const warning of result.warnings ?? []) {
+          const key = `${warning.code}|${warning.path ?? ''}`;
+          if (warningKeys.has(key)) continue;
+          warningKeys.add(key);
+          report.warnings.push(warning);
+        }
+        await tx.coursePackageJob.update({
+          where: owned,
+          data: {
+            ...releaseImportLease,
+            status: 'READY',
+            progress: 100,
+            courseId: result.courseId,
+            stage: 'COMMITTED',
+            nextAttemptAt: new Date(),
+            report: report as unknown as Prisma.InputJsonValue,
+          },
+        });
+      },
+    };
+    let courseId: string;
     try {
-      const files = await this.loadStagingFiles(jobId, manifest);
+      const files = await this.loadStagingFiles(job, manifest);
       const result = targetCourseId
         ? await this.importer.importIntoExistingCourse(
             targetCourseId,
@@ -1152,46 +1193,49 @@ export class PackageJobsService {
             actorEmployeeId,
             job.sourceFileName,
             recoverInvalidLive,
+            receipt,
           )
-        : await this.importer.importPackage(manifest, files, {
-            onConflict,
-            reassignCodes: request.reassignCodes ?? false,
-            actorEmployeeId,
-            sourceFileName: job.sourceFileName,
-          });
-      const courseId = result.courseId;
-      // 把导入阶段产生的 warning（如视频时长探测失败）并入作业报告
-      const currentReport = (job.report as JobReport | null) ?? {
-        errors: [],
-        warnings: [],
-      };
-      const warningKeys = new Set(
-        (currentReport.warnings ?? []).map(
-          (warning) => `${warning.code}|${warning.path ?? ''}`,
-        ),
-      );
-      const report: JobReport = {
-        errors: currentReport.errors ?? [],
-        warnings: [...(currentReport.warnings ?? [])],
-      };
-      for (const warning of result.warnings ?? []) {
-        const key = `${warning.code}|${warning.path ?? ''}`;
-        if (warningKeys.has(key)) continue;
-        warningKeys.add(key);
-        report.warnings.push(warning);
-      }
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
-        data: {
-          status: 'READY',
-          progress: 100,
-          courseId,
-          stage: 'COMMITTED',
-          report: report as unknown as Prisma.InputJsonValue,
-        },
+        : await this.importer.importPackage(
+            manifest,
+            files,
+            {
+              onConflict,
+              reassignCodes: request.reassignCodes ?? false,
+              actorEmployeeId,
+              sourceFileName: job.sourceFileName,
+            },
+            receipt,
+          );
+      courseId = result.courseId;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Import failed';
+      const failed = await this.prisma.coursePackageJob.updateMany({
+        where: owned,
+        data: { ...releaseImportLease, status: 'FAILED', error: message, nextAttemptAt: new Date() },
       });
-      await this.storage.clearStagingPrefix(jobId);
-      // 导入完成后在目标环境重新创建 Stripe 产品/价格（失败不阻断导入�?
+      // A committed receipt is authoritative even after a connection error.
+      const saved = failed.count
+        ? null
+        : await this.prisma.coursePackageJob.findUnique({
+            where: { id: jobId },
+            select: { status: true, stage: true, courseId: true },
+          });
+      if (
+        saved?.status !== 'READY' ||
+        saved.stage !== 'COMMITTED' ||
+        !saved.courseId
+      ) {
+        if (error instanceof ImportError)
+          throw new PackageError(error.code, error.status, message);
+        throw new PackageError('INTERNAL_ERROR', 500, message);
+      }
+      courseId = saved.courseId;
+    }
+
+    await this.cleanupPackageStorage({ ...job, status: 'READY', stage: 'COMMITTED' }).catch(() => {
+      this.logger.warn(`Staging cleanup failed for committed import ${jobId}`);
+    });
+    try {
       const plans = await this.prisma.coursePlan.findMany({
         where: { courseId, active: true },
         select: { id: true },
@@ -1201,30 +1245,148 @@ export class PackageJobsService {
           this.pricing.syncPlan(courseId, plan.id).catch(() => undefined),
         ),
       );
-      return { jobId, status: 'READY', courseId };
-    } catch (error) {
-      const code = error instanceof ImportError ? error.code : 'INTERNAL_ERROR';
-      const status = error instanceof ImportError ? error.status : 500;
-      const message = error instanceof Error ? error.message : 'Import failed';
-      await this.prisma.coursePackageJob.update({
-        where: { id: jobId },
-        data: { status: 'FAILED', error: message },
+    } catch {
+      this.logger.warn(
+        'Post-import plan lookup failed for committed import ' + jobId,
+      );
+    }
+    return { jobId, status: 'READY', courseId };
+  }
+
+  private keepImportAlive(owned: ImportClaim | { id: string; kind: 'IMPORT'; status: 'VALIDATING'; stage: ValidationStage; lockedBy: string }) {
+    if (!this.config.jobStaleMs) return;
+    let refreshing = false;
+    const timer = setInterval(() => {
+      if (refreshing) return;
+      refreshing = true;
+      void this.prisma.coursePackageJob.updateMany({
+        where: owned,
+        data: { heartbeatAt: new Date() },
+      }).then(({ count }) => {
+        if (!count) clearInterval(timer);
+      }).catch(() => {
+        this.logger.warn(`Import ${owned.id} lease refresh failed`);
+      }).finally(() => { refreshing = false; });
+    }, Math.max(1, Math.floor(this.config.jobStaleMs / 3)));
+    timer.unref?.();
+    return timer;
+  }
+
+  /** Recover lease-proven jobs and terminal storage even when nobody opens their status. */
+  async reconcilePackageJobs() {
+    const now = new Date();
+    const expiredBefore = new Date(now.getTime() - this.config.jobStaleMs);
+    const staged = [{ storageKey: { not: null } }, { nextAttemptAt: { not: null } }] satisfies Prisma.CoursePackageJobWhereInput[];
+    const candidates = await this.prisma.coursePackageJob.findMany({
+      where: {
+        AND: [
+          { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+          { OR: [
+            { kind: 'IMPORT', status: 'IMPORTING', lockedBy: { not: null }, heartbeatAt: { lt: expiredBefore } },
+            { kind: 'IMPORT', status: 'READY', stage: 'COMMITTED', OR: staged },
+            { status: { in: ['FAILED', 'CANCELLED'] }, OR: [...staged,
+              { kind: 'IMPORT', report: { path: ['pendingMediaKeys'], array_contains: [] } }] },
+          ] },
+        ],
+      },
+      select: packageLifecycleFields,
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      take: 4,
+    });
+    for (const job of candidates) {
+      // A failed storage call remains due for another attempt, without keeping
+      // unrelated jobs behind the same broken object on every pass.
+      const retryAt = new Date(now.getTime() + Math.max(30_000, this.config.jobPollMs));
+      if (job.status === 'IMPORTING') {
+        if (!await this.expireImportLease(job, expiredBefore, retryAt)) continue;
+        await this.cleanupPackageStorage({ ...job, status: 'FAILED', stage: 'INTERRUPTED' }).catch(() => {
+          this.logger.warn(`Interrupted import ${job.id} needs storage cleanup`);
+        });
+        continue;
+      }
+      const reserved = await this.prisma.coursePackageJob.updateMany({
+        where: { id: job.id, kind: job.kind, status: job.status, stage: job.stage, nextAttemptAt: job.nextAttemptAt },
+        data: { nextAttemptAt: retryAt },
       });
-      throw new PackageError(code, status, message);
+      if (!reserved.count) continue;
+      await this.cleanupPackageStorage(job).catch(() => {
+        this.logger.warn(`Course package ${job.id} needs storage cleanup`);
+      });
     }
   }
 
+  private async expireImportLease(job: PackageLifecycleJob, expiredBefore: Date, retryAt: Date) {
+    if (job.kind !== 'IMPORT' || job.status !== 'IMPORTING' || !job.lockedBy || !job.heartbeatAt ||
+      job.heartbeatAt >= expiredBefore) return false;
+    const expired = await this.prisma.coursePackageJob.updateMany({
+      where: { id: job.id, kind: 'IMPORT', status: 'IMPORTING', lockedBy: job.lockedBy,
+        heartbeatAt: { lt: expiredBefore } },
+      data: { ...releaseImportLease, status: 'FAILED', stage: 'INTERRUPTED', nextAttemptAt: retryAt,
+        error: 'Import was interrupted. Check the current draft before starting a new import.' },
+    });
+    return expired.count > 0;
+  }
+
+  private pendingImportMedia(job: PackageLifecycleJob) {
+    const report = job.report as ImportReport | null;
+    return job.kind === 'IMPORT' && (job.status === 'FAILED' || job.status === 'CANCELLED') &&
+      Array.isArray(report?.pendingMediaKeys) ? report.pendingMediaKeys : [];
+  }
+
+  private async cleanupPackageStorage(job: PackageLifecycleJob) {
+    if (job.status !== 'FAILED' && job.status !== 'CANCELLED' &&
+      !(job.kind === 'IMPORT' && job.status === 'READY' && job.stage === 'COMMITTED')) return;
+    // Once the job is terminal, no new write can register. Read before the
+    // sweep: an unresolved earlier PUT might land after this deletion.
+    const outstanding = job.kind === 'IMPORT' && await hasUnsettledPackageStaging(this.prisma, job.id);
+    const keys = this.pendingImportMedia(job);
+    if (keys.length) {
+      const referenced = await this.prisma.courseMediaAsset.findMany({
+        where: { storageKey: { in: keys } }, select: { storageKey: true },
+      });
+      const protectedKeys = new Set(referenced.map((asset) => asset.storageKey));
+      for (const key of keys) if (!protectedKeys.has(key)) await this.storage.removeMedia(key);
+    }
+    await this.storage.clearStagingPrefix(job.id);
+    const report = job.report as ImportReport | null;
+    const hasMediaLedger = job.kind === 'IMPORT' && (job.status === 'FAILED' || job.status === 'CANCELLED') &&
+      Array.isArray(report?.pendingMediaKeys);
+    await this.prisma.coursePackageJob.updateMany({
+      where: { id: job.id, kind: job.kind, status: job.status, stage: job.stage },
+      data: { storageKey: null, nextAttemptAt: outstanding ? new Date(Date.now() + Math.max(30_000, this.config.jobStaleMs)) : null, ...(hasMediaLedger ? { report: {
+        errors: report?.errors ?? [], warnings: report?.warnings ?? [],
+      } as unknown as Prisma.InputJsonValue } : {}) },
+    });
+  }
+
+  private async readImportOutcome(jobId: string) {
+    const where = { id: jobId };
+    let job = await this.prisma.coursePackageJob.findUnique({ where });
+    if (job?.kind !== 'IMPORT') return job;
+    const now = new Date();
+    const expiredBefore = new Date(now.getTime() - this.config.jobStaleMs);
+    if (job.status === 'IMPORTING' && job.heartbeatAt && job.heartbeatAt < expiredBefore) {
+      await this.expireImportLease(job, expiredBefore, now);
+      job = await this.prisma.coursePackageJob.findUnique({ where });
+    }
+    if (job && ((job.status === 'READY' && job.stage === 'COMMITTED') || job.status === 'FAILED' ||
+      job.status === 'CANCELLED') && (job.storageKey || job.nextAttemptAt || this.pendingImportMedia(job).length)) {
+      await this.cleanupPackageStorage(job).catch(() => {
+        this.logger.warn(`Course package ${jobId} needs storage cleanup`);
+      });
+    }
+    return job;
+  }
+
   private async loadStagingFiles(
-    jobId: string,
+    job: Pick<CoursePackageJob, 'id' | 'storageKey'>,
     manifest: PackageManifest,
   ): Promise<Map<string, Buffer>> {
     const files = new Map<string, Buffer>();
     for (const [, path] of collectMediaRefs(manifest.course)) files.set(path, Buffer.alloc(0));
     for (const rel of [...files.keys()]) {
       try {
-        const bytes = await this.storage.getStaging(
-          this.storage.stagingKey(jobId, rel),
-        );
+        const bytes = await this.storage.getStaging(this.extractedFileKey(job, rel));
         files.set(rel, bytes);
       } catch {
         // 缺失由导入阶段报 PACKAGE_MEDIA_INVALID
@@ -1242,7 +1404,7 @@ export class PackageJobsService {
     // 条件取消：与"确认导入"同时发生时，已开始导入的任务不会被标成已取消、删掉暂存文�?
     const cancelled = await this.prisma.coursePackageJob.updateMany({
       where: { id: jobId, status: { notIn: ['READY', 'IMPORTING'] } },
-      data: { status: 'CANCELLED', cancelRequested: true },
+      data: { ...releaseImportLease, status: 'CANCELLED', cancelRequested: true, nextAttemptAt: new Date() },
     });
     if (cancelled.count === 0) {
       throw new PackageError(
@@ -1251,25 +1413,29 @@ export class PackageJobsService {
         'Job cannot be cancelled.',
       );
     }
-    await this.storage.clearStagingPrefix(jobId);
+    await this.cleanupPackageStorage({ ...job, status: 'CANCELLED' });
     return { jobId, status: 'CANCELLED' };
   }
 
   async getJob(jobId: string): Promise<JobView> {
-    const job = await this.prisma.coursePackageJob.findUnique({
-      where: { id: jobId },
-    });
+    const job = await this.readImportOutcome(jobId);
     if (!job)
       throw new PackageError('PACKAGE_JOB_NOT_FOUND', 404, 'Job not found.');
     const manifest = job.manifest as PackageManifest | null;
     const report = job.report as JobReport | null;
+    // An old importer could write the draft before saving the job result.
+    // Age cannot distinguish that commit from a genuinely abandoned attempt.
+    const legacyOutcomeUnknown = job.kind === 'IMPORT' && job.status === 'IMPORTING' && !job.heartbeatAt &&
+      job.updatedAt?.getTime() < Date.now() - this.config.jobStaleMs;
     return {
       jobId: job.id,
       kind: job.kind,
       status: job.status,
       stage: job.stage,
       progress: job.progress ?? 0,
-      error: job.error,
+      error: legacyOutcomeUnknown
+        ? 'The outcome of this older import is unknown. Check the course draft and import history before starting another import.'
+        : job.error,
       courseId: job.courseId,
       sourceVersionId: job.sourceVersionId,
       fileLabel: job.fileLabel,
@@ -1285,7 +1451,7 @@ export class PackageJobsService {
         : null,
       conflicts: job.conflicts,
       conflict: await this.detectCourseCodeConflict(job, manifest),
-      report: report ?? { errors: [], warnings: [] },
+      report: { errors: report?.errors ?? [], warnings: report?.warnings ?? [] },
     };
   }
 

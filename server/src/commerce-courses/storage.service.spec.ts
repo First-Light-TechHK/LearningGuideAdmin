@@ -192,3 +192,22 @@ describe('Sandbox staging cleanup safety', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 });
+
+
+it('clears only the exact course package staging directory in object storage', async () => {
+  const service = new CourseStorageService(config({ mediaBucket: 'test', stagingBucket: 'stage', stagingPrefix: 'packages/' }));
+  const driver = (service as unknown as { staging: { client: { send: (command: { input: unknown }) => Promise<unknown> } } }).staging;
+  const objects = new Set(['packages/job/file.zip', 'packages/job-neighbour/file.zip']);
+  const send = jest.spyOn(driver.client, 'send').mockImplementation(async ({ input }) => {
+    const request = input as { Prefix?: string; Delete?: { Objects: { Key: string }[] } };
+    if (request.Prefix) {
+      return { Contents: [...objects].filter((key) => key.startsWith(request.Prefix!)).map((Key) => ({ Key })) };
+    }
+    for (const { Key } of request.Delete?.Objects ?? []) objects.delete(Key);
+    return {};
+  });
+  await service.clearStagingPrefix('job');
+  expect([...objects]).toEqual(['packages/job-neighbour/file.zip']);
+  await expect(service.clearStagingPrefix('')).rejects.toThrow('Invalid job directory');
+  expect(send).toHaveBeenCalledTimes(2);
+});

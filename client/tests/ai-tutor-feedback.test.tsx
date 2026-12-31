@@ -24,6 +24,12 @@ test('filters combine course, reporter type, mode and status without changing so
   assert.notEqual(feedbackSource.list()[0].feedback, 'edited')
 })
 
+test('assessment feedback has its own filter while retaining Socratic message mode', () => {
+  const rows = [{ ...feedbackSource.list()[0], scenario: 'assessment' as const }]
+  assert.equal(filterFeedback(rows, { ...emptyFeedbackFilters, mode: 'ASSESSMENT' }).length, 1)
+  assert.equal(filterFeedback(rows, { ...emptyFeedbackFilters, mode: 'SOCRATIC' }).length, 0)
+})
+
 test('search covers original question, answer, suggested answer, reporter and feedback', () => {
   for (const [search, expected] of [[' SHARK ', 'DEMO-001'], ['initial condition', 'DEMO-005'], ['Compare', 'DEMO-006'], ['not-present', 'none'], ['Student Demo 1842', 'DEMO-002'], ['compatible units', 'DEMO-006'], ['Inspect the two components', 'DEMO-001']]) {
     const ids = filter({ search }).map((r) => r.id)
@@ -42,7 +48,7 @@ test('rolling date window includes cutoff, excludes future, invalid dates and ol
 })
 
 function openPage(locale = 'en-GB') {
-  return render(<MemoryRouter initialEntries={[`/${locale}/ai-tutor`]}><Routes><Route path="/:locale/ai-tutor" element={<AITutorFeedback />} /></Routes></MemoryRouter>)
+  return render(<MemoryRouter initialEntries={[`/${locale}/ai-tutor`]}><Routes><Route path="/:locale/ai-tutor" element={<AITutorFeedback demo />} /></Routes></MemoryRouter>)
 }
 
 test('page paginates, resets page on search, shows empty state and restores records', () => {
@@ -79,7 +85,7 @@ test('course, type and status selectors combine in the rendered list', () => {
   openPage()
   for (const [name, label] of [['Course', 'Modelling Life'], ['Type', 'Student'], ['Status', 'New']]) {
     fireEvent.mouseDown(screen.getByRole('combobox', { name }))
-    fireEvent.click(screen.getByText(label, { selector: '.ant-select-item-option-content' }))
+    fireEvent.click(screen.getByText(label, { selector: '.ant-select-item-option-content > span' }))
   }
   assert.ok(screen.getByText('Feedback records (1)'))
   assert.ok(screen.getByText('DEMO-002'))
@@ -92,7 +98,7 @@ test('workspace tab switch preserves Tutor state and Feedback filters without re
   let initCalls = 0, cancelCalls = 0
   useAiStore.setState({ init: async (ownerId) => { initCalls++; useAiStore.setState({ ownerId }) }, cancel: () => { cancelCalls++ } })
   try {
-    render(<AntApp><MemoryRouter initialEntries={['/en-GB/ai-tutor']}><Routes><Route path="/:locale" element={<ShellRoute />}><Route path="ai-tutor" element={<WorkspaceAccessProvider menu="aiTutor"><AITutorWorkspace /></WorkspaceAccessProvider>} /></Route></Routes></MemoryRouter></AntApp>)
+    render(<AntApp><MemoryRouter initialEntries={['/en-GB/ai-tutor']}><Routes><Route path="/:locale" element={<ShellRoute />}><Route path="ai-tutor" element={<WorkspaceAccessProvider menu="aiTutor"><AITutorWorkspace demo /></WorkspaceAccessProvider>} /></Route></Routes></MemoryRouter></AntApp>)
     await waitFor(() => assert.equal(initCalls, 1))
     act(() => useAiStore.setState({ form: { ...initial.form, systemPrompt: 'unsaved draft' }, messages: [{ role: 'user', content: 'keep my chat', createdAt: '2026-11-13T00:00:00Z' }] }))
     fireEvent.click(screen.getByRole('tab', { name: 'Feedback' }))
@@ -106,6 +112,10 @@ test('workspace tab switch preserves Tutor state and Feedback filters without re
     fireEvent.click(screen.getByRole('tab', { name: 'Feedback' }))
     assert.ok(screen.getByText('Feedback records (1)'))
     assert.ok(screen.getByText('DEMO-002'))
+    fireEvent.click(screen.getByRole('tab', { name: 'AI Tutor' }))
+    assert.equal(screen.queryByRole('button', { name: 'Assessment lab' }), null)
+    fireEvent.click(screen.getByRole('button', { name: 'AI Testing' }))
+    assert.ok(await screen.findByRole('tab', { name: 'Excel batch test' }))
   } finally {
     cleanup()
     server.restore()

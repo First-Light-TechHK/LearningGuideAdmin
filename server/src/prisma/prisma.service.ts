@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 
 /**
@@ -9,15 +9,15 @@ import { PrismaClient } from '@prisma/client';
 @Injectable()
 export class PrismaService
   extends PrismaClient
-  implements OnModuleInit, OnModuleDestroy
+  implements OnModuleInit, OnApplicationShutdown
 {
   /** 模块初始化时建立数据库连接 */
   async onModuleInit(): Promise<void> {
     await this.$connect();
   }
 
-  /** 模块销毁时释放连接 */
-  async onModuleDestroy(): Promise<void> {
+  /** HTTP 和后台任务排空后才释放连接。 */
+  async onApplicationShutdown(): Promise<void> {
     await this.$disconnect();
   }
 }

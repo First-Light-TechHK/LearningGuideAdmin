@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import JSZip from 'jszip';
@@ -351,6 +351,163 @@ describe('Course package learning-point identity (e2e)', () => {
       expect(triggers).toEqual([{ videoSegmentId: 'second', timeSeconds: 37, exhibit: { code: 'E01' } }]);
     }
   }, 60_000);
+
+  it('keeps bilingual inline H1 titles and learning anchors from text import through manual reorder and publish', async () => {
+    const suffix = randomBytes(4).toString('hex');
+    const manifest = v1Manifest('E2E-H1-' + suffix, 'e2e-h1-' + suffix);
+    const en = [
+      [`<b>Intro</b>duction`, 'Introduction'],
+      [`A <em>&amp;</em> B`, 'A & B'],
+      [`<span>3.14</span> radians`, '3.14 radians'],
+      [`An <strong>actual</strong> space`, 'An actual space'],
+      [`Last`, 'Last'],
+    ];
+    const zh = [
+      [`中<em>文</em>标题`, '中文标题'],
+      [`读<span>者</span>`, '读者'],
+      [`3.14 弧度`, '3.14 弧度'],
+      [`四 <strong>有空格</strong>`, '四 有空格'],
+      [`结尾`, '结尾'],
+    ];
+    const localizedText = (entries: string[][], prefix: string) => ({
+      title: 'Five points',
+      description: 'Lesson description',
+      text: {
+        html: entries.map(([html], index) =>
+          '<h1>' + html + '</h1><p>Body ' + (index + 1) + '</p><h2>Details</h2>',
+        ).join(''),
+        learningPoints: entries.map(([, heading], index) => ({
+          code: prefix + (index + 1), heading, level: 1,
+        })),
+      },
+    });
+    const enText = localizedText(en, 'T');
+    const zhText = localizedText(zh, 'Z');
+    manifest.course.learningMode = 'TEXT_ONLY';
+    manifest.course.learningLanguages = ['en-GB', 'zh-CN'];
+    manifest.course.trial.lessons[0].textCutoffLearningPoint = 'T3';
+    const { videoCutoffSeconds: _videoCutoff, ...textTrial } = manifest.course.trial.lessons[0];
+    const bundle = {
+      ...manifest,
+      course: {
+        ...manifest.course,
+        trial: { enabled: true, lessons: [textTrial] },
+        lessons: [{
+          ...manifest.course.lessons[0],
+          localized: { 'en-GB': enText, 'zh-CN': zhText },
+        }],
+      },
+    };
+    const zip = new JSZip().file('manifest.json', JSON.stringify(bundle));
+    const uploaded = await uploadPackage(await zip.generateAsync({ type: 'nodebuffer' }), {
+      fileName: 'headings.lgcourse.zip',
+    });
+    const job = uploaded.body.data;
+    expect(job.report.errors).toEqual([]);
+    expect(job.status).toBe('AWAITING_CONFIRM');
+    const imported = await confirmImport(job.jobId, 'CREATE_NEW_COURSE');
+    expect(imported).toMatchObject({ status: 200, body: { data: { status: 'READY', courseId: expect.any(String) } } });
+    const courseId = imported.body.data!.courseId!;
+    fixtures.track(courseId);
+    const courseUrl = '/api/backoffice/courses/' + courseId;
+    const lesson = await prisma.lesson.findFirstOrThrow({ where: { courseId, code: 'L001' } });
+    const readRows = (language: string) => prisma.learningPoint.findMany({
+      where: { lessonId: lesson.id, language, source: 'TEXT' },
+      orderBy: { sortOrder: 'asc' },
+      select: { id: true, code: true, title: true, anchorHeading: true, sortOrder: true },
+    });
+    const readText = (language: string) => prisma.lessonLocalization.findUniqueOrThrow({
+      where: { lessonId_language: { lessonId: lesson.id, language } },
+      select: { textHtml: true, textLearningPoints: true },
+    });
+    const enRows = await readRows('en-GB');
+    const zhRows = await readRows('zh-CN');
+    for (const [rows, source] of [[enRows, enText], [zhRows, zhText]] as const) {
+      expect(rows.map(({ code, title, anchorHeading }) => [code, title, anchorHeading]))
+        .toEqual(source.text.learningPoints.map(({ code, heading }) => [code, heading, heading]));
+    }
+    // Import binds only headings whose inline markup changes their identity.
+    const importedEn = enText.text.html.replace('<h1><b>Intro</b>duction', '<h1 data-lp="T1"><b>Intro</b>duction');
+    const importedZh = zhText.text.html
+      .replace('<h1>中<em>文</em>标题', '<h1 data-lp="Z1">中<em>文</em>标题')
+      .replace('<h1>读<span>者</span>', '<h1 data-lp="Z2">读<span>者</span>');
+    const zhBefore = await readText('zh-CN');
+    expect(zhBefore).toEqual({ textHtml: importedZh, textLearningPoints: zhText.text.learningPoints });
+    const enBefore = await readText('en-GB');
+    expect(enBefore).toEqual({ textHtml: importedEn, textLearningPoints: enText.text.learningPoints });
+
+    const save = async (textHtml: string) => {
+      const { revision } = await prisma.commerceCourse.findUniqueOrThrow({
+        where: { id: courseId }, select: { revision: true },
+      });
+      const result: SuccessResponse<{ accepted: { textHtml: string } }> = await agent
+        .put(courseUrl + '/lessons/' + lesson.id + '/study')
+        .set('If-Match', '"r' + revision + '"')
+        .send({ language: 'en-GB', requestId: randomUUID(), patch: { textHtml } })
+        .expect(200);
+      return result.body.data.accepted.textHtml;
+    };
+    const stamped = await save(enBefore.textHtml!);
+    // Exact saved bodies, number prefixes, literal spaces and inline elements must survive.
+    let position = 0;
+    expect(stamped).toBe(enText.text.html.replace(/<h1>/g, () => '<h1 data-lp="T' + (++position) + '">'));
+    const segments = stamped.match(/<h1\b[\s\S]*?(?=<h1\b|$)/g)!;
+    expect(segments).toHaveLength(5);
+    const order = [4, 0, 2, 1, 3];
+    const reordered = order.map((index) => segments[index]).join('');
+    expect(await save(reordered)).toBe(reordered);
+    const after = await readRows('en-GB');
+    expect(after).toEqual(order.map((index, sortOrder) => ({ ...enRows[index], sortOrder })));
+    expect(await readText('en-GB')).toEqual({
+      textHtml: reordered,
+      textLearningPoints: order.map((index) => enText.text.learningPoints[index]),
+    });
+    expect(await readRows('zh-CN')).toEqual(zhRows);
+    expect(await readText('zh-CN')).toEqual(zhBefore);
+
+    await completeCourseForPublish(courseId);
+    const published: SuccessResponse<{ versionId: string }> = await agent
+      .post(courseUrl + '/publish').send({ notifyLearners: false }).expect(200);
+    await agent.post(courseUrl + '/live-status').send({ status: 'ONLINE', reason: 'Fixture' }).expect(200);
+    type LessonText = { textCutoffCode: string; contents: Array<{ id: string; title: string; html: string; previewHtml: string }> };
+    const response: SuccessResponse<{
+      publishedVersionId: string;
+      sections: Array<{ lessons: Array<{ mediaByLanguage: Record<string, LessonText> }> }>;
+    }> = await agent.get('/api/portal/v1/courses/' + courseId).expect(200);
+    expect(response.body.data.publishedVersionId).toBe(published.body.data.versionId);
+    const { mediaByLanguage } = response.body.data.sections[0].lessons[0];
+    for (const [language, rows, html] of [
+      ['en-GB', after, reordered],
+      ['zh-CN', zhRows, importedZh],
+    ] as const) {
+      const content = mediaByLanguage[language];
+      const expectedSegments = html.match(/<h1\b[\s\S]*?(?=<h1\b|$)/g)!;
+      expect(content.textCutoffCode).toBe(rows[2].code);
+      const targets = new Map(content.contents.map(point => [point.id, point.html]));
+      const indices = language === 'en-GB' ? order : [0, 1, 2, 3, 4];
+      const source = language === 'en-GB' ? en : zh;
+      const prefix = language === 'en-GB' ? 'T' : 'Z';
+      indices.forEach((original, index) => {
+        const code = prefix + (original + 1);
+        const target = 'L001-text-' + code;
+        const hasAnchor = language === 'en-GB' || original < 2;
+        const heading = hasAnchor ? '<h1 data-lp="' + code + '">' : '<h1>';
+        const body = '<p>Body ' + (original + 1) + '</p><h2>Details</h2>';
+        expect(content.contents[index].id).toBe(target);
+        expect(targets.get(target)).toBe(heading + source[original][0] + '</h1>' + body);
+      });
+      expect(content.contents).toHaveLength(5);
+      expect(content.contents.map(({ id }) => id)).toHaveLength(new Set(content.contents.map(({ id }) => id)).size);
+      content.contents.forEach((point, index) => {
+        expect(point).toMatchObject({
+          id: 'L001-text-' + rows[index].code,
+          title: rows[index].title,
+          html: expectedSegments[index],
+          previewHtml: index <= 2 ? expectedSegments[index] : '',
+        });
+      });
+    }
+  });
 
   it('imports a video+text package sharing code 1.1, keeps both rows, binds the text cut-off to the TEXT row, and round-trips through export', async () => {
     const suffix = randomBytes(4).toString('hex');

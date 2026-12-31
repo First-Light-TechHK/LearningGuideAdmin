@@ -164,6 +164,15 @@ describe('route ordering against the SPA fallback', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('never returns a successful HTML document for missing static assets', async () => {
+    for (const file of ['old.js', 'old.css', 'old.woff2']) {
+      const response = await fetch(`${base}/assets/${file}`);
+      expect(response.status).toBe(404);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      expect(await response.text()).toBe('');
+    }
+  });
+
   it('answers /version.json as JSON rather than with the SPA document', async () => {
     const response = await fetch(`${base}/version.json`);
     expect(response.status).toBe(200);

@@ -23,6 +23,9 @@ export async function writeLessonFields(
     textHtml === undefined
   )
     return;
+  const text = textHtml === undefined
+    ? undefined
+    : await syncTextPointsInTx(tx, lessonId, language, textHtml);
   await tx.lessonLocalization.upsert({
     where: { lessonId_language: { lessonId, language } },
     create: {
@@ -30,17 +33,17 @@ export async function writeLessonFields(
       language,
       title: title ?? '',
       description: description ?? null,
-      textHtml: textHtml ?? null,
+      textHtml: null,
+      ...text,
     },
     update: {
       ...(title !== undefined ? { title } : {}),
       ...(description !== undefined ? { description } : {}),
-      ...(textHtml !== undefined ? { textHtml } : {}),
+      ...text,
     },
   });
 
-  if (textHtml !== undefined)
-    return syncTextPointsInTx(tx, lessonId, language, textHtml);
+  return text?.textHtml;
 }
 
 export async function writeStudyReadings(
@@ -58,14 +61,13 @@ export async function writeStudyReadings(
       lessonListVersion(lessonId, existing),
     );
   }
-  const existingIds = new Set(existing.map((row) => row.id));
+  const existingById = new Map(existing.map((row) => [row.id, row]));
   const taken = new Set<string>();
   const found = rows.map((row) => {
-    if (!row.id || !existingIds.has(row.id) || taken.has(row.id)) {
-      return null;
-    }
-    taken.add(row.id);
-    return row.id;
+    const prior = row.id ? existingById.get(row.id) : undefined;
+    if (!prior || taken.has(prior.id)) return undefined;
+    taken.add(prior.id);
+    return prior;
   });
   const stale = existing
     .filter((row) => !taken.has(row.id))
@@ -93,10 +95,29 @@ export async function writeStudyReadings(
       whyRecommended: row.whyRecommended,
       sortOrder: index,
     };
-    const id = found[index];
-    const saved = id
-      ? await tx.recommendedReading.update({ where: { id }, data })
-      : await tx.recommendedReading.create({ data: { lessonId, ...data } });
+    const prior = found[index];
+    let saved: { id: string };
+    if (!prior) {
+      saved = await tx.recommendedReading.create({
+        data: { lessonId, ...data },
+        select: { id: true },
+      });
+    } else if (
+      prior.language !== data.language ||
+      prior.type !== data.type ||
+      prior.title !== data.title ||
+      prior.author !== data.author ||
+      prior.whyRecommended !== data.whyRecommended ||
+      prior.sortOrder !== data.sortOrder
+    ) {
+      saved = await tx.recommendedReading.update({
+        where: { id: prior.id },
+        data,
+        select: { id: true },
+      });
+    } else {
+      saved = prior;
+    }
     readings.push({
       id: saved.id,
       type: row.type,

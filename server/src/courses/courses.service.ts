@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { forEditing } from '../pages/edit-stamp';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
@@ -52,7 +53,7 @@ export class CoursesService {
               )
             ).get(course.commerceCourse?.id ?? '') ?? null,
         }
-      : view;
+      : { ...view, pages: view.pages.map(forEditing) };
   }
 
   private async archiveReasons(ids: string[]) {

@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import { NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -13,6 +14,15 @@ import { draftContentHash, versionContentHash } from './content-hash';
  */
 
 export type CourseTx = Prisma.TransactionClient;
+
+/** Called with the course locked. Preserve the working form and publication history.
+ * Restoring eligibility must not re-enable a previous Discovery Banner. */
+export async function disablePublishedDiscoveryBanner(tx: CourseTx, courseId: string) {
+  await tx.discoveryBanner.updateMany({
+    where: { publishedCourseId: courseId, publishedEnabled: true },
+    data: { publishedEnabled: false },
+  });
+}
 
 /** 草稿和线上版本内容一致时的状态：No draft，来源（导入/恢复）也一并清掉。 */
 export const CLEARED_DRAFT = {
@@ -95,8 +105,9 @@ export async function runCourseWrite<T>(
   write: (tx: CourseTx) => Promise<T>,
   legacyRevision: LegacyRevision = draftRevision(null, null),
   edit?: LegacyLessonEdit | { hasChanges: (result: T) => boolean },
+  projected = false,
 ): Promise<T> {
-  const { result, onCommit } = await prisma.$transaction(
+  const { result, onCommit } = await courseMutation(prisma, courseId,
     async (tx) => {
       // Imports may accept no rows. Check the condition and hold the same
       // course lock throughout, but advance only for a non-empty import.
@@ -115,7 +126,7 @@ export async function runCourseWrite<T>(
       await markDraftChanged(tx, courseId);
       return { result, onCommit };
     },
-    { timeout: 60_000 },
+    { timeout: 60_000, trialPointsOnly: !projected },
   );
   onCommit();
   return result;

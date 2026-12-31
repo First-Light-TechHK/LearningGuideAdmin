@@ -26,6 +26,7 @@ const draft = {
 function setup(files?: FilesService) {
   const tx = {
     $executeRaw: jest.fn(),
+    $queryRaw: jest.fn(),
     course: { findUnique: jest.fn().mockResolvedValue({ id: 'c' }) },
     tutorTeachingCard: {
       findMany: jest.fn().mockResolvedValue([]),
@@ -46,13 +47,20 @@ function setup(files?: FilesService) {
 
 describe('reference document import', () => {
   it('retains the staged Word equation through save and name edits and removes it when the formula changes', async () => {
+    let row: {token:string; owner:string; course:string; equation:unknown} | undefined;
     const files = new FilesService(
       {} as never,
       {
+        $executeRaw: (_sql: unknown, token:string, course:string, owner:string, _assets:unknown, json:string) => {
+          row = {token, course, owner, equation: (JSON.parse(json) as unknown[])[0]};
+        },
+        $queryRaw: () => { row = undefined; return [{assets:[]}]; },
         course: { findUniqueOrThrow: () => Promise.resolve({ id: 'c' }) },
       } as never,
     );
     const { service, tx } = setup(files);
+    tx.$queryRaw.mockImplementation((_sql: unknown, _indices: string, course:string, owner:string) =>
+      row && row.owner === owner && row.course === course ? [{...row, idx:0}] : []);
     const buffer = await Packer.toBuffer(
       new Document({
         sections: [
@@ -168,9 +176,8 @@ describe('reference document import', () => {
     ];
     expect(referenceWordMath(edited.data.draft)).toBeUndefined();
     await files.finishReferencePreview('c', preview.token!, 'editor');
-    expect(() =>
-      files.previewWordMath('c', 'editor', preview.token!, 0, payload.value),
-    ).toThrow('TEACHING_REFERENCE_DOCUMENT_INVALID');
+    await expect(service.importReferences('c', [item], false, 'editor'))
+      .rejects.toThrow('TEACHING_REFERENCE_DOCUMENT_INVALID');
   });
 
   it('creates up to 500 formulas using one active-reference lookup and rejects oversized batches', async () => {

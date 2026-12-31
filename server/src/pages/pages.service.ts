@@ -4,7 +4,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Page } from '@prisma/client';
+import { forEditing } from './edit-stamp';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockCourseRow } from '../prisma/course-lock';
 import { CreatePageDto } from './dto/create-page.dto';
@@ -17,26 +18,38 @@ export class PagesService {
 
   /** 在指定 Course 下创建 Page；courseId 不存在时 404（2026-10-16 扁平化：原 lessonId → courseId） */
   async create(courseId: string, dto: CreatePageDto) {
-    const course = await this.prisma.course.findUnique({
-      where: { id: courseId },
-      select: { id: true },
-    });
-    if (!course) {
-      throw new NotFoundException('所属课程不存在');
-    }
-    const sortOrder =
-      dto.sortOrder ?? (await this.prisma.page.count({ where: { courseId } }));
     try {
-      return await this.prisma.page.create({
-        data: {
-          ...(dto.requestId && { id: dto.requestId }),
-          courseId,
-          title: dto.title,
-          contentMd: dto.contentMd,
-          sectionTags: dto.sectionTags,
-          sortOrder,
-        },
+      const created = await this.prisma.$transaction(async (tx) => {
+        // Keep the tail lookup and insert together. Deleting a page leaves gaps.
+        await lockCourseRow(tx, courseId);
+        const course = await tx.course.findUnique({
+          where: { id: courseId },
+          select: { id: true },
+        });
+        if (!course) throw new NotFoundException('所属课程不存在');
+
+        let sortOrder = dto.sortOrder;
+        if (sortOrder == null) {
+          const { _max } = await tx.page.aggregate({
+            where: { courseId },
+            _max: { sortOrder: true },
+          });
+          // A retry of the last possible append still has to return its page.
+          if (_max.sortOrder === 2147483647) return null;
+          sortOrder = (_max.sortOrder ?? -1) + 1;
+        }
+        return tx.page.create({
+          data: {
+            ...(dto.requestId && { id: dto.requestId }),
+            courseId,
+            title: dto.title,
+            contentMd: dto.contentMd,
+            sectionTags: dto.sectionTags,
+            sortOrder,
+          },
+        });
       });
+      if (created) return created;
     } catch (error) {
       if (
         !dto.requestId ||
@@ -44,18 +57,28 @@ export class PagesService {
         error.code !== 'P2002'
       )
         throw error;
-      const page = await this.prisma.page.findUnique({
-        where: { id: dto.requestId },
-      });
-      if (
-        !page ||
-        page.courseId !== courseId ||
-        page.title !== dto.title ||
-        page.contentMd !== dto.contentMd
-      )
-        throw new ConflictException('页面创建请求已被使用');
-      return page;
     }
+
+    // Read after the transaction: a unique violation aborts it on PostgreSQL.
+    const page =
+      dto.requestId &&
+      (await this.prisma.page.findUnique({
+        where: { id: dto.requestId },
+      }));
+    if (!page)
+      throw new ConflictException('无法在末尾添加页面，请重新排序后重试');
+    if (
+      page.courseId !== courseId ||
+      forEditing(page).editStamp !==
+        forEditing({
+          ...page,
+          title: dto.title,
+          contentMd: dto.contentMd,
+          sectionTags: dto.sectionTags ?? null,
+        }).editStamp
+    )
+      throw new ConflictException('页面创建请求已被使用');
+    return page;
   }
 
   /** 单个 Page，含 contentMd、sectionTags（§5.1.2） */
@@ -64,28 +87,49 @@ export class PagesService {
     if (!page) {
       throw new NotFoundException('页面不存在');
     }
-    return page;
+    return forEditing(page);
   }
 
-  async update(id: string, dto: UpdatePageDto, stamp?: string) {
-    if (stamp !== undefined) {
-      return this.prisma.$transaction(async (tx) => {
-        const page = await tx.page.findUniqueOrThrow({
-          where: { id },
-          select: { courseId: true },
-        });
-        await lockCourseRow(tx, page.courseId);
-        const course = await tx.course.findUniqueOrThrow({
-          where: { id: page.courseId },
-          select: { updatedAt: true },
-        });
-        if (course.updatedAt.toISOString() !== stamp)
-          throw new ConflictException('工作区版本已变化，请重新加载后编辑');
-        return tx.page.update({ where: { id }, data: dto });
-      });
+  async update(
+    id: string,
+    dto: UpdatePageDto,
+    stamp?: string,
+    pageStamp?: string,
+  ) {
+    if (!pageStamp || !/^[0-9a-f]{64}$/.test(pageStamp)) {
+      throw new ConflictException('页面已被修改，请重新加载后编辑');
     }
-    await this.ensureExists(id);
-    return this.prisma.page.update({ where: { id }, data: dto });
+
+    return this.prisma.$transaction(async (tx) => {
+      const page = await tx.page.findUnique({
+        where: { id },
+        select: { courseId: true },
+      });
+      if (!page) throw new NotFoundException('页面不存在');
+      await lockCourseRow(tx, page.courseId);
+      const [row] = await tx.$queryRaw<(Page & { workspaceStamp: Date })[]>`
+        SELECT p.*, c."updatedAt" AS "workspaceStamp"
+          FROM "Page" p JOIN "Course" c ON c.id = p."courseId"
+         WHERE p.id = ${id} AND p."courseId" = ${page.courseId}
+           FOR UPDATE OF p`;
+      if (!row) throw new NotFoundException('页面不存在');
+      const { workspaceStamp, ...current } = row;
+      if (stamp !== undefined && workspaceStamp.toISOString() !== stamp)
+        throw new ConflictException('工作区版本已变化，请重新加载后编辑');
+
+      const original = forEditing(current);
+      if (pageStamp !== original.editStamp) {
+        // Confirm a replay of the visible value without another write.
+        if (
+          (dto.sortOrder === undefined || dto.sortOrder === current.sortOrder) &&
+          forEditing({ ...current, ...dto }).editStamp === original.editStamp
+        )
+          return original;
+        throw new ConflictException('页面已被修改，请重新加载后编辑');
+      }
+
+      return forEditing(await tx.page.update({ where: { id }, data: dto }));
+    });
   }
 
   /**
@@ -94,37 +138,50 @@ export class PagesService {
    * 事务内按数组下标重写 sortOrder，保证一次拖拽原子生效。
    */
   async reorder(courseId: string, orderedIds: string[]) {
-    const course = await this.prisma.course.findUnique({
-      where: { id: courseId },
-      select: { id: true },
+    return this.prisma.$transaction(async (tx) => {
+      await lockCourseRow(tx, courseId);
+      const course = await tx.course.findUnique({
+        where: { id: courseId },
+        select: { id: true },
+      });
+      if (!course) throw new NotFoundException('所属课程不存在');
+      const pages = await tx.page.findMany({
+        where: { courseId },
+        select: { id: true },
+      });
+      const existing = new Set(pages.map((p) => p.id));
+      const isCompletePermutation =
+        orderedIds.length === existing.size &&
+        new Set(orderedIds).size === existing.size &&
+        orderedIds.every((id) => existing.has(id));
+      if (!isCompletePermutation) {
+        throw new BadRequestException('排序列表必须为该课程全部页面的完整排列');
+      }
+      await tx.$executeRaw`
+        UPDATE "Page" AS page
+        SET "sortOrder" = (requested.position - 1)::integer
+        FROM unnest(${orderedIds}::text[]) WITH ORDINALITY
+          AS requested(id, position)
+        WHERE page."courseId" = ${courseId} AND page.id = requested.id
+          AND page."sortOrder" IS DISTINCT FROM (requested.position - 1)::integer`;
+      return { orderedIds };
     });
-    if (!course) {
-      throw new NotFoundException('所属课程不存在');
-    }
-    const pages = await this.prisma.page.findMany({
-      where: { courseId },
-      select: { id: true },
-    });
-    const existing = new Set(pages.map((p) => p.id));
-    const isCompletePermutation =
-      orderedIds.length === existing.size &&
-      new Set(orderedIds).size === orderedIds.length &&
-      orderedIds.every((id) => existing.has(id));
-    if (!isCompletePermutation) {
-      throw new BadRequestException('排序列表必须为该课程全部页面的完整排列');
-    }
-    await this.prisma.$transaction(
-      orderedIds.map((id, index) =>
-        this.prisma.page.update({ where: { id }, data: { sortOrder: index } }),
-      ),
-    );
-    return { orderedIds };
   }
 
   async remove(id: string) {
-    await this.ensureExists(id);
-    await this.prisma.page.delete({ where: { id } });
-    return { id };
+    return this.prisma.$transaction(async (tx) => {
+      const page = await tx.page.findUnique({
+        where: { id },
+        select: { courseId: true },
+      });
+      if (!page) throw new NotFoundException('页面不存在');
+      await lockCourseRow(tx, page.courseId);
+      const { count } = await tx.page.deleteMany({
+        where: { id, courseId: page.courseId },
+      });
+      if (!count) throw new NotFoundException('页面不存在');
+      return { id };
+    });
   }
 
   async clearCoursePages(courseId: string, expectedPageIds: string[]) {
@@ -158,15 +215,5 @@ export class PagesService {
       }
       return { deletedPageIds };
     });
-  }
-
-  private async ensureExists(id: string): Promise<void> {
-    const exists = await this.prisma.page.findUnique({
-      where: { id },
-      select: { id: true },
-    });
-    if (!exists) {
-      throw new NotFoundException('页面不存在');
-    }
   }
 }

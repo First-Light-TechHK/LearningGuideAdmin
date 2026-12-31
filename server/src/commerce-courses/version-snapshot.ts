@@ -14,7 +14,13 @@ import {
   lessonNumber,
 } from './code-allocator';
 import { changeCourseCode, parseLearningLanguages } from './course-info';
+import {
+  effectiveLessonNumber,
+  retiredLessonCode,
+  temporaryLessonCode,
+} from './lesson-numbering';
 import { defaultLanguageRows, defaultLanguageTest } from './lesson-tests';
+import { lockSnapshotCourseware } from './courseware-lifecycle';
 import type {
   CompletenessInput,
   ContentLesson,
@@ -81,7 +87,10 @@ export function snapshotCategoryId(
 export interface SnapshotLesson {
   id: string;
   code: string;
+  /** Retain the original learner content IDs when a display code changes. */
+  contentIdPrefix?: string;
   sortOrder: number;
+  courseware?: Prisma.JsonValue;
   localizations: Array<{
     language: string;
     title: string;
@@ -143,6 +152,7 @@ export interface SnapshotLesson {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
     scenario: string;
     referenceAnswer: string | null;
@@ -158,6 +168,101 @@ export type SnapshotUnderstanding = Pick<SnapshotLesson, 'questions' | 'applicat
 export function snapshotUnderstanding(lesson: SnapshotLesson, language: string, defaultLanguage: string): SnapshotUnderstanding {
   const definition = language === defaultLanguage ? lesson : lesson.understandingByLanguage?.[language];
   return { questions: definition?.questions ?? [], applicationTest: definition?.applicationTest ?? null };
+}
+
+/** Definitions to try when a language omits a test or has no valid questions. */
+export function snapshotUnderstandingCandidates(
+  lesson: SnapshotLesson,
+  language: string,
+  defaultLanguage: string,
+  fallback = 'en-GB',
+): Array<{ language: string; understanding: SnapshotUnderstanding }> {
+  return [...new Set([language, defaultLanguage, fallback])].map((candidate) => ({
+    language: candidate,
+    understanding: snapshotUnderstanding(lesson, candidate, defaultLanguage),
+  }));
+}
+
+/** Raw first-authored fallback for callers that do not validate question content. */
+export function snapshotUnderstandingWithFallback(
+  lesson: SnapshotLesson,
+  language: string,
+  defaultLanguage: string,
+  fallback = 'en-GB',
+): SnapshotUnderstanding {
+  let questions: SnapshotUnderstanding['questions'] = [];
+  let applicationTest: SnapshotUnderstanding['applicationTest'] = null;
+  for (const candidate of snapshotUnderstandingCandidates(lesson, language, defaultLanguage, fallback)) {
+    if (!questions.length && candidate.understanding.questions.length) {
+      questions = candidate.understanding.questions;
+    }
+    if (!applicationTest && candidate.understanding.applicationTest) {
+      applicationTest = candidate.understanding.applicationTest;
+    }
+    if (questions.length && applicationTest) break;
+  }
+  return { questions, applicationTest };
+}
+
+/** A restored identity must identify exactly one lesson and one prefix. */
+function restoredLessonPrefixes(snapshot: VersionSnapshot) {
+  const byId = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const lesson of snapshot.course.lessons) {
+    const prefix = lesson?.contentIdPrefix || lesson?.code;
+    if (
+      !lesson?.id ||
+      typeof prefix !== 'string' ||
+      !prefix ||
+      byId.has(lesson.id) ||
+      seen.has(prefix)
+    )
+      return;
+    byId.set(lesson.id, prefix);
+    seen.add(prefix);
+  }
+  return byId;
+}
+
+/**
+ * Pin existing content IDs to the same lesson row, not its position. Older
+ * releases used the display code directly. Only the new snapshot is updated,
+ * leaving the draft, content fingerprint and previous releases untouched.
+ */
+export function retainPublishedContentIds(
+  next: VersionSnapshot,
+  previous: VersionSnapshot,
+  restored?: VersionSnapshot,
+) {
+  const prefixes = new Map<string, string>();
+  for (const lesson of previous.course.lessons) {
+    if (!lesson?.id || !lesson.code) continue;
+    prefixes.set(lesson.id, lesson.contentIdPrefix || lesson.code);
+  }
+  const reserved = new Set(prefixes.values());
+  // A lesson may have been archived for an entire release. Existing live
+  // identities always have priority over any older restored display code.
+  const historical = restored && restoredLessonPrefixes(restored);
+  if (historical) {
+    for (const { id } of next.course.lessons) {
+      const prefix = historical.get(id);
+      if (!prefix || prefixes.has(id) || reserved.has(prefix)) continue;
+      prefixes.set(id, prefix);
+      reserved.add(prefix);
+    }
+  }
+  for (const lesson of next.course.lessons) {
+    let prefix = prefixes.get(lesson.id);
+    if (!prefix) {
+      // Once there is a release, a number may have belonged to a lesson
+      // removed several versions ago. Never give new rows that old identity.
+      prefix = `lesson-${lesson.id}`;
+      let suffix = 0;
+      while (reserved.has(prefix)) prefix = `lesson-${lesson.id}-${++suffix}`;
+    }
+    reserved.add(prefix);
+    if (prefix !== lesson.code) lesson.contentIdPrefix = prefix;
+  }
 }
 
 export async function captureVersionSnapshot(
@@ -221,6 +326,9 @@ export async function captureVersionSnapshot(
         return {
           id: lesson.id,
           code: lesson.code,
+          ...(lesson.courseware && Object.keys(lesson.courseware).length
+            ? { courseware: lesson.courseware }
+            : {}),
           sortOrder: lesson.sortOrder,
           localizations: lesson.localizations.map((loc) => ({
             language: loc.language,
@@ -360,18 +468,19 @@ async function versionExhibitIds(
   const claimed = new Map<string, { lessonId: string; code: string }>();
   const result = new Map<string, Map<string, string>>();
   for (const lesson of lessons) {
-    if (lessonIds.get(lesson.code) !== lesson.id) invalidExhibitIdentity();
+    const resolvedLessonId = lessonIds.get(lesson.code);
+    if (resolvedLessonId !== lesson.id) invalidExhibitIdentity();
     const ids = new Map<string, string>();
-    result.set(lesson.id, ids);
+    result.set(resolvedLessonId, ids);
     const codes = new Set(lesson.exhibits.map((entry) => entry.code));
     const claim = (id: string, code: string) => {
       const previous = claimed.get(id);
       if (
         !codes.has(code) ||
         (ids.has(code) && ids.get(code) !== id) ||
-        (previous && (previous.lessonId !== lesson.id || previous.code !== code))
+        (previous && (previous.lessonId !== resolvedLessonId || previous.code !== code))
       ) invalidExhibitIdentity();
-      claimed.set(id, { lessonId: lesson.id, code });
+      claimed.set(id, { lessonId: resolvedLessonId, code });
       ids.set(code, id);
     };
     for (const exhibit of lesson.exhibits) {
@@ -413,6 +522,7 @@ export async function applyVersionSnapshotInTx(
   snapshot: VersionSnapshot,
   source: 'package' | 'version' = 'package',
 ): Promise<void> {
+  await lockSnapshotCourseware(tx, snapshot.course.lessons);
   const course = await tx.commerceCourse.findUnique({
     where: { id: courseId },
     select: {
@@ -444,8 +554,11 @@ export async function applyVersionSnapshotInTx(
 
   const existingLessons = await tx.lesson.findMany({
     where: { courseId },
-    select: { id: true, code: true },
+    select: { id: true, code: true, sortOrder: true },
   });
+  const existingById = new Map(
+    existingLessons.map((lesson) => [lesson.id, lesson]),
+  );
   // Learning-point IDs are regenerated below. Preserve only references that
   // can be resolved unambiguously within this course, lesson and language.
   const trialRows = await tx.trialSetting.findMany({ where: { courseId } });
@@ -472,9 +585,15 @@ export async function applyVersionSnapshotInTx(
             where: { id: course.liveVersionId }, select: { courseId: true, snapshotData: true },
           }) : null;
           const liveSnapshot = live?.courseId === courseId && isVersionSnapshot(live.snapshotData) ? live.snapshotData : null;
-          const lessonCode = existingLessons.find(lesson => lesson.id === trial.lessonId)?.code;
-          const matches = liveSnapshot?.course.lessons.filter(lesson => lesson.code === lessonCode)
-            .flatMap(lesson => lesson.learningPoints.filter(point => point.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)) ?? [];
+          // Display codes can move to a different lesson before restore.
+          // Only the same course's lesson UUID can carry a confirmed cutoff.
+          const owners = existingById.has(trial.lessonId)
+            ? liveSnapshot?.course.lessons.filter(lesson => lesson?.id === trial.lessonId)
+            : undefined;
+          const matches = owners?.length === 1 && Array.isArray(owners[0].learningPoints)
+            ? owners[0].learningPoints.filter(point =>
+                point?.source === 'TEXT' && point.language === language && point.code === trial.confirmedTextCutoffCode)
+            : [];
           if (matches.length !== 1) {
             saved[language] = { ...saved[language], textLpCode: null };
             await tx.trialSetting.update({ where: { id: trial.id }, data: { status: 'RE_CONFIRM' } });
@@ -499,12 +618,63 @@ export async function applyVersionSnapshotInTx(
   const idByCode = new Map(
     existingLessons.map((lesson) => [lesson.code, lesson.id]),
   );
+  const lessonNumberById = new Map(
+    existingLessons.map((lesson) => [lesson.id, effectiveLessonNumber(lesson)]),
+  );
+  // Resolve snapshot lessons to existing rows by stable UUID first, then by
+  // the public code. Renumbering or changing the Course ID keeps the UUID but
+  // changes the code, while packages can reuse a code with a new snapshot id.
+  const resolvedLessons = snapshot.course.lessons.map((lesson) => ({
+    lesson,
+    lessonId: existingById.has(lesson.id)
+      ? lesson.id
+      : (idByCode.get(lesson.code) ?? lesson.id),
+  }));
+  const lessonIdsBySnapshotCode = new Map(
+    resolvedLessons.map(({ lesson, lessonId }) => [lesson.code, lessonId]),
+  );
   const retainedExhibits = source === 'version'
-    ? await versionExhibitIds(tx, courseId, snapshot.course.lessons, idByCode)
+    ? await versionExhibitIds(
+        tx,
+        courseId,
+        snapshot.course.lessons,
+        lessonIdsBySnapshotCode,
+      )
     : undefined;
   const snapshotCodes = new Set(
     snapshot.course.lessons.map((lesson) => lesson.code),
   );
+
+  // Free every code that will be rewritten or that currently occupies another
+  // snapshot lesson's target code before upserts run. Non-conflicting
+  // restores skip this entirely (no writes when nothing moves).
+  const targetOwner = new Map<string, string>();
+  for (const { lesson, lessonId } of resolvedLessons) {
+    if (!targetOwner.has(lesson.code)) targetOwner.set(lesson.code, lessonId);
+  }
+  const placeholderIds = new Set<string>();
+  for (const { lesson, lessonId } of resolvedLessons) {
+    const row = existingById.get(lessonId);
+    if (row && row.code !== lesson.code) placeholderIds.add(row.id);
+  }
+  for (const row of existingLessons) {
+    const owner = targetOwner.get(row.code);
+    if (owner && owner !== row.id) placeholderIds.add(row.id);
+  }
+  if (placeholderIds.size > 0) {
+    const used = new Set([
+      ...existingLessons.map((lesson) => lesson.code),
+      ...snapshotCodes,
+    ]);
+    for (const id of placeholderIds) {
+      const placeholder = temporaryLessonCode(id, used);
+      used.add(placeholder);
+      await tx.lesson.update({
+        where: { id },
+        data: { code: placeholder },
+      });
+    }
+  }
 
   await tx.lesson.updateMany({
     where: {
@@ -555,8 +725,7 @@ export async function applyVersionSnapshotInTx(
     });
   }
 
-  for (const lesson of snapshot.course.lessons) {
-    const lessonId = idByCode.get(lesson.code) ?? lesson.id;
+  for (const { lesson, lessonId } of resolvedLessons) {
     await tx.lesson.upsert({
       where: { id: lessonId },
       create: {
@@ -564,11 +733,13 @@ export async function applyVersionSnapshotInTx(
         courseId,
         code: lesson.code,
         sortOrder: lesson.sortOrder,
+        courseware: lesson.courseware ?? {},
       },
       update: {
         code: lesson.code,
         sortOrder: lesson.sortOrder,
         archivedAt: null,
+        courseware: lesson.courseware ?? {},
       },
     });
 
@@ -735,6 +906,29 @@ export async function applyVersionSnapshotInTx(
           enabled: applicationTest.enabled,
         },
       });
+    }
+  }
+
+  // Lessons moved aside for a snapshot lesson that is not part of this
+  // snapshot end up archived. Give them a stable retired code that keeps
+  // their original Lesson Number instead of leaving ~tmp-<uuid> behind.
+  const resolvedLessonIds = new Set(
+    resolvedLessons.map(({ lessonId }) => lessonId),
+  );
+  const retiredIds = [...placeholderIds].filter(
+    (id) => !resolvedLessonIds.has(id),
+  );
+  if (retiredIds.length > 0) {
+    const used = new Set<string>([
+      ...snapshotCodes,
+      ...existingLessons
+        .filter((lesson) => !placeholderIds.has(lesson.id))
+        .map((lesson) => lesson.code),
+    ]);
+    for (const id of retiredIds) {
+      const code = retiredLessonCode(id, lessonNumberById.get(id) ?? 0, used);
+      used.add(code);
+      await tx.lesson.update({ where: { id }, data: { code } });
     }
   }
 }

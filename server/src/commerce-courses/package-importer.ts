@@ -1,5 +1,8 @@
+import { courseMutation } from './course-sync';
 import { professorCredit, localizedProfessorName } from './course-credits';
 import { overviewProblem } from './course-overview';
+import { bindImportedHeadings } from './text-structure';
+import { packageTextIssues } from './package-text';
 import { Injectable, Inject } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
@@ -14,6 +17,7 @@ import type {
 } from './contracts/manifest';
 import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
 import { deliveryIssue } from './lesson-delivery';
+import { questionTestData } from './application-questions';
 import { imageSources } from './inline-images';
 import { invalidPackageImage, packageImageDigest } from './package-images';
 import { CourseStorageService } from './storage.service';
@@ -29,6 +33,7 @@ import { probeVideoDurationSeconds } from './media-duration';
 export { probeVideoDurationSeconds } from './media-duration';
 import { applyVersionSnapshotInTx, type SnapshotUnderstanding, type VersionSnapshot } from './version-snapshot';
 import { HISTORY_ACTIONS } from './publishing.service';
+import { disablePublishedDiscoveryBanner } from './course-write';
 
 export interface ImportOptions {
   onConflict: 'ABORT' | 'CREATE_NEW_COURSE' | 'NEW_VERSION';
@@ -224,13 +229,7 @@ export function importedUnderstanding(lesson: Pick<PackageLesson, 'knowledgeTest
       sortOrder: index, enabled: true,
     })),
     applicationTest: lesson.applicationTest
-      ? {
-          ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
-          scenario: lesson.applicationTest.scenario,
-          referenceAnswer: lesson.applicationTest.referenceAnswer ?? null,
-          assessmentCriteria: lesson.applicationTest.assessmentCriteria ?? null,
-          enabled: lesson.applicationTest.enabled,
-        }
+      ? questionTestData(lesson.applicationTest)
       : null,
   };
 }
@@ -257,11 +256,15 @@ function importedVideoFields(loc: PackageLessonLocalization, media: ReadonlyMap<
 }
 
 
-/** Staged packages can be confirmed after a deployment changed the limit. */
-function assertOverviewLimits(manifest: PackageManifest) {
+/** Recheck staged packages before either write path, even after a deployment. */
+function assertPackageContent(manifest: PackageManifest) {
   for (const [language, copy] of Object.entries(manifest.course.localized)) {
     const problem = overviewProblem(copy?.overview, language);
     if (problem) throw new ImportError(problem.code, 422, problem.message);
+  }
+  for (const lesson of manifest.course.lessons ?? []) {
+    const issue = packageTextIssues(lesson).find((item) => item.level === 'error');
+    if (issue) throw new ImportError(issue.code, 422, issue.message);
   }
 }
 
@@ -269,6 +272,15 @@ export interface PackageImportResult {
   courseId: string;
   /** 导入报告里追加的 warning（例如视频时长探测失败）。 */
   warnings: PackageValidationIssue[];
+}
+
+export interface ImportJob {
+  draftOnly?: boolean;
+  reserveMedia?(storageKey: string): Promise<void>;
+  commit(
+    tx: Prisma.TransactionClient,
+    result: PackageImportResult,
+  ): Promise<void>;
 }
 
 /**
@@ -287,8 +299,9 @@ export class PackageImporter {
     manifest: PackageManifest,
     files: Map<string, Buffer>,
     options: ImportOptions,
+    job?: ImportJob,
   ): Promise<PackageImportResult> {
-    assertOverviewLimits(manifest);
+    assertPackageContent(manifest);
     const { course } = manifest;
 
     // 冲突检测：Course ID（课程身份）与 slug（URL 标识）要分开判断。
@@ -331,46 +344,35 @@ export class PackageImporter {
     const courseId = randomUUID();
     // Rewriting package image references must not affect a retry of the same input.
     manifest = structuredClone(manifest);
-    const mediaKeyMap = new Map<string, ImportedMediaMeta>();
-
-    // 1) 媒体转存（视频顺手按 mvhd 探测时长；探测失败只产生 warning）
-    let warnings: PackageValidationIssue[];
     try {
-      warnings = await this.transferMedia(
+      return await this.commitDraft(
         courseId,
         manifest,
         files,
-        mediaKeyMap,
+        job,
+        async (tx, media) => {
+          const categoryId = await this.resolveCategory(course.category, tx);
+          await this.writeCourse(
+            tx,
+            courseId,
+            { targetCode, targetSlug, categoryId },
+            manifest,
+            media,
+          );
+        },
       );
     } catch (error) {
-      await this.rollbackMedia(courseId, mediaKeyMap);
-      throw error;
-    }
-
-    // 2) DB 写入
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        // Keep newly created categories in the same transaction as the imported course.
-        const categoryId = await this.resolveCategory(course.category, tx);
-        await this.writeCourse(
-          tx,
-          courseId,
-          { targetCode, targetSlug, categoryId },
-          manifest,
-          mediaKeyMap,
-        );
-      });
-    } catch (error) {
-      await this.rollbackMedia(courseId, mediaKeyMap);
-      if (error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === 'P2002' && Array.isArray(error.meta?.target) &&
-          error.meta.target.length === 1 && error.meta.target[0] === 'code') {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002' &&
+        Array.isArray(error.meta?.target) &&
+        error.meta.target.length === 1 &&
+        error.meta.target[0] === 'code'
+      ) {
         throw reservedCourseCode(targetCode);
       }
       throw error;
     }
-
-    return { courseId, warnings };
   }
 
   /**
@@ -384,8 +386,9 @@ export class PackageImporter {
     actorEmployeeId: string | null,
     sourceFileName?: string | null,
     recoverInvalidLive = false,
+    job?: ImportJob,
   ): Promise<PackageImportResult> {
-    assertOverviewLimits(manifest);
+    assertPackageContent(manifest);
     const existing = await this.prisma.commerceCourse.findUnique({
       where: { id: courseId },
       select: { id: true, code: true, archivedAt: true },
@@ -396,188 +399,230 @@ export class PackageImporter {
 
     // Rewriting package image references must not affect a retry of the same input.
     manifest = structuredClone(manifest);
-    const mediaKeyMap = new Map<string, ImportedMediaMeta>();
-    let warnings: PackageValidationIssue[];
-    try {
-      warnings = await this.transferMedia(
-        courseId,
-        manifest,
-        files,
-        mediaKeyMap,
-      );
-      // 媒体资产必须先落库，applyVersionSnapshot 才能写入视频/展品外键。
-      await this.createMediaRows(courseId, mediaKeyMap);
-    } catch (error) {
-      await this.rollbackMedia(courseId, mediaKeyMap);
-      throw error;
-    }
-
-    try {
-      await this.prisma.$transaction(
-        async (tx) => {
-          const lockedCourse = await tx.$queryRaw<
-            Array<{ archivedAt: Date | null; code: string }>
-          >`
-          SELECT "archivedAt", code FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
-        `;
-          if (!lockedCourse[0] || lockedCourse[0].archivedAt)
-            throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
-          requireCurrentCourseCode(manifest.course.code, lockedCourse[0].code);
-          if (recoverInvalidLive)
-            await assertRecoverableLivePointer(tx, courseId);
-          const categoryId = await this.resolveCategory(
-            manifest.course.category,
-            tx,
-          );
-          const snapshot = this.snapshotFromPackage(
-            manifest,
-            categoryId,
-            mediaKeyMap,
-          );
-          await applyVersionSnapshotInTx(tx, courseId, snapshot);
-          await tx.commerceCourse.update({
-            where: { id: courseId },
-            data: {
-              hasDraft: true,
-              ...(recoverInvalidLive
-                ? { liveVersionId: null, liveStatus: 'OFFLINE' as const }
-                : {}),
-              lifecycleStatus: 'WORKING',
-              // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
-              revision: { increment: 1 },
-              revisionBy: null,
-              trialEnabled: Boolean(manifest.course.trial?.enabled),
-              draftSourceType: 'IMPORT',
-              draftSourceEnvironment: manifest.source.environment ?? null,
-              draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
-            },
-          });
-
-          // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
-          const actualLessons = await tx.lesson.findMany({
-            where: { courseId, archivedAt: null },
-            select: { id: true, code: true },
-          });
-          const lessonIdByCode = new Map(
-            actualLessons.map((lesson) => [lesson.code, lesson.id]),
-          );
-          const lessonCodeById = new Map(
-            actualLessons.map((lesson) => [lesson.id, lesson.code]),
-          );
-          // 学习点身份 = (lesson, language, source, code)：同一编号在 VIDEO / TEXT 下各有一行，
-          // 试看的文本截止点只能落到 TEXT 行（包规范 §4.2、§14），不能落到同编号的 VIDEO 行。
-          const learningPoints = await tx.learningPoint.findMany({
-            where: { lesson: { courseId } },
-            select: {
-              id: true,
-              lessonId: true,
-              language: true,
-              code: true,
-              source: true,
-            },
-          });
-          const lpIdByKey = new Map<string, string>();
-          const textPoints: Array<{
-            lessonCode: string;
+    return this.commitDraft(
+      courseId,
+      manifest,
+      files,
+      job,
+      async (tx, mediaKeyMap) => {
+        const lockedCourse = await tx.$queryRaw<
+          Array<{
+            archivedAt: Date | null;
+            liveVersionId: string | null;
             code: string;
-            id: string;
-          }> = [];
-          const textPointIds = new Set<string>();
-          for (const lp of learningPoints) {
-            const lessonCode = lessonCodeById.get(lp.lessonId);
-            if (!lessonCode) continue;
-            lpIdByKey.set(
-              learningPointKey(lessonCode, lp.language, lp.source, lp.code),
-              lp.id,
-            );
-            if (lp.source === 'TEXT') {
-              textPoints.push({ lessonCode, code: lp.code, id: lp.id });
-              textPointIds.add(lp.id);
-            }
-          }
-          await tx.trialSetting.deleteMany({ where: { courseId } });
-          if (manifest.course.trial?.enabled) {
-            for (const row of manifest.course.trial.lessons ?? []) {
-              const lessonId = lessonIdByCode.get(row.lessonRef);
-              if (!lessonId) continue;
-              const cutoffs = resolvePackageTrialCutoffs(
-                row,
-                row.lessonRef,
-                manifest.course.defaultContentLanguage,
-                lpIdByKey,
-                textPoints,
-                textPointIds,
-              );
-              const status = cutoffs.hasUnresolvedTextCutoff
-                ? 'RE_CONFIRM'
-                : (row.status ?? 'READY');
-              await tx.trialSetting.create({
-                data: {
-                  courseId,
-                  lessonId,
-                  videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
-                  textCutoffLearningPointId:
-                    cutoffs.defaultTextCutoffLearningPointId,
-                  videoCutoffByLanguage: Object.keys(
-                    cutoffs.videoCutoffByLanguage,
-                  ).length
-                    ? cutoffs.videoCutoffByLanguage
-                    : undefined,
-                  textCutoffByLanguage: Object.keys(
-                    cutoffs.textCutoffByLanguage,
-                  ).length
-                    ? cutoffs.textCutoffByLanguage
-                    : undefined,
-                  status: status as never,
-                },
-              });
-            }
-          }
+            trialEnabled: boolean;
+          }>
+        >`
+        SELECT "archivedAt", "liveVersionId", code, "trialEnabled" FROM "CommerceCourse" WHERE id = ${courseId} FOR UPDATE
+      `;
+        if (!lockedCourse[0] || lockedCourse[0].archivedAt)
+          throw new ImportError('COURSE_NOT_FOUND', 404, 'Course not found.');
+        requireCurrentCourseCode(manifest.course.code, lockedCourse[0].code);
+        if (job?.draftOnly && lockedCourse[0].liveVersionId)
+          throw new ImportError(
+            'PACKAGE_CONFLICT',
+            409,
+            'Course was published during import.',
+          );
+        if (recoverInvalidLive)
+          await assertRecoverableLivePointer(tx, courseId);
+        const categoryId = await this.resolveCategory(
+          manifest.course.category,
+          tx,
+        );
+        const snapshot = this.snapshotFromPackage(
+          manifest,
+          categoryId,
+          mediaKeyMap,
+        );
+        await this.createMediaRows(tx, courseId, mediaKeyMap);
+        await applyVersionSnapshotInTx(tx, courseId, snapshot);
+        await tx.commerceCourse.update({
+          where: { id: courseId },
+          data: {
+            hasDraft: true,
+            ...(recoverInvalidLive
+              ? { liveVersionId: null, liveStatus: 'OFFLINE' as const }
+              : {}),
+            lifecycleStatus: 'WORKING',
+            // 导入整包覆盖草稿：已打开的编辑页再保存会收到 409，而不是覆盖导入结果
+            revision: { increment: 1 },
+            revisionBy: null,
+            trialEnabled: Boolean(manifest.course.trial?.enabled),
+            draftSourceType: 'IMPORT',
+            draftSourceEnvironment: manifest.source.environment ?? null,
+            draftSourceVersionLabel: manifest.source.sourceVersion ?? null,
+          },
+        });
+        if (
+          recoverInvalidLive ||
+          !manifest.course.trial?.enabled ||
+          !lockedCourse[0].trialEnabled
+        ) {
+          await disablePublishedDiscoveryBanner(tx, courseId);
+        }
 
-          await tx.coursePlan.updateMany({
-            where: { courseId, active: true },
-            data: { active: false },
-          });
-          for (const [index, plan] of (
-            manifest.course.pricing ?? []
-          ).entries()) {
-            await tx.coursePlan.create({
+        // applyVersionSnapshot 可能复用/重建 Lesson 与 LP 行，必须重新从数据库取实际 ID。
+        const actualLessons = await tx.lesson.findMany({
+          where: { courseId, archivedAt: null },
+          select: { id: true, code: true },
+        });
+        const lessonIdByCode = new Map(
+          actualLessons.map((lesson) => [lesson.code, lesson.id]),
+        );
+        const lessonCodeById = new Map(
+          actualLessons.map((lesson) => [lesson.id, lesson.code]),
+        );
+        // 学习点身份 = (lesson, language, source, code)：同一编号在 VIDEO / TEXT 下各有一行，
+        // 试看的文本截止点只能落到 TEXT 行（包规范 §4.2、§14），不能落到同编号的 VIDEO 行。
+        const learningPoints = await tx.learningPoint.findMany({
+          where: { lesson: { courseId } },
+          select: {
+            id: true,
+            lessonId: true,
+            language: true,
+            code: true,
+            source: true,
+          },
+        });
+        const lpIdByKey = new Map<string, string>();
+        const textPoints: Array<{
+          lessonCode: string;
+          code: string;
+          id: string;
+        }> = [];
+        const textPointIds = new Set<string>();
+        for (const lp of learningPoints) {
+          const lessonCode = lessonCodeById.get(lp.lessonId);
+          if (!lessonCode) continue;
+          lpIdByKey.set(
+            learningPointKey(lessonCode, lp.language, lp.source, lp.code),
+            lp.id,
+          );
+          if (lp.source === 'TEXT') {
+            textPoints.push({ lessonCode, code: lp.code, id: lp.id });
+            textPointIds.add(lp.id);
+          }
+        }
+        await tx.trialSetting.deleteMany({ where: { courseId } });
+        if (manifest.course.trial?.enabled) {
+          for (const row of manifest.course.trial.lessons ?? []) {
+            const lessonId = lessonIdByCode.get(row.lessonRef);
+            if (!lessonId) continue;
+            const cutoffs = resolvePackageTrialCutoffs(
+              row,
+              row.lessonRef,
+              manifest.course.defaultContentLanguage,
+              lpIdByKey,
+              textPoints,
+              textPointIds,
+            );
+            const status = cutoffs.hasUnresolvedTextCutoff
+              ? 'RE_CONFIRM'
+              : (row.status ?? 'READY');
+            await tx.trialSetting.create({
               data: {
-                id: randomUUID(),
                 courseId,
-                name: plan.name,
-                scope: 'COURSE',
-                scopeId: courseId,
-                termMonths: plan.termMonths,
-                device: 'WEB',
-                amountMinor: plan.amountMinor,
-                currency: (plan.currency || 'usd').toLowerCase(),
-                stripeLookupKey: plan.lookupKey,
-                sortOrder: index,
-                active: true,
+                lessonId,
+                videoCutoffSeconds: cutoffs.defaultVideoCutoffSeconds,
+                textCutoffLearningPointId:
+                  cutoffs.defaultTextCutoffLearningPointId,
+                videoCutoffByLanguage: Object.keys(
+                  cutoffs.videoCutoffByLanguage,
+                ).length
+                  ? cutoffs.videoCutoffByLanguage
+                  : undefined,
+                textCutoffByLanguage: Object.keys(cutoffs.textCutoffByLanguage)
+                  .length
+                  ? cutoffs.textCutoffByLanguage
+                  : undefined,
+                status: status as never,
               },
             });
           }
+        }
 
-          await tx.courseAuthoringActivity.create({
+        await tx.coursePlan.updateMany({
+          where: { courseId, active: true },
+          data: { active: false },
+        });
+        for (const [index, plan] of (manifest.course.pricing ?? []).entries()) {
+          await tx.coursePlan.create({
             data: {
+              id: randomUUID(),
               courseId,
-              actorEmployeeId,
-              action: HISTORY_ACTIONS.IMPORT_PACKAGE,
-              detail: {
-                packageId: manifest.packageId,
-                fileName: sourceFileName ?? null,
-                sourceEnvironment: manifest.source.environment ?? null,
-                sourceVersionLabel: manifest.source.sourceVersion ?? null,
-              },
+              name: plan.name,
+              scope: 'COURSE',
+              scopeId: courseId,
+              termMonths: plan.termMonths,
+              device: 'WEB',
+              amountMinor: plan.amountMinor,
+              currency: (plan.currency || 'usd').toLowerCase(),
+              stripeLookupKey: plan.lookupKey,
+              sortOrder: index,
+              active: true,
             },
           });
-        },
-        { timeout: 60_000 },
+        }
+
+        await tx.courseAuthoringActivity.create({
+          data: {
+            courseId,
+            actorEmployeeId,
+            action: HISTORY_ACTIONS.IMPORT_PACKAGE,
+            detail: {
+              packageId: manifest.packageId,
+              fileName: sourceFileName ?? null,
+              sourceEnvironment: manifest.source.environment ?? null,
+              sourceVersionLabel: manifest.source.sourceVersion ?? null,
+            },
+          },
+        });
+      },
+      { timeout: 60_000 },
+    );
+  }
+
+  // Only storage transfer precedes the transaction. The draft, its media
+  // references, history and job result become visible together.
+  private async commitDraft(
+    courseId: string,
+    manifest: PackageManifest,
+    files: Map<string, Buffer>,
+    job: ImportJob | undefined,
+    write: (
+      tx: Prisma.TransactionClient,
+      media: Map<string, ImportedMediaMeta>,
+    ) => Promise<void>,
+    options?: { timeout: number },
+  ): Promise<PackageImportResult> {
+    const media = new Map<string, ImportedMediaMeta>();
+    let awaitingCommit = false;
+    try {
+      const warnings = await this.transferMedia(
+        courseId,
+        manifest,
+        files,
+        media,
+        job,
       );
-      return { courseId, warnings };
+      const result = { courseId, warnings };
+      await courseMutation(this.prisma, courseId, async (tx) => {
+        await write(tx, media);
+        await job?.commit(tx, result);
+        awaitingCommit = true;
+      }, options);
+      return result;
     } catch (error) {
-      await this.rollbackMedia(courseId, mediaKeyMap);
+      // A lost COMMIT response may leave a durable reference. Never delete
+      // those objects on a guess. Before COMMIT every key is attempt-local.
+      if (!awaitingCommit) {
+        await Promise.allSettled(
+          [...media.values()].map((item) =>
+            this.storage.removeMedia(item.storageKey),
+          ),
+        );
+      }
       throw error;
     }
   }
@@ -639,7 +684,9 @@ export class PackageImporter {
                   title: loc.title,
                   description: loc.description ?? null,
                   ...importedVideoFields(loc, mediaKeyMap),
-                  textHtml: loc.text?.html ?? null,
+                  textHtml: loc.text
+                    ? bindImportedHeadings(loc.text.html, loc.text.learningPoints ?? [])
+                    : null,
                   textLearningPoints: loc.text?.learningPoints ?? [],
                 }),
               ),
@@ -689,10 +736,18 @@ export class PackageImporter {
                   })),
               ),
               ...importedUnderstanding(lesson),
-              ...(lesson.understandingByLanguage ? {
-                understandingByLanguage: Object.fromEntries(Object.entries(lesson.understandingByLanguage)
-                  .map(([language, variant]) => [language, importedUnderstanding(variant)])),
-              } : {}),
+              ...(lesson.understandingByLanguage
+                ? {
+                    understandingByLanguage: Object.fromEntries(
+                      Object.entries(lesson.understandingByLanguage).map(
+                        ([language, variant]) => [
+                          language,
+                          importedUnderstanding(variant),
+                        ],
+                      ),
+                    ),
+                  }
+                : {}),
             };
           }),
       },
@@ -756,6 +811,7 @@ export class PackageImporter {
     manifest: PackageManifest,
     files: Map<string, Buffer>,
     map: Map<string, ImportedMediaMeta>,
+    job: ImportJob | undefined,
   ): Promise<PackageValidationIssue[]> {
     const { course } = manifest;
     const store = async (relPath: string, bytes = files.get(relPath)) => {
@@ -796,7 +852,6 @@ export class PackageImporter {
         assetId,
         validated.extension,
       );
-      await this.storage.putMedia(storageKey, bytes);
       map.set(relPath, {
         assetId,
         checksum,
@@ -808,6 +863,8 @@ export class PackageImporter {
         originalName: validated.originalName,
         durationSeconds,
       });
+      await job?.reserveMedia?.(storageKey);
+      await this.storage.putMedia(storageKey, bytes);
       return assetId;
     };
 
@@ -883,13 +940,13 @@ export class PackageImporter {
     return warnings;
   }
 
-  /** 导入已有课程时补齐媒体资产行；新建课程在 writeCourse 的事务内创建。 */
   private async createMediaRows(
+    tx: Prisma.TransactionClient,
     courseId: string,
     map: Map<string, ImportedMediaMeta>,
   ): Promise<void> {
     if (map.size === 0) return;
-    await this.prisma.courseMediaAsset.createMany({
+    await tx.courseMediaAsset.createMany({
       data: [...map.values()].map((meta) => ({
         id: meta.assetId,
         courseId,
@@ -903,21 +960,6 @@ export class PackageImporter {
         durationSeconds: meta.durationSeconds,
       })),
     });
-  }
-
-  private async rollbackMedia(
-    courseId: string,
-    map: Map<string, ImportedMediaMeta>,
-  ): Promise<void> {
-    const ids = [...map.values()].map((m) => m.assetId);
-    if (ids.length) {
-      await this.prisma.courseMediaAsset
-        .deleteMany({ where: { id: { in: ids }, courseId } })
-        .catch(() => undefined);
-    }
-    await Promise.all(
-      [...map.values()].map((m) => this.storage.removeMedia(m.storageKey)),
-    );
   }
 
   private async writeCourse(
@@ -963,22 +1005,7 @@ export class PackageImporter {
     });
 
     // 媒体资产行（须在 CommerceCourse 之后，因 courseId 外键指向它）
-    for (const meta of mediaKeyMap.values()) {
-      await tx.courseMediaAsset.create({
-        data: {
-          id: meta.assetId,
-          courseId,
-          kind: meta.kind as never,
-          originalName: meta.originalName,
-          mimeType: meta.mimeType,
-          extension: meta.extension,
-          size: meta.size,
-          storageKey: meta.storageKey,
-          checksum: meta.checksum,
-          durationSeconds: meta.durationSeconds,
-        },
-      });
-    }
+    await this.createMediaRows(tx, courseId, mediaKeyMap);
 
     if (coverAssetId) {
       await tx.commerceCourse.update({
@@ -1017,7 +1044,9 @@ export class PackageImporter {
                 ...(videoSegments ? {
                   videoSegments: { create: videoSegments.map((segment, sortOrder) => ({ ...segment, sortOrder })) },
                 } : {}),
-                textHtml: loc.text?.html ?? null,
+                textHtml: loc.text
+                  ? bindImportedHeadings(loc.text.html, loc.text.learningPoints ?? [])
+                  : null,
                 textLearningPoints: (loc.text?.learningPoints ?? []) as unknown as Prisma.InputJsonValue,
               };
             }),

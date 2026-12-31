@@ -11,6 +11,7 @@ export function NotificationDialog({
   title,
   children,
   confirmLabel,
+  confirmDisabled = false,
   danger,
   busy,
   onCancel,
@@ -20,6 +21,7 @@ export function NotificationDialog({
   title: string
   children?: ReactNode
   confirmLabel: string
+  confirmDisabled?: boolean
   danger?: boolean
   busy?: boolean
   onCancel: () => void
@@ -47,7 +49,7 @@ export function NotificationDialog({
             type="button"
             className={danger ? 'button buttonDanger' : 'button'}
             onClick={onConfirm}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
           >
             {confirmLabel}
           </button>

@@ -25,6 +25,7 @@ import {
   HELPDESK_RELEASE_ANSWERER,
   type ReleaseAnswerer,
 } from '../../contracts/helpdesk-release-eval';
+import { acceptingWork } from '../../common/runtime-lifecycle';
 import { closePool } from '../lib/db';
 import { createModelReleaseGate } from '../modules/helpdesk/faqs/faqReleaseModelGate';
 import { createPgFaqGraphRepository } from '../modules/helpdesk/faqs/faqGraphRepository';
@@ -180,7 +181,7 @@ export class HelpdeskFlywheelScheduler
     // 能力门：helpdesk 关闭时（如 sandbox 只开 course）不起后台作业。
     if (!isCapabilityEnabled('helpdesk')) return;
     this.scheduler = startFlywheelScheduler({
-      tick: () => this.runner.runScheduled('gap_mining'),
+      tick: () => acceptingWork() ? this.runner.runScheduled('gap_mining') : Promise.resolve(),
     });
   }
 

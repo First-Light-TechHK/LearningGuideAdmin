@@ -73,9 +73,7 @@ function NotificationConfigurationInner() {
   const [templateRequest, requestTemplates] = useState(0)
   const onEditorReload = useRef<(() => void) | undefined>(undefined)
   const [completed, setCompleted] = useState<{ locale: string; request: number } | null>(null)
-  const [broadcastRequest, requestBroadcasts] = useState(0)
   const templateLoading = completed?.locale !== locale || completed.request !== templateRequest
-  const [broadcasts, setBroadcasts] = useState<NotificationBroadcast[]>([])
   const [refreshKey, setRefreshKey] = useState(0)
   const [pageNotice, setPageNotice] = useState<string | null>(null)
 
@@ -100,14 +98,6 @@ function NotificationConfigurationInner() {
     })
     return () => { current = false }
   }, [templateRequest, locale])
-
-  useEffect(() => {
-    let current = true
-    void notificationsApi.broadcasts(1).then(result => {
-      if (current && result.success) setBroadcasts(result.data.broadcasts)
-    })
-    return () => { current = false }
-  }, [broadcastRequest, locale])
 
   const tab: Tab =
     subpage.kind === 'broadcasts' ||
@@ -177,7 +167,6 @@ function NotificationConfigurationInner() {
             setPageNotice(notice)
             setRefreshKey((value) => value + 1)
             setSubpage({ kind: 'broadcasts' })
-            requestBroadcasts(value => value + 1)
           }}
         />
       </section>
@@ -254,7 +243,7 @@ function NotificationConfigurationInner() {
       ) : null}
 
       {subpage.kind === 'sendLog' ? (
-        <SendLogTab templates={templates} broadcasts={broadcasts} />
+        <SendLogTab templates={templates} />
       ) : null}
     </section>
   )

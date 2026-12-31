@@ -16,6 +16,7 @@ export function mergeRetrievedChunks(
     const seen = new Set<string>();
     results.forEach((chunk, index) => {
       const key = JSON.stringify([
+        chunk.pageId ?? null,
         chunk.pageTitle,
         chunk.heading,
         chunk.content,

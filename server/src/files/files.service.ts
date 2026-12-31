@@ -6,6 +6,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import JSZip from 'jszip';
@@ -16,12 +17,12 @@ import WordExtractor from 'word-extractor';
 import { latexToMarkdown } from './latex-to-markdown';
 import { prepareDocxMath } from './docx-math';
 import { CourseStorageService } from '../commerce-courses/storage.service';
+import { acceptingWork, whenReady } from '../common/runtime-lifecycle';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   courseInactive,
   knowledgeCourseStateSelect,
 } from '../prisma/course-access';
-import { lockCourseRow } from '../prisma/course-lock';
 import { TeachingImportError } from '../releases/teaching-import-issues';
 import {
   readReferenceDocument,
@@ -61,6 +62,8 @@ const MAX_DOCX_ENTRIES = 2000;
 const MAX_DOCX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 export const MAX_DOCX_IMAGE_BYTES = referenceImageBytes;
 const IMAGE_CLEANUP_BATCH_SIZE = 200;
+type ImageReclaim = { objectKey: string };
+const IMAGE_CLEANUP_POSITION_KEY = 'knowledge-image-cleanup-position';
 
 export interface ConvertedDocument {
   /** 文件名去扩展名（作新页标题） */
@@ -75,16 +78,8 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   private readonly markitdown = new MarkItDown();
   private cleanupTimer: NodeJS.Timeout | null = null;
   private cleanupRunning = false;
-  private readonly referencePreviews = new Map<
-    string,
-    {
-      courseId: string;
-      employeeId: string;
-      assets: string[];
-      equations: Map<number, { value: string; xml: string }>;
-      at: number;
-    }
-  >();
+  private maintenance?: Promise<void>;
+  private cancelStart?: () => void;
 
   constructor(
     private readonly storage: CourseStorageService,
@@ -92,16 +87,23 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
-    this.cleanupTimer = setInterval(
-      () => void this.cleanupUnreferencedImages(),
-      60 * 60 * 1000,
-    );
-    this.cleanupTimer.unref?.();
-    void this.cleanupUnreferencedImages();
+    const tick = () => {
+      if (!acceptingWork() || this.maintenance) return;
+      this.maintenance = this.cleanupUnreferencedImages().finally(() => {
+        this.maintenance = undefined;
+      });
+    };
+    this.cancelStart = whenReady(() => {
+      this.cleanupTimer = setInterval(tick, 60 * 60 * 1000);
+      this.cleanupTimer.unref?.();
+      tick();
+    });
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.cancelStart?.();
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+    await this.maintenance;
   }
 
   async storeImage(courseId: string, file: Express.Multer.File) {
@@ -131,10 +133,7 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
   async discardReleaseImage(courseId: string, name: string) {
     const storageKey = `knowledge-pages/${courseId}/${name}`;
     try {
-      await this.storage.removeMedia(storageKey);
-      await this.prisma.knowledgeImageAsset.deleteMany({
-        where: { courseId, storageKey },
-      });
+      await this.removeClaimedImages(await this.claimUnreferencedImages(courseId, [storageKey]));
     } catch {
       this.logger.warn('暂存图片未完成回收，将由图片清理任务重试');
     }
@@ -147,68 +146,52 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     bytes: Buffer,
   ): Promise<string> {
     const storageKey = `knowledge-pages/${courseId}/${assetId}.${extension}`;
-    await this.storage.putMedia(storageKey, bytes);
+    // A reopened workbook can use the same image name. A pending removal
+    // always addresses the old immutable object, never replacement bytes.
+    const objectKey = `knowledge-pages/${courseId}/${randomUUID()}.${extension}`;
+    await this.storage.putMedia(objectKey, bytes);
     try {
-      await this.prisma.knowledgeImageAsset.create({
-        data: { id: assetId, courseId, storageKey },
+      await this.prisma.$transaction(async (tx) => {
+        await tx.knowledgeImageAsset.create({ data: { id: assetId, courseId, storageKey } });
+        await tx.$executeRaw`UPDATE "KnowledgeImageAsset" SET "objectKey"=${objectKey} WHERE "storageKey"=${storageKey}`;
       });
     } catch (error) {
-      await this.storage.removeMedia(storageKey);
+      // A failed response can follow a successful commit.
+      const current = await this.imageObjectKey(storageKey);
+      if (current === objectKey) return storageKey;
+      await this.storage.removeMedia(objectKey);
       throw error;
     }
     return storageKey;
+  }
+
+  private imageObjectKey(storageKey: string) {
+    return this.prisma.$queryRaw<ImageReclaim[]>`
+      SELECT COALESCE("objectKey","storageKey") AS "objectKey" FROM "KnowledgeImageAsset"
+      WHERE "storageKey"=${storageKey}`.then(([image]) => image?.objectKey);
   }
 
   async cleanupUnreferencedImages(now = new Date()): Promise<void> {
     if (this.cleanupRunning) return;
     this.cleanupRunning = true;
     try {
-      for (const [token, preview] of this.referencePreviews)
-        if (preview.at < now.getTime() - 24 * 60 * 60 * 1000)
-          this.referencePreviews.delete(token);
+      await this.prisma.$executeRaw`DELETE FROM "ReferencePreview" WHERE "expiresAt" <= ${now}`;
+      const pending = await this.prisma.$queryRaw<ImageReclaim[]>`
+        SELECT "objectKey" FROM "KnowledgeImageReclaim" ORDER BY "queuedAt","objectKey"
+        LIMIT ${IMAGE_CLEANUP_BATCH_SIZE}`;
+      await this.removeClaimedImages(pending);
       const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-      const assets = await this.prisma.knowledgeImageAsset.findMany({
-        where: { createdAt: { lt: cutoff } },
-        orderBy: { createdAt: 'asc' },
-        take: IMAGE_CLEANUP_BATCH_SIZE,
-      });
-      const byCourse = new Map<string, typeof assets>();
+      if (!acceptingWork()) return;
+      const assets = await this.claimImageCleanupBatch(cutoff);
+      const byCourse = new Map<string, string[]>();
       for (const asset of assets) {
         const group = byCourse.get(asset.courseId) ?? [];
-        group.push(asset);
+        group.push(asset.storageKey);
         byCourse.set(asset.courseId, group);
       }
-      for (const [courseId, courseAssets] of byCourse) {
-        const identity = await this.prisma.course.findUnique({
-          where: { id: courseId },
-          select: knowledgeCourseStateSelect,
-        });
-        if (courseInactive(identity)) continue;
-        const [pages, releases, teachingCards] = await Promise.all([
-          this.prisma.page.findMany({
-            where: { courseId },
-            select: { contentMd: true },
-          }),
-          this.prisma.release.findMany({
-            where: { courseId },
-            select: { snapshotData: true },
-          }),
-          this.prisma.tutorTeachingCard.findMany({
-            where: { courseId },
-            select: { draft: true, approved: true },
-          }),
-        ]);
-        const markdown: string[] = pages.map((page) => page.contentMd);
-        for (const release of releases)
-          this.collectSnapshotMarkdown(release.snapshotData, markdown);
-        this.collectSnapshotMarkdown(teachingCards, markdown);
-        for (const asset of courseAssets) {
-          if (markdown.some((content) => content.includes(asset.id))) continue;
-          await this.storage.removeMedia(asset.storageKey);
-          await this.prisma.knowledgeImageAsset.delete({
-            where: { id: asset.id },
-          });
-        }
+      for (const [courseId, keys] of byCourse) {
+        if (!acceptingWork()) return;
+        await this.removeClaimedImages(await this.claimUnreferencedImages(courseId, keys, cutoff));
       }
     } catch (error) {
       this.logger.warn(
@@ -219,39 +202,95 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private collectSnapshotMarkdown(value: unknown, output: string[]): void {
-    if (Array.isArray(value)) {
-      for (const item of value) this.collectSnapshotMarkdown(item, output);
-      return;
-    }
-    if (!value || typeof value !== 'object') return;
-    if (
-      'kind' in value &&
-      value.kind === 'image' &&
-      'value' in value &&
-      typeof value.value === 'string' &&
-      /^[a-f0-9-]{36}\.(png|jpg|gif|webp)$/i.test(value.value)
-    )
-      output.push(value.value);
-    for (const [key, child] of Object.entries(value)) {
-      if (
-        (key === 'contentMd' || key === 'answerMd') &&
-        typeof child === 'string'
-      )
-        output.push(child);
-      else if (key === 'evidence' && Array.isArray(child))
-        output.push(
-          ...child.filter(
-            (value): value is string => typeof value === 'string',
-          ),
+  private async claimUnreferencedImages(courseId: string, keys: string[], cutoff?: Date) {
+    if (!keys.length) return [];
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Course" WHERE id=${courseId} FOR SHARE`;
+      const identity = await tx.course.findUnique({
+        where: { id: courseId },
+        select: knowledgeCourseStateSelect,
+      });
+      if (courseInactive(identity)) return [];
+
+      // Take the key lock before reading references at READ COMMITTED.
+      // An in-flight reference can finish first; a later one must satisfy the FK.
+      const locked = await tx.$queryRaw<{ storageKey: string }[]>`
+        SELECT "storageKey" FROM "KnowledgeImageAsset"
+        WHERE "courseId"=${courseId} AND "storageKey" IN (${Prisma.join(keys)})
+          AND (${cutoff ?? null}::timestamp IS NULL OR "createdAt"<${cutoff ?? null}::timestamp)
+        ORDER BY "storageKey" FOR UPDATE`;
+      if (!locked.length) return [];
+      return tx.$queryRaw<ImageReclaim[]>`
+        WITH removed AS (
+          DELETE FROM "KnowledgeImageAsset" AS asset
+          WHERE asset."storageKey" IN (${Prisma.join(locked.map(row => row.storageKey))})
+            AND NOT EXISTS (SELECT FROM "KnowledgeImageReference" ref WHERE ref."storageKey"=asset."storageKey")
+          RETURNING COALESCE("objectKey","storageKey") AS "objectKey"
+        )
+        INSERT INTO "KnowledgeImageReclaim" ("objectKey")
+        SELECT "objectKey" FROM removed ON CONFLICT DO NOTHING RETURNING "objectKey"`;
+    }, { isolationLevel: 'ReadCommitted' });
+  }
+
+  private async removeClaimedImages(images: ImageReclaim[]) {
+    for (const { objectKey } of images) {
+      try {
+        await this.storage.removeMedia(objectKey);
+        await this.prisma.$executeRaw`DELETE FROM "KnowledgeImageReclaim" WHERE "objectKey"=${objectKey}`;
+      } catch (error) {
+        this.logger.warn(
+          `image cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
         );
-      else this.collectSnapshotMarkdown(child, output);
+        // Move a failed object behind earlier work without losing its intent.
+        await this.prisma.$executeRaw`UPDATE "KnowledgeImageReclaim" SET "queuedAt"=NOW()
+          WHERE "objectKey"=${objectKey}`;
+      }
     }
+  }
+
+  private claimImageCleanupBatch(cutoff: Date) {
+    return this.prisma.$transaction(async (tx) => {
+      // All replicas advance the same cursor. Never hold this lock over storage I/O.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(
+        hashtextextended(current_schema() || ':' || ${IMAGE_CLEANUP_POSITION_KEY}, 0))`;
+      const where = { key: IMAGE_CLEANUP_POSITION_KEY };
+      const checkpoint = await tx.backofficeSetting.findUnique({ where, select: { value: true } });
+      const [date = '', id = '', sweepUntil = ''] = checkpoint?.value.split(' ') ?? [];
+      const after = new Date(date);
+      const previousCutoff = new Date(sweepUntil);
+      const resume = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+        && after < previousCutoff && previousCutoff <= cutoff;
+      // Keep the eligible set bounded for this sweep as newer images age in.
+      const before = resume ? previousCutoff : cutoff;
+      const assets = await tx.knowledgeImageAsset.findMany({
+        where: {
+          createdAt: { lt: before, ...(resume && { gte: after }) },
+          ...(resume && { OR: [
+            { createdAt: { gt: after } },
+            { createdAt: after, id: { gt: id } },
+          ] }),
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: IMAGE_CLEANUP_BATCH_SIZE,
+      });
+      const last = assets.at(-1);
+      if (last && assets.length === IMAGE_CLEANUP_BATCH_SIZE) {
+        // Store the key values, even if a worker removes the cursor's row.
+        const value = `${last.createdAt.toISOString()} ${last.id} ${before.toISOString()}`;
+        await tx.backofficeSetting.upsert({
+          where, create: { ...where, value }, update: { value },
+        });
+      } else if (checkpoint) {
+        await tx.backofficeSetting.delete({ where });
+      }
+      return assets;
+    });
   }
 
   async hasImage(courseId: string, asset: string) {
     if (!/^[0-9a-f-]{36}\.(png|jpg|gif|webp)$/i.test(asset)) return false;
-    return this.storage.hasMedia(`knowledge-pages/${courseId}/${asset}`);
+    const objectKey = await this.imageObjectKey(`knowledge-pages/${courseId}/${asset}`);
+    return objectKey ? this.storage.hasMedia(objectKey) : false;
   }
 
   async getImage(courseId: string, asset: string) {
@@ -259,9 +298,9 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     if (!match) return null;
     const extension = match[2].toLowerCase();
     try {
-      const bytes = await this.storage.getMedia(
-        `knowledge-pages/${courseId}/${asset}`,
-      );
+      const objectKey = await this.imageObjectKey(`knowledge-pages/${courseId}/${asset}`);
+      if (!objectKey) return null;
+      const bytes = await this.storage.getMedia(objectKey);
       return {
         bytes,
         contentType: (
@@ -513,13 +552,10 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
       }
       const token = assets.length || equations.size ? randomUUID() : undefined;
       if (token)
-        this.referencePreviews.set(token, {
-          courseId,
-          employeeId,
-          assets,
-          equations,
-          at: Date.now(),
-        });
+        await this.prisma.$executeRaw`
+          INSERT INTO "ReferencePreview" (token,"courseId","employeeId",assets,equations)
+          VALUES (${token},${courseId},${employeeId},${assets}::text[],
+            ${JSON.stringify(Object.fromEntries(equations))}::jsonb)`;
       return { markdown, rows, token };
     } catch (error) {
       for (const asset of assets)
@@ -532,21 +568,33 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  previewWordMath(
+  // Lock only the requested previews until the import transaction ends.
+  async previewEquations(
+    tx: Prisma.TransactionClient,
     courseId: string,
     employeeId: string,
+    requests: {token: string; index: number}[],
+  ) {
+    const rows = await tx.$queryRaw<
+      {token: string; idx: number; equation: {value: string; xml: string} | null}[]
+    >`
+      SELECT p.token, r.idx, p.equations -> r.idx::text AS equation
+      FROM "ReferencePreview" p
+      JOIN jsonb_to_recordset(${JSON.stringify(requests.map(({token,index}) => ({token,idx:index})))}::jsonb)
+        AS r(token text, idx bigint) ON p.token=r.token
+      WHERE p."courseId"=${courseId} AND p."employeeId"=${employeeId}
+        AND p."expiresAt" > statement_timestamp() FOR SHARE OF p`;
+    return new Map(rows.map(row => [row.token + ':' + String(row.idx), row.equation]));
+  }
+
+  previewWordMath(
+    equations: ReadonlyMap<string, {value: string; xml: string} | null>,
     token: string,
     index: number,
     value: unknown,
   ) {
-    const preview = this.referencePreviews.get(token);
-    const equation = preview?.equations.get(index);
-    if (
-      preview?.courseId !== courseId ||
-      preview.employeeId !== employeeId ||
-      !equation ||
-      equation.value !== value
-    )
+    const equation = equations.get(token + ':' + String(index));
+    if (!equation || equation.value !== value)
       throw new TeachingImportError(
         [{ code: 'wordPreviewExpired', field: 'Formula' }],
         'TEACHING_REFERENCE_DOCUMENT_INVALID',
@@ -559,49 +607,12 @@ export class FilesService implements OnModuleInit, OnModuleDestroy {
     token: string,
     employeeId: string,
   ) {
-    const preview = this.referencePreviews.get(token);
-    if (
-      !preview ||
-      preview.courseId !== courseId ||
-      preview.employeeId !== employeeId
-    )
-      return;
-    this.referencePreviews.delete(token);
-    if (!preview.assets.length) return;
-    await this.prisma.$transaction(
-      async (tx) => {
-        await lockCourseRow(tx, courseId);
-        const [pages, releases, cards] = await Promise.all([
-          tx.page.findMany({
-            where: { courseId },
-            select: { contentMd: true },
-          }),
-          tx.release.findMany({
-            where: { courseId },
-            select: { snapshotData: true },
-          }),
-          tx.tutorTeachingCard.findMany({
-            where: { courseId },
-            select: { draft: true, approved: true },
-          }),
-        ]);
-        const references = pages.map((page) => page.contentMd);
-        this.collectSnapshotMarkdown(
-          releases.map((release) => release.snapshotData),
-          references,
-        );
-        this.collectSnapshotMarkdown(cards, references);
-        for (const asset of preview.assets) {
-          if (references.some((value) => value.includes(asset))) continue;
-          const storageKey = 'knowledge-pages/' + courseId + '/' + asset;
-          await this.storage.removeMedia(storageKey);
-          await tx.knowledgeImageAsset.deleteMany({
-            where: { courseId, storageKey },
-          });
-        }
-      },
-      { timeout: 30000 },
-    );
+    const [preview] = await this.prisma.$queryRaw<{assets: string[]}[]>`
+      DELETE FROM "ReferencePreview" WHERE token=${token} AND "courseId"=${courseId}
+        AND "employeeId"=${employeeId} RETURNING assets`;
+    if (!preview) return;
+    const keys = preview.assets.map((asset) => `knowledge-pages/${courseId}/${asset}`);
+    await this.removeClaimedImages(await this.claimUnreferencedImages(courseId, keys));
   }
 
   private async savePreviewImage(

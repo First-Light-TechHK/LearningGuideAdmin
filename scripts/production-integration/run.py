@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -27,11 +28,13 @@ COURSE_E2E = (
     'test/publishing-lifecycle-races.e2e-spec.ts',
     'test/course-readings.e2e-spec.ts',
     'test/course-study-points.e2e-spec.ts',
+    'test/course-text-points.e2e-spec.ts',
     'test/course-package-qa-20261120.e2e-spec.ts',
     'test/course-information.e2e-spec.ts',
     'test/course-editor-persistence.e2e-spec.ts',
     'test/course-exhibits.e2e-spec.ts',
     'test/course-code-upgrade.e2e-spec.ts',
+    'test/course-lessons.e2e-spec.ts',
     'test/course-package-learning-point-identity.e2e-spec.ts',
 )
 # Same source scopes as each repository's reviewed build identity writer.
@@ -74,6 +77,39 @@ def check(ok, reason):
 def load(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
+def verify_runtime_identity(port, expected, statuses=(200,)):
+    service = expected['service']
+    limit = 16 * 1024
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+    try:
+        connection.request('GET', '/api/health')
+        response = connection.getresponse()
+        check(response.status in statuses, f'{service} returned unexpected runtime health status')
+        raw = response.read(limit + 1)
+    except (OSError, http.client.HTTPException):
+        raise RuntimeError(f'{service} runtime health is unavailable') from None
+    finally:
+        connection.close()
+    check(len(raw) <= limit, f'{service} runtime health response is too large')
+    try:
+        identity = json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f'{service} runtime health did not return a build identity') from None
+    if service == 'learning-guide-admin':
+        # The Admin API wraps HealthController in its global success envelope.
+        check(response.status == 200 and isinstance(identity, dict)
+              and identity.get('success') is True and 'error' in identity and identity['error'] is None
+              and not any(key in identity for key in expected),
+              'Admin runtime health did not return a success envelope')
+        identity = identity.get('data')
+        check(isinstance(identity, dict) and identity.get('status') == 'ok'
+              and identity.get('environment') == 'LOCAL'
+              and isinstance(identity.get('buildCommit'), str) and SHA.fullmatch(identity['buildCommit']),
+              'Admin runtime health did not return a local build identity')
+    check(isinstance(identity, dict) and all(identity.get(key) == value for key, value in expected.items()),
+          f'{service} runtime build identity mismatch')
+
+
 def hk_date():
     return dt.datetime.now(UTC8).date()
 
@@ -97,14 +133,14 @@ def expected_summary(day):
 
 def archive(checkout, sha, dest, env):
     def git(*args):
-        return subprocess.check_output(['git', '-C', checkout, *args], env=env,
+        return subprocess.check_output(['git', '-C', pathlib.Path(checkout).resolve(), *args], cwd=dest.parent, env=env,
                                        stderr=subprocess.DEVNULL, timeout=120)
     check(SHA.fullmatch(sha) and git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip() == sha,
           'requested SHA does not match checkout HEAD')
     dest.mkdir()
     tar = dest.with_suffix('.tar')
     git('archive', '--format=tar', '--output=' + str(tar), sha)
-    subprocess.run(['tar', '-xf', tar, '-C', dest], env=env, check=True, timeout=120,
+    subprocess.run(['tar', '-xf', tar, '-C', dest], cwd=dest.parent, env=env, check=True, timeout=120,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tar.unlink()
     for folder in [dest, dest / 'server', dest / 'client']:
@@ -204,16 +240,44 @@ class SafeArguments(argparse.ArgumentParser):
         self.exit(2, 'preflight: invalid arguments; see --help (external database configuration is unsupported)\n')
 
 
+def approved_work_root(work_root):
+    if work_root is not None:
+        source, value = '--work-root', work_root
+    else:
+        # An explicitly configured but unusable directory must not redirect the run.
+        source = next((name for name in ('RUNNER_TEMP', 'TMPDIR', 'TEMP', 'TMP') if name in os.environ), None)
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            check(source == 'RUNNER_TEMP', 'RUNNER_TEMP is required on GitHub Actions')
+        value = os.environ[source] if source else tempfile.gettempdir()
+    path = pathlib.Path(value)
+    check(path.is_absolute() and path.is_dir(), f'{source or "system temp"} must be an existing absolute directory')
+    return path.resolve(strict=True)
+
+
+def temporary_workspace(work_root):
+    return tempfile.TemporaryDirectory(prefix='lg-qa-', dir=str(approved_work_root(work_root)))
+
+
+def private_workspace(path, approved):
+    root = pathlib.Path(path)
+    check(root.parent == approved and root.resolve(strict=True) == root and root.is_dir()
+          and re.fullmatch(r'lg-qa-[a-z0-9_]{8}', root.name), 'unexpected private workspace')
+    info = root.stat()
+    check(info.st_uid == os.getuid() and info.st_mode & 0o777 == 0o700, 'workspace is not private')
+    return root
+
+
 def main():
     parser = SafeArguments(description=__doc__, allow_abbrev=False)
     parser.add_argument('--admin-only', action='store_true', help='exercise Admin without a Portal checkout')
+    parser.add_argument('--work-root', help='existing absolute parent (overrides RUNNER_TEMP, TMPDIR, TEMP, TMP and system temp)')
     parser.add_argument('--portal')
     parser.add_argument('--portal-sha')
     parser.add_argument('--install-browser-deps', action='store_true', help='install browser system libraries on disposable Linux CI runners')
     for arg in ('admin', 'pg-bin', 'admin-sha'):
         parser.add_argument('--' + arg, required=True)
     parser.add_argument('--node', default=shutil.which('node'))
-    parser.add_argument('--browser-cache', default=str(pathlib.Path.home() / 'Library/Caches/ms-playwright') if sys.platform == 'darwin' else str(pathlib.Path.home() / '.cache/ms-playwright'))
+    parser.add_argument('--browser-cache', help='optional browser cache directory, otherwise private to this run')
     args = parser.parse_args()
     paired = not args.admin_only
     if paired != bool(args.portal) or paired != bool(args.portal_sha):
@@ -230,16 +294,18 @@ def main():
         check(node and os.access(node, os.X_OK), 'Node executable missing')
         for executable in ('postgres', 'initdb', 'psql', 'pg_config'):
             check(os.access(pg / executable, os.X_OK), 'PostgreSQL executable missing: ' + executable)
-        work = tempfile.TemporaryDirectory(prefix='lg-qa-', dir='/private/tmp' if sys.platform == 'darwin' else '/tmp')
-        root = pathlib.Path(work.name).resolve()
+        approved_root = approved_work_root(args.work_root)
+        work = temporary_workspace(approved_root)
+        root = private_workspace(work.name, approved_root)
+        browser_cache = pathlib.Path(args.browser_cache).resolve() if args.browser_cache else root / 'browsers'
         npm = pathlib.Path(shutil.which('npm') or '').resolve(strict=True)
         check(npm.is_file(), 'npm executable missing')
         base_env = {
             'PATH': os.pathsep.join([str(pathlib.Path(node).parent), str(npm.parent), os.defpath]),
-            'LANG': 'C', 'AWS_EC2_METADATA_DISABLED': 'true', 'HOME': str(root), 'TMPDIR': str(root),
-            'PLAYWRIGHT_BROWSERS_PATH': str(pathlib.Path(args.browser_cache).resolve()),
+            'LANG': 'C', 'AWS_EC2_METADATA_DISABLED': 'true', 'HOME': str(root), 'TMPDIR': str(root), 'TEMP': str(root), 'TMP': str(root),
+            'PLAYWRIGHT_BROWSERS_PATH': str(browser_cache),
         }
-        node_version = subprocess.check_output([node, '--version'], env=base_env, text=True).strip()
+        node_version = subprocess.check_output([node, '--version'], env=base_env, cwd=root, text=True).strip()
         check(node_version.startswith('v22.'), 'use Node 22, as in CI')
         stage = 'archive'
         portal, admin = root / 'portal', root / 'admin'
@@ -303,9 +369,9 @@ def main():
         for required in (admin / 'server/dist/main.js', admin / 'client/dist/index.html',
                          admin / 'server/prisma/schema.prisma', admin / 'client/node_modules/playwright'):
             check(required.exists(), 'missing built artifact: ' + required.name)
-        version = subprocess.check_output([pg / 'postgres', '--version'], env=base_env, text=True).strip()
+        version = subprocess.check_output([pg / 'postgres', '--version'], env=base_env, cwd=root, text=True).strip()
         check(re.search(r'\b16\.', version), 'PostgreSQL 16 required')
-        share = subprocess.check_output([pg / 'pg_config', '--sharedir'], env=base_env, text=True).strip()
+        share = subprocess.check_output([pg / 'pg_config', '--sharedir'], env=base_env, cwd=root, text=True).strip()
         check((pathlib.Path(share) / 'postgres.bki').is_file(), 'invalid pg_config sharedir')
         stage = 'initialize-private-cluster'
         owner = 'qa_' + secrets.token_hex(12)
@@ -315,19 +381,17 @@ def main():
         pgport, portalport, adminport, tlsport = [port() for _ in range(4)]
         check(len({pgport, portalport, adminport, tlsport}) == 4, 'ephemeral port collision')
         pgdata = root / 'pg'
-        socketdir = root / 's'
-        socketdir.mkdir(mode=0o700)
         env = base_env
 
         def run(argv, extra=None, cwd=None, data=None, timeout=120):
-            p = subprocess.run(argv, cwd=cwd, env={**env, **(extra or {})}, input=data, stdout=subprocess.PIPE,
+            p = subprocess.run(argv, cwd=cwd or root, env={**env, **(extra or {})}, input=data, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, text=True, timeout=timeout)
             check(p.returncode == 0, 'command failed: ' + pathlib.Path(argv[0]).name + ' (' + str(p.returncode) + ')')
             return p.stdout
 
         def start(name, argv, extra=None, cwd=None):
             with (root / (name + '.log')).open('wb') as log:
-                proc = subprocess.Popen(argv, cwd=cwd, env={**env, **(extra or {})}, stdin=subprocess.DEVNULL,
+                proc = subprocess.Popen(argv, cwd=cwd or root, env={**env, **(extra or {})}, stdin=subprocess.DEVNULL,
                                         stdout=log, stderr=log, start_new_session=True)
             children.insert(0, proc)
             return proc
@@ -337,7 +401,11 @@ def main():
         pwfile.chmod(0o600)
         run([pg / 'initdb', '-L', share, '-D', pgdata, '-U', owner, '-A', 'scram-sha-256', '--pwfile', pwfile, '--no-locale', '--encoding=UTF8'])
         pwfile.unlink()
-        pgproc = start('pg', [pg / 'postgres', '-D', pgdata, '-h', '127.0.0.1', '-p', str(pgport), '-k', socketdir, '-c', 'cluster_name=' + owner])
+        # Relative to the private PGDATA, so even long runner roots fit AF_UNIX.
+        socketdir = pgdata / 's'
+        socketdir.mkdir(mode=0o700)
+        pgproc = start('pg', [pg / 'postgres', '-D', pgdata, '-h', '127.0.0.1', '-p', str(pgport),
+                              '-k', socketdir.name, '-c', 'cluster_name=' + owner], cwd=pgdata)
         psql = [pg / 'psql', '-X', '-w', '-h', '127.0.0.1', '-p', str(pgport), '-U', owner, '-v', 'ON_ERROR_STOP=1', '-At']
         pgcred = {'PGPASSWORD': password}
         identity = 'SELECT current_setting(\'data_directory\') || \'|\' || current_setting(\'cluster_name\');'
@@ -351,6 +419,7 @@ def main():
         else:
             raise RuntimeError('private PostgreSQL did not start')
         check(value == f'{pgdata}|{owner}', 'unexpected PostgreSQL cluster')
+        check((socketdir / f'.s.PGSQL.{pgport}').is_socket(), 'private PostgreSQL socket missing')
         for db in ((pdbname, adbname, e2ename) if paired else (adbname, e2ename)):
             run([*psql, '-d', 'postgres', '-c', f'CREATE DATABASE {db};'], pgcred)
         check(run([*psql, '-d', adbname, '-c', "select default_version from pg_available_extensions where name='vector'"], pgcred).strip() == '0.8.7', 'pgvector 0.8.7 unavailable')
@@ -386,7 +455,7 @@ def main():
             delivery_tap = run([node, '--require', './scripts/register-tsconfig-paths.cjs', '--import', 'tsx',
                                 '--test', '--test-reporter=tap', delivery], cwd=portal)
             delivery_count = count_passing_tests(delivery_tap)
-            check(delivery_count >= 10, 'missing bilingual lesson delivery or catalogue checks')
+            check(delivery_count >= 11, 'missing renumbering, bilingual lesson delivery or catalogue checks')
             print(f'lesson-delivery-contract: {delivery_count} passed, no skipped tests', file=sys.stderr)
         stage = 'course-e2e-tests'
         e2e_passed = run_course_e2e(run, npm, admin / 'server', root, e2edb)
@@ -433,6 +502,13 @@ def main():
             time.sleep(.5)
         else:
             raise RuntimeError(f'readiness failed: Portal report {pstatus}, Admin health {astatus}')
+        stage = 'verify-runtime-builds'
+        # Admin runs as LOCAL and reports its commit. Its digest is checked on
+        # disk above. Portal runs as DEV and reports both artifact identities.
+        verify_runtime_identity(adminport, {'service': 'learning-guide-admin', 'buildCommit': args.admin_sha})
+        if paired:
+            verify_runtime_identity(portalport, {'service': 'learning-guide', 'buildCommit': args.portal_sha,
+                                                'archiveDigest': pdigest, 'buildId': pi['buildId']}, (200, 503))
         stage = 'browser-assertions'
         marker = secrets.token_hex(32)
         markerfile = root / 'run-proof'
@@ -440,10 +516,10 @@ def main():
         markerfile.chmod(0o600)
         check(hk_date() == today, 'Hong Kong midnight crossed during setup; retry')
         mode = 'paired' if paired else 'admin'
-        probe_input = {'mode': mode, 'contract': str(contract), 'psql': str(pg / 'psql'), 'port': pgport, 'owner': owner, 'pgdata': str(pgdata), 'password': password, 'portalName': pdbname, 'adminName': adbname,
+        probe_input = {'mode': mode, 'contract': str(contract), 'psql': str(pg / 'psql'), 'port': pgport, 'owner': owner, 'pgdata': str(pgdata), 'workRoot': str(approved_root), 'password': password, 'portalName': pdbname, 'adminName': adbname,
                        'portal': purl, 'admin': adminurl, 'token': token, 'login': login, 'restricted': restricted,
                        'loginPassword': login_password, 'today': str(today), 'playwright': str(admin / 'client/node_modules/playwright'), 'marker': marker, 'launcherPid': os.getpid()}
-        result = subprocess.run([node, scripts / 'probe.cjs'], env=env, input=json.dumps(probe_input),
+        result = subprocess.run([node, scripts / 'probe.cjs'], env=env, cwd=root, input=json.dumps(probe_input),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=240)
         results = json.loads(result.stdout)
         if result.returncode:

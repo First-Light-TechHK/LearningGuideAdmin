@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { App } from 'supertest/types';
@@ -111,6 +112,42 @@ describe('Text learning points (e2e)', () => {
     });
   });
 
+  it('commits a title edit and H2 demotion while preserving the surviving H1 identity', async () => {
+    const { course, lesson: made } = await lesson();
+    const stamped = await saveText(
+      course.id,
+      made.id,
+      '<h1 id="first-anchor"><em>Shared</em> title</h1><p>One</p>' +
+        '<h1><em>Shared</em> title</h1><p>Two</p>',
+    );
+    const [demoted, retained] = await points(made.id);
+    expect(stamped).toContain('data-lp="' + retained.code + '"');
+    const textHtml = '<h2 id="first-anchor"><em>Shared</em> title</h2><p>One</p>' +
+      '<h1 data-lp="' + retained.code + '"><em>Shared</em> heading &amp; &lt;draft&gt;</h1><p>Two</p>';
+    const { revision } = await prisma.commerceCourse.findUniqueOrThrow({
+      where: { id: course.id },
+      select: { revision: true },
+    });
+    const response: SuccessResponse<{ accepted: { textHtml: string } }> = await agent
+      .put('/api/backoffice/courses/' + course.id + '/lessons/' + made.id + '/study')
+      .set('If-Match', '"r' + revision + '"')
+      .send({ language: 'en-GB', requestId: randomUUID(), patch: { textHtml } })
+      .expect(200);
+
+    expect(response.body.data.accepted.textHtml).toBe(textHtml);
+    const stored = await prisma.lessonLocalization.findUniqueOrThrow({
+      where: { lessonId_language: { lessonId: made.id, language: 'en-GB' } },
+    });
+    expect(stored.textHtml).toBe(textHtml);
+    expect(stored.textLearningPoints).toEqual([
+      { code: retained.code, heading: 'Shared heading & <draft>', level: 1 },
+    ]);
+    expect(await points(made.id)).toMatchObject([
+      { id: retained.id, code: retained.code, sortOrder: 0, title: 'Shared heading & <draft>' },
+    ]);
+    expect(await prisma.learningPoint.findUnique({ where: { id: demoted.id } })).toBeNull();
+  });
+
   it('saves two headings with the same title, and saves them again', async () => {
     const { course, lesson: made } = await lesson();
     const html = '<h1>Same</h1><p>A</p><h1>Same</h1><p>B</p>';
@@ -123,6 +160,57 @@ describe('Text learning points (e2e)', () => {
     expect((await points(made.id)).map((row) => row.id)).toEqual(ids);
     expect(first).toContain('data-lp="T1"');
     expect(first).toContain('data-lp="T2"');
+  });
+
+  it('reorders duplicate titles by their stamps and isolates another lesson and language', async () => {
+    const { course, lesson: made } = await lesson();
+    const neighbour = await fixtures.createLesson(agent, course.id);
+    const path = '/api/backoffice/courses/' + course.id + '/lessons/' + made.id;
+    const segment = (body: string, code?: string) =>
+      '<h1' + (code ? ' data-lp="' + code + '"' : '') + '>Same</h1><p>' + body + '</p>';
+    await saveText(course.id, made.id, segment('A') + segment('B') + segment('C'));
+    const [first, removed, third] = await points(made.id);
+    await saveText(course.id, neighbour.id, segment('Neighbour'));
+    await agent.put(path).send({ language: 'zh-CN', textHtml: '<h1>保留</h1><p>正文</p>' }).expect(200);
+    const unaffectedRows = async () => ({
+      points: await prisma.$queryRaw<Array<{ id: string; xmin: string }>>`
+        SELECT id, xmin::text AS xmin FROM "LearningPoint"
+        WHERE "lessonId" = ${neighbour.id} OR ("lessonId" = ${made.id} AND language = 'zh-CN')
+        ORDER BY id`,
+      text: await prisma.$queryRaw<Array<{ id: string; xmin: string }>>`
+        SELECT id, xmin::text AS xmin FROM "LessonLocalization"
+        WHERE "lessonId" = ${neighbour.id} OR ("lessonId" = ${made.id} AND language = 'zh-CN')
+        ORDER BY id`,
+    });
+    const before = await unaffectedRows();
+    expect(before.points).toHaveLength(2);
+    const { revision } = await prisma.commerceCourse.findUniqueOrThrow({
+      where: { id: course.id }, select: { revision: true },
+    });
+    const retained = segment('C', third.code) + segment('A', first.code);
+    const response: SuccessResponse<{ accepted: { textHtml: string } }> = await agent
+      .put(path + '/study').set('If-Match', '"r' + revision + '"')
+      .send({
+        language: 'en-GB', requestId: randomUUID(),
+        patch: { textHtml: retained + segment('Copy', third.code) },
+      }).expect(200);
+    const expected = retained + segment('Copy', 'T4');
+    expect(response.body.data.accepted.textHtml).toBe(expected);
+    const rows = await points(made.id);
+    expect(rows).toMatchObject([
+      { id: third.id, code: third.code, sortOrder: 0 },
+      { id: first.id, code: first.code, sortOrder: 1 },
+      { code: 'T4', sortOrder: 2 },
+    ]);
+    expect(rows[2].id).not.toBe(removed.id);
+    expect(await prisma.learningPoint.findUnique({ where: { id: removed.id } })).toBeNull();
+    expect(await prisma.lessonLocalization.findUnique({
+      where: { lessonId_language: { lessonId: made.id, language: 'en-GB' } },
+    })).toMatchObject({
+      textHtml: expected,
+      textLearningPoints: rows.map(({ code }) => ({ code, heading: 'Same', level: 1 })),
+    });
+    expect(await unaffectedRows()).toEqual(before);
   });
 
   it('stores an empty heading as a learning point with an empty title', async () => {

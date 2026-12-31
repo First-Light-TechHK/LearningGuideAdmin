@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { captureLocalDraftCleanup, clearReplacedLocalDrafts, clearSavedLocalDraft } from './knowledgeDraftStorage'
 import { findKnowledgeCourseOption, knowledgeCourseOptions } from '../components/knowledge/courseIdentity'
 import {
   knowledgeApi,
@@ -10,10 +11,11 @@ import {
 } from '../api/knowledge'
 
 /** 编辑器草稿状态（§3.3：编辑期间每 5 秒自动保存，离开编辑页/切页立即保存） */
-export type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
+export type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error' | 'conflict' | 'refreshError'
 
 interface PageDraft {
   workspaceStamp?: string
+  pageStamp?: string
   pageId: string
   title: string
   contentMd: string
@@ -23,6 +25,7 @@ interface PageDraft {
 }
 
 interface KnowledgeState {
+  draftEmployeeId: string | null
   courses: Course[]
   details: Record<string, CourseDetail>
   expandedCourseIds: string[]
@@ -41,7 +44,7 @@ interface KnowledgeState {
   loadCourses: () => Promise<void>
   toggleExpand: (courseId: string) => Promise<void>
   selectPage: (courseId: string, pageId: string) => Promise<void>
-  editDraft: (patch: Partial<Pick<PageDraft, 'title' | 'contentMd' | 'sectionTags'>>) => void
+  editDraft: (patch: Partial<Pick<PageDraft, 'title' | 'contentMd' | 'sectionTags' | 'pageStamp'>>) => void
   /** 立即保存；返回 false 表示失败（调用方必须阻断切页/切课程等后续动作） */
   flushSave: () => Promise<boolean>
 
@@ -65,7 +68,7 @@ interface KnowledgeState {
     doc: { title: string; contentMd: string; requestId?: string },
   ) => Promise<void>
 
-  afterActivateRelease: (courseId: string) => Promise<void>
+  prepareActivateRelease: (courseId: string) => () => Promise<void>
 
   /** TOC 点击：设置目标 heading 文本，PageEditor 监听后滚动定位 */
   tocScrollTarget: string | null
@@ -82,7 +85,7 @@ const AUTOSAVE_INTERVAL_MS = 5_000
 let autosaveTimer: ReturnType<typeof setInterval> | null = null
 /** 当前在飞的保存请求（串行化，防止乱序 PUT 覆盖新内容） */
 let savingPromise: Promise<boolean> | null = null
-const detailRequests = new Map<string, Promise<void>>()
+const detailRequests = new Map<string, { request: Promise<void>; applied: boolean }>()
 let catalogueRequest: Promise<SyncSummary> | undefined
 let catalogueRequestVersion = 0
 let catalogueRefreshVersion = 0
@@ -104,22 +107,6 @@ function startAutosave() {
 }
 
 /**
- * 浏览器刷新/关闭时的本地草稿兜底（2026-10-29）。
- * 由 store 统一持有 key 与清理职责：保存成功、切页、激活版本、删除页时都必须清掉，
- * 否则陈旧快照会在下次打开页面时被误判为「未保存草稿」并覆盖更新的服务端内容。
- */
-export const localDraftKey = (pageId: string) => `kg.draft.${pageId}`
-
-export function clearLocalDraft(pageId: string | null | undefined) {
-  if (!pageId) return
-  try {
-    localStorage.removeItem(localDraftKey(pageId))
-  } catch {
-    /* 本地存储不可用：忽略 */
-  }
-}
-
-/**
  * 编辑器注册的「把当前文档立即提交进 draft」回调（2026-10-29）。
  * 编辑器文本即 contentMd，提交只是取一次字符串（300ms 防抖）；切页/保存前必须调用它，
  * 否则会保存旧内容、丢失最后几次输入。
@@ -131,6 +118,7 @@ export function registerDraftFlusher(fn: (() => void) | null) {
 }
 
 export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
+  draftEmployeeId: null,
   courses: [],
   details: {},
   expandedCourseIds: [],
@@ -199,7 +187,6 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     // 保存可能真的写了库并刷新了详情：必须在保存之后再取 page，避免用旧 contentMd 作为新页基线
     const page = get().details[courseId]?.pages.find((p) => p.id === pageId)
     if (!page) return
-    clearLocalDraft(leaving?.pageId)
     set({
       selectedCourseId: courseId,
       selectedPageId: pageId,
@@ -207,6 +194,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       draft: {
         pageId,
         workspaceStamp: get().details[courseId]?.updatedAt,
+        pageStamp: page.editStamp,
         title: page.title,
         contentMd: page.contentMd,
         sectionTags: page.sectionTags ?? {},
@@ -244,34 +232,40 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
       return get().flushSave()
     }
 
-    const { draft } = get()
-    // idle/saved 无需再写库；error 允许在下次 flush 时重试。
-    // （'saving' 分支不可达：saving 期间 savingPromise 必非空，已在上面 await 处理）
+    const { draft, selectedCourseId: courseId, draftEmployeeId } = get()
     if (!draft || draft.saveState === 'idle' || draft.saveState === 'saved') {
       stopAutosave()
       return true
     }
 
     stopAutosave()
-    const snapshot = {
-      pageId: draft.pageId,
-      title: draft.title,
-      contentMd: draft.contentMd,
-      sectionTags: draft.sectionTags,
+    const { pageId, title, contentMd, sectionTags, workspaceStamp } = draft
+    const sameWorkspace = () => {
+      const current = get()
+      return current.draftEmployeeId === draftEmployeeId && current.selectedCourseId === courseId && current.draft?.pageId === pageId &&
+        current.draft.workspaceStamp === workspaceStamp
     }
-    set((s) => ({ draft: s.draft ? { ...s.draft, saveState: 'saving' } : null }))
-
+    // A failed read must not replay a committed PUT over another editor's changes.
+    let written = draft.saveState === 'refreshError'
+    // Editing starts at the selected version, never at a later background refresh.
+    let pageStamp = draft.pageStamp
+    let failure: SaveState = 'error'
+    if (!written) set({ draft: { ...draft, saveState: 'saving' } })
     savingPromise = (async () => {
       try {
-        await knowledgeApi.updatePage(snapshot.pageId, {
-          title: snapshot.title,
-          contentMd: snapshot.contentMd,
-          sectionTags: snapshot.sectionTags,
-        }, draft.workspaceStamp)
-        const courseId = get().selectedCourseId
-        if (courseId) await get().refreshDetail(courseId, true)
-        return true
-      } catch {
+        if (!written) {
+          const saved = await knowledgeApi.updatePage(pageId, { title, contentMd, sectionTags }, workspaceStamp, pageStamp)
+          if (saved?.id !== pageId) return false
+          pageStamp = saved.editStamp ?? pageStamp
+          written = true
+        }
+        if (!courseId || !sameWorkspace()) return false
+        const refresh = get().refreshDetail(courseId, true)
+        const reads = detailRequests.get(courseId)
+        await refresh
+        return reads?.applied === true
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === 'CONFLICT') failure = 'conflict'
         return false
       }
     })()
@@ -279,25 +273,20 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     savingPromise = null
 
     const cur = get().draft
-    if (cur && cur.pageId === snapshot.pageId) {
-      if (!ok) {
-        set({ draft: { ...cur, saveState: 'error' } })
-        return false
-      }
-      // 请求期间内容是否又变了（变了就不能标 saved）
-      const unchanged =
-        cur.contentMd === snapshot.contentMd &&
-        cur.title === snapshot.title &&
-        JSON.stringify(cur.sectionTags) === JSON.stringify(snapshot.sectionTags)
-      set({ draft: { ...cur, saveState: unchanged ? 'saved' : 'dirty' } })
-      if (unchanged) {
-        // 已成功保存：本地兜底草稿必须清除，避免下次打开被误判为「未保存」
-        clearLocalDraft(snapshot.pageId)
-      } else {
-        startAutosave()
-      }
+    if (!cur || !sameWorkspace()) return false
+    if (!written) {
+      set({ draft: { ...cur, saveState: failure } })
+      return false
     }
-    return true
+    if (cur.contentMd === contentMd && cur.title === title &&
+        JSON.stringify(cur.sectionTags) === JSON.stringify(sectionTags)) {
+      set({ draft: { ...cur, pageStamp, saveState: ok ? 'saved' : 'refreshError' } })
+      if (draftEmployeeId) clearSavedLocalDraft(draftEmployeeId, draft)
+    } else {
+      set({ draft: { ...cur, pageStamp, saveState: 'dirty' } })
+      startAutosave()
+    }
+    return ok
   },
 
   async loadExternalCourses() {
@@ -327,7 +316,6 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     draftFlusher?.()
     const leaving = get().draft
     if (selection !== selectionVersion || (leaving && leaving.saveState !== 'saved' && leaving.saveState !== 'idle')) return
-    clearLocalDraft(leaving?.pageId)
     set({ selectedExternalId: externalId, selectedPageId: null, draft: null })
   },
 
@@ -363,23 +351,29 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     await get().selectPage(courseId, page.id).catch(() => {})
   },
 
-  async afterActivateRelease(courseId) {
-    // 2026-10-19 既有裁决：激活版本后服务端已用快照整体替换可编辑内容，
-    // 必须丢弃草稿（不得回写激活前的旧内容），并清除本地兜底草稿。
-    if (get().selectedCourseId === courseId) {
-      const leavingPageId = get().draft?.pageId
-      stopAutosave()
-      set({ draft: null, selectedPageId: null })
-      clearLocalDraft(leavingPageId)
+  prepareActivateRelease(courseId) {
+    const { draft, draftEmployeeId, selectedCourseId, details } = get()
+    const leaving = selectedCourseId === courseId ? draft : null
+    const workspaceStamp = details[courseId]?.updatedAt
+    return async () => {
+      const current = get()
+      if (current.draftEmployeeId !== draftEmployeeId) return
+      // Activation can reuse page IDs. The response only retires the previous workspace.
+      if (leaving && draftEmployeeId) clearReplacedLocalDrafts(draftEmployeeId, leaving)
+      if (current.selectedCourseId === courseId && current.draft?.workspaceStamp === workspaceStamp) {
+        stopAutosave()
+        set({ draft: null, selectedPageId: null })
+      }
+      await current.refreshDetail(courseId, true)
     }
-    await get().refreshDetail(courseId, true)
   },
 
   async deleteCourse(id) {
+    const { selectedCourseId: before, draft, draftEmployeeId } = get()
+    const cleanup = before === id && draft ? captureLocalDraftCleanup(draftEmployeeId, [draft.pageId]) : undefined
     await knowledgeApi.deleteCourse(id)
+    cleanup?.()
     const { selectedCourseId } = get()
-    // 删除课程会连带删除其页面：清掉当前页本地兜底草稿，避免下次打开误提示恢复
-    if (selectedCourseId === id) clearLocalDraft(get().draft?.pageId)
     const details = { ...get().details }
     delete details[id]
     set({
@@ -410,8 +404,9 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
   },
 
   async deletePage(courseId, pageId) {
+    const cleanup = captureLocalDraftCleanup(get().draftEmployeeId, [pageId])
     await knowledgeApi.deletePage(pageId)
-    clearLocalDraft(pageId)
+    cleanup()
     set((state) => {
       const detail = state.details[courseId]
       return detail ? { details: { ...state.details, [courseId]: { ...detail, pages: detail.pages.filter((page) => page.id !== pageId) } } } : state
@@ -424,13 +419,14 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
 
   async clearCoursePages(courseId, expectedPageIds) {
     if (get().selectedCourseId === courseId) await savingPromise
+    const cleanup = captureLocalDraftCleanup(get().draftEmployeeId, expectedPageIds)
     const { deletedPageIds } = await knowledgeApi.clearCoursePages(courseId, expectedPageIds)
       .catch(async (error: Error & { code?: string }) => {
         if (error.code === 'CONFLICT') await get().refreshDetail(courseId).catch(() => {})
         throw error
       })
 
-    deletedPageIds.forEach(clearLocalDraft)
+    cleanup(deletedPageIds)
     const deleted = new Set(deletedPageIds)
     set((state) => {
       const detail = state.details[courseId]
@@ -492,13 +488,19 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
 
   async refreshDetail(courseId, fresh = false) {
     const pending = detailRequests.get(courseId)
-    if (pending && !fresh) return pending
+    if (pending && !fresh) return pending.request
     const request = knowledgeApi.getCourse(courseId).then((detail) => {
-      if (detailRequests.get(courseId) === request) set((s) => ({ details: { ...s.details, [courseId]: detail } }))
+      if (reads.request !== request) return
+      if (detail.id !== courseId || !Array.isArray(detail.pages)) throw new Error('Invalid course detail')
+      reads.applied = true
+      set((s) => ({ details: { ...s.details, [courseId]: detail } }))
     }).finally(() => {
-      if (detailRequests.get(courseId) === request) detailRequests.delete(courseId)
+      if (reads.request === request) detailRequests.delete(courseId)
     })
-    detailRequests.set(courseId, request)
+    const reads = pending ?? { request, applied: false }
+    reads.request = request
+    reads.applied = false
+    detailRequests.set(courseId, reads)
     return request
   },
 

@@ -111,6 +111,7 @@ export interface KnowledgeRelease extends KnowledgeReleaseMeta {
 
 /** RAG 检索结果（2026-10-26 新增） */
 export interface RetrievedChunk {
+  pageId?: string | null;
   pageTitle: string;
   heading: string | null;
   content: string;
@@ -128,7 +129,17 @@ export interface ProfessorQaSearch {
   generation?: string;
 }
 
+export type TutorRetrieval = Pick<
+  KnowledgeClient,
+  'retrieveProfessorQa' | 'retrieveChunks'
+> & {
+  /** A Wiki query fell back to keyword-only retrieval during this turn. */
+  readonly wikiDegraded?: boolean;
+};
+
 export interface KnowledgeClient {
+  /** One Tutor invocation only. Cache query vectors, never ranked evidence. */
+  forTutorTurn?(): TutorRetrieval;
   getPublishedApplication?(
     courseId: string,
     versionId: string,
@@ -144,6 +155,7 @@ export interface KnowledgeClient {
       question: string;
       referenceAnswer: string;
       assessmentCriteria?: string;
+      gradingPolicy?: 'per-question-v1';
     }>;
   } | null>;
   retrieveProfessorQa?(

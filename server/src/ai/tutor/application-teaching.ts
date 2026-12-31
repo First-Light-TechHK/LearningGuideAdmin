@@ -240,6 +240,55 @@ export function teachingGoals(plan: Plan) {
       };
 }
 
+// The model can otherwise put teaching goals in both fields. A goal cannot
+// identify an audited grading row, even when the submission is fully correct.
+function stepKeys(plan: Plan) {
+  return {
+    key: plan.dimensions.map((row) => row.key),
+    goal: Object.keys(teachingGoals(plan)),
+  };
+}
+
+export function scopedTeachingSchema(compact?: boolean, plan?: Plan) {
+  const base = compact === undefined ? teachingSchema : batchTeaching(compact);
+  if (!plan) return base;
+  const keys = stepKeys(plan);
+  const scoped = (field: ReturnType<typeof list>) =>
+    list({
+      ...field.items.properties,
+      key: { ...text, enum: keys.key },
+      goal: { ...text, enum: keys.goal },
+    });
+  return {
+    ...base,
+    properties: {
+      ...base.properties,
+      demonstrated: scoped(base.properties.demonstrated),
+      gaps: scoped(base.properties.gaps),
+    },
+  };
+}
+
+export function validTeachingSteps(raw: unknown, plan: Plan) {
+  const data = record(raw);
+  const keys = stepKeys(plan);
+  return (
+    [data.demonstrated, data.gaps].every(
+      (items) =>
+        Array.isArray(items) &&
+        items.every((item: unknown) => {
+          const row = record(item);
+          return (
+            keys.key.includes(short(row.key)) &&
+            keys.goal.includes(short(row.goal))
+          );
+        }),
+    ) &&
+    (data.answerCondition !== 'correct' ||
+      (Array.isArray(data.demonstrated) && data.demonstrated.length > 0))
+  );
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -259,7 +308,7 @@ export function readTeaching(
   restore = false,
   cards: SocraticMisunderstanding[] = [],
   analysis?: ResponseAnalysis,
-  sources?: DiagnosisSources,
+  sources?: DiagnosisSources & { perQuestion?: boolean },
 ): Teaching | undefined {
   if (
     input.teachingVersion !== 'teaching.v1' ||
@@ -320,7 +369,11 @@ export function readTeaching(
     const row = record(item);
     const key = short(row.key);
     const goal = short(row.goal);
-    const quote = short(row.quote);
+    // Exact audit excerpts may be longer than the short labels above.
+    const quote =
+      typeof row.quote === 'string' && row.quote.length <= 400
+        ? row.quote.trim()
+        : '';
     if (!ids.has(key) || !goals.includes(goal)) return;
     return {
       key,
@@ -369,6 +422,9 @@ export function readTeaching(
       });
     }
   }
+  // Missing proof is a repairable response error, not a learner mistake.
+  if (sources?.perQuestion && condition === 'correct' && !demonstrated.length)
+    return;
   const optionalKeys = rows.flatMap((r) =>
     r.key &&
     r.result === 'unknown' &&

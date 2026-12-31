@@ -39,6 +39,19 @@ function flat(value: unknown, prefix = ''): Array<[string, string]> {
 const en = flat(JSON.parse(readFileSync(join(src, 'backoffice/messages/en-GB.json'), 'utf8')))
 const zh = flat(JSON.parse(readFileSync(join(src, 'backoffice/messages/zh-CN.json'), 'utf8')))
 
+const orderHktKeys = new Set([
+  'createdAt', 'issueTime', 'deadline', 'closedAt', 'renewalAt', 'acceptedAt', 'checkedAt',
+  'effectiveFrom', 'effectiveTo', 'grantExpiry', 'lastSuccess', 'nextRetry', 'timeline', 'paymentAttemptAt', 'paymentDate',
+].map(key => 'orders.' + key))
+
+test('订单时间标签仅在指定字段显示 HKT，双语时区一致', () => {
+  for (const [entries, suffix] of [[zh, '（HKT）'], [en, ' (HKT)']] as const) {
+    const orders = entries.filter(([key]) => key.startsWith('orders.'))
+    assert.deepEqual(orders.filter(([, value]) => value.includes('UTC')), [])
+    assert.deepEqual(new Set(orders.filter(([, value]) => value.endsWith(suffix)).map(([key]) => key)), orderHktKeys)
+  }
+})
+
 test('两份语言包的 key 完全一致', () => {
   const enKeys = en.map(([key]) => key).sort()
   const zhKeys = zh.map(([key]) => key).sort()
@@ -52,12 +65,16 @@ test('英文语言包没有中文（语言切换标签和中英文对照编辑�
 
 test('中文语言包没有未翻译的英文词', () => {
   const allowedKeys = new Set(['shell.switchLanguage', 'helpDesk.trace.fields.traceId'])
+  assert.equal(new Map(zh).get('reporting.exportCsv'), '下载 CSV')
+  assert.equal(new Map(en).get('reporting.exportCsv'), 'Download CSV')
   const formatNames = new Map([
+    ['reporting.exportCsv', 'CSV'],
     ['course.exhibit.glbFileLimit', 'GLB'],
     ['course.exhibit.imageFileGuidance', 'WebP'],
   ])
   const bad = zh.filter(([key, value]) => !allowedKeys.has(key)
-    && latinWords(value).some((word) => !ZH_ALLOWED_TERMS.has(word) && word !== formatNames.get(key)))
+    && latinWords(orderHktKeys.has(key) ? value.replace(/（HKT）$/, '') : value)
+      .some((word) => !ZH_ALLOWED_TERMS.has(word) && word !== formatNames.get(key)))
   assert.deepEqual(bad, [])
 })
 
@@ -170,6 +187,8 @@ test('后端每一句中文报错都有英文译文（新增报错忘了翻译�
 })
 
 test('serverText：页面语言决定显示什么', () => {
+  assert.equal(serverText('图片预览超过大小限制', 'en-GB'), 'The image preview exceeds the size limit.')
+  assert.equal(serverText('图片预览超过大小限制', 'zh-CN'), '图片预览超过大小限制')
   assert.equal(serverText('课程不存在', 'en-GB'), 'The course does not exist.')
   assert.equal(serverText('课程不存在', 'zh-CN'), '课程不存在')
   assert.equal(serverText('图片预览超过大小限制', 'en-GB'), 'The image preview exceeds the size limit.')
@@ -182,6 +201,10 @@ test('serverText：页面语言决定显示什么', () => {
   assert.equal(serverText('The course does not exist.', 'zh-CN'), '课程不存在')
   assert.match(serverText('en-GB course overview has 1001 characters. Maximum 1000. Remove 1.', 'zh-CN'), /英文.*1001.*1000.*1/)
   assert.match(serverText('zh-CN course overview must be text.', 'zh-CN'), /中文.*文本/)
+  assert.match(serverText('Do not combine Marking criteria with legacy assessment columns.', 'zh-CN'), /旧版评分/)
+  assert.match(serverText('Invalid marking criteria. Supply up to 100 non-empty criteria with text.', 'zh-CN'), /100 项/)
+  assert.equal(serverText('Use letters and digits in the courseware ID, with hyphens between words.', 'zh-CN'), '课件 ID 可用英文字母和数字，各段之间用连字符连接。')
+  assert.equal(serverText('This version already exists. Use a new version label.', 'zh-CN'), '该课件版本已存在，请使用新的版本号。')
   assert.equal(serverText('DOCX 公式导入不完整（2/3），请检查原文', 'en-GB'), 'The DOCX import read 2/3 equations. Check the source document.')
   assert.equal(serverText('Plain English problem', 'en-GB'), 'Plain English problem')
   assert.equal(serverText('Plain English problem', 'zh-CN'), '操作失败，请重试。')

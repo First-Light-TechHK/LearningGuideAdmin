@@ -209,7 +209,9 @@ test('previews and imports selected Excel rows in a single three-step dialog', a
   assert.deepEqual(writes, [['lesson', 'stage-1', [{ kind: 'concept', row: 2 }, { kind: 'professor_qa', row: 2 }, { kind: 'book', row: 2 }]]])
 })
 
-test('uncertain workbook writes recheck the same session until saved without another POST', async () => {
+for (const pending of [false, true]) test(pending
+  ? 'uncertain workbook writes warn to check content when the server lost its commit receipt'
+  : 'uncertain workbook writes recheck the same session until saved without another POST', async () => {
   let writes = 0
   let completed = 0
   const checks: string[] = []
@@ -225,6 +227,7 @@ test('uncertain workbook writes recheck the same session until saved without ano
   }
   teachingCardsApi.workbookStatus = async (_, id) => {
     checks.push(id)
+    if (pending) return { state: 'ready', saveUnconfirmed: true }
     return checks.length === 1 ? { state: 'saving' } : { state: 'saved', saved: 1 }
   }
   render(<ConfigProvider theme={{ token: { motion: false } }}><App>
@@ -239,6 +242,12 @@ test('uncertain workbook writes recheck the same session until saved without ano
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: /^Import 1/ })))
   assert.equal(completed, 0)
   assert.equal(dialog.queryByRole('progressbar'), null)
+  if (pending) {
+    assert.ok(dialog.getByText(/Save could not be confirmed/))
+    assert.equal(writes, 1)
+    assert.deepEqual(checks, ['import-session'])
+    return
+  }
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Check save status' })))
   assert.equal(writes, 1)
   assert.equal(completed, 1)

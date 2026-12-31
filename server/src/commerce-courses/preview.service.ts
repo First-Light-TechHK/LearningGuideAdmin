@@ -14,6 +14,7 @@ import { lessonVideoDuration, readLessonVideoSegments } from './lesson-video-seg
 import { TrialService } from './trial.service';
 import { categoryRef, EXHIBIT_FIELDS } from './localized-fields';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
+import { customLessonNumberingEnabled, effectiveLessonNumber } from './lesson-numbering';
 
 /**
  * 学员视角预览（PRD §10 / §15，对齐 Portal modeling-life 详情页字段）。
@@ -141,6 +142,9 @@ export class PreviewService {
         return {
           id: lesson.id,
           code: lesson.code,
+          ...(customLessonNumberingEnabled()
+            ? { lessonNumber: effectiveLessonNumber(lesson) }
+            : {}),
           index: index + 1,
           title: loc?.title ?? lesson.code,
           description: loc?.description ?? null,

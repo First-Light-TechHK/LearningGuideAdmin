@@ -258,6 +258,7 @@ it('L06 L10 L18–21 translates a teacher question, honours language requests an
   const translated = '余额会怎样变化？';
   const outputs = [
     translated,
+    '答案是减少，你会怎样验证？',
     JSON.stringify({
       kind: 'correct',
       evidence: 'The balance decreases.',
@@ -287,19 +288,30 @@ it('L06 L10 L18–21 translates a teacher question, honours language requests an
   });
   expect(original.text).toBe(qa.question);
   expect(original.state?.session).toEqual(saved?.session);
+  // A retranslation must pass the same checks even though the original
+  // was previously approved. It may not consume help or replace the card.
+  const rejected = await service.tutor({
+    ...request,
+    state: original.state,
+    message: '重新翻译',
+  });
+  expect(rejected.text).not.toContain('答案是减少');
+  expect(rejected.text).toContain('保留进度');
+  expect(rejected.state?.session).toEqual(saved?.session);
+  expect(rejected.state?.prompted).toBe(false);
   const switched = await service.tutor({
     ...request,
     state: original.state,
     message: 'Please explain in English.',
   });
   expect(switched.state?.session).toEqual(saved?.session);
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(2);
   await service.tutor({
     ...request,
     state: switched.state,
     message: 'The balance decreases.',
   });
-  expect(JSON.parse(calls[1].messages[1].content)).toMatchObject({
+  expect(JSON.parse(calls[2].messages[1].content)).toMatchObject({
     locale: 'en-GB',
     pending: { question: qa.question, professorAnswer: qa.answerMd },
   });
@@ -437,6 +449,13 @@ it('L23 L27 L28 keeps a failed translation retryable and restores only the publi
   expect(failed.presentationOnly).toBe(true);
   expect(failed.state?.completed).toEqual([]);
   expect(failed.text).not.toContain('Losses');
+  const recall = await service.tutor({
+    ...input,
+    state: failed.state,
+    message: '查看原文',
+  });
+  expect(recall.text).not.toContain(correction);
+  expect(recall.state?.completed).toEqual([]);
   valid = true;
   const retry = await service.tutor({
     ...input,
@@ -662,6 +681,19 @@ it('K07 A14 does not promote previous difficulties to a claim and preserves an o
   });
   expect(next.text).toContain(qa.answerMd);
   expect(next.state?.session).toBeUndefined();
+});
+it('E01 E04 skips a leading teacher question without rewriting the published card', async () => {
+  const { open, pack } = fixture();
+  pack.misunderstandings[0].questions.unshift({
+    ...qa,
+    id: 'leading',
+    question: 'Given that the balance decreases, which sign do you use?',
+  });
+  const before = structuredClone(pack);
+  const result = await open();
+  expect(result.text).toBe(qa.question);
+  expect(result.state?.followUpId).toBe(qa.id);
+  expect(pack).toEqual(before);
 });
 it('does not disclose a correction containing a later answer', async () => {
   const { open, pack } = fixture([], true);
@@ -964,9 +996,7 @@ it('A15 only uses the bound published solution after completion without a knowle
   expect((await ask(false))?.text).not.toContain(reference);
   expect(calls).toHaveLength(0);
   const next = await ask(true);
-  expect(next?.text).toMatch(
-    /^Let’s .*reasoning\.\n\nWhich sign would apply\?$/u,
-  );
+  expect(next?.text).toMatch(/^Which sign would apply\?$/u);
   expect(next?.state?.session?.guidance?.question).toBe(
     'Which sign would apply?',
   );

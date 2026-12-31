@@ -3,7 +3,6 @@ import { Navigate, Outlet } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { boRequest } from './lib/api';
 import {
-  accountFeaturesFromSession,
   accountMenus,
   capabilitiesForSegments,
   capabilitiesFromEnvironment,
@@ -45,11 +44,15 @@ export function ShellRoute() {
   const [envLabel, setEnvLabel] = useState<string | null>(null)
   const previousEmployee = useRef<string | null>(null)
 
+  // 只有最后一次刷新能修改当前员工、工作区和跨组件的权限缓存。
+  const generation = useRef(0)
   const load = useCallback(() => {
-    return boRequest<SessionPayload>('/api/session').then((result) => {
+    const request = ++generation.current
+    return boRequest<SessionPayload>('/api/session', { cache: 'no-store' }).then((result) => {
+      if (request !== generation.current) return
       if (result.success) {
         const id = result.data.employee.employeeId
-        if (previousEmployee.current && previousEmployee.current !== id) clearEmployeeWorkspace()
+        if (previousEmployee.current && previousEmployee.current !== id) clearEmployeeWorkspace(previousEmployee.current)
         previousEmployee.current = id
         setState({
           kind: 'signedIn',
@@ -57,13 +60,13 @@ export function ShellRoute() {
           sidebarState: result.data.sidebarState === 'collapsed' ? 'collapsed' : 'expanded',
         })
         // 账号功能键随会话一起刷新（角色/开关在别处被改后，切回标签页即生效）
-        rememberAccountFeatures(result.data)
-        setAccountFeatures(accountFeaturesFromSession(result.data))
+        setAccountFeatures(rememberAccountFeatures(result.data))
         return
       }
       // 只有服务端明确说会话无效才登出；断网或 5xx 时保留当前页面，首次加载则提示重试
       if (SIGNED_OUT_CODES.has(result.error)) {
-        if (previousEmployee.current) clearEmployeeWorkspace()
+        if (previousEmployee.current) clearEmployeeWorkspace(previousEmployee.current)
+        else rememberAccountFeatures({ features: [] })
         previousEmployee.current = null
         setState({ kind: 'signedOut' })
       }
@@ -78,9 +81,20 @@ export function ShellRoute() {
     const onVisible = () => {
       if (document.visibilityState === 'visible') void load()
     }
+    const invalidate = () => { generation.current++ }
+    const onRestore = (event: PageTransitionEvent) => {
+      if (event.persisted) void load()
+    }
+    window.addEventListener('pagehide', invalidate)
+    window.addEventListener('pageshow', onRestore)
+    window.addEventListener('popstate', onChange)
     window.addEventListener(SESSION_CHANGED_EVENT, onChange)
     document.addEventListener('visibilitychange', onVisible)
     return () => {
+      invalidate()
+      window.removeEventListener('pagehide', invalidate)
+      window.removeEventListener('pageshow', onRestore)
+      window.removeEventListener('popstate', onChange)
       window.removeEventListener(SESSION_CHANGED_EVENT, onChange)
       document.removeEventListener('visibilitychange', onVisible)
     }
@@ -90,12 +104,15 @@ export function ShellRoute() {
   // 服务端仍会拦截禁用模块，这里只决定菜单与路由显示。
   // 同一份结果写进 capabilities.ts 的模块级缓存：外壳内页面（预览入口、Operations 按钮）同步读取。
   useEffect(() => {
+    let active = true
     void boRequest<EnvironmentResponse>('/api/backoffice/environment').then((result) => {
+      if (!active) return
       const payload = result.success ? result.data : null
       rememberEnvironment(payload)
       setEnvLabel(payload?.label ?? null)
       setCapabilities(capabilitiesFromEnvironment(payload))
     })
+    return () => { active = false }
   }, [])
 
   // 环境种类只认 /api/health 的 APP_ENV（环境端点分不清 DEV 与 Sandbox）；读不到 = 中性墙 + “未知环境”，不阻塞首屏。

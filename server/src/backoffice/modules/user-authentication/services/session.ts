@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import {
   deriveDisplayStatus,
   displayNameFromEmail,
@@ -29,15 +30,18 @@ export function toSessionEmployee(record: EmployeeRecord): SessionEmployee {
   };
 }
 
-export async function issueSession(input: {
-  employeeId: string;
-  ipAddress: string | null;
-  userAgent: string | null;
-}): Promise<{ token: string; maxAgeSeconds: number }> {
+export async function issueSession(
+  client: PoolClient,
+  input: {
+    employeeId: string;
+    ipAddress: string | null;
+    userAgent: string | null;
+  },
+): Promise<{ token: string; maxAgeSeconds: number }> {
   const token = generateRawToken();
   const maxAgeSeconds = SESSION_MAX_HOURS * 60 * 60;
 
-  await sessionRepository.createSession({
+  await sessionRepository.createSession(client, {
     employeeId: input.employeeId,
     tokenHash: hashToken(token),
     expiresAt: new Date(Date.now() + maxAgeSeconds * 1000),

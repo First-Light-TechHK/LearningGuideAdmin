@@ -543,10 +543,16 @@ test('the top course language selector is reachable on narrow screens and preser
   }
 })
 
-test('course information saves localized professor names separately and supports clearing just one', async () => {
+test('course information keeps existing localized credits when a long description is saved and reopened', async () => {
   const { context, page } = await open({ width: 1280, height: 800 })
   try {
+    await page.route(url => url.origin !== base, route => route.abort())
     let course = structuredClone(DETAIL)
+    const credits = [
+      { licensor: 'Institute', professorName: 'A. Lee' },
+      { licensor: '学院', professorName: '李老师' },
+    ]
+    course.localizations.forEach((loc, index) => Object.assign(loc, credits[index]))
     await page.route('**/api/backoffice/courses/c1', route => route.fulfill(ok(course)))
     await page.route('**/api/backoffice/courses/c1/information', route => {
       const { localizations } = route.request().postDataJSON()
@@ -563,26 +569,22 @@ test('course information saves localized professor names separately and supports
     }
     await page.goto(`${base}/en-GB/course/c1`)
     await page.getByTestId('course-tab-info').click()
-    const en = page.getByTestId('info-professor-en')
-    const zh = page.getByTestId('info-professor-zh')
-    const licensor = page.getByTestId('info-licensor-en')
-    assert.equal(await en.inputValue(), '')
-    await licensor.fill('Institute')
-    await en.fill('A. Lee')
-    await zh.fill('李老师')
+    const description = page.getByTestId('info-desc-en')
+    const text = 'A'.repeat(2955)
+    await description.fill(text)
+    // A concurrent change must not be overwritten by the editor's original copy.
+    credits[0].professorName = 'B. Lee'
+    course.localizations[0].professorName = credits[0].professorName
     await save()
-    assert.equal(course.localizations[0].professorName, 'A. Lee')
-    assert.equal(course.localizations[1].professorName, '李老师')
+    assert.equal(course.localizations[0].shortDescription, text)
+    assert.deepEqual(course.localizations.map(({ licensor, professorName }) => ({ licensor, professorName })), credits)
     await page.reload()
-    assert.equal(await en.inputValue(), 'A. Lee')
-    assert.equal(await zh.inputValue(), '李老师')
-    await zh.clear()
-    await save()
-    assert.equal(course.localizations[1].professorName, null)
-    await page.reload()
-    assert.equal(await licensor.inputValue(), 'Institute')
-    assert.equal(await en.inputValue(), 'A. Lee')
-    assert.equal(await zh.inputValue(), '')
+    assert.equal(await description.inputValue(), text)
+    assert.equal(await page.getByText('2955 / 225', { exact: true }).count(), 0)
+    await shot(page, 'course-information-reopened')
+    for (const field of ['info-professor-en', 'info-professor-zh', 'info-licensor-en', 'info-licensor-zh']) {
+      assert.equal(await page.getByTestId(field).count(), 0)
+    }
   } finally {
     await context.close()
   }
@@ -718,5 +720,42 @@ test('course overview limits follow the current draft in both languages and reco
     } finally {
       await context.close()
     }
+  }
+})
+
+test('lesson list drag reorder submits every lesson in the new order and reloads the numbering', async () => {
+  const { context, page } = await open({ width: 1280, height: 800 })
+  try {
+    let course = structuredClone(DETAIL)
+    course.lessons = course.lessons.map((lesson, index) => ({ ...lesson, sortOrder: index + 1 }))
+    const reorders = []
+    await page.route('**/api/backoffice/courses/c1', route => route.fulfill(ok(course)))
+    await page.route('**/api/backoffice/courses/c1/lessons/reorder', route => {
+      const { lessonIds } = route.request().postDataJSON()
+      reorders.push(lessonIds)
+      const byId = new Map(course.lessons.map(lesson => [lesson.id, lesson]))
+      course = {
+        ...course,
+        lessons: lessonIds.map((id, index) => ({ ...byId.get(id), sortOrder: index + 1 })),
+      }
+      return route.fulfill(ok(course))
+    })
+    await page.goto(`${base}/en-GB/course/c1`)
+    await page.getByTestId('course-tab-content').click()
+    await page.getByTestId('lesson-drag-handle').first().waitFor()
+    const order = () => page.getByTestId('lesson-row').evaluateAll(rows => rows.map(row => row.dataset.lessonCode))
+    assert.deepEqual(await order(), ['LS-1', 'LS-2', 'LS-3', 'LS-4', 'LS-5'])
+
+    const saved = page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith('/lessons/reorder') && response.request().method() === 'PUT')
+    await page.getByTestId('lesson-drag-handle').nth(4).dragTo(page.getByTestId('lesson-row').first())
+    assert.equal((await saved).status(), 200)
+    await page.waitForFunction(() => document.querySelector('[data-testid="lesson-row"]')?.dataset.lessonCode === 'LS-5')
+    assert.deepEqual(reorders, [['l5', 'l1', 'l2', 'l3', 'l4']], 'the whole new order is sent once')
+    assert.deepEqual(await order(), ['LS-5', 'LS-1', 'LS-2', 'LS-3', 'LS-4'], 'the list comes back in the server order')
+    assert.match(await page.getByTestId('lesson-row').first().locator('button').innerText(), /^1\. Modelling Life 5/)
+    await shot(page, 'lessons-dragged')
+  } finally {
+    await context.close()
   }
 })

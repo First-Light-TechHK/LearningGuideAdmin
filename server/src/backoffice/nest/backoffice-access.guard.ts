@@ -67,6 +67,24 @@ export class BackofficeAccessGuard implements CanActivate {
     if (access.kind === 'public') return true;
     if (access.kind === 'service')
       return this.serviceGuard.canActivate(context);
+    if (access.kind === 'coursewareProjection') {
+      const token = this.config.get<string>('AUTH_TOKEN')?.trim();
+      const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
+        request.socket.remoteAddress ?? '',
+      );
+      if (
+        serviceTokenAllows(
+          request.headers.authorization,
+          token,
+          isDeployed() ||
+            !loopback ||
+            request.headers['x-enrolled-course-id'] !== undefined,
+          request.headers['x-api-key'],
+        )
+      )
+        return true;
+      throw new UnauthorizedException('Courseware service token required');
+    }
     if (access.kind === 'internal') {
       if (
         serviceTokenAllows(
@@ -86,6 +104,17 @@ export class BackofficeAccessGuard implements CanActivate {
       });
     }
 
+    if (access.kind === 'tutorFeedbackIntegration') {
+      if (
+        serviceTokenAllows(
+          request.headers.authorization,
+          this.config.get<string>('TUTOR_FEEDBACK_SERVICE_TOKEN'),
+          true,
+        )
+      )
+        return true;
+      throw new UnauthorizedException('Feedback service token required');
+    }
     if (access.kind === 'helpdeskIntegration') {
       // 不看员工会话：Portal 只带 Bearer ADMIN_HELPDESK_TOKEN（每次现读）
       const result = checkHelpdeskIntegrationToken(

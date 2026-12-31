@@ -5,9 +5,11 @@ import './support/dom'
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 
+import { cachedAccountFeatures } from '../src/backoffice/lib/capabilities'
+import { notifySessionChanged } from '../src/backoffice/lib/navigation'
 import { ShellRoute } from '../src/backoffice/ShellRoute'
 import { deferred, employee, installFakeServer, type Reply } from './support/helpdesk-fake'
 
@@ -51,15 +53,13 @@ function serve(options: { features?: string[]; capabilities?: string[] }) {
 }
 
 async function menuKeys(expected: string[]): Promise<string[]> {
-  await waitFor(() => {
+  return waitFor(() => {
     const keys = Array.from(document.querySelectorAll('.sidebar [data-menu]')).map(
-      (node) => node.getAttribute('data-menu'),
+      (node) => node.getAttribute('data-menu') ?? '',
     )
     assert.deepEqual(keys, expected)
+    return keys
   })
-  return Array.from(document.querySelectorAll('.sidebar [data-menu]')).map(
-    (node) => node.getAttribute('data-menu'),
-  )
 }
 
 test('旧服务端（session 无 features、环境无 capabilities）：菜单回退角色矩阵，行为不变', async () => {
@@ -209,6 +209,140 @@ test('初次会话返回 503 时显示重试，重试成功后打开课程外壳
     assert.equal((await screen.findByTestId('location')).textContent, '/en-GB/course')
     assert.equal(requests, 2)
     assert.deepEqual(await menuKeys(['course']), ['course'])
+  } finally {
+    server.restore()
+  }
+})
+
+const course = ['module.course', 'course.view']
+const accounts = [...course, 'module.accounts']
+const signedOut = { status: 401, error: 'INVALID_EMPLOYEE_ACCOUNT' }
+const staff = (id: string, features: string[]) => ({
+  data: { employee: { ...employee('ADMIN'), employeeId: id, displayName: id }, features },
+})
+
+async function refresh(server: ReturnType<typeof serve>, response: Reply | Promise<Reply>) {
+  server.on('GET', '/api/session', () => response)
+  await act(async () => { notifySessionChanged() })
+}
+
+for (const stale of [staff('Alice', accounts), signedOut]) {
+  test('新员工刷新后忽略前一会话迟到的' + ('error' in stale ? '拒绝' : '成功') + '响应', async () => {
+    const server = serve({})
+    const late = deferred<Reply>()
+    try {
+      server.on('GET', '/api/session', staff('Alice', accounts))
+      renderShell('/en-GB/course')
+      await menuKeys(['course', 'settings'])
+      await refresh(server, late.promise)
+      await refresh(server, staff('Bob', course))
+      await menuKeys(['course'])
+      localStorage.setItem('kg.draft.second', 'keep')
+      await act(async () => { late.resolve(stale) })
+      assert.ok(screen.getByText('Bob'))
+      assert.equal(localStorage.getItem('kg.draft.second'), 'keep')
+      assert.equal(cachedAccountFeatures()?.has('module.accounts'), false)
+      await menuKeys(['course'])
+    } finally {
+      localStorage.removeItem('kg.draft.second')
+      server.restore()
+    }
+  })
+}
+
+test('权限撤销后旧响应不能恢复子页，当前 503 保留有效身份', async () => {
+  const server = serve({})
+  const late = deferred<Reply>()
+  try {
+    server.on('GET', '/api/session', staff('Alice', accounts))
+    renderShell('/en-GB/settings/employee-account')
+    await menuKeys(['course', 'settings'])
+    await refresh(server, late.promise)
+    await refresh(server, staff('Alice', course))
+    await menuKeys(['course'])
+    await refresh(server, { status: 503, error: 'INTERNAL_ERROR' })
+    await act(async () => { late.resolve(staff('Alice', accounts)) })
+    assert.equal(screen.getByTestId('location').textContent, '/en-GB/course')
+    assert.equal(cachedAccountFeatures()?.has('module.accounts'), false)
+    await menuKeys(['course'])
+  } finally {
+    server.restore()
+  }
+})
+
+test('会话失效清掉功能缓存，卸载后到达的旧授权不能污染下一位员工的设置', async () => {
+  const server = serve({})
+  const late = deferred<Reply>()
+  try {
+    server.on('GET', '/api/session', staff('Alice', accounts))
+    const page = renderShell('/en-GB/course')
+    await menuKeys(['course', 'settings'])
+    await refresh(server, late.promise)
+    await refresh(server, signedOut)
+    assert.equal(screen.getByTestId('location').textContent, '/en-GB/sign-in')
+    assert.equal(cachedAccountFeatures()?.has('module.accounts'), false)
+    page.unmount()
+    server.on('GET', '/api/session', staff('Bob', course))
+    renderShell('/en-GB/course')
+    await menuKeys(['course'])
+    await act(async () => { late.resolve(staff('Alice', accounts)) })
+    assert.equal(cachedAccountFeatures()?.has('module.accounts'), false)
+    assert.ok(screen.getByText('Bob'))
+  } finally {
+    server.restore()
+  }
+})
+
+test('从历史缓存恢复、前进后退时重新核对会话', async () => {
+  const server = serve({})
+  try {
+    server.on('GET', '/api/session', staff('Alice', accounts))
+    renderShell('/en-GB/course')
+    await menuKeys(['course', 'settings'])
+    server.on('GET', '/api/session', staff('Alice', course))
+    fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
+    await menuKeys(['course'])
+    server.on('GET', '/api/session', signedOut)
+    fireEvent(window, new Event('popstate'))
+    await waitFor(() => assert.equal(screen.getByTestId('location').textContent, '/en-GB/sign-in'))
+  } finally {
+    server.restore()
+  }
+})
+
+test('旧员工退出回执晚到时不清除当前员工的草稿或跳回登录', async () => {
+  const server = serve({})
+  const late = deferred<Reply>()
+  try {
+    server.on('GET', '/api/session', staff('Alice', accounts))
+    server.on('POST', '/api/auth/sign-out', () => late.promise)
+    renderShell('/en-GB/course')
+    fireEvent.click(await screen.findByText('Alice'))
+    fireEvent.click(screen.getByRole('button', { name: /sign out/i }))
+    assert.equal(server.callsTo('POST', '/api/auth/sign-out').length, 1)
+    await refresh(server, staff('Bob', course))
+    await menuKeys(['course'])
+    localStorage.setItem('kg.draft.second', 'keep')
+    await act(async () => { late.resolve({ data: {} }) })
+    assert.equal(localStorage.getItem('kg.draft.second'), 'keep')
+    assert.ok(screen.getByText('Bob'))
+  } finally {
+    localStorage.removeItem('kg.draft.second')
+    server.restore()
+  }
+})
+
+test('当前员工主动退出后跳转登录，不再暴露缓存的员工账号权限', async () => {
+  const server = serve({})
+  try {
+    server.on('GET', '/api/session', staff('Alice', accounts))
+    server.on('POST', '/api/auth/sign-out', { data: {} })
+    renderShell('/en-GB/course')
+    fireEvent.click(await screen.findByText('Alice'))
+    server.on('GET', '/api/session', signedOut)
+    fireEvent.click(screen.getByRole('button', { name: /sign out/i }))
+    await waitFor(() => assert.equal(screen.getByTestId('location').textContent, '/en-GB/sign-in'))
+    assert.equal(cachedAccountFeatures()?.has('module.accounts'), false)
   } finally {
     server.restore()
   }

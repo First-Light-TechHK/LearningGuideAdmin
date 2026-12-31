@@ -46,7 +46,7 @@ export function PublishPanel() {
   /** PRD §3.2/§3.3：发布/切换版本是 PUBLISH、删除版本是 DELETE；View/Edit 不显示 */
   const access = useWorkspaceAccess()
   const courses = useKnowledgeStore((s) => s.courses)
-  const afterActivateRelease = useKnowledgeStore((s) => s.afterActivateRelease)
+  const prepareActivateRelease = useKnowledgeStore((s) => s.prepareActivateRelease)
   const [latest, setLatest] = useState<Record<string, ReleaseSummary[]>>({})
   const [historyCourse, setHistoryCourse] = useState<string | null>(null)
   const [publishCourse, setPublishCourse] = useState<string | null>(null)
@@ -177,10 +177,11 @@ export function PublishPanel() {
       onOk: async () => {
         dialog.update({ cancelButtonProps: { disabled: true }, keyboard: false })
         try {
+          const finishActivation = prepareActivateRelease(courseId)
           await knowledgeApi.activateRelease(courseId, release.id)
           message.success(text('publish.activated', { version: release.versionTag }))
           setHistoryCourse(null)
-          await Promise.all([loadReleaseList(courseId, true), afterActivateRelease(courseId)])
+          await Promise.all([loadReleaseList(courseId, true), finishActivation()])
         } catch (e) {
           message.error((e as Error).message)
         }

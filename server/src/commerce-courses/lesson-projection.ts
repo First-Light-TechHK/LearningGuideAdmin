@@ -2,7 +2,14 @@ import { createHash } from 'node:crypto';
 import { courseImage, imageSources } from './inline-images';
 import { parseLocalized, pickLocalized } from '../common/i18n/localized';
 import { EXHIBIT_FIELDS } from './localized-fields';
-import { previewTextThroughPoint } from './text-structure';
+import {
+  matchTextPoints,
+  parseTextStructure,
+  previewCutoffHeading,
+  previewTextThroughPoint,
+  splitTextPointSegments,
+  projectTextExhibits,
+} from './text-structure';
 import type { VersionSnapshot } from './version-snapshot';
 
 type SnapshotLesson = VersionSnapshot['course']['lessons'][number];
@@ -49,16 +56,13 @@ class LessonProjection {
   }
 
   resources(lesson: SnapshotLesson, language: string, courseId: string) {
-    // The editor maintains one shared en-GB reading list. Prefer a localized
-    // list in older packages when present, otherwise use that shared list.
-    const allReadings = lesson.readings ?? [];
-    const readingLanguage = allReadings.some((row) => row.language === language)
-      ? language
-      : 'en-GB';
-    const readings = allReadings
+    // Recommended Reading is always English, regardless of the site language.
+    // Older translated lists are ignored when no English list exists.
+    const readingLanguage = 'en-GB';
+    const readings = (lesson.readings ?? [])
       .filter((row) => row.language === readingLanguage)
       .map((row, index) => ({
-        id: videoContentId(lesson.id, 'reading', language, String(index)),
+        id: videoContentId(lesson.id, 'reading', readingLanguage, String(index)),
         kind: row.type.toUpperCase() === 'BOOK' ? 'book' : 'article',
         title: row.title,
         author: row.author ?? '',
@@ -78,43 +82,40 @@ class LessonProjection {
     return { readings, exhibits };
   }
 
-  private textContent(
+  private textProjector(
     lesson: SnapshotLesson,
     language: string,
     courseId: string,
-    html: string,
   ) {
     const { exhibits } = this.resources(lesson, language, courseId);
     const byCode = new Map(exhibits.map((item) => [item.code, item]));
-    const references = new Set<string>();
-    const linked = html.replace(/<[a-z][^>]*\bdata-exhibit-(?:id|code)=["'][^>]*>/gi, (tag) => {
-      if (/^<figure\b/i.test(tag)) return tag;
-      const id = /\bdata-exhibit-id=["']([^"']+)["']/i.exec(tag)?.[1];
-      const code = /\bdata-exhibit-code=["']([^"']+)["']/i.exec(tag)?.[1];
-      const exhibit = code ? byCode.get(code) : exhibits.find(item => item.id === id);
-      if (!exhibit) return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '');
-      references.add(exhibit.id);
-      return tag.replace(/\sdata-exhibit-(?:id|code)=["'][^"']*["']/gi, '').replace(/\s*\/?>$/, ' data-exhibit-card="' + exhibit.id + '">');
-    });
-    const output = linked.replace(
-      /<figure\b[^>]*?\bdata-exhibit-code=["']([^"']+)["'][^>]*>[\s\S]*?<\/figure>/gi,
-      (figure, code: string) => {
-        const exhibit = byCode.get(code);
-        if (!exhibit) return figure;
-        references.add(exhibit.id);
-        return '<div data-exhibit-card="' + exhibit.id + '"></div>';
-      },
+    const byPublishedId = new Map(exhibits.map((item) => [item.id, item]));
+    const codeByRowId = new Map(
+      (lesson.exhibits ?? []).flatMap((entry) =>
+        entry.id ? [[entry.id, entry.code] as const] : [],
+      ),
     );
-    const images = inlineImageIds(output, courseId).map((id) => ({
-      id: 'inline-' + id,
-      title: 'Image',
-      type: 'image',
-      triggerTime: 0,
-      url: this.mediaUrl(courseId, id),
-    }));
-    return {
-      html: output,
-      nodes: [...exhibits.filter((item) => references.has(item.id)), ...images],
+    // The saved row ID and the published node ID are different identifiers.
+    // Codes remain authoritative for old snapshots and package references.
+    return (html: string) => {
+      const references = new Set<string>();
+      const output = projectTextExhibits(html, ({ id, code }) => {
+        const savedCode = code || codeByRowId.get(id);
+        const exhibit = savedCode ? byCode.get(savedCode) : byPublishedId.get(id);
+        if (exhibit) references.add(exhibit.id);
+        return exhibit?.id;
+      });
+      const images = inlineImageIds(output, courseId).map((id) => ({
+        id: 'inline-' + id,
+        title: 'Image',
+        type: 'image',
+        triggerTime: 0,
+        url: this.mediaUrl(courseId, id),
+      }));
+      return {
+        html: output,
+        nodes: [...exhibits.filter((item) => references.has(item.id)), ...images],
+      };
     };
   }
 
@@ -127,6 +128,7 @@ class LessonProjection {
   ) {
     const loc = this.pickLocalization(lesson.localizations, language);
     const contents: unknown[] = [];
+    const contentIdPrefix = lesson.contentIdPrefix || lesson.code;
     if (loc?.videoSegments?.length) {
       let offsetSeconds = 0;
       const firstSegmentId = loc.videoSegments[0].id;
@@ -139,7 +141,7 @@ class LessonProjection {
         const legacySegment =
           isLegacyDefault && segment.id.startsWith('legacy:');
         const rootId = legacySegment
-          ? `${lesson.code}-video`
+          ? `${contentIdPrefix}-video`
           : videoContentId(lesson.id, language, segment.id);
         const nodes = legacySegment
           ? this.buildVideoNodes(
@@ -223,7 +225,7 @@ class LessonProjection {
             const codePart =
               point.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${pointIndex + 1}`;
             const pointId = legacySegment
-              ? `${lesson.code}-video-${codePart}`
+              ? `${contentIdPrefix}-video-${codePart}`
               : videoContentId(rootId, point.code);
             let id = pointId;
             let suffix = 2;
@@ -269,10 +271,10 @@ class LessonProjection {
         for (const [index, lp] of videoPoints.entries()) {
           const codePart =
             lp.code.replace(/[^a-zA-Z0-9_-]/g, '') || `V${index + 1}`;
-          let id = `${lesson.code}-video-${codePart}`;
+          let id = `${contentIdPrefix}-video-${codePart}`;
           let suffix = 2;
           while (usedIds.has(id)) {
-            id = `${lesson.code}-video-${codePart}-${suffix++}`;
+            id = `${contentIdPrefix}-video-${codePart}-${suffix++}`;
           }
           usedIds.add(id);
           contents.push({
@@ -287,7 +289,7 @@ class LessonProjection {
         }
       } else {
         contents.push({
-          id: `${lesson.code}-video`,
+          id: `${contentIdPrefix}-video`,
           title: loc.title || lesson.code,
           type: 'video',
           mode: 'lecture',
@@ -297,32 +299,87 @@ class LessonProjection {
       }
     }
     if (loc?.textHtml) {
-      const text = this.textContent(
-        lesson,
-        loc.language,
-        courseId,
-        loc.textHtml,
+      const textPoints = (lesson.learningPoints ?? []).filter(
+        (point) =>
+          point.source === 'TEXT' && point.language === loc.language,
       );
-      contents.push({
-        id: `${lesson.code}-text`,
-        title: loc.title || lesson.code,
-        type: 'text',
-        mode: 'lecture',
-        html: text.html,
-        ...(textCutoffCode !== undefined
-          ? {
-              previewHtml: previewTextThroughPoint(
-                text.html,
-                textCutoffCode,
-                (lesson.learningPoints ?? []).filter(
-                  (point) =>
-                    point.source === 'TEXT' && point.language === loc.language,
+      const headings = parseTextStructure(loc.textHtml);
+      const projectText = this.textProjector(lesson, loc.language, courseId);
+      if (headings.length === 0) {
+        const text = projectText(loc.textHtml);
+        contents.push({
+          id: `${contentIdPrefix}-text`,
+          title: loc.title || lesson.code,
+          type: 'text',
+          mode: 'lecture',
+          html: text.html,
+          ...(textCutoffCode !== undefined
+            ? {
+                previewHtml: previewTextThroughPoint(
+                  text.html,
+                  textCutoffCode,
+                  textPoints,
                 ),
-              ),
-            }
-          : {}),
-        nodes: text.nodes,
-      });
+              }
+            : {}),
+          nodes: text.nodes,
+        });
+      } else {
+        // PRD 12.5.2：每个 H1 是一个文字学习点。Portal 按 contents 逐条渲染，
+        // 所以这里按 H1 把正文拆成多条 text content，H2/H3 留在各自段落里。
+        const orderedPoints = [...textPoints].sort(
+          (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
+        );
+        const rows = orderedPoints.map((point, position) => ({
+          id: String(position),
+          code: point.code,
+          title: point.title,
+          point,
+        }));
+        const matches = matchTextPoints(headings, rows);
+        const cutoff =
+          textCutoffCode !== undefined
+            ? previewCutoffHeading(headings, textCutoffCode, orderedPoints)
+            : null;
+        const segments = splitTextPointSegments(loc.textHtml);
+        const usedIds = new Set<string>();
+        for (const [position, heading] of headings.entries()) {
+          const point = matches[position]?.point;
+          // Relaxed Word-title matching may recover the preview cutoff and
+          // title, but must never rename an existing unstamped content key.
+          const matchesLegacyTitle = heading.legacyTitle !== undefined && point?.title === heading.legacyTitle;
+          const identityCode =
+            heading.code || point?.title === heading.title || matchesLegacyTitle
+              ? point?.code
+              : null;
+          const codePart =
+            identityCode?.replace(/[^A-Za-z0-9_-]/g, '') || String(position + 1);
+          const baseId = `${contentIdPrefix}-text-${codePart}`;
+          let id = baseId;
+          let suffix = 2;
+          while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
+          usedIds.add(id);
+          const text = projectText(segments[position] ?? '');
+          contents.push({
+            id,
+            title:
+              (matchesLegacyTitle ? heading.title : point?.title?.trim()) ||
+              heading.title ||
+              loc.title ||
+              lesson.code,
+            type: 'text',
+            mode: 'lecture',
+            html: text.html,
+            ...(textCutoffCode !== undefined
+              ? {
+                  previewHtml:
+                    cutoff !== null && position <= cutoff ? text.html : '',
+                }
+              : {}),
+            nodes: text.nodes,
+          });
+        }
+      }
     }
     return contents;
   }

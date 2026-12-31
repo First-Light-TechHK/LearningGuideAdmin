@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Modal } from './course-editor/shared'
 import { courseText } from '../lib/i18n/courseText'
+import { isCourseFontValue } from '../lib/courseFonts'
 import type { PortalPreviewContent } from '../contracts/course'
 
 type Props = { content: PortalPreviewContent; language: string; courseId: string; token: string }
@@ -22,6 +23,7 @@ export function PreviewRichText({ content, language, courseId, token }: Props) {
         const value = attribute.value
         const keep = ['alt', 'title'].includes(name)
           || (name === 'data-exhibit-card' && nodes.has(value))
+          || (name === 'data-font' && isCourseFontValue(value))
           || (['width', 'height', 'colspan', 'rowspan'].includes(name) && /^[1-9][0-9]{0,3}$/.test(value))
           || (name === 'src' && element.localName === 'img' && new RegExp('^/api/backoffice/courses/' + courseId.replace(/[^a-zA-Z0-9_-]/g, '') + '/media/[a-zA-Z0-9_-]+$').test(value))
           || (name === 'href' && element.localName === 'a' && /^https?:\/\//i.test(value))

@@ -82,6 +82,7 @@ function localIntegrationDefaults(
     ADMIN_HELPDESK_TOKEN: credential('admin-helpdesk'),
     AUTH_TOKEN: adminApiKey,
     KS_SERVICE_TOKEN: adminApiKey,
+    TUTOR_FEEDBACK_SERVICE_TOKEN: credential('feedback'),
   };
   return {
     ...config,

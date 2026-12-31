@@ -7,7 +7,7 @@ import type { ApiFailure } from '../../lib/api';
  * 由页面按错误码写成当前语言的一句话；课程已被别人保存（COURSE_STALE）时页面显示"谁保存了"和重新载入按钮，
  * 区块里已输入的内容保持不动。
  */
-export type ReportFailure = (action: string, failure: ApiFailure) => void;
+export type ReportFailure = (action: string, failure: ApiFailure, batchHasStale?: boolean) => void;
 
 const FailureContext = createContext<ReportFailure>(() => {});
 

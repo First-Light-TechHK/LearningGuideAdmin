@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // CI must actually run the HelpDesk suites: the client node:test files and the server
 // PostgreSQL specs (they skip without HELPDESK_TEST_DATABASE_URL). Job names stay as they
@@ -24,6 +24,32 @@ test("job names are unchanged", () => {
   assert.match(job("client"), /\n {4}name: Client build\n/);
 });
 
+test("Overlay pairs Portal once for ordinary CI and keeps manual checks separate", () => {
+  const workflows = new URL("../.github/workflows/", import.meta.url);
+  const paired = readFileSync(new URL("production-integration.yml", workflows), "utf8").replace(/\r\n/g, "\n");
+  assert.match(workflow, /^name: CI$/m);
+  // DEV selects the literal name CI from the runs API. Keep its default run name.
+  assert.doesNotMatch(workflow, /^run-name\s*:/m);
+  assert.match(workflow, /^  push:$/m);
+  assert.match(workflow, /^  pull_request:$/m);
+  assert.doesNotMatch(workflow, /workflow_dispatch:/);
+  assert.match(job("integration"), /^    uses: \.\/\.github\/workflows\/production-integration\.yml$/m);
+  assert.doesNotMatch(job("integration"), /^    if:/m);
+  assert.match(paired, /^name: Production integration$/m);
+  assert.match(paired, /^  workflow_call:$/m);
+  assert.match(paired, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(paired, /^  (push|pull_request):/m);
+  assert.match(paired, /^    name: Paired production regression$/m);
+  assert.ok(paired.includes('PORTAL_SHA: ${{ steps.portal.outputs.sha }}'));
+  assert.ok(paired.includes('--admin-sha "$GITHUB_SHA"'));
+  assert.ok(paired.includes('--portal-sha "$PORTAL_SHA"'));
+  assert.match(paired, /if-no-files-found: error/);
+  const all = readdirSync(workflows).filter(file => /\.ya?ml$/.test(file))
+    .map(file => readFileSync(new URL(file, workflows), "utf8")).join("\n");
+  assert.equal(all.match(/uses: \.\/\.github\/workflows\/production-integration\.yml/g)?.length, 1);
+  assert.equal(all.match(/production-integration\/run\.py/g)?.length, 1);
+});
+
 test("the client job runs the client tests after the build", () => {
   const client = job("client");
   const build = client.indexOf("- run: npm run build");
@@ -37,6 +63,44 @@ function serverTestStep() {
   assert.ok(step, "full server Jest run missing");
   return step;
 }
+
+function verifyServerGates(server) {
+  const steps = server.split(/\n {6}- /);
+  const selection = steps.find(step => /^\s*id:\s*migrations\s*$/m.test(step));
+  const architecture = steps.find(step => step.includes("scripts/check-architecture.mjs"));
+  const upgrades = steps.find(step => step.includes("check_server_jest.py --upgrades"));
+  const units = steps.find(step => step.includes("npm test -- --runInBand"));
+  assert.ok(selection && architecture && upgrades && units);
+  assert.ok(steps.indexOf(selection) < steps.indexOf(upgrades));
+  for (const step of [selection, architecture, units, upgrades]) {
+    assert.doesNotMatch(step, /continue-on-error:\s*true|--passWithNoTests|\|\|\s*true/);
+    if (step !== upgrades) assert.doesNotMatch(step, /^\s*if:/m);
+  }
+  assert.match(architecture, /^\s*node\s+--test\s+scripts\/check-architecture\.test\.mjs\s*$/m);
+  assert.match(architecture, /^\s*node\s+scripts\/check-architecture\.mjs\s*$/m);
+  // Missing output must not silently disable this step.
+  const condition = upgrades.match(/^\s*if:\s*(.+)$/m)?.[1].replace(/\$\{\{|\}\}|\s/g, "");
+  assert.equal(condition, "steps.migrations.outputs.upgrades!='false'");
+  assert.match(upgrades, /^\s*npm run test:e2e\b/m);
+  assert.match(upgrades, /^\s*python3\b.*check_server_jest\.py --upgrades\s+"\$report"/m);
+  for (const name of ["course-migrations", "course-delivery-heads-migration"]) {
+    assert.ok(upgrades.includes('test/' + name + '.e2e-spec.ts'));
+  }
+  return selection;
+}
+
+test("server CI fails closed on missing selection, disabled checks and missing verification", () => {
+  const server = job("server");
+  verifyServerGates(server);
+  for (const changed of [
+    server.replace("id: migrations", "id: renamed"),
+    server.replace(/if:[^\n]*steps\.migrations[^\n]*/, "if: false"),
+    server.replace("node --test scripts/check-architecture.test.mjs", "# node --test scripts/check-architecture.test.mjs"),
+    server.replace("node scripts/check-architecture.mjs", "# node scripts/check-architecture.mjs"),
+    server.replace("check_server_jest.py --upgrades", "check_server_jest.py"),
+    server.replace("test/course-migrations.e2e-spec.ts", ""),
+  ]) assert.throws(() => verifyServerGates(changed), assert.AssertionError);
+});
 
 test("the server job runs the HelpDesk PostgreSQL specs against a postgres service", () => {
   const server = job("server");
@@ -126,6 +190,69 @@ test("the actual server Jest command rejects an empty tree and checks a fresh re
   assert.equal(report.testResults[0].assertionResults[0].title, "discovered");
 });
 
+function gitFixture(t) {
+  const cwd = scratch(t);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "--quiet", "--initial-branch=dev");
+  const commit = (file, content) => {
+    mkdirSync(dirname(join(cwd, file)), { recursive: true });
+    writeFileSync(join(cwd, file), content);
+    git("add", file);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgSign=false", "commit", "-qm", file);
+    return git("rev-parse", "HEAD");
+  };
+  return { cwd, git, commit };
+}
+
+test("migration selection checks actual changes and only accepts an absent base on a new ref", t => {
+  const selection = verifyServerGates(job("server"));
+  const script = selection.split("run: |\n")[1];
+  const { cwd, git, commit } = gitFixture(t);
+  const output = join(cwd, "step-output");
+  function run(base, event = "push", ref = "refs/heads/feature") {
+    writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", script], {
+      cwd, encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_REF: ref,
+        GITHUB_REF_PROTECTED: "false", GITHUB_OUTPUT: output, BASE: base },
+    });
+    assert.ifError(result.error);
+    const line = readFileSync(output, "utf8").trim();
+    if (result.status === 0) return line;
+    assert.equal(line, "");
+    return null;
+  }
+  const sql = "server/prisma/migrations/001/migration.sql";
+  const base = commit(sql, "SELECT 1;");
+  const docs = commit("docs/guide.md", "notes");
+  assert.equal(run("0".repeat(40)), "upgrades=true");
+  assert.equal(run("0".repeat(40), "pull_request"), null);
+  assert.equal(run("", "pull_request"), null);
+  assert.equal(run(""), null);
+  assert.equal(run("HEAD^"), null);
+  assert.equal(run(base), "upgrades=false");
+  const shared = commit("server/src/common/date.ts", "export {};");
+  commit("server/src/README.md", "notes");
+  assert.equal(run(shared), "upgrades=false");
+  assert.equal(run(docs), "upgrades=true");
+  const docsOnly = git("rev-parse", "HEAD");
+  commit("server/src/ai/unrelated.ts", "export {};");
+  assert.equal(run(docsOnly), "upgrades=false");
+  const before = git("rev-parse", "HEAD");
+  const config = commit("server/tsconfig.build.json", "{}");
+  assert.equal(run(before), "upgrades=true");
+  const course = commit("server/src/commerce-courses/lesson.ts", "export {};");
+  assert.equal(run(config), "upgrades=true");
+  const next = commit("server/prisma/migrations/002/migration.sql", "SELECT 2;");
+  assert.equal(run(course, "pull_request"), "upgrades=true");
+  git("mv", sql, sql + ".old");
+  commit("docs/guide.md", "rename");
+  assert.equal(run(next, "pull_request"), null);
+  assert.equal(run(next, "push", "refs/heads/dev"), null);
+  assert.equal(run(next), "upgrades=true");
+});
+
 test("the workflow compares the full initial push, later pushes, dev and PRs to their correct bases", (t) => {
   const client = job("client");
   assert.match(client, /fetch-depth: 0/);
@@ -137,16 +264,7 @@ test("the workflow compares the full initial push, later pushes, dev and PRs to 
   const script = step.split("run: |\n")[1].replace(/^ {10}/gm, "");
   assert.ok(!script.includes("${{"), "event values must be passed through the environment");
 
-  const cwd = scratch(t);
-  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  git("init", "--quiet", "--initial-branch=dev");
-  const commit = (file, content) => {
-    writeFileSync(join(cwd, file), content);
-    git("add", file);
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "-c", "commit.gpgSign=false", "commit", "-qm", file);
-    return git("rev-parse", "HEAD");
-  };
+  const { cwd, git, commit } = gitFixture(t);
   const root = commit("config", "original");
   git("switch", "--quiet", "-c", "candidate");
   const earlier = commit("Page.tsx", "export const Page = () => <p>New hardcoded copy</p>;");

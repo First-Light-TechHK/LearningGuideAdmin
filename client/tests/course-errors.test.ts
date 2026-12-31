@@ -85,6 +85,22 @@ describe('course errors read the code and details, never the server sentence', (
     assert.equal(order, t('en-GB', 'course.errors.LESSON_ORDER_INCOMPLETE', { expected: '3', received: '2' }))
   })
 
+  test('operations error codes have local sentences in both languages and zh notices never show INTERNAL_ERROR', () => {
+    const codes = ['OPERATIONS_INVALID', 'POPULAR_LIMIT', 'POPULAR_DUPLICATE', 'POPULAR_ONLINE_ONLY']
+    for (const locale of ['en-GB', 'zh-CN'] as const) {
+      for (const code of codes) {
+        const expected = t(locale, `course.errors.${code}`)
+        assert.notEqual(expected, `course.errors.${code}`, `${code} has a ${locale} sentence`)
+        assert.equal(courseErrorText(locale, fail(code)), expected)
+      }
+    }
+    for (const code of codes) {
+      const notice = courseFailureNotice('zh-CN', '发布失败', fail(code))
+      assert.match(notice, /^发布失败/)
+      assert.doesNotMatch(notice, /INTERNAL_ERROR/)
+    }
+  })
+
   test('a code without a local sentence shows the server sentence passed through (English page)', () => {
     assert.equal(courseErrorText('en-GB', fail('SOMETHING_NEW')), 'An English sentence from the server')
   })

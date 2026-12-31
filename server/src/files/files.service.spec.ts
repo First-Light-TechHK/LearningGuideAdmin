@@ -28,23 +28,32 @@ import { prepareDocxMath } from './docx-math';
  */
 describe('FilesService', () => {
   let service: FilesService;
-  const storage = {
-    putMedia: jest.fn(),
-    hasMedia: jest.fn(),
-    getMedia: jest.fn(),
-    removeMedia: jest.fn(),
-  };
-  const prisma = {
-    course: { findUnique: jest.fn() },
-    knowledgeImageAsset: {
-      create: jest.fn(),
-      findMany: jest.fn(),
-      delete: jest.fn(),
-    },
-    page: { findMany: jest.fn() },
-    release: { findMany: jest.fn() },
-    tutorTeachingCard: { findMany: jest.fn() },
-  };
+  function createDependencies() {
+    const storage = {
+      putMedia: jest.fn().mockResolvedValue(undefined),
+      hasMedia: jest.fn(),
+      getMedia: jest.fn(),
+      removeMedia: jest.fn(),
+    };
+    const tx = {
+      $executeRaw: jest.fn(),
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      backofficeSetting: { findUnique: jest.fn().mockResolvedValue(null) },
+      course: { findUnique: jest.fn().mockResolvedValue({ id: 'course-1' }) },
+      knowledgeImageAsset: {
+        create: jest.fn().mockResolvedValue(undefined),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const prisma = {
+      ...tx,
+      $transaction: <T>(operation: (client: typeof tx) => Promise<T>) =>
+        operation(tx),
+    };
+    return { storage, prisma };
+  }
+
+  const { storage, prisma } = createDependencies();
 
   const mkFile = (name: string, buffer: Buffer): Express.Multer.File =>
     ({
@@ -61,23 +70,18 @@ describe('FilesService', () => {
     prisma.course.findUnique.mockReset().mockResolvedValue({ id: 'course-1' });
     prisma.knowledgeImageAsset.create.mockReset().mockResolvedValue(undefined);
     prisma.knowledgeImageAsset.findMany.mockReset().mockResolvedValue([]);
-    prisma.knowledgeImageAsset.delete.mockReset().mockResolvedValue(undefined);
-    prisma.page.findMany.mockReset().mockResolvedValue([]);
-    prisma.release.findMany.mockReset().mockResolvedValue([]);
-    prisma.tutorTeachingCard.findMany.mockReset().mockResolvedValue([]);
+    prisma.$queryRaw.mockReset().mockResolvedValue([]);
     service = new FilesService(storage as never, prisma as never);
   });
 
   it('checks Tutor images only under their course without reading the bytes', async () => {
     const asset = '11111111-1111-4111-8111-111111111111.png';
-    storage.hasMedia.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    prisma.$queryRaw.mockResolvedValueOnce([{ objectKey: 'knowledge-pages/c1/generation.png' }]);
+    storage.hasMedia.mockResolvedValueOnce(true);
     expect(await service.hasImage('c1', asset)).toBe(true);
     expect(await service.hasImage('c2', asset)).toBe(false);
     expect(await service.hasImage('c1', '../' + asset)).toBe(false);
-    expect(storage.hasMedia.mock.calls).toEqual([
-      ['knowledge-pages/c1/' + asset],
-      ['knowledge-pages/c2/' + asset],
-    ]);
+    expect(storage.hasMedia.mock.calls).toEqual([['knowledge-pages/c1/generation.png']]);
     expect(storage.getMedia).not.toHaveBeenCalled();
   });
 
@@ -262,7 +266,53 @@ ODE & Ordinary differential equation
     ).rejects.toThrow(BadRequestException);
   });
 
+  function createImageFixture() {
+    // Jest can finish a timed-out case while its native conversion is pending.
+    const { storage, prisma } = createDependencies();
+    return { service: new FilesService(storage as never, prisma as never), storage, prisma };
+  }
+
+  it('前一个图片上传的迟到写入不计入另一份夹具', async () => {
+    const png = await sharp({
+      create: { width: 2, height: 2, channels: 3, background: '#123456' },
+    })
+      .png()
+      .toBuffer();
+    const previous = createImageFixture();
+    const current = createImageFixture();
+    let resumePrevious!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      resumePrevious = resolve;
+    });
+    previous.prisma.course.findUnique.mockImplementationOnce(async () => {
+      await hold;
+      return { id: 'previous' };
+    });
+    const delayed = previous.service.storeImage(
+      'previous',
+      mkFile('a.png', png),
+    );
+    try {
+      await current.service.storeImage('current', mkFile('b.png', png));
+    } finally {
+      resumePrevious();
+      await delayed;
+    }
+
+    expect(current.storage.putMedia).toHaveBeenCalledTimes(1);
+    expect(current.storage.putMedia).toHaveBeenCalledWith(
+      expect.stringMatching(/^knowledge-pages\/current\//),
+      png,
+    );
+    expect(previous.storage.putMedia).toHaveBeenCalledTimes(1);
+    expect(previous.storage.putMedia).toHaveBeenCalledWith(
+      expect.stringMatching(/^knowledge-pages\/previous\//),
+      png,
+    );
+  });
+
   it('Knowledge 图片按课程持久化并返回稳定读取地址；非图片签名拒绝', async () => {
+    const { service, storage, prisma } = createImageFixture();
     const png = await sharp({
       create: { width: 2, height: 2, channels: 3, background: '#123456' },
     })
@@ -286,6 +336,7 @@ ODE & Ordinary differential equation
   });
 
   it('校验图片大小边界，允许大于旧上限的图片', async () => {
+    const { service, storage } = createImageFixture();
     const under = await sharp({
       create: { width: 1500, height: 1500, channels: 3, background: '#123456' },
     })
@@ -305,6 +356,7 @@ ODE & Ordinary differential equation
   it.each(['heic', 'heif'])(
     '解码 HEVC .%s 上传并保存主图的 PNG 像素',
     async (extension) => {
+      const { service, storage } = createImageFixture();
       // Synthetic 32×24 red frame encoded as HEVC and wrapped in a HEIF container.
       const input = fs.readFileSync(
         path.join(__dirname, 'fixtures/red-32x24.heic'),
@@ -364,6 +416,7 @@ ODE & Ordinary differential equation
   ] as const)(
     '上传 %s 后写入可预览的 %s',
     async (name, extension, preserve, fixture) => {
+      const { service, storage } = createImageFixture();
       const input = await fixture();
       const result = await service.storeImage('course-1', mkFile(name, input));
       expect(result.url.endsWith(`.${extension}`)).toBe(true);
@@ -379,128 +432,32 @@ ODE & Ordinary differential equation
     },
   );
 
-  it('清理只删除超过 24 小时且未被页面引用的图片', async () => {
+  it('only removes the physical object keys the database has claimed', async () => {
     const old = new Date('2026-11-01T00:00:00Z');
-    prisma.knowledgeImageAsset.findMany.mockResolvedValue([
-      {
-        id: 'unreferenced-id',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/a.png',
-        createdAt: old,
-      },
-      {
-        id: 'referenced-id',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/b.png',
-        createdAt: old,
-      },
-    ]);
-    prisma.page.findMany.mockResolvedValue([
-      { contentMd: '![x](/api/files/images/course-1/referenced-id.png)' },
-    ]);
-    prisma.release.findMany.mockResolvedValue([
-      {
-        snapshotData: {
-          pages: [
-            { contentMd: '![x](/api/files/images/course-1/released-id.png)' },
-          ],
-        },
-      },
-    ]);
-    prisma.knowledgeImageAsset.findMany.mockResolvedValueOnce([
-      {
-        id: 'unreferenced-id',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/a.png',
-        createdAt: old,
-      },
-      {
-        id: 'referenced-id',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/b.png',
-        createdAt: old,
-      },
-      {
-        id: 'released-id',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/c.png',
-        createdAt: old,
-      },
-    ]);
+    const protectedAsset = { id: 'referenced', courseId: 'course-1',
+      storageKey: 'knowledge-pages/course-1/referenced.png', createdAt: old };
+    const orphan = { ...protectedAsset, id: 'orphan', storageKey: 'knowledge-pages/course-1/orphan.png' };
+    const generation = 'knowledge-pages/course-1/physical.png';
+    prisma.knowledgeImageAsset.findMany.mockResolvedValueOnce([protectedAsset, orphan]);
+    prisma.$queryRaw
+      .mockResolvedValueOnce([]) // no earlier removals pending
+      .mockResolvedValueOnce([{ id: 'course-1' }])
+      .mockResolvedValueOnce([{ storageKey: protectedAsset.storageKey }, { storageKey: orphan.storageKey }])
+      .mockResolvedValueOnce([{ objectKey: generation }]);
 
     await service.cleanupUnreferencedImages(new Date('2026-11-02T02:00:00Z'));
 
-    expect(storage.removeMedia).toHaveBeenCalledTimes(1);
-    expect(storage.removeMedia).toHaveBeenCalledWith(
-      'knowledge-pages/course-1/a.png',
-    );
-    expect(prisma.knowledgeImageAsset.delete).toHaveBeenCalledTimes(1);
+    expect(storage.removeMedia.mock.calls).toEqual([[generation]]);
   });
 
-  it('课程草稿已清空时保留只有旧 Release 快照引用的图片', async () => {
-    prisma.knowledgeImageAsset.findMany.mockResolvedValue([
-      {
-        id: 'old-release-image',
-        courseId: 'course-1',
-        storageKey: 'knowledge-pages/course-1/old.png',
-        createdAt: new Date('2026-11-01T00:00:00Z'),
-      },
-    ]);
-    prisma.page.findMany.mockResolvedValue([]);
-    prisma.release.findMany.mockResolvedValue([
-      { snapshotData: { pages: [] } },
-      {
-        snapshotData: {
-          pages: [
-            {
-              contentMd:
-                '![旧图](/api/files/images/course-1/old-release-image.png)',
-            },
-          ],
-        },
-      },
-    ]);
-
-    await service.cleanupUnreferencedImages(new Date('2026-11-03T00:00:00Z'));
-
-    expect(prisma.release.findMany).toHaveBeenCalledWith({
-      where: { courseId: 'course-1' },
-      select: { snapshotData: true },
-    });
-    expect(storage.removeMedia).not.toHaveBeenCalled();
-    expect(prisma.knowledgeImageAsset.delete).not.toHaveBeenCalled();
-  });
-
-  it('保留只有旧 Release 教学包引用的图片', async () => {
-    const id = 'b93daf8a-0e57-466d-9431-f04dc7e80805';
-    prisma.knowledgeImageAsset.findMany.mockResolvedValue([
-      {
-        id,
-        courseId: 'course-1',
-        storageKey: `knowledge-pages/course-1/${id}.png`,
-        createdAt: new Date('2026-11-01T00:00:00Z'),
-      },
-    ]);
-    prisma.page.findMany.mockResolvedValue([]);
-    prisma.release.findMany.mockResolvedValue([
-      {
-        snapshotData: {
-          pages: [],
-          teachingPackage: {
-            cards: [
-              {
-                approvedPayload: {
-                  refObjects: [{ kind: 'image', value: `${id}.png` }],
-                },
-              },
-            ],
-          },
-        },
-      },
-    ]);
-    await service.cleanupUnreferencedImages(new Date('2026-11-03T00:00:00Z'));
-    expect(storage.removeMedia).not.toHaveBeenCalled();
-    expect(prisma.knowledgeImageAsset.delete).not.toHaveBeenCalled();
+  it('attempts a pending removal again on the next sweep', async () => {
+    const retry = 'knowledge-pages/course-1/previous.png';
+    prisma.$queryRaw.mockResolvedValueOnce([{ objectKey: retry }]);
+    storage.removeMedia.mockRejectedValueOnce(new Error('synthetic storage failure'));
+    await service.cleanupUnreferencedImages();
+    prisma.$queryRaw.mockResolvedValueOnce([{ objectKey: retry }]);
+    await service.cleanupUnreferencedImages();
+    expect(storage.removeMedia.mock.calls).toEqual([[retry], [retry]]);
   });
 
   it('拒绝解压后单张图片超过 8 MB 的 DOCX', async () => {

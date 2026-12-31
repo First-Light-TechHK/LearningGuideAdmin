@@ -5,6 +5,7 @@ import {
   normaliseEmail,
   type SessionEmployee,
 } from '../../../contracts/employee';
+import { withTransaction } from '../../../lib/db';
 import { tryRecordAuditEvent } from '../../../repositories/auditRepository';
 import * as employeeRepository from '../../../repositories/employeeRepository';
 import { issueSession, toSessionEmployee } from './session';
@@ -108,29 +109,39 @@ export async function signIn(input: {
     return { ok: false, code: 'INVALID_CREDENTIALS' };
   }
 
-  if (employee.accountStatus !== 'ACTIVE') {
-    await tryRecordAuditEvent({ ...auditBase, result: 'DENIED' });
-    return { ok: false, code: 'ACCOUNT_NOT_ACTIVE' };
-  }
+  // 耗时的密码校验留在事务外。签发前锁定员工并核对验证时的凭证，
+  // 防止等候期间停用、改密或角色变更后仍按旧账号快照签发。
+  const outcome = await withTransaction<SignInOutcome>(async (client) => {
+    const current = await employeeRepository.findByIdWithin(
+      client,
+      employee.employeeId,
+    );
+    if (
+      !current ||
+      current.loginEmail !== employee.loginEmail ||
+      current.passwordHash !== employee.passwordHash
+    )
+      return { ok: false, code: 'INVALID_CREDENTIALS' };
+    if (current.accountStatus !== 'ACTIVE')
+      return { ok: false, code: 'ACCOUNT_NOT_ACTIVE' };
+    if (current.emailVerification !== 'VERIFIED')
+      return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
 
-  if (employee.emailVerification !== 'VERIFIED') {
-    await tryRecordAuditEvent({ ...auditBase, result: 'DENIED' });
-    return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
-  }
-
-  const session = await issueSession({
-    employeeId: employee.employeeId,
-    ipAddress: input.ipAddress,
-    userAgent: input.userAgent,
+    const session = await issueSession(client, {
+      employeeId: current.employeeId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+    });
+    await employeeRepository.touchLastLogin(client, current.employeeId);
+    return { ok: true, employee: toSessionEmployee(current), ...session };
   });
-
-  await employeeRepository.touchLastLogin(employee.employeeId);
-  await tryRecordAuditEvent({ ...auditBase, result: 'SUCCESS' });
-
-  return {
-    ok: true,
-    employee: toSessionEmployee(employee),
-    token: session.token,
-    maxAgeSeconds: session.maxAgeSeconds,
-  };
+  await tryRecordAuditEvent({
+    ...auditBase,
+    result: outcome.ok
+      ? 'SUCCESS'
+      : outcome.code === 'INVALID_CREDENTIALS'
+        ? 'FAILURE'
+        : 'DENIED',
+  });
+  return outcome;
 }

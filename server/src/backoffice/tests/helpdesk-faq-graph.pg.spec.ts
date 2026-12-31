@@ -965,6 +965,74 @@ describeDb('Helpdesk FAQ question trees and releases (PostgreSQL)', () => {
       await rejects(releases.publish(staff, two), 409, 'FAQ_RELEASE_STALE');
     });
 
+    it('keeps the live graph and history intact if rollback publication fails', async () => {
+      const { source } = wire();
+      const node = await create({
+        questionEn: 'Original?',
+        questionZh: '最初版本？',
+      });
+      await releases.create(staff);
+      await releases.publish(staff, 1);
+      await faqs.update(staff, node.id, {
+        ...node,
+        questionEn: 'Current?',
+        questionZh: '当前版本？',
+      });
+      await releases.create(staff);
+      await releases.publish(staff, 2);
+      const live = await currentRelease(source, 'zh-CN', undefined);
+      expect(live).toMatchObject({ etag: '"v2"', notModified: false });
+      await pool.query(`
+        CREATE FUNCTION fail_rollback_publish() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.source_version IS NOT NULL AND NEW.status = 'published' THEN
+            RAISE EXCEPTION 'synthetic publication failure';
+          END IF;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER fail_rollback_publish BEFORE INSERT OR UPDATE ON helpdesk_faq_releases
+          FOR EACH ROW EXECUTE FUNCTION fail_rollback_publish();
+      `);
+      try {
+        await expect(releases.rollback(staff, 1)).rejects.toThrow(
+          'synthetic publication failure',
+        );
+        const reader = await pool.connect();
+        try {
+          const { rows } = await reader.query(
+            `SELECT r.version, r.status, n.question_en, n.question_zh
+               FROM helpdesk_faq_releases r
+               JOIN helpdesk_faq_release_nodes n ON n.release_version = r.version
+              WHERE n.id = $1 ORDER BY r.version`,
+            [node.id],
+          );
+          expect(rows).toEqual([
+            {
+              version: 1,
+              status: 'superseded',
+              question_en: 'Original?',
+              question_zh: '最初版本？',
+            },
+            {
+              version: 2,
+              status: 'published',
+              question_en: 'Current?',
+              question_zh: '当前版本？',
+            },
+          ]);
+        } finally {
+          reader.release();
+        }
+        expect(await currentRelease(source, 'zh-CN', undefined)).toEqual(live);
+      } finally {
+        await pool.query('DROP TRIGGER fail_rollback_publish ON helpdesk_faq_releases');
+      }
+      expect(await releases.rollback(staff, 1)).toMatchObject({
+        created: true,
+        release: { version: 3, status: 'published', sourceVersion: 1 },
+      });
+    });
+
     it('rolls back by publishing an older snapshot as a new version, once', async () => {
       const { qa } = wire();
       const node = await create({ questionEn: 'Original question?' });
@@ -980,8 +1048,20 @@ describeDb('Helpdesk FAQ question trees and releases (PostgreSQL)', () => {
         'Edited question?',
       );
       gateCalls = [];
-      const back = await releases.rollback(staff, 1);
-      expect(back).toMatchObject({
+      const secondOperator = createFaqReleaseService({
+        graph: createPgFaqGraphRepository(db),
+        gate: fakeGate,
+      });
+      const attempts = await Promise.all([
+        releases.rollback(staff, 1),
+        secondOperator.rollback(staff, 1),
+      ]);
+      expect(attempts.map(({ created }) => created).sort()).toEqual([
+        false,
+        true,
+      ]);
+      expect(attempts.map(({ release }) => release.version)).toEqual([3, 3]);
+      expect(attempts.find(({ created }) => created)).toMatchObject({
         created: true,
         release: {
           version: 3,

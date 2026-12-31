@@ -93,7 +93,10 @@ export const analysisRules = [
 export const assessmentAnalysisRules =
   analysisRules +
   ' Analyse the full original studentAnswer, independent of earlier tutor help. Return one private audit item per requested dimension. resultEvidence and processEvidence must quote verbatim spans that show this specific result and this method respectively. Use empty strings and unknown for unobserved abilities. Never attribute an unsupported reasoning error to a wrong answer. Quote the earliest independent mistake, mark dependent consequences with propagatedFrom (earlier key or empty) and assess downstream work on its own merits. Classify disclosure for each reason and summaryDisclosure for all other public prose as safe, student_quote, direct, indirect or uncertain. Consider whether the answer can be recovered from a hint, reversal, elimination, comparison or transformation of the submission even without numbers. Never supply a solution in public fields.';
+// Shared only by Tutor card classification. Explicit rules can assert a
+// relationship in one clause without a separate sentence giving a reason.
 export const inferenceRules =
+  'For NEW inferences only (not a separately authorised pendingInference continuation), a match requires ALL of relation explicit, stance assertion, certainty asserted, and nonempty verbatim analysis.claim, analysis.reasoning, analysis.incorrectPart and evidence. Quote the full mistaken link in evidence including incorrectPart. When the learner states a general rule connecting a condition with an outcome, use conceptual_reasoning, quote the condition or asserted link as reasoning, and the claimed consequence as claim. No separate “because” sentence is needed. Never supply an unstated premise. For a bare outcome use conclusion_only with empty reasoning and no match. If any requirement is missing choose none. ' +
   'Include a relation field. Classify relation as explicit only when a verbatim assertion from this learner establishes the specific mistaken inference contradicted by a listed correction. A matching example is only a candidate. A result alone, an unsupported cause, negation, a hypothetical, quoted speech or a withdrawn assertion cannot confirm a card. Use related for topic overlap, suspected for a plausible but unproved cause, none otherwise.';
 
 export function excerpt(value: unknown, message: string) {
@@ -101,22 +104,59 @@ export function excerpt(value: unknown, message: string) {
   const quote = value.trim();
   return quote && quote.length <= 400 && message.includes(quote) ? quote : '';
 }
-export function readAnalysis(raw: unknown, message: string) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+export type AnalysisIssue =
+  | 'missing_analysis'
+  | 'invalid_analysis_type'
+  | 'missing_field'
+  | 'invalid_field_type'
+  | 'invalid_intent'
+  | 'invalid_answer_form'
+  | 'invalid_stance'
+  | 'invalid_certainty'
+  | 'claim_mismatch'
+  | 'reasoning_mismatch'
+  | 'correct_part_mismatch'
+  | 'incorrect_part_mismatch'
+  | 'same_parts'
+  | 'conclusion_without_claim'
+  | 'conclusion_with_reasoning'
+  | 'no_attempt_with_answer'
+  | 'missing_reasoning';
+
+export function readAnalysis(
+  raw: unknown,
+  message: string,
+  onIssue?: (reason: AnalysisIssue) => void,
+) {
+  const reject = (reason: AnalysisIssue) => {
+    onIssue?.(reason);
+    return undefined;
+  };
+  if (raw === undefined) return reject('missing_analysis');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return reject('invalid_analysis_type');
   const a = raw as Record<string, unknown>;
+  if (responseSchema.required.some((field) => a[field] === undefined))
+    return reject('missing_field');
   const { intent, answerForm, stance } = a;
   if (
     typeof intent !== 'string' ||
-    !learnerIntents.includes(intent) ||
     typeof answerForm !== 'string' ||
-    !forms.includes(answerForm) ||
-    typeof stance !== 'string' ||
-    !stances.includes(stance)
+    typeof stance !== 'string'
   )
-    return;
+    return reject('invalid_field_type');
+  if (!learnerIntents.includes(intent)) return reject('invalid_intent');
+  if (!forms.includes(answerForm)) return reject('invalid_answer_form');
+  if (!stances.includes(stance)) return reject('invalid_stance');
+  if (typeof a.claimedCalculation !== 'boolean')
+    return reject('invalid_field_type');
+  if (!['tentative', 'asserted', 'unclear'].includes(String(a.certainty)))
+    return reject(
+      typeof a.certainty === 'string'
+        ? 'invalid_certainty'
+        : 'invalid_field_type',
+    );
   if (
-    typeof a.claimedCalculation !== 'boolean' ||
-    !['tentative', 'asserted', 'unclear'].includes(String(a.certainty)) ||
     [
       'claim',
       'reasoning',
@@ -126,25 +166,26 @@ export function readAnalysis(raw: unknown, message: string) {
       'confusionTarget',
     ].some((field) => typeof a[field] !== 'string')
   )
-    return;
+    return reject('invalid_field_type');
   const claim = excerpt(a.claim, message),
     reasoning = excerpt(a.reasoning, message);
   const correctPart = excerpt(a.correctPart, message),
     incorrectPart = excerpt(a.incorrectPart, message);
-  if (
-    (a.claim && !claim) ||
-    (a.reasoning && !reasoning) ||
-    (a.correctPart && !correctPart) ||
-    (a.incorrectPart && !incorrectPart)
-  )
-    return;
-  if (correctPart && incorrectPart === correctPart) return;
-  if (answerForm === 'conclusion_only' && (!claim || reasoning)) return;
+  if (a.claim && !claim) return reject('claim_mismatch');
+  if (a.reasoning && !reasoning) return reject('reasoning_mismatch');
+  if (a.correctPart && !correctPart) return reject('correct_part_mismatch');
+  if (a.incorrectPart && !incorrectPart)
+    return reject('incorrect_part_mismatch');
+  if (correctPart && incorrectPart === correctPart) return reject('same_parts');
+  if (answerForm === 'conclusion_only') {
+    if (!claim) return reject('conclusion_without_claim');
+    if (reasoning) return reject('conclusion_with_reasoning');
+  }
   if (
     answerForm === 'no_attempt' &&
     (claim || reasoning || correctPart || incorrectPart)
   )
-    return;
+    return reject('no_attempt_with_answer');
   if (
     [
       'partial_reasoning',
@@ -154,7 +195,7 @@ export function readAnalysis(raw: unknown, message: string) {
     ].includes(answerForm) &&
     !reasoning
   )
-    return;
+    return reject('missing_reasoning');
   return {
     intent,
     answerForm,

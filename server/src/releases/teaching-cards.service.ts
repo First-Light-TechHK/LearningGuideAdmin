@@ -47,7 +47,10 @@ import {
   type SheetOutput,
 } from './teaching-import-files';
 import { FilesService } from '../files/files.service';
-import { TeachingImportError } from './teaching-import-issues';
+import {
+  TeachingImportError,
+  WorkbookCommitUnconfirmed,
+} from './teaching-import-issues';
 import {
   referenceImageBytes,
   referenceTransferLimits,
@@ -1504,6 +1507,7 @@ export class TeachingCardsService {
     employeeId: string,
     stamp: string,
     overrides: Overrides = {},
+    onCommit?: (tx: Prisma.TransactionClient, saved: number, usedAssets: readonly string[]) => Promise<void>,
   ) {
     if (
       !stamp ||
@@ -1515,7 +1519,8 @@ export class TeachingCardsService {
       throw new BadRequestException('TEACHING_SHEET_INVALID');
     if (updatesOnly && picks.some((pick) => !pick.id))
       throw new ForbiddenException();
-    return this.prisma.$transaction(
+    let readyToCommit = false;
+    const transaction = this.prisma.$transaction(
       async (tx) => {
         await this.lockExistingCourse(tx, courseId, stamp);
         const picked = new Map(
@@ -1658,10 +1663,17 @@ export class TeachingCardsService {
             employeeId,
             submittedHashes,
           );
+        await onCommit?.(tx, saved, [...usedAssets]);
+        readyToCommit = true;
         return { saved, usedAssets };
       },
       { timeout: 60000 },
     );
+    return transaction.catch((error: unknown) => {
+      // After the callback returns, losing the commit reply does not imply rollback.
+      if (readyToCommit) throw new WorkbookCommitUnconfirmed();
+      throw error;
+    });
   }
 
   async importTeachingSheet(
@@ -2179,6 +2191,16 @@ export class TeachingCardsService {
         const targets = new Set<string>();
         const importedAt = new Date();
         const referenceNumbers = await this.loadReferenceNumbers(tx, courseId);
+        const requests = references.flatMap(({item}) => {
+          if (item.wordMath === undefined) return [];
+          const { token, index } = object(item.wordMath);
+          if (typeof token !== 'string' || typeof index !== 'number' || !Number.isSafeInteger(index))
+            throw new BadRequestException('INVALID_TEACHING_CARD');
+          return [{token, index}];
+        });
+        const equations = requests.length && this.files
+          ? await this.files.previewEquations(tx, courseId, employeeId, requests)
+          : new Map<string, {value: string; xml: string}>();
         for (const [
           position,
           { item, value, payload, ref },
@@ -2258,8 +2280,7 @@ export class TeachingCardsService {
               throw new BadRequestException('INVALID_TEACHING_CARD');
             try {
               wordMath = this.files.previewWordMath(
-                courseId,
-                employeeId,
+                equations,
                 location.token,
                 location.index,
                 ref.value,

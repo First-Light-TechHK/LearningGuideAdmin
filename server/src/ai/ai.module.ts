@@ -1,4 +1,5 @@
 import { EvaluationController } from './evaluation.controller';
+import { FeedbackController } from './feedback.controller';
 import { ApplicationAssessmentController } from './application-assessment.controller';
 import { ApplicationAssessmentService } from './application-assessment.service';
 import { EvaluationService } from './evaluation.service';
@@ -60,6 +61,7 @@ export class AiModule {
         ...(options.adminApi
           ? [
               AiController,
+              FeedbackController,
               ...(options.evaluationDb ? [EvaluationController] : []),
             ]
           : []),

@@ -8,7 +8,16 @@ const dayNow = () => Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000)
 let stage = 'seed'
 function checkPrivateRun() {
   const run = path.dirname(pgdata)
-  assert.match(run, /^\/(?:private\/)?tmp\/lg-qa-[a-z0-9_]{8}$/)
+  // Match the launcher-selected parent, the private archive and this process.
+  // A similarly named directory or a symlink to the approved run must not pass.
+  assert.equal(path.dirname(run), cfg.workRoot)
+  assert.equal(fs.realpathSync(cfg.workRoot), cfg.workRoot)
+  assert.match(path.basename(run), /^lg-qa-[a-z0-9_]{8}$/)
+  assert.equal(__dirname, path.join(run, 'admin', 'scripts', 'production-integration'))
+  assert.equal(process.cwd(), run)
+  const dir = fs.lstatSync(run)
+  assert.ok(dir.isDirectory() && dir.uid === process.getuid() && (dir.mode & 0o777) === 0o700)
+  for (const key of ['HOME', 'TMPDIR', 'TMP', 'TEMP']) assert.equal(process.env[key], run)
   assert.equal(path.basename(pgdata), 'pg')
   assert.equal(fs.realpathSync(process.env.HOME), run)
   assert.equal(fs.realpathSync(pgdata), pgdata)
@@ -39,13 +48,37 @@ function sql(statement, database = portalName) {
     '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', 'BEGIN; ' + guard + statement + '; COMMIT;'],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH, PGPASSWORD: cfg.password } })
 }
-async function checkUi(page, count) {
+async function checkUi(page, count, requestedWindow) {
+  const request = page.waitForResponse(r => r.url().startsWith(admin + '/api/reporting/students?'))
   await page.goto(admin + '/en-GB/reporting')
+  const response = await request
+  assert.equal(new URL(response.url()).searchParams.get('window'), 'through-today')
+  const report = (await response.json()).data
+  if (requestedWindow) assert.equal(report.window, requestedWindow)
   const line = page.locator('p').filter({ hasText: 'New registrations today' })
   await line.waitFor({ timeout: 20_000 })
   assert.equal(await line.locator('strong').textContent(), count)
   assert.equal(await line.locator('time').textContent(), cfg.today)
-  assert.match(await page.locator('.reportPeriod').textContent(), /Today is excluded/)
+  if (report.window === 'through-today') {
+    assert.match(await page.locator('.reportPeriod').textContent(), /including today/)
+    assert.equal(report.endDate, cfg.today)
+    await page.getByRole('button', { name: 'Registrations', exact: true }).click()
+    if (count === 'Data unavailable') {
+      await page.getByText('REGISTRATION_SOURCE_FAILED', { exact: true }).waitFor()
+    } else {
+      await page.getByRole('button', { name: cfg.today + ' · Registrations ' + count, exact: true }).waitFor()
+    }
+    if (count === '1') {
+      await page.locator('.reportFilters select').selectOption('30')
+      await page.getByRole('button', { name: 'Course Views', exact: true }).click()
+      await page.locator('.reportCourseGrid').waitFor()
+      assert.equal(await page.locator('.reportKpi dd').first().textContent(), '6')
+      assert.equal(await page.locator('.reportPlot rect').count(), 11)
+    }
+  } else {
+    // Backward compatibility with the pinned completed-day Portal.
+    assert.match(await page.locator('.reportPeriod').textContent(), /Today is excluded/)
+  }
 }
 ;(async () => {
   checkPrivateRun()
@@ -97,13 +130,22 @@ async function checkUi(page, count) {
     const summary = await require(cfg.contract)({
       portal, token, today: cfg.today, sql, stage: mark,
       observe: {
-        ui: count => checkUi(page, count),
+        ui: (count, requestedWindow) => checkUi(page, count, requestedWindow),
         async report(tab, period, expected, upstream) {
-          const response = await context.request.get(admin + `/api/reporting/${tab}?period=${period}&coverage=observed`)
+          const params = new URLSearchParams({ period: String(period) })
+          if (tab !== 'orders') params.set('coverage', 'observed')
+          if (tab !== 'orders' && upstream?.window === 'through-today') params.set('window', 'through-today')
+          const response = await context.request.get(admin + `/api/reporting/${tab}?${params}`)
           assert.equal(response.status(), expected)
           if (expected === 200) {
             assert.equal(response.headers()['cache-control'], 'private, no-store')
-            assert.deepEqual((await response.json()).data, upstream)
+            const actual = (await response.json()).data
+            if (upstream.window === 'through-today' && upstream.asOf !== undefined) {
+              // Two separate requests have different query timestamps.
+              assert.ok(Number.isFinite(Date.parse(actual.asOf)))
+              assert.ok(Date.parse(actual.asOf) >= Date.parse(upstream.asOf))
+              assert.deepEqual({ ...actual, asOf: upstream.asOf }, upstream)
+            } else assert.deepEqual(actual, upstream)
           }
         },
       },

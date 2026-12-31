@@ -141,8 +141,16 @@ export function lessonTextBody(language: string, textHtml: string) {
   return { language, textHtml };
 }
 
-export function lessonCreateBody(language: string, title: string) {
-  return { titles: { [language]: title } };
+export function lessonCreateBody(language: string, title: string, lessonNumber?: number) {
+  return {
+    titles: { [language]: title },
+    ...(lessonNumber === undefined ? {} : { lessonNumber }),
+  };
+}
+
+/** Sandbox 改课时编号：只发 lessonNumber，服务端据此重算 Lesson ID 与顺序。 */
+export function lessonNumberBody(lessonNumber: number) {
+  return { lessonNumber };
 }
 
 export function lessonOrderBody(lessonIds: string[]) {
@@ -160,5 +168,16 @@ export function movedIds(ids: string[], id: string, direction: -1 | 1): string[]
   if (index < 0 || target < 0 || target >= ids.length) return null;
   const next = [...ids];
   [next[index], next[target]] = [next[target], next[index]];
+  return next;
+}
+
+/** 拖拽排序：把 fromId 挪到 toId 当前的位置（其余顺移）；位置相同或找不到时返回 null。 */
+export function reorderedIds(ids: string[], fromId: string, toId: string): string[] | null {
+  const from = ids.indexOf(fromId);
+  const to = ids.indexOf(toId);
+  if (from < 0 || to < 0 || from === to) return null;
+  const next = [...ids];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
   return next;
 }

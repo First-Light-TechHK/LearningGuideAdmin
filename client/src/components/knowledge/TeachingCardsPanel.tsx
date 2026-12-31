@@ -14,6 +14,8 @@ import { definitionBody, definitionFields, followUpDepths, referenceNamePreview,
 import { TutorMarkdown } from '../ai/TutorMarkdown'
 import { useKText } from './i18n'
 import { useFileTransfer } from './FileTransfer'
+import { feedbackApi, type FeedbackRecord } from '../../api/feedback'
+import { TeachingFeedbackReplay } from './TeachingFeedbackReplay'
 import { DefinitionEditor } from './DefinitionEditor'
 import { assessmentRows } from './assessmentRows'
 import { MisunderstandingEditor } from './MisunderstandingEditor'
@@ -180,6 +182,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const { message } = App.useApp()
   const access = useWorkspaceAccess()
   const [params, setParams] = useSearchParams()
+  const feedbackId = params.get('feedbackId')
   const requestedCourseId = params.get('courseId')
   const courses = useKnowledgeStore((state) => state.courses)
   const scope = 'teaching.' + courseId + '.'
@@ -204,6 +207,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const workingSlots = (id: string) => ['entry:' + id, ...(previousSlots.get(id) ?? [])]
   const remembered = session.read<string>(scope + 'selection')
   const slot = params.get('entryId') ? 'entry:' + params.get('entryId')
+    : feedbackId ? 'feedback:' + feedbackId
     : params.get('draftId') ? 'new:' + params.get('draftId') : remembered ?? ''
   const savedId = useWorkspaceValue<string>(session, scope + 'saved.' + slot)
   const entryId = savedId ?? (slot.startsWith('entry:') ? slot.slice(6) : null)
@@ -266,6 +270,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
   const [listRetry, setListRetry] = useState(0)
   const loading = !!courseId && listResult?.courseId !== courseId
   const loadError = loading ? undefined : listResult?.error
+  const [feedback, setFeedback] = useState<FeedbackRecord | null>(null)
   const [pages, setPages] = useState<PageNode[]>([])
   const [applications, setApplications] = useState<{ courseId: string; result: Awaited<ReturnType<typeof teachingCardsApi.applications>> }>()
   const applicationChoices = applications?.courseId === courseId ? applications.result : undefined
@@ -275,8 +280,26 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
 
   useEffect(() => {
     if (courseId) session.write('teaching.course', courseId)
-    if (courseId && slot) session.write(scope + 'selection', slot)
-  }, [session, courseId, slot, scope])
+    if (courseId && slot && (!feedbackId || feedback)) session.write(scope + 'selection', slot)
+  }, [session, courseId, slot, scope, feedbackId, feedback])
+
+  useEffect(() => {
+    if (!feedbackId || !courseId || requestedCourseId !== courseId || loading) return
+    const controller = new AbortController()
+    feedbackApi.detail(feedbackId, controller.signal).then((record) => {
+      if (controller.signal.aborted || record.courseId !== courseId || record.mode !== 'LECTURE' || record.scope === 'selection') return
+      setFeedback(record)
+      if (access.canCreate && !entryId && !session.read(key)) {
+        const next = blankDraft({ type: 'professor_qa' })
+        const language = /\p{Script=Han}/u.test(record.question) ? 'zh' : 'en'
+        next.bilingual.triggers[language] = [record.question]
+        next.approvedPayload.question = record.question
+        next.approvedPayload.answerMd = record.suggestedAnswer ?? ''
+        session.write(key, { draft: next, stamp, revision: null })
+      }
+    }).catch((error: Error) => { if (!controller.signal.aborted) message.error(error.message) })
+    return () => controller.abort()
+  }, [access.canCreate, courseId, feedbackId, message, requestedCourseId, entryId, session, key, stamp, loading])
 
   useEffect(() => {
     if (!courseId) return
@@ -331,7 +354,7 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         store.editDraft({ sectionTags })
         if (!(await store.flushSave())) return
       } else {
-        await knowledgeApi.updatePage(page.id, { sectionTags }, fresh.updatedAt)
+        await knowledgeApi.updatePage(page.id, { sectionTags }, fresh.updatedAt, source.editStamp)
         await store.refreshDetail(courseId, true)
       }
       setPages((await knowledgeApi.getCourse(courseId)).pages)
@@ -695,7 +718,8 @@ function CourseTeachingPanel({ courseId, changeCourse, session }: {
         <ul>{selectedRows.map(row => <li key={row.id}>{entryTitle(row.draft, locale)}</li>)}</ul>
       </details>}
       <div ref={editorScroll} className="teaching-editor-body">
-      {!draft && <Empty description={courseId ? label('selectEntry')
+      {feedback && feedback.id === feedbackId && <TeachingFeedbackReplay key={feedback.id} feedback={feedback} />}
+      {!draft && !feedback && <Empty description={courseId ? label('selectEntry')
         : params.get('catalogueId') || requestedCourseId ? text('tree.emptyCourse') : text('common.selectCourse')} />}
       {entryId && !selected && !loading && !loadError && <Alert type="warning" message={label('entryUnavailable')} />}
       {conflict && <Alert type="warning" showIcon message={label('localConflict')} action={<Space wrap>

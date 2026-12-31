@@ -400,7 +400,7 @@ const facts = summaryFacts(
   scope,
   'Distance is 12 km. Demand may rise.',
   [
-    { key: 'b', question: 'why', contribution: '甲有记录。' },
+    { verified: true, key: 'b', question: 'why', contribution: '甲有记录。' },
     { key: 'x', question: 'old', contribution: 'Removed' },
   ],
   [{ key: 'b', outcome: 'prompted' }],

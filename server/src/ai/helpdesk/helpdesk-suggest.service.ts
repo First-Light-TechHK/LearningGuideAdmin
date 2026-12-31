@@ -420,6 +420,7 @@ function suggestContext(raw: unknown): SuggestRequestContext | null {
 
 /** 跑过的检索候选（decide 中途出错时也留得住，给 alternatives 用）。 */
 type Retrieved = {
+  qa: HelpdeskQaSource;
   candidates: HelpdeskQaCandidate[];
   /** v5：运行时读的发布版本（与检索并行地查；记进 helpdesk_suggestions 与回包）。 */
   release: Promise<number | null>;
@@ -550,10 +551,11 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
         : {}),
     });
     const v5 = isV5(input);
-    const release = v5 ? this.releaseVersion() : Promise.resolve(null);
+    const qa = this.deps.qa.forTurn?.() ?? this.deps.qa;
+    const release = v5 ? this.releaseVersion(qa) : Promise.resolve(null);
     let decided: Decided = { chosen: null, reason: 'error', model: null };
     let suggestion: Suggestion | null = null;
-    const retrieved: Retrieved = { candidates: [], release };
+    const retrieved: Retrieved = { qa, candidates: [], release };
     try {
       decided = await this.decide(
         input,
@@ -586,7 +588,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
         : await this.alternatives(
             input,
             decided.reason,
-            retrieved.candidates,
+            retrieved,
             context.signal,
           );
     const fields: SuggestTurnFields | null = v5
@@ -658,9 +660,9 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
   }
 
   /** 运行时读的发布版本（第一版发布之前、旧的来源、出错都是 null）。 */
-  private async releaseVersion(): Promise<number | null> {
+  private async releaseVersion(qa: HelpdeskQaSource): Promise<number | null> {
     try {
-      return (await this.deps.qa.releaseVersion?.()) ?? null;
+      return (await qa.releaseVersion?.()) ?? null;
     } catch (error) {
       this.warn('Release version unavailable', error);
       return null;
@@ -674,7 +676,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
   private async alternatives(
     input: SuggestInput,
     reason: TurnEndReason,
-    candidates: HelpdeskQaCandidate[],
+    retrieved: Retrieved,
     callerSignal: AbortSignal | undefined,
   ): Promise<Alternative[]> {
     // 限流时不再查库；调用方已断开时没人看
@@ -698,12 +700,12 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
       }
       return picked;
     };
-    const ranked = usable(candidates);
+    const ranked = usable(retrieved.candidates);
     if (ranked.length > 0) return ranked;
     let timer: NodeJS.Timeout | undefined;
     try {
       const popular = await Promise.race([
-        this.deps.qa.findPopular({
+        retrieved.qa.findPopular({
           locale: input.locale,
           category: input.faqCategory,
           excludeIds: [...excluded],
@@ -779,7 +781,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
     if (input.source === 'chip') {
       const faqId = input.faqId as string;
       const { state, reason } = await runWorkflow(
-        chipWorkflow({ qa: this.deps.qa }),
+        chipWorkflow({ qa: retrieved.qa }),
         { faqId, locale: input.locale, chosen: null },
         steps,
       );
@@ -844,7 +846,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
       const ranked =
         rerank && reranker
           ? rerankedSource(
-              this.deps.qa,
+              retrieved.qa,
               this.deps.wrapReranker
                 ? this.deps.wrapReranker(reranker, rerank.model)
                 : reranker,
@@ -854,7 +856,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
                 degraded: (layer) => degradedLayers.add(layer),
               },
             )
-          : this.deps.qa;
+          : retrieved.qa;
       const qa = hedged ? sharedLookups(ranked) : ranked;
       const assist = (
         target: ModelTarget,
@@ -955,7 +957,7 @@ export class HelpdeskSuggestService implements OnModuleDestroy {
     }
 
     const template: WorkflowTemplate<ReturnType<typeof initialFaqState>> =
-      faqWorkflow({ qa: this.deps.qa, limit: SUGGEST_CANDIDATES, left });
+      faqWorkflow({ qa: retrieved.qa, limit: SUGGEST_CANDIDATES, left });
     const { state, reason, trail } = await runWorkflow(
       template,
       initialFaqState({

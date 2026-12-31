@@ -1,3 +1,4 @@
+import { courseMutation } from './course-sync';
 import {
   BadRequestException,
   ConflictException,
@@ -7,7 +8,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CourseStorageService } from './storage.service';
-import { pickSummaryLocalization, summaryTitle } from './course-summary';
+import { readCourseList, type CourseListQuery } from './course-list';
 import { HISTORY_ACTIONS, PublishingService } from './publishing.service';
 import { writeLessonFields } from './study-write';
 import type { LegacyLessonEdit, LegacyRevision } from './course-write';
@@ -37,10 +38,24 @@ import { categoryRef } from './localized-fields';
 import {
   allocate,
   allocateCourseCode,
+  allocateCourseCodeForPrefix,
   formatLessonCode,
   lessonCounterKey,
   peekCourseCode,
+  peekCourseCodeForPrefix,
 } from './code-allocator';
+import {
+  courseCodeDetailsForCategory,
+  courseCodeFormatMessage,
+  courseCodeMatchesCategory,
+  courseCodePrefixForCategory,
+  customLessonNumberingEnabled,
+  effectiveLessonNumber,
+  formatLessonId,
+  parseLessonNumber,
+  retiredLessonCode,
+  temporaryLessonCode,
+} from './lesson-numbering';
 import { optionalString } from './input';
 import { lessonListVersion } from './lesson-list-version';
 import { withDefaultLanguageTests } from './lesson-tests';
@@ -76,14 +91,18 @@ export interface CourseUpdateBody {
 export interface LessonCreateBody {
   /** 已忽略：Lesson ID 由服务器分配。 */
   code?: string;
+  /** Sandbox：必填的手动 Lesson Number（1..9999）。 */
+  lessonNumber?: unknown;
   language?: string;
   title?: string;
   titles?: Record<string, string>;
 }
 
 export interface LessonUpdateBody {
-  /** 只能和现有的一致；不同就 400 LESSON_ID_IMMUTABLE。 */
+  /** 单独改号需 If-Match；旧表单同时保存其他字段时只能回传原编号。 */
   code?: string;
+  /** Sandbox：改号时传新的 Lesson Number（1..9999）。 */
+  lessonNumber?: unknown;
   /** 已忽略：改位置用 reorder。 */
   sortOrder?: number;
   language?: string;
@@ -154,123 +173,8 @@ export class CommerceCoursesService {
     };
   }
 
-  async list(query: {
-    search?: string;
-    lifecycleStatus?: string;
-    liveStatus?: string;
-    categoryId?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
-    const page = Math.max(1, query.page ?? 1);
-    const pageSize = Math.min(100, Math.max(1, query.pageSize ?? 10));
-    const where: Prisma.CommerceCourseWhereInput = { archivedAt: null };
-    if (query.lifecycleStatus)
-      where.lifecycleStatus = query.lifecycleStatus as never;
-    if (query.liveStatus) where.liveStatus = query.liveStatus as never;
-    if (query.categoryId) where.categoryId = query.categoryId;
-    if (query.search?.trim()) {
-      const q = query.search.trim();
-      where.OR = [
-        { code: { contains: q, mode: 'insensitive' } },
-        { slug: { contains: q, mode: 'insensitive' } },
-        {
-          localizations: {
-            some: { title: { contains: q, mode: 'insensitive' } },
-          },
-        },
-      ];
-    }
-    const [rows, total, counts] = await Promise.all([
-      this.prisma.commerceCourse.findMany({
-        where,
-        orderBy: { updatedAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        include: {
-          category: true,
-          localizations: true,
-          cover: true,
-          _count: { select: { lessons: { where: { archivedAt: null } } } },
-        },
-      }),
-      this.prisma.commerceCourse.count({ where }),
-      this.countsByStatus(),
-    ]);
-    const liveVersionIds = rows
-      .map((row) => row.liveVersionId)
-      .filter((id): id is string => Boolean(id));
-    const liveVersions = liveVersionIds.length
-      ? await this.prisma.courseVersion.findMany({
-          where: { id: { in: liveVersionIds } },
-          select: {
-            id: true,
-            versionLabel: true,
-            wentLiveAt: true,
-            createdAt: true,
-          },
-        })
-      : [];
-    const liveVersionById = new Map(
-      liveVersions.map((version) => [version.id, version]),
-    );
-    return {
-      courses: rows.map((row) => {
-        const liveVersion = row.liveVersionId
-          ? liveVersionById.get(row.liveVersionId)
-          : undefined;
-        return {
-          ...this.toSummary(row),
-          liveVersionLabel: liveVersion?.versionLabel ?? null,
-          liveVersionWentLiveAt:
-            liveVersion?.wentLiveAt?.toISOString() ??
-            liveVersion?.createdAt.toISOString() ??
-            null,
-        };
-      }),
-      total,
-      page,
-      pages: Math.max(1, Math.ceil(total / pageSize)),
-      counts,
-    };
-  }
-
-  private async countsByStatus() {
-    const [grouped, draft, published, online, hidden, offline] =
-      await Promise.all([
-        this.prisma.commerceCourse.groupBy({
-          by: ['lifecycleStatus'],
-          where: { archivedAt: null },
-          _count: { _all: true },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, hasDraft: true },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveVersionId: { not: null } },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'ONLINE' },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'HIDDEN' },
-        }),
-        this.prisma.commerceCourse.count({
-          where: { archivedAt: null, liveStatus: 'OFFLINE' },
-        }),
-      ]);
-    const counts = {
-      total: 0,
-      draft,
-      published,
-      online,
-      hidden,
-      offline,
-      notPublished: 0,
-    };
-    for (const g of grouped) counts.total += g._count._all;
-    counts.notPublished = counts.total - counts.published;
-    return counts;
+  async list(query: CourseListQuery) {
+    return readCourseList(this.prisma, query);
   }
 
   async detail(id: string) {
@@ -319,12 +223,16 @@ export class CommerceCoursesService {
       });
     // Retain the default-language fields for older BackOffice clients.
     const shaped = withDefaultLanguageTests(course);
+    const sandbox = customLessonNumberingEnabled();
     // 完成度和 Publish 门禁用同一条路径（先拍快照再算），详情里看到的就是发布时会判的。
     const completeness = await this.publishing.completenessForDraft(course.id, tx);
     return {
       ...shaped,
       lessons: shaped.lessons.map((lesson, index) => ({
         ...lesson,
+        // Sandbox 的显示序号来自 Lesson Number；其它环境就是列表位置 sortOrder，
+        // 导入的自定义 Lesson ID（如 L009 / INTRO）不能把显示的课时序号带偏。
+        lessonNumber: sandbox ? effectiveLessonNumber(lesson) : lesson.sortOrder,
         // Keep legacy sparse drafts readable without mutating them on GET.
         exhibits: lesson.exhibits.map((exhibit, position) => ({
           ...exhibit,
@@ -368,7 +276,7 @@ export class CommerceCoursesService {
     actorEmployeeId: string | null,
     reason?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return courseMutation(this.prisma, id, async (tx) => {
       // Knowledge writers lock their course before acquiring the source course lock.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
       await lockCourse(tx, id);
@@ -399,9 +307,36 @@ export class CommerceCoursesService {
       await tx.popularCourseEntry.deleteMany({
         where: { courseId: id },
       });
+      // working 指向课程时清空；已发布快照若指向该课程也同步下架，
+      // 避免归档后再 unarchive + 上线时旧的 Popular / Banner 快照复活。
+      const popularState = await tx.popularCoursesState.findUnique({
+        where: { id: 'singleton' },
+      });
+      if (popularState && Array.isArray(popularState.publishedItems)) {
+        const remaining = popularState.publishedItems.filter((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return true;
+          }
+          return (entry as Record<string, unknown>).courseId !== id;
+        });
+        await tx.popularCoursesState.update({
+          where: { id: 'singleton' },
+          data: {
+            publishedItems: remaining as Prisma.InputJsonValue,
+          },
+        });
+      }
       await tx.discoveryBanner.updateMany({
         where: { courseId: id },
         data: { courseId: null, enabled: false },
+      });
+      await tx.discoveryBanner.updateMany({
+        where: { publishedCourseId: id },
+        data: {
+          publishedEnabled: false,
+          publishedCourseId: null,
+          publishedLocalized: Prisma.DbNull,
+        },
       });
       await tx.courseAuthoringActivity.create({
         data: {
@@ -432,7 +367,7 @@ export class CommerceCoursesService {
     actorEmployeeId: string | null,
     reason: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return courseMutation(this.prisma, id, async (tx) => {
       // The source-state trigger can update knowledge courses in this transaction.
       await tx.$queryRaw`SELECT id FROM "Course" WHERE "commerceCourseId" = ${id} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "CommerceCourse" WHERE id = ${id} FOR UPDATE`;
@@ -531,7 +466,17 @@ export class CommerceCoursesService {
       try {
         const course = await this.prisma.$transaction(async (tx) => {
           const categoryId = await assertCategoryBinding(tx, requestedCategory);
-          const code = await allocateCourseCode(tx);
+          let code: string;
+          if (customLessonNumberingEnabled()) {
+            const prefix = courseCodePrefixForCategory(
+              await this.categoryName(tx, categoryId),
+            );
+            code = prefix
+              ? await allocateCourseCodeForPrefix(tx, prefix)
+              : await allocateCourseCode(tx);
+          } else {
+            code = await allocateCourseCode(tx);
+          }
           const slug = await this.freeSlug(tx, slugBase, code);
           const created = await tx.commerceCourse.create({
             data: {
@@ -587,8 +532,28 @@ export class CommerceCoursesService {
   }
 
   /** 创建对话框显示的下一个 Course ID（只看不占；真正的编号在创建时取）。 */
-  async nextCode(): Promise<{ code: string }> {
+  async nextCode(categoryId?: string): Promise<{ code: string }> {
+    if (customLessonNumberingEnabled() && categoryId?.trim()) {
+      const category = await this.prisma.courseCatalogueEntry.findUnique({
+        where: { id: categoryId.trim() },
+        select: { name: true },
+      });
+      const prefix = courseCodePrefixForCategory(category?.name);
+      if (prefix) return { code: await peekCourseCodeForPrefix(this.prisma, prefix) };
+    }
     return { code: await peekCourseCode(this.prisma) };
+  }
+
+  private async categoryName(
+    tx: CourseTx,
+    categoryId: string | null | undefined,
+  ): Promise<string | null> {
+    if (!categoryId) return null;
+    const category = await tx.courseCatalogueEntry.findUnique({
+      where: { id: categoryId },
+      select: { name: true },
+    });
+    return category?.name ?? null;
   }
 
   async updateCourse(
@@ -603,7 +568,7 @@ export class CommerceCoursesService {
         this.prisma,
         id,
         (tx) => this.applyCourseUpdate(tx, id, patch, actorEmployeeId),
-        revision,
+        revision, undefined, true,
       );
     } catch (error) {
       if (
@@ -832,8 +797,24 @@ export class CommerceCoursesService {
     await runCourseWrite(this.prisma, id, async (tx) => {
       const current = await tx.commerceCourse.findUniqueOrThrow({
         where: { id },
-        select: { code: true, learningLanguages: true },
+        select: { code: true, learningLanguages: true, categoryId: true },
       });
+      const sandbox = customLessonNumberingEnabled();
+      if (sandbox && input.code !== undefined) {
+        const effectiveCategoryId =
+          input.categoryId !== undefined ? input.categoryId : current.categoryId;
+        const categoryName = await this.categoryName(tx, effectiveCategoryId);
+        if (!courseCodeMatchesCategory(input.code, categoryName)) {
+          const details = courseCodeDetailsForCategory(categoryName);
+          throw new BadRequestException({
+            code: 'COURSE_CODE_INVALID',
+            message:
+              courseCodeFormatMessage(categoryName) ??
+              'Course ID is not valid for this category.',
+            details: { field: 'code', ...(details ?? {}) },
+          });
+        }
+      }
       const existing = (current.learningLanguages as string[]) ?? [];
       let code = current.code;
       if (input.code !== undefined && input.code !== current.code.trim().toUpperCase()) {
@@ -847,6 +828,7 @@ export class CommerceCoursesService {
           undefined,
           tx,
         );
+        if (sandbox) await this.cascadeLessonCodes(tx, id, code);
       }
       const requested = [
         ...existing,
@@ -870,7 +852,7 @@ export class CommerceCoursesService {
       for (const [language, patch] of input.localizations) {
         await this.saveLocalization(tx, id, language, patch);
       }
-    }, revision);
+    }, revision, undefined, input.categoryId !== undefined || input.code !== undefined);
     return this.detail(id);
   }
 
@@ -888,6 +870,144 @@ export class CommerceCoursesService {
     }
   }
 
+  private lessonsOfCourse(tx: CourseTx, courseId: string) {
+    return tx.lesson.findMany({
+      where: { courseId },
+      select: { id: true, code: true, sortOrder: true, archivedAt: true },
+    });
+  }
+
+  private lessonConflict(n: number): ConflictException {
+    return new ConflictException({
+      code: 'LESSON_NUMBER_DUPLICATE',
+      message: `Lesson Number ${n} is already used in this course (including deleted lessons).`,
+      details: { field: 'lessonNumber', lessonNumber: n },
+    });
+  }
+
+  /** Sandbox：同一课程内所有 Lesson（含已删除/archived）的编号不可重复。 */
+  private async assertLessonNumberAvailable(
+    tx: CourseTx,
+    courseId: string,
+    courseCode: string,
+    n: number,
+    excludeLessonId?: string,
+  ) {
+    const lessons = await this.lessonsOfCourse(tx, courseId);
+    const targetCode = formatLessonId(courseCode, n);
+    const conflict = lessons.find(
+      (lesson) =>
+        lesson.id !== excludeLessonId &&
+        (effectiveLessonNumber(lesson) === n || lesson.code === targetCode),
+    );
+    if (conflict) throw this.lessonConflict(n);
+  }
+
+  /** Sandbox：把旧格式的 active Lesson ID / sortOrder 归一化为当前课程 ID 的编号格式（幂等）。 */
+  private async normalizeSandboxLessonCodes(
+    tx: CourseTx,
+    courseId: string,
+    courseCode: string,
+  ) {
+    const lessons = await this.lessonsOfCourse(tx, courseId);
+    const occupied = new Map(lessons.map((lesson) => [lesson.code, lesson.id]));
+    for (const lesson of lessons) {
+      if (lesson.archivedAt) continue;
+      const n = effectiveLessonNumber(lesson);
+      const desiredCode = formatLessonId(courseCode, n);
+      if (lesson.code === desiredCode && lesson.sortOrder === n) continue;
+      const owner = occupied.get(desiredCode);
+      if (desiredCode !== lesson.code && owner && owner !== lesson.id) continue;
+      await tx.lesson.update({
+        where: { id: lesson.id },
+        data: { code: desiredCode, sortOrder: n },
+      });
+      occupied.delete(lesson.code);
+      occupied.set(desiredCode, lesson.id);
+    }
+  }
+
+  /** Sandbox：课程 ID 变化后，把本课程全部 Lesson 的 code 与 sortOrder 一起改写。 */
+  private async cascadeLessonCodes(
+    tx: CourseTx,
+    courseId: string,
+    courseCode: string,
+  ) {
+    const lessons = await this.lessonsOfCourse(tx, courseId);
+    if (lessons.length === 0) return;
+    // Active lessons claim the standard Lesson ID first. An archived lesson
+    // that shares the same effective Lesson Number (possible after a version
+    // restore) gets a deterministic retired code instead of colliding on
+    // @@unique([courseId, code]).
+    const ordered = [...lessons].sort((a, b) => {
+      const archived =
+        Number(Boolean(a.archivedAt)) - Number(Boolean(b.archivedAt));
+      return archived || a.sortOrder - b.sortOrder || a.id.localeCompare(b.id);
+    });
+    const claimed = new Set<string>();
+    const targets = ordered.map((lesson) => {
+      const n = effectiveLessonNumber(lesson);
+      const desired = formatLessonId(courseCode, n);
+      let code = desired;
+      if (claimed.has(desired)) {
+        const used = new Set<string>(claimed);
+        for (const other of lessons) {
+          if (other.id !== lesson.id) used.add(other.code);
+        }
+        code = retiredLessonCode(lesson.id, n, used);
+      }
+      claimed.add(code);
+      return {
+        id: lesson.id,
+        previousCode: lesson.code,
+        previousSortOrder: lesson.sortOrder,
+        code,
+        sortOrder: n,
+      };
+    });
+    const placeholderIds = new Set<string>();
+    for (const target of targets) {
+      if (target.code !== target.previousCode) placeholderIds.add(target.id);
+    }
+    try {
+      if (placeholderIds.size > 0) {
+        const used = new Set([
+          ...lessons.map((lesson) => lesson.code),
+          ...targets.map((target) => target.code),
+        ]);
+        for (const id of placeholderIds) {
+          const placeholder = temporaryLessonCode(id, used);
+          used.add(placeholder);
+          await tx.lesson.update({ where: { id }, data: { code: placeholder } });
+        }
+      }
+      for (const target of targets) {
+        if (
+          target.code !== target.previousCode ||
+          target.sortOrder !== target.previousSortOrder
+        ) {
+          await tx.lesson.update({
+            where: { id: target.id },
+            data: { code: target.code, sortOrder: target.sortOrder },
+          });
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException({
+          code: 'LESSON_CODE_DUPLICATE',
+          message:
+            'Lesson IDs conflict with existing lessons. Choose a different Course ID.',
+          details: { field: 'code' },
+        });
+      }
+      throw error;
+    }
+  }
+
   /**
    * 新建课时：Lesson ID 由服务器分配（删除后不复用），位置排在启用课时的最后，
    * 两种语言的课时信息各一行。课时名没填就留空，完整性规则报 Required，不替用户编一个。
@@ -897,12 +1017,16 @@ export class CommerceCoursesService {
     const titles = parseTitles(body.titles);
     const legacyTitle = optionalString(body.title, 'title');
     const requestedLanguage = parseOptionalLanguage(body.language, 'language');
+    const sandbox = customLessonNumberingEnabled();
+    const requestedLessonNumber = sandbox
+      ? parseLessonNumber(body.lessonNumber)
+      : null;
     try {
       // 课程行在事务里已锁住，取序号和建课时之间不会有第二个请求插进来
       await runCourseWrite(this.prisma, id, async (tx) => {
         const course = await tx.commerceCourse.findUniqueOrThrow({
           where: { id },
-          select: { defaultContentLanguage: true },
+          select: { defaultContentLanguage: true, code: true },
         });
         const courseDefault = (COURSE_LANGUAGES as readonly string[]).includes(
           course.defaultContentLanguage,
@@ -912,6 +1036,25 @@ export class CommerceCoursesService {
         const language = requestedLanguage ?? courseDefault;
         if (titles[language] === undefined && legacyTitle !== undefined) {
           titles[language] = legacyTitle;
+        }
+        if (sandbox) {
+          const n = requestedLessonNumber as number;
+          await this.assertLessonNumberAvailable(tx, id, course.code, n);
+          await tx.lesson.create({
+            data: {
+              courseId: id,
+              code: formatLessonId(course.code, n),
+              sortOrder: n,
+              localizations: {
+                create: COURSE_LANGUAGES.map((courseLanguage) => ({
+                  language: courseLanguage,
+                  title: titles[courseLanguage] ?? '',
+                })),
+              },
+            },
+          });
+          await this.normalizeSandboxLessonCodes(tx, id, course.code);
+          return;
         }
         const last = await tx.lesson.findFirst({
           where: { courseId: id, archivedAt: null },
@@ -937,6 +1080,7 @@ export class CommerceCoursesService {
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
+        if (sandbox) throw this.lessonConflict(requestedLessonNumber as number);
         throw new ConflictException({
           code: 'LESSON_CODE_DUPLICATE',
           message: 'A lesson with this code already exists in the course.',
@@ -947,8 +1091,45 @@ export class CommerceCoursesService {
     return this.detail(id);
   }
 
+  /** Edit a draft label only. The UUID, position and published version are unchanged. */
+  async updateLessonCode(
+    id: string,
+    lessonId: string,
+    input: unknown,
+    revision: LegacyRevision,
+  ) {
+    const digits = typeof input === 'string' ? /^L?([0-9]{1,4})$/i.exec(input.trim())?.[1] : undefined;
+    const number = parseLessonNumber(digits);
+    const code = formatLessonCode(number);
+    await runCourseWrite(
+      this.prisma,
+      id,
+      async (tx) => {
+        // Package imports can use a prefixed code such as S001-L05.
+        // Reuse its numeric identity, including archived rows, inside the course lock.
+        const lessons = await this.lessonsOfCourse(tx, id);
+        const lesson = lessons.find((row) => row.id === lessonId && !row.archivedAt);
+        if (!lesson) {
+          throw new NotFoundException({ code: 'LESSON_NOT_FOUND', message: 'Lesson not found' });
+        }
+        if (lesson.code === code) return false;
+        if (lessons.some((row) => row.id !== lessonId && effectiveLessonNumber(row) === number)) {
+          throw new ConflictException({
+            code: 'LESSON_CODE_DUPLICATE',
+            message: 'A lesson with this code already exists in the course.',
+          });
+        }
+        await tx.lesson.update({ where: { id: lessonId }, data: { code } });
+        return true;
+      },
+      revision,
+      { hasChanges: (changed) => changed },
+    );
+    return this.detail(id);
+  }
+
   /**
-   * 改课时：Lesson ID 和位置不能通过编辑改（改位置用 reorder），发来的 `sortOrder` 忽略；
+   * 改课时正文：编号单独修改，改位置用 reorder，发来的 `sortOrder` 忽略；
    * 发来的 `code` 与现有的不同就整个请求 400，什么都不写。课时名清空就保持为空。
    */
   async updateLesson(id: string, lessonId: string, body: LessonUpdateBody, revision?: LegacyRevision) {
@@ -957,6 +1138,11 @@ export class CommerceCoursesService {
     const description = nullableText(body.description, 'description');
     const textHtml = nullableText(body.textHtml, 'textHtml');
     const requestedLanguage = parseOptionalLanguage(body.language, 'language');
+    const sandbox = customLessonNumberingEnabled();
+    const requestedLessonNumber =
+      sandbox && body.lessonNumber !== undefined
+        ? parseLessonNumber(body.lessonNumber)
+        : undefined;
     const fields: LegacyLessonEdit['fields'] = [];
     if (title !== undefined) fields.push('title');
     if (description !== undefined) fields.push('description');
@@ -965,7 +1151,7 @@ export class CommerceCoursesService {
       await runCourseWrite(this.prisma, id, async (tx) => {
         const lesson = await tx.lesson.findUnique({
           where: { id: lessonId },
-          select: { id: true, code: true, courseId: true, archivedAt: true },
+          select: { id: true, code: true, sortOrder: true, courseId: true, archivedAt: true },
         });
         if (!lesson || lesson.courseId !== id || lesson.archivedAt) {
           throw new NotFoundException({
@@ -986,8 +1172,27 @@ export class CommerceCoursesService {
         }
         const course = await tx.commerceCourse.findUniqueOrThrow({
           where: { id },
-          select: { defaultContentLanguage: true, revision: true },
+          select: { defaultContentLanguage: true, revision: true, code: true },
         });
+        if (sandbox && requestedLessonNumber !== undefined) {
+          const currentNumber = effectiveLessonNumber(lesson);
+          if (requestedLessonNumber !== currentNumber) {
+            await this.assertLessonNumberAvailable(
+              tx,
+              id,
+              course.code,
+              requestedLessonNumber,
+              lessonId,
+            );
+            await tx.lesson.update({
+              where: { id: lessonId },
+              data: {
+                code: formatLessonId(course.code, requestedLessonNumber),
+                sortOrder: requestedLessonNumber,
+              },
+            });
+          }
+        }
         const language = requestedLanguage ?? course.defaultContentLanguage;
         await writeLessonFields(tx, lessonId, language, { title, description, textHtml });
         if (fields.length) {
@@ -998,12 +1203,18 @@ export class CommerceCoursesService {
             update: stamp,
           });
         }
+        if (sandbox) {
+          await this.normalizeSandboxLessonCodes(tx, id, course.code);
+        }
       }, revision, { lessonId, fields, language: requestedLanguage });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
+        if (sandbox && requestedLessonNumber !== undefined) {
+          throw this.lessonConflict(requestedLessonNumber);
+        }
         throw new ConflictException({
           code: 'LESSON_CODE_DUPLICATE',
           message: 'A lesson with this code already exists in the course.',
@@ -1048,7 +1259,16 @@ export class CommerceCoursesService {
       });
     }
     // 试看行不删：线上版本里这节课还在，试看设置要到 Publish 才一起变；
-    // 剩下的启用课时位置重排为 1..N，不留空档。
+    // 删除时 Sandbox 的 Lesson 编号不重排，archived 行保留原编号；其它环境剩下启用课时
+    // 位置重排为 1..N，不留空档（拖拽重排另见 reorderLessons）。
+    if (customLessonNumberingEnabled()) {
+      const course = await tx.commerceCourse.findUniqueOrThrow({
+        where: { id },
+        select: { code: true },
+      });
+      await this.normalizeSandboxLessonCodes(tx, id, course.code);
+      return;
+    }
     const remaining = await tx.lesson.findMany({
       where: { courseId: id, archivedAt: null },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -1075,86 +1295,135 @@ export class CommerceCoursesService {
         message: 'lessonIds must be a list of distinct lesson ids',
       });
     }
-    // 只动本课程的课时：别的课程的课时 id 或不存在�?id 整批拒绝�?04），不留半截排序
-    await runCourseWrite(this.prisma, id, async (tx) => {
-      const active = await tx.lesson.findMany({
-        where: { courseId: id, archivedAt: null },
-        select: { id: true },
-      });
-      const activeIds = new Set(active.map((row) => row.id));
-      if (lessonIds.some((lessonId) => !activeIds.has(lessonId))) {
-        throw new NotFoundException({
-          code: 'LESSON_NOT_FOUND',
-          message: 'Lesson not found',
+    const sandbox = customLessonNumberingEnabled();
+    // 只动本课程的课时：别的课程的课时 id、不存在或已归档的 id 整批拒绝（404），
+    // 不留半截排序；同顺序且编号已对齐时不写库。
+    await runCourseWrite(
+      this.prisma,
+      id,
+      async (tx) => {
+        const lessons = await tx.lesson.findMany({
+          where: { courseId: id },
+          select: {
+            id: true,
+            code: true,
+            sortOrder: true,
+            archivedAt: true,
+            createdAt: true,
+          },
         });
-      }
-      // 要给出全部启用课时的新顺序：缺一个就 400，不留半截排序。
-      if (lessonIds.length !== activeIds.size) {
-        throw new BadRequestException({
-          code: 'LESSON_ORDER_INCOMPLETE',
-          message: 'List every lesson of the course exactly once.',
-          details: { expected: activeIds.size, received: lessonIds.length },
+        const active = lessons
+          .filter((lesson) => !lesson.archivedAt)
+          .sort((a, b) => {
+            if (sandbox) {
+              const byNumber =
+                effectiveLessonNumber(a) - effectiveLessonNumber(b);
+              if (byNumber !== 0) return byNumber;
+              return a.sortOrder - b.sortOrder || a.id.localeCompare(b.id);
+            }
+            return (
+              a.sortOrder - b.sortOrder ||
+              (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) ||
+              a.id.localeCompare(b.id)
+            );
+          });
+        const activeById = new Map(
+          active.map((lesson) => [lesson.id, lesson]),
+        );
+        if (lessonIds.some((lessonId) => !activeById.has(lessonId))) {
+          throw new NotFoundException({
+            code: 'LESSON_NOT_FOUND',
+            message: 'Lesson not found',
+          });
+        }
+        // 要给出全部启用课时的新顺序：缺一个就 400，不留半截排序。
+        if (lessonIds.length !== active.length) {
+          throw new BadRequestException({
+            code: 'LESSON_ORDER_INCOMPLETE',
+            message: 'List every lesson of the course exactly once.',
+            details: { expected: active.length, received: lessonIds.length },
+          });
+        }
+        let courseCode: string | undefined;
+        if (sandbox) {
+          const course = await tx.commerceCourse.findUniqueOrThrow({
+            where: { id },
+            select: { code: true },
+          });
+          courseCode = course.code;
+        }
+        // 槽位只取启用课时：非 Sandbox 是当前的 Lesson ID（含导入的自定义 code），
+        // Sandbox 是当前的 Lesson Number（缺号/归档号不参与，不生成也不抢）。
+        const slotCodes = sandbox
+          ? undefined
+          : active.map((lesson) => lesson.code);
+        const slotNumbers = sandbox
+          ? active.map((lesson) => effectiveLessonNumber(lesson))
+          : undefined;
+        const targets = lessonIds.map((lessonId, index) => {
+          const current = activeById.get(lessonId)!;
+          const number = slotNumbers?.[index];
+          return {
+            id: lessonId,
+            previousCode: current.code,
+            previousSortOrder: current.sortOrder,
+            code: sandbox
+              ? formatLessonId(courseCode!, number!)
+              : slotCodes![index],
+            sortOrder: sandbox ? number! : index + 1,
+          };
         });
-      }
-      for (const [index, lessonId] of lessonIds.entries()) {
-        await tx.lesson.update({
-          where: { id: lessonId },
-          data: { sortOrder: index + 1 },
-        });
-      }
-    }, revision);
-    return this.detail(id);
-  }
-
-  private toSummary(row: {
-    id: string;
-    code: string;
-    slug: string;
-    defaultContentLanguage: string;
-    learningMode: string;
-    learningLanguages: unknown;
-    lifecycleStatus: string;
-    liveStatus: string;
-    liveVersionId: string | null;
-    hasDraft: boolean;
-    trialEnabled: boolean;
-    updatedAt: Date;
-    category: { id: string; name: string; localized: unknown } | null;
-    localizations: {
-      language: string;
-      title: string;
-      shortDescription: string | null;
-    }[];
-    _count: { lessons: number };
-  }) {
-    // localizations 的返回顺序不稳定（没有 orderBy，Postgres 堆顺序可能因更新而改变），
-    // 若直接取 [0]，可能拿到「添加学习语言」时以空标题占位的本地化记录，导致列表里
-    // 课程名为空。选择规则见 pickSummaryLocalization。
-    const localized = pickSummaryLocalization(
-      row.localizations,
-      row.defaultContentLanguage,
+        const changed = targets.filter(
+          (target) =>
+            target.code !== target.previousCode ||
+            target.sortOrder !== target.previousSortOrder,
+        );
+        if (changed.length === 0) return false;
+        try {
+          // 两阶段写入：先给需要换号的课时写临时占位码，避开 UNIQUE(courseId, code)
+          // 在互换编号时的瞬时冲突，再统一写最终 code / sortOrder。
+          const codeChanges = changed.filter(
+            (target) => target.code !== target.previousCode,
+          );
+          if (codeChanges.length > 0) {
+            const used = new Set(lessons.map((lesson) => lesson.code));
+            for (const target of targets) used.add(target.code);
+            for (const target of codeChanges) {
+              const placeholder = temporaryLessonCode(target.id, used);
+              used.add(placeholder);
+              await tx.lesson.update({
+                where: { id: target.id },
+                data: { code: placeholder },
+              });
+            }
+          }
+          for (const target of changed) {
+            await tx.lesson.update({
+              where: { id: target.id },
+              data:
+                target.code === target.previousCode
+                  ? { sortOrder: target.sortOrder }
+                  : { code: target.code, sortOrder: target.sortOrder },
+            });
+          }
+        } catch (error) {
+          if (
+            error instanceof Prisma.PrismaClientKnownRequestError &&
+            error.code === 'P2002'
+          ) {
+            throw new ConflictException({
+              code: 'LESSON_CODE_DUPLICATE',
+              message: 'Lesson IDs conflict with existing lessons.',
+              details: { field: 'code' },
+            });
+          }
+          throw error;
+        }
+        return true;
+      },
+      revision,
+      { hasChanges: (changed: boolean) => changed },
     );
-    const title = summaryTitle(row.localizations, row.defaultContentLanguage, {
-      slug: row.slug,
-      code: row.code,
-    });
-    return {
-      id: row.id,
-      code: row.code,
-      slug: row.slug,
-      title,
-      subtitle: localized?.shortDescription ?? null,
-      category: categoryRef(row.category),
-      learningMode: row.learningMode,
-      learningLanguages: row.learningLanguages,
-      lessonCount: row._count.lessons,
-      lifecycleStatus: row.lifecycleStatus,
-      liveStatus: row.liveStatus,
-      liveVersionId: row.liveVersionId,
-      hasDraft: row.hasDraft,
-      trialEnabled: row.trialEnabled,
-      published: Boolean(row.liveVersionId),
-      updatedAt: row.updatedAt,
-    };
+    return this.detail(id);
   }
 }

@@ -1,4 +1,5 @@
 import mammoth from 'mammoth';
+import { headingText, sectionPrefix, stripHtml } from './text-structure';
 
 /**
  * 原始素材 ZIP 里的文本课件 DOCX → 正文 HTML。
@@ -27,27 +28,82 @@ export interface DocxHeading {
 export interface DocxHtmlResult {
   html: string;
   headings: DocxHeading[];
+  /** 原始素材校验使用的完整标题。升格时去掉的编号不参与投影或学习点 ID。 */
+  sourceHeadingTitles?: string[];
+  /** Only for comparing a complete legacy spreadsheet, never a display title. */
+  legacySourceHeadingTitles?: string[];
   warnings: string[];
   imageFailed?: boolean;
 }
 
-const NUMBERED_HEADING = /^\s*(\d+(?:\.\d+)*)[.、]?\s+(\S[\s\S]*)$/;
 const EMPTY_PARAGRAPH = /<p>\s*<\/p>/gi;
 const SINGLE_CELL_TABLE =
   /<table>\s*<tr>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>\s*<\/table>/gi;
-const BOLD_ONLY_PARAGRAPH = /<p>\s*<strong>([\s\S]*?)<\/strong>\s*<\/p>/gi;
+const HEADING_OR_BOLD_PARAGRAPH =
+  /<h1\b[^>]*>([\s\S]*?)<\/h1>|<p>\s*(?:<span data-font="([^"]+)">\s*)?<strong>([\s\S]*?)<\/strong>\s*(?:<\/span>\s*)?<\/p>/gi;
 
-function stripTags(html: string): string {
-  return html
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+/**
+ * Word 字体名 → 课程正文字体 id（与 Portal/Admin 的 data-font 白名单一致）。
+ * 不支持的字体不写 data-font，阅读时自然回落默认字体。
+ */
+const COURSE_FONT_BY_NAME = new Map<string, string>([
+  ['albert sans', 'albert-sans'],
+  ['jost', 'jost'],
+  ['castoro titling', 'castoro-titling'],
+  ['libre baskerville', 'libre-baskerville'],
+]);
+
+const COURSE_FONT_IDS = new Set(COURSE_FONT_BY_NAME.values());
+
+/** mammoth 1.13 的 html path 支持 span[data-font='…']，把合成样式名映射成 span。 */
+const COURSE_STYLE_MAP = [
+  "p[style-name='标题 1'] => h1:fresh",
+  "r[style-name='course-font:albert-sans'] => span[data-font='albert-sans']",
+  "r[style-name='course-font:jost'] => span[data-font='jost']",
+  "r[style-name='course-font:castoro-titling'] => span[data-font='castoro-titling']",
+  "r[style-name='course-font:libre-baskerville'] => span[data-font='libre-baskerville']",
+];
+
+function courseFontId(font: string): string | null {
+  const key = font.trim().replace(/\s+/g, ' ').toLowerCase();
+  return COURSE_FONT_BY_NAME.get(key) ?? null;
+}
+
+type MammothNode = {
+  type?: string;
+  children?: unknown[];
+  font?: string | null;
+  styleName?: string | null;
+  isBold?: boolean;
+};
+
+/**
+ * mammoth 的 run.font 只读 w:rFonts/@w:ascii（hAnsi / eastAsia 不读取）。
+ * 命中文名单的 run 设一个合成 styleName，交给 styleMap 输出 span[data-font]；
+ * 已有其他字符样式（Strong 除外）的 run 保持原样，避免改变现有 Word 样式行为。
+ */
+function transformCourseFonts(element: unknown): unknown {
+  if (!element || typeof element !== 'object') return element;
+  const node = element as MammothNode;
+  let next = node;
+  if (Array.isArray(node.children)) {
+    const source = node.children;
+    const children = source.map(transformCourseFonts);
+    if (children.some((child, index) => child !== source[index])) {
+      next = { ...next, children };
+    }
+  }
+  if (next.type === 'run' && typeof next.font === 'string') {
+    const id = courseFontId(next.font);
+    if (id && (!next.styleName || next.styleName === 'Strong')) {
+      next = {
+        ...next,
+        styleName: `course-font:${id}`,
+        ...(next.styleName === 'Strong' ? { isBold: true } : {}),
+      };
+    }
+  }
+  return next;
 }
 
 function escapeHtml(text: string): string {
@@ -78,37 +134,68 @@ export function normalizeDocxHtml(
   html: string,
   options: DocxConvertOptions = {},
 ): string {
+  return normalizeDocxContent(html, options).html;
+}
+
+function normalizeDocxContent(html: string, options: DocxConvertOptions) {
   let out = html.replace(SINGLE_CELL_TABLE, '$1');
+  const sourceHeadingTitles: string[] = [];
+  const legacySourceHeadingTitles: string[] = [];
+  function rememberTitle(title: string, legacy: string) {
+    sourceHeadingTitles.push(title);
+    // A formatting boundary inside "12" used to produce "1 2". An empty
+    // alternative rules out that entire legacy column, never a new LP code.
+    const currentNo = title !== legacy && sectionPrefix(title)?.number;
+    const legacyNo = currentNo && sectionPrefix(legacy)?.number;
+    legacySourceHeadingTitles.push(legacyNo && currentNo !== legacyNo ? '' : legacy);
+  }
 
   if (options.promoteBoldNumbered) {
     const seenNumbers = new Set<string>();
-    out = out.replace(BOLD_ONLY_PARAGRAPH, (full, inner: string) => {
-      const text = stripTags(inner);
-      const match = NUMBERED_HEADING.exec(text);
-      if (!match) return full;
-      const code = match[1];
-      if (seenNumbers.has(code)) return full;
-      seenNumbers.add(code);
-      const title = match[2].trim();
+    // Collect in document order, even when native and promoted H1s share a title.
+    out = out.replace(HEADING_OR_BOLD_PARAGRAPH, (full, heading: string | undefined, fontId: string | undefined, inner: string) => {
+      if (heading !== undefined) {
+        rememberTitle(headingText(heading), stripHtml(heading));
+        return full;
+      }
+      const text = headingText(inner);
+      const legacy = stripHtml(inner);
+      const current = sectionPrefix(text);
+      // A formatting boundary can supply a missing space, but cannot change
+      // an explicit section number or trigger a second promotion of that ID.
+      const code = current?.docxCode ?? sectionPrefix(legacy)?.docxCode;
+      if (!code || (current && current.number !== code) || !text.startsWith(code) || seenNumbers.has(code)) return full;
+      const title = current?.title ?? text.slice(code.length).replace(/^[.、]/, '').trim();
       if (!title) return full;
-      return `<h1>${escapeHtml(title)}</h1>`;
+      seenNumbers.add(code);
+      rememberTitle(current ? text : `${code} ${title}`, legacy);
+      const escaped = escapeHtml(title);
+      return fontId && COURSE_FONT_IDS.has(fontId)
+        ? `<h1><span data-font="${fontId}">${escaped}</span></h1>`
+        : `<h1>${escaped}</h1>`;
     });
   }
 
   out = out.replace(EMPTY_PARAGRAPH, '').trim();
-  return out || '<p></p>';
+  return {
+    html: out || '<p></p>',
+    ...(options.promoteBoldNumbered ? { sourceHeadingTitles } : {}),
+    ...(legacySourceHeadingTitles.some((t, i) => t !== sourceHeadingTitles[i])
+      ? { legacySourceHeadingTitles }
+      : {}),
+  };
 }
 
 /** 从正文 HTML 提取 H1（正文 H1 即 Learning Point，见 PRD 12.5.2）。 */
 export function extractDocxHeadings(html: string): DocxHeading[] {
   const headings: DocxHeading[] = [];
   for (const match of html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)) {
-    const text = stripTags(match[1] ?? '');
+    const text = headingText(match[1] ?? '');
     if (!text) continue;
-    const numbered = NUMBERED_HEADING.exec(text);
+    const numbered = sectionPrefix(text);
     headings.push(
-      numbered
-        ? { code: numbered[1], title: numbered[2].trim() }
+      numbered?.docxCode
+        ? { code: numbered.docxCode, title: numbered.title }
         : { code: '', title: text },
     );
   }
@@ -119,7 +206,7 @@ export async function convertDocxToHtml(
   bytes: Buffer,
   options: DocxConvertOptions = {},
 ): Promise<DocxHtmlResult> {
-  let html: string;
+  let content: ReturnType<typeof normalizeDocxContent>;
   const warnings: string[] = [];
   let imageFailed = false;
   try {
@@ -132,12 +219,19 @@ export async function convertDocxToHtml(
         throw error;
       }
     });
-    const result = await mammoth.convertToHtml({ buffer: bytes }, convertImage ? { convertImage } : {});
+    const result = await mammoth.convertToHtml(
+      { buffer: bytes },
+      {
+        styleMap: COURSE_STYLE_MAP,
+        transformDocument: transformCourseFonts,
+        ...(convertImage ? { convertImage } : {}),
+      },
+    );
     // Mammoth reports callback errors in messages and can still return partial HTML.
     if (imageFailed || result.messages.some(message => message.type === 'error')) {
       throw new Error('Word document conversion failed.');
     }
-    html = normalizeDocxHtml(result.value, options);
+    content = normalizeDocxContent(result.value, options);
     for (const message of result.messages) {
       if (message.type === 'warning') warnings.push(message.message);
     }
@@ -150,5 +244,5 @@ export async function convertDocxToHtml(
       warnings: [`文本课件 DOCX 解析失败：${detail}`],
     };
   }
-  return { html, headings: extractDocxHeadings(html), warnings };
+  return { ...content, headings: extractDocxHeadings(content.html), warnings };
 }

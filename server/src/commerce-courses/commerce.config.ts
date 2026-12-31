@@ -21,6 +21,7 @@ export interface CommerceCourseConfig {
   awsRegion?: string;
   mediaBucket?: string;
   mediaPrefix?: string;
+  mediaUploadEnvironment?: string;
   stagingBucket?: string;
   stagingPrefix?: string;
   s3Endpoint?: string;
@@ -79,6 +80,7 @@ export function commerceConfig(config: ConfigService): CommerceCourseConfig {
     awsRegion: config.get<string>('AWS_REGION')?.trim() || 'ap-southeast-1',
     mediaBucket: config.get<string>('COURSE_MEDIA_BUCKET')?.trim() || undefined,
     mediaPrefix: config.get<string>('COURSE_MEDIA_PREFIX')?.trim() || '',
+    mediaUploadEnvironment: config.get<string>('APP_ENV'),
     stagingBucket:
       config.get<string>('COURSE_PACKAGE_BUCKET')?.trim() ||
       config.get<string>('COURSE_MEDIA_BUCKET')?.trim() ||

@@ -22,6 +22,11 @@ export function formatCourseCode(n: number): string {
   return `C${pad(n, 3)}`;
 }
 
+/** Sandbox 分类前缀课程 ID（S001 / E012 / W1000）。 */
+export function formatCourseCodeForPrefix(prefix: string, n: number): string {
+  return `${prefix}${pad(n, 3)}`;
+}
+
 /** Excel fallback. Imported and manually assigned digits can exceed Number.MAX_SAFE_INTEGER. */
 export function nextTemporaryCode(codes: string[]): string {
   const used = new Set<bigint>();
@@ -103,6 +108,8 @@ export function courseCodeReservation(
 }
 
 export const COURSE_COUNTER_KEY = 'course';
+export const coursePrefixCounterKey = (prefix: string) =>
+  `course:${prefix.toUpperCase()}`;
 export const lessonCounterKey = (courseId: string) => `lesson:${courseId}`;
 export const exhibitCounterKey = (courseId: string) => `exhibit:${courseId}`;
 export const knowledgeCounterKey = (lessonId: string) =>
@@ -161,6 +168,36 @@ export async function peekCourseCode(db: Db): Promise<string> {
 export async function allocateCourseCode(db: Db): Promise<string> {
   for (;;) {
     const code = formatCourseCode(await allocate(db, COURSE_COUNTER_KEY));
+    const taken = await courseCodeReservation(db, code);
+    if (!taken) return code;
+  }
+}
+
+/** Sandbox 分类前缀计数器：只看不占。已被占用的编号（含历史/包导入）跳过。 */
+export async function peekCourseCodeForPrefix(
+  db: Db,
+  prefix: string,
+): Promise<string> {
+  const key = coursePrefixCounterKey(prefix);
+  const rows = await db.$queryRaw<Array<{ next: number }>>`
+    SELECT "next" FROM "CourseCodeCounter" WHERE "key" = ${key}`;
+  let n = Number(rows[0]?.next ?? 1);
+  for (;;) {
+    const code = formatCourseCodeForPrefix(prefix, n);
+    const taken = await courseCodeReservation(db, code);
+    if (!taken) return code;
+    n += 1;
+  }
+}
+
+/** Sandbox 分类前缀分配：独立计数器，跳过已被占用的编号。 */
+export async function allocateCourseCodeForPrefix(
+  db: Db,
+  prefix: string,
+): Promise<string> {
+  const key = coursePrefixCounterKey(prefix);
+  for (;;) {
+    const code = formatCourseCodeForPrefix(prefix, await allocate(db, key));
     const taken = await courseCodeReservation(db, code);
     if (!taken) return code;
   }

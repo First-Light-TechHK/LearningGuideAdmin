@@ -27,6 +27,18 @@ describe('route access classification', () => {
     assert.deepEqual(routeAccess('POST', '/api/user/ai/chat-stream'), {
       kind: 'service',
     });
+    assert.deepEqual(routeAccess('GET', '/api/portal/v1/courses'), {
+      kind: 'service',
+    });
+    assert.deepEqual(routeAccess('GET', '/api/portal/v1/popular-courses'), {
+      kind: 'service',
+    });
+    assert.deepEqual(routeAccess('GET', '/api/portal/v1/discovery-banner'), {
+      kind: 'service',
+    });
+    assert.deepEqual(routeAccess('GET', '/api/portal/v1/home-banners'), {
+      kind: 'service',
+    });
   });
 
   it('puts the KS internal API behind the service token, never a session', () => {

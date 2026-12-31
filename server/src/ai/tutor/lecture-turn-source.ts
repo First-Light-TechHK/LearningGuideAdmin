@@ -5,6 +5,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { retrievalTerms } from '../../common/retrieval-terms';
+import type { FeedbackTrace } from '../feedback-trace';
 
 export interface LectureSource {
   kind: 'professor_qa' | 'definition' | 'wiki';
@@ -12,9 +13,11 @@ export interface LectureSource {
   title: string;
   cardId?: string;
   contentHash?: string;
+  pageId?: string;
 }
 
 export interface TutorRunMetadata {
+  trace?: FeedbackTrace;
   requestId: string;
   releaseId: string | null;
   model: string;

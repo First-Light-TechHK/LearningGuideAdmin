@@ -435,6 +435,75 @@ describe('Course editor persistence (HTTP and PostgreSQL)', () => {
     expect(await readLive(second)).toEqual(latest);
   });
 
+  it('pauses only upload sessions, drains existing handles and never confirms an unknown cancellation', async () => {
+    const { path } = await createCourse();
+    const input = { fileName: 'session.mp4', bytesTotal: silentMp4.length };
+    const create = () => agent.post(path + '/media/session').send(input);
+    const previous = process.env.ADMIN_MEDIA_UPLOAD_MODE;
+    try {
+      delete process.env.ADMIN_MEDIA_UPLOAD_MODE;
+      const initial: SuccessResponse<{ sessionId: string }> =
+        await create().expect(200);
+      const url = path + '/media/sessions/' + initial.body.data.sessionId;
+      const put = () =>
+        agent
+          .put(url + '/chunk?index=0')
+          .attach('chunk', silentMp4, 'chunk.bin');
+      process.env.ADMIN_MEDIA_UPLOAD_MODE = 'maintenance';
+      for (const request of [
+        create,
+        () => agent.get(url),
+        put,
+        () => agent.post(url + '/complete'),
+        () => agent.delete(url),
+      ]) {
+        const res: ErrorResponse = await request().expect(503);
+        expect(res.body.error.code).toBe('UPLOAD_MAINTENANCE');
+      }
+      await agent.get(path).expect(200);
+      process.env.ADMIN_MEDIA_UPLOAD_MODE = 'invalid';
+      await create().expect(503);
+      process.env.ADMIN_MEDIA_UPLOAD_MODE = 'drain';
+      await create().expect(503);
+      const unchanged: SuccessResponse<{ bytesReceived: number }> = await agent
+        .get(url)
+        .expect(200);
+      expect(unchanged.body.data.bytesReceived).toBe(0);
+      await put().expect(200);
+      await agent.post(url + '/complete').expect(200);
+      const completed: SuccessResponse<{ cancelled: boolean }> = await agent
+        .delete(url)
+        .expect(200);
+      expect(completed.body.data).toEqual({
+        cancelled: false,
+        cleanupConfirmed: false,
+      });
+      const missing: SuccessResponse<{ cancelled: boolean }> = await agent
+        .delete(url + '-unknown')
+        .expect(200);
+      expect(missing.body.data).toEqual({
+        cancelled: false,
+        cleanupConfirmed: false,
+      });
+      process.env.ADMIN_MEDIA_UPLOAD_MODE = 'open';
+      const next: SuccessResponse<{ sessionId: string }> =
+        await create().expect(200);
+      process.env.ADMIN_MEDIA_UPLOAD_MODE = 'drain';
+      for (let i = 0; i < 2; i++) {
+        const cancelled: SuccessResponse<{ cancelled: boolean }> = await agent
+          .delete(path + '/media/sessions/' + next.body.data.sessionId)
+          .expect(200);
+        expect(cancelled.body.data).toEqual({
+          cancelled: true,
+          cleanupConfirmed: true,
+        });
+      }
+    } finally {
+      if (previous === undefined) delete process.env.ADMIN_MEDIA_UPLOAD_MODE;
+      else process.env.ADMIN_MEDIA_UPLOAD_MODE = previous;
+    }
+  });
+
   it('recovers missing chunks, acknowledges a repeated completion and persists only the linked lesson language', async () => {
     const { path, id } = await createCourse();
     const lesson = await fixtures.createLesson(agent, id);

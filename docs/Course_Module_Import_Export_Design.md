@@ -624,6 +624,10 @@ Figma 的逐课时导入是**编辑期**能力，和"整包迁移"是两条通�
 
 ## 7. `Modeling Life Data` 导入评估
 
+课程列表的「从服务器目录导入」默认查找仓库根下的 `docs/modeling-life/`。该目录由素材提供方准备，Git 源码分发不含目录内容。未提供目录时，服务返回 `RAW_DIR_NOT_FOUND`。一次性工具 `server/scripts/modeling-life-to-package.mjs` 默认读取 `docs/Modeling Life Data/`，也接受显式的 `--data-dir`。
+
+仓内 `docs/Course_Content_Template_modeling_life.xlsx` 是表格模板。完整课程源由下面列出的课程工作簿、课件及媒体组成。部署包的前端静态资产由 `client/public` 供应，课程源经导入流程另外提供。
+
 ### 7.1 文件清单与映射
 
 | 文件 | 映射到 v2 / 课程包 |

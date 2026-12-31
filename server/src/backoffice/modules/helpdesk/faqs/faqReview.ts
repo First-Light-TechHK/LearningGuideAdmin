@@ -196,18 +196,6 @@ export function createPgFaqReviewRepository(
        ORDER BY r.at DESC, r.id DESC LIMIT 1), 'unreviewed')`;
 
   return {
-    /** 每张卡最近的一次审核（不管哪一版；状态由 reviewStateOf 按版本算）。 */
-    async latest(faqIds: readonly string[]): Promise<Map<string, ReviewRow>> {
-      if (faqIds.length === 0) return new Map();
-      const rows = await db.query(
-        `SELECT DISTINCT ON (faq_id) faq_id, faq_version, status, note, employee_id, at
-           FROM helpdesk_faq_reviews WHERE faq_id = ANY($1::uuid[])
-          ORDER BY faq_id, at DESC, id DESC`,
-        [faqIds],
-      );
-      return new Map(rows.map((row) => [String(row.faq_id), toReview(row)]));
-    },
-
     async all(faqId: string): Promise<ReviewRow[]> {
       const rows = await db.query(
         `SELECT faq_id, faq_version, status, note, employee_id, at
@@ -229,6 +217,7 @@ export function createPgFaqReviewRepository(
       faqs: HelpdeskFaq[];
       total: number;
       counts: FaqReviewCounts;
+      latest: Map<string, ReviewRow>;
     }> {
       const params: unknown[] = [];
       const where = [`f.status = 'published'`];
@@ -242,32 +231,62 @@ export function createPgFaqReviewRepository(
         where.push(`(f.question_en ILIKE $${n} OR f.answer_en ILIKE $${n}
           OR f.question_zh ILIKE $${n} OR f.answer_zh ILIKE $${n} OR f.key ILIKE $${n})`);
       }
-      const base = `SELECT f.*, ${STATUS_SQL} AS review_status FROM helpdesk_faqs f WHERE ${where.join(' AND ')}`;
       const pick =
         filter.review === 'all'
           ? ''
           : `WHERE review_status = $${params.length + 1}`;
-      const pickParams = filter.review === 'all' ? [] : [filter.review];
-      const [counted, rows] = await Promise.all([
-        db.query(
-          `SELECT review_status, count(*)::int AS n FROM (${base}) s GROUP BY review_status`,
-          params,
-        ),
-        db.query(
-          `SELECT ${FAQ_COLUMNS} FROM (${base}) s ${pick}
+      if (filter.review !== 'all') params.push(filter.review);
+      params.push(filter.offset, filter.limit);
+
+      const rows = await db.query(
+        `WITH matched AS (
+           SELECT f.id, f.updated_at, ${STATUS_SQL} AS review_status
+             FROM helpdesk_faqs f WHERE ${where.join(' AND ')}
+         ), totals AS (
+           SELECT count(*) FILTER (WHERE review_status = 'unreviewed')::int AS unreviewed,
+                  count(*) FILTER (WHERE review_status = 'ok')::int AS ok,
+                  count(*) FILTER (WHERE review_status = 'needs_change')::int AS needs_change
+             FROM matched
+         ), page AS (
+           SELECT id FROM matched ${pick}
             ORDER BY updated_at DESC, id DESC
-            OFFSET $${params.length + pickParams.length + 1} LIMIT $${params.length + pickParams.length + 2}`,
-          [...params, ...pickParams, filter.offset, filter.limit],
-        ),
-      ]);
-      const counts: FaqReviewCounts = { unreviewed: 0, ok: 0, needs_change: 0 };
-      for (const row of counted)
-        counts[row.review_status as keyof FaqReviewCounts] = Number(row.n);
+            OFFSET $${params.length - 1} LIMIT $${params.length}
+         )
+         SELECT totals.*, card.*, r.faq_id, r.faq_version, r.status AS review_status,
+                r.note, r.employee_id, r.at
+           FROM totals
+           LEFT JOIN page ON true
+           LEFT JOIN LATERAL (
+             SELECT ${FAQ_COLUMNS} FROM helpdesk_faqs WHERE id = page.id
+           ) card ON true
+           LEFT JOIN LATERAL (
+             SELECT faq_id, faq_version, status, note, employee_id, at
+               FROM helpdesk_faq_reviews WHERE faq_id = page.id
+              ORDER BY faq_version DESC, at DESC, id DESC LIMIT 1
+           ) r ON true
+          ORDER BY card.updated_at DESC, card.id DESC`,
+        params,
+      );
+      const counts = {
+        unreviewed: Number(rows[0].unreviewed),
+        ok: Number(rows[0].ok),
+        needs_change: Number(rows[0].needs_change),
+      };
       const total =
         filter.review === 'all'
           ? counts.unreviewed + counts.ok + counts.needs_change
           : counts[filter.review];
-      return { faqs: rows.map(toFaq), total, counts };
+      const faqs: HelpdeskFaq[] = [];
+      const latest = new Map<string, ReviewRow>();
+      for (const row of rows) {
+        if (!row.id) continue;
+        faqs.push(toFaq(row));
+        if (row.faq_id) {
+          const review = toReview({ ...row, status: row.review_status });
+          latest.set(review.faqId, review);
+        }
+      }
+      return { faqs, total, counts, latest };
     },
 
     /**
@@ -287,37 +306,51 @@ export function createPgFaqReviewRepository(
       | { ok: false; reason: 'conflict'; current: number }
     > {
       return transaction(async (client) => {
-        if (input.idempotencyKey) {
+        async function replayReview() {
+          if (!input.idempotencyKey) return null;
           const { rows } = await client.query(
             `SELECT r.faq_id, r.faq_version, r.status, r.note, r.employee_id, r.at, f.version
                FROM helpdesk_faq_reviews r JOIN helpdesk_faqs f ON f.id = r.faq_id
               WHERE r.idempotency_key = $1`,
             [input.idempotencyKey],
           );
-          if (rows.length > 0) {
-            if (String(rows[0].faq_id) !== input.faqId)
-              throw invalid('Idempotency-Key was used for another FAQ');
-            return {
-              ok: true,
-              review: toReview(rows[0]),
-              faqVersion: Number(rows[0].version),
-              replayed: true,
-            };
-          }
+          if (rows.length === 0) return null;
+          const review = toReview(rows[0]);
+          if (review.faqId !== input.faqId)
+            throw invalid('Idempotency-Key was used for another FAQ');
+          if (
+            review.faqVersion !== input.version ||
+            review.employeeId !== input.employeeId ||
+            review.status !== input.status ||
+            review.note !== input.note
+          )
+            throw invalid('Idempotency-Key was used for another review');
+          return {
+            ok: true as const,
+            review,
+            faqVersion: Number(rows[0].version),
+            replayed: true,
+          };
         }
+
+        const replay = await replayReview();
+        if (replay) return replay;
         const { rows: faqs } = await client.query(
           `SELECT version, status FROM helpdesk_faqs WHERE id = $1 FOR UPDATE`,
           [input.faqId],
         );
         if (faqs.length === 0 || faqs[0].status !== 'published')
-          return { ok: false, reason: 'not_found' };
+          return (await replayReview()) ?? { ok: false, reason: 'not_found' };
         const current = Number(faqs[0].version);
         if (current !== input.version)
-          return { ok: false, reason: 'conflict', current };
+          return (
+            (await replayReview()) ?? { ok: false, reason: 'conflict', current }
+          );
         const { rows } = await client.query(
           `INSERT INTO helpdesk_faq_reviews
-             (id, faq_id, faq_version, status, note, employee_id, idempotency_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (id, faq_id, faq_version, status, note, employee_id, idempotency_key, at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+           ON CONFLICT (idempotency_key) DO NOTHING
            RETURNING faq_id, faq_version, status, note, employee_id, at`,
           [
             uuidv7(),
@@ -329,6 +362,11 @@ export function createPgFaqReviewRepository(
             input.idempotencyKey,
           ],
         );
+        if (rows.length === 0) {
+          const committed = await replayReview();
+          if (!committed) throw new Error('FAQ review replay unavailable');
+          return committed;
+        }
         return {
           ok: true,
           review: toReview(rows[0]),
@@ -445,8 +483,10 @@ function positiveInt(
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 export function createFaqReviewService(deps: FaqReviewServiceDeps) {
-  async function states(faqs: readonly HelpdeskFaq[]) {
-    const latest = await deps.reviews.latest(faqs.map((f) => f.id));
+  async function states(
+    faqs: readonly HelpdeskFaq[],
+    latest: ReadonlyMap<string, ReviewRow>,
+  ) {
     const people = await deps.reviews.people(
       [...latest.values()].map((r) => r.employeeId),
     );
@@ -477,7 +517,7 @@ export function createFaqReviewService(deps: FaqReviewServiceDeps) {
         FAQ_LIMITS.pageSize,
         FAQ_LIMITS.pageSizeMax,
       );
-      const { faqs, total, counts } = await deps.reviews.queue({
+      const { faqs, total, counts, latest } = await deps.reviews.queue({
         review: status as FaqReviewFilter,
         category,
         q: q || undefined,
@@ -490,7 +530,7 @@ export function createFaqReviewService(deps: FaqReviewServiceDeps) {
         page,
         pageSize,
         counts,
-        reviews: await states(faqs),
+        reviews: await states(faqs, latest),
       };
     },
 

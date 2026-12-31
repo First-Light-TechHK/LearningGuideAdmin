@@ -2,7 +2,7 @@ import type { Express, Request, Response } from 'express';
 import type { ServerResponse } from 'node:http';
 import { Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { readFileSync, existsSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
   readBuildVersion,
@@ -39,6 +39,27 @@ export function serveBackOfficeUi(
   // index: false 只关闭目录索引，显式请求仍会命中磁盘上的同名文件。
   registerVersionRoute(express, buildVersion);
   express.get(['/', '/index.html'], serveIndex);
+  const currentBackground = '/portal/auth-library.png';
+  const legacyBackground = '/portal/auth-library.jpg';
+  if (existsSync(join(clientDir, currentBackground))) {
+    // Previously built stylesheets can still request the original URL.
+    express.get(legacyBackground, (_req, res) => {
+      setNoStore(res);
+      res.redirect(302, currentBackground);
+    });
+  } else {
+    const mediaType = readLegacyImageType(join(clientDir, legacyBackground));
+    if (mediaType) {
+      express.get(currentBackground, (_req, res) => {
+        setNoStore(res);
+        res.type(mediaType);
+        res.sendFile(legacyBackground.slice(1), {
+          root: clientDir,
+          cacheControl: false,
+        });
+      });
+    }
+  }
   app.useStaticAssets(clientDir, {
     index: false,
     maxAge: 31_536_000_000,
@@ -47,9 +68,31 @@ export function serveBackOfficeUi(
       if (basename(filePath) === 'index.html') setNoStore(res);
     },
   });
+  // A retired Vite chunk or missing background is not an SPA navigation.
+  express.get([/^\/assets\//, currentBackground, legacyBackground], (_req, res) => {
+    setNoStore(res);
+    res.status(404).end();
+  });
   express.get(/^\/(?!api(?:\/|$)|health$).*/, serveIndex);
   Logger.log(
     `前端由本服务提供：${clientDir}（构建 ${buildVersion ?? 'unknown'}）`,
     'Bootstrap',
   );
+}
+
+function readLegacyImageType(filePath: string): 'image/png' | 'image/jpeg' | null {
+  let file: number | undefined;
+  try {
+    file = openSync(filePath, 'r');
+    const signature = Buffer.alloc(8);
+    readSync(file, signature, 0, signature.length, 0);
+    if (signature.equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
+    if (signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff)
+      return 'image/jpeg';
+  } catch {
+    // A missing or unreadable asset falls through to the asset-specific 404.
+  } finally {
+    if (file !== undefined) closeSync(file);
+  }
+  return null;
 }

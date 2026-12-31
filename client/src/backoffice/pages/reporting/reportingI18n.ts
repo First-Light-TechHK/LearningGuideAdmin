@@ -28,6 +28,10 @@ export function reportingI18n(locale: Locale) {
     average: decimal.format,
     percentage: percentage.format,
     currency: (value: number, currency: string) => new Intl.NumberFormat(locale, { style: 'currency', currency }).format(value),
+    // Keep the cents exact even at the upper end of the safe integer range.
+    usdMinor: (cents: number) => new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD' })
+      .formatToParts(Math.trunc(cents / 100))
+      .map(part => part.type === 'fraction' ? String(Math.abs(cents % 100)).padStart(2, '0') : part.value).join(''),
     observed: (label: string) => message('observed', { label }),
     datedSubtotal: (label: string) => message('datedSubtotal', { label }),
     perViewer: (ratio: number) => message('perViewer', { value: fixed.format(ratio) }),

@@ -87,11 +87,7 @@ export function compileSocraticPackage(
     const ids = payload.definitionIds ?? [];
     const followUps = payload.followUps ?? [];
     const description = payload.misunderstandingDescription ?? '';
-    if (
-      !Array.isArray(ids) ||
-      !Array.isArray(followUps) ||
-      typeof description !== 'string'
-    )
+    if (!Array.isArray(ids) || !Array.isArray(followUps) || typeof description !== 'string')
       throw new Error(`Socratic ${id}: invalid optional fields`);
     const definitions = ids.map((raw: unknown) => {
       const target = required(raw, id, 'definition id');

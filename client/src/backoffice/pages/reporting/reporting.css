@@ -6,6 +6,8 @@
 .reportPage button, .reportPage select { background: white; border: 1px solid #c7d2df; border-radius: 6px; padding: 7px 11px; font: inherit; color: inherit; }
 .reportPage button { cursor: pointer; }
 .reportPage button[aria-pressed=true] { background: #eaf2fe; border-color: #648ac0; color: #123e83; }
+/* Chromium paints a UA outline on the focused SVG hit rect for pointer clicks even when :focus-visible is false. */
+.reportPlot [tabindex]:focus { outline: none; }
 .reportPage button:focus-visible, .reportPage select:focus-visible, .reportPlot [tabindex]:focus-visible { outline: 3px solid #2774c8; outline-offset: 2px; }
 .reportPage section, .reportKpi { border: 1px solid #dbe3ec; border-radius: 10px; padding: 16px; background: white; }
 .reportPage section { margin-block: 16px; }
@@ -18,6 +20,7 @@
 .reportPeriod { margin: 12px 0 6px; font-size: .9rem; line-height: 1.55; }
 .reportPage > .reportHint { margin: 6px 0; }
 .reportNotice { color: #70480a; background: #fff6e3; border-left: 3px solid #d59424; padding: 9px 12px; line-height: 1.55; font-size: .86rem; }
+.reportNotice code { display: block; font-size: .8rem; overflow-wrap: anywhere; user-select: all; }
 .reportScope summary, .reportNote summary { cursor: pointer; }
 .reportScope p, .reportNote p { margin: 6px 0; }
 .reportStats { display: flex; flex-wrap: wrap; gap: 10px 24px; color: #56687b; font-size: .88rem; margin: 12px 0; }

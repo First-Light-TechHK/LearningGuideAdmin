@@ -1,8 +1,10 @@
 import './support/dom'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { reportingI18n } from '../src/backoffice/pages/reporting/reportingI18n'
 import { ReportingPage } from '../src/backoffice/pages/reporting/ReportingPage'
 import { deferred, installFakeServer, type Reply } from './support/helpdesk-fake'
 afterEach(cleanup)
@@ -81,12 +83,17 @@ test('orders show the recorded payment amount in USD and handle a legacy respons
     fireEvent.click(screen.getByRole('button', { name: '订单' }))
     const amount = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
     await screen.findByText(amount.format(138))
+    // The three completed periods still have no live window or refresh button.
+    assert.ok(screen.getByRole('option', { name: '昨天' }))
+    assert.ok(screen.getByRole('option', { name: '今天' }))
+    assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
     const amountLabel = screen.getByText('已付款订单总额 · USD')
     assert.equal(amountLabel.nextElementSibling?.textContent, amount.format(138))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '1' } })
     await screen.findByText(amount.format(0))
     fireEvent.change(screen.getByLabelText('统计周期'), { target: { value: '30' } })
     await waitFor(() => assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, '—'))
+    assert.ok(server.callsTo('GET', '/api/reporting/orders').every(call => !call.query.has('window') && !call.query.has('asOf')))
   } finally { server.restore() }
 })
 
@@ -224,7 +231,7 @@ test('only a strict legacy report with complete consecutive verified dates can s
   } finally { server.restore() }
 })
 
-test('today’s registrations are separate from completed Hong Kong days in both locales', async () => {
+test('older servers that only return completed days keep today separate and do not double count', async () => {
   for (const copy of [
     { locale: 'en-GB', label: 'New registrations today', hint: 'Hong Kong time, as of this query', registrations: 'Registrations', average: 'Average per day', unavailable: 'Data unavailable' },
     { locale: 'zh-CN', label: '今日新增注册', hint: '香港时间，截至本次查询', registrations: '注册', average: '每日平均', unavailable: '数据暂不可用' },
@@ -266,4 +273,158 @@ test('today’s registrations are separate from completed Hong Kong days in both
       }
     } finally { server.restore() }
   }
+})
+
+test('live registration totals, the last chart point and refresh all include today, even at zero', async () => {
+  for (const [locale, registrations, refresh, today] of [
+    ['zh-CN', '注册', '刷新报表', '今天'], ['en-GB', 'Registrations', 'Refresh report', 'Today'],
+  ]) {
+    const server = installFakeServer()
+    let count = 2
+    const calls: string[] = []
+    server.on('GET', '/api/reporting/students', call => {
+      calls.push(call.query.toString())
+      const days = Number(call.query.get('period'))
+      const daily = Array.from({length: days}, (_, i) => ({
+        date: '2026-12-' + (18 - days + i), visitors: 1, paying: null,
+        registrations: i === days - 1 ? count : 1,
+      }))
+      return { data: {
+        window: 'through-today', asOf: '2026-12-17T04:12:30Z', todayDate: '2026-12-17', todayRegistrations: count,
+        timeZone: 'Asia/Hong_Kong', startDate: daily[0].date, endDate: '2026-12-17',
+        uniqueVisitors: 1, newRegistrations: days - 1 + count, newPayingStudents: null,
+        totalRegisteredStudents: 50 + count, daily,
+      } }
+    })
+    try {
+      const view = render(<MemoryRouter initialEntries={[`/${locale}/reporting`]}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      fireEvent.click(await screen.findByRole('button', { name: registrations }))
+      assert.ok(screen.getByRole('option', { name: today }))
+      assert.match(document.querySelector('.reportPeriod')!.textContent, /2026-12-11 – 2026-12-17.*12:12/)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '8')
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 7)
+      assert.ok(screen.getByRole('button', { name: '2026-12-17 · ' + registrations + ' 2' }))
+      count = 3
+      fireEvent.click(screen.getByRole('button', { name: refresh }))
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 3' })
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '9')
+      count = 0
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: '1' } })
+      await screen.findByRole('button', { name: '2026-12-17 · ' + registrations + ' 0' })
+      assert.equal(document.querySelectorAll('.reportPlot rect').length, 1)
+      assert.equal(document.querySelectorAll('.reportKpi dd')[1].textContent, '0')
+      assert.deepEqual(calls, [7, 7, 1].map(period => `period=${period}&include=csv&coverage=observed&window=through-today`))
+      view.unmount()
+    } finally { server.restore() }
+  }
+})
+
+test('chart hit targets reset the pointer focus outline while keeping a keyboard focus-visible outline', () => {
+  const css = readFileSync(new URL('../src/backoffice/pages/reporting/reporting.css', import.meta.url), 'utf8')
+  const pointerReset = /\.reportPlot \[tabindex\]:focus\s*\{[^}]*outline:\s*none\s*;?[^}]*\}/
+  assert.match(css, pointerReset, 'clicking a chart point must not leave the browser focus outline on the transparent hit rect')
+  const pointerResetAt = css.search(pointerReset)
+  const keyboardOutlineAt = css.search(/\.reportPlot \[tabindex\]:focus-visible\s*\{[^}]*outline:\s*3px solid #2774c8/)
+  assert.ok(keyboardOutlineAt >= 0, 'keyboard focus on chart points still needs a visible custom outline')
+  assert.ok(keyboardOutlineAt > pointerResetAt, 'the focus-visible rule must come after the focus reset to win the cascade')
+})
+
+test('today is a distinct order window with one Hong Kong day, refresh and matching CSV', async () => {
+  const server = installFakeServer()
+  const dates = { startDate: '2026-12-28', endDate: '2026-12-28', timeZone: 'Asia/Hong_Kong' }
+  const date = '2026-12-29'
+  const history = { ...dates, scope: 'order_records', currency: 'USD', recordedOrders: 1, recordedAmountMinor: 3900,
+    undatedOrders: 0, daily: [{ date: dates.endDate, recordedOrders: 1 }] }
+  server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+    uniqueVisitors: 0, newRegistrations: 0, totalRegisteredStudents: 0, newPayingStudents: null, daily: [] } })
+  let stale = false
+  server.on('GET', '/api/reporting/orders', call => {
+    if (stale || !call.query.has('window')) return { data: history }
+    return { data: { ...history, period: 1, startDate: date, endDate: date, window: 'through-today',
+      asOf: '2026-12-28T16:05:00.000Z', recordedOrders: 10, recordedAmountMinor: 41100,
+      daily: [{ date, recordedOrders: 10 }], csvExport: { filename: 'today.csv', csv: date + ',10' } } }
+  })
+  try {
+    render(<MemoryRouter initialEntries={['/zh-CN/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+    await screen.findByText('截至期末注册学员总数 · 0')
+    fireEvent.click(screen.getByRole('button', { name: '订单' }))
+    await screen.findByText(/香港时间，截至昨天/)
+    const select = screen.getByLabelText('统计周期')
+    const today = screen.getByRole('option', { name: '今天' }) as HTMLOptionElement
+    assert.notEqual(today.value, (screen.getByRole('option', { name: '昨天' }) as HTMLOptionElement).value)
+    fireEvent.change(select, { target: { value: today.value } })
+    await screen.findByText(/香港时间，含今天，统计至本次查询 · 00:05/)
+    const query = server.callsTo('GET', '/api/reporting/orders').at(-1)!.query
+    assert.deepEqual(Object.fromEntries(query), { period: '1', include: 'csv', window: 'through-today' })
+    assert.ok(screen.getByRole('button', { name: date + ' · 已付款订单记录 10' }))
+    const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' })
+    assert.equal(screen.getByText('已付款订单总额 · USD').nextElementSibling?.textContent, usd.format(411))
+    assert.equal(screen.getByText('净收款 · USD').nextElementSibling?.textContent, '—')
+    assert.ok(screen.getByRole('button', { name: '下载 CSV' }))
+    stale = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新报表' }))
+    await screen.findByText('REPORTING_INVALID_RESPONSE')
+    assert.equal(screen.queryByRole('button', { name: '下载 CSV' }), null)
+    assert.equal(screen.queryByText(usd.format(39)), null)
+    fireEvent.change(select, { target: { value: '1' } })
+    await screen.findByText(usd.format(39))
+    assert.equal(server.callsTo('GET', '/api/reporting/orders').at(-1)!.query.has('window'), false)
+    assert.equal(screen.queryByRole('button', { name: '刷新报表' }), null)
+  } finally { server.restore() }
+})
+
+test('orders display signed test net, distinguish zero and reject unverified totals in both locales', async () => {
+  for (const copy of [
+    { locale: 'zh-CN', tab: '订单', period: '统计周期', hint: /不扣手续费/ },
+    { locale: 'en-GB', tab: 'Orders', period: 'Period', hint: /before fees/ },
+  ]) {
+    const server = installFakeServer()
+    const dates = { startDate: '2026-12-01', endDate: '2026-12-07', timeZone: 'Asia/Hong_Kong' }
+    server.on('GET', '/api/reporting/students', { data: { ...dates, ordersAvailable: true,
+      uniqueVisitors: 5, newRegistrations: 0, totalRegisteredStudents: 5, newPayingStudents: null, daily: [] } })
+    let invalid = false
+    server.on('GET', '/api/reporting/orders', call => {
+      const period = Number(call.query.get('period'))
+      const today = call.query.has('window')
+      const daily = (period === 7 ? [1750, 0, 0, 0, 0, 0, -2000] : [0]).map((netCollectedMinor, i) => ({
+        date: '2026-12-0' + (i + 1), recordedOrders: i ? 0 : 1, paidOrders: null, netCollectedMinor,
+      }))
+      return { data: { ...dates, period, endDate: daily.at(-1)!.date, scope: 'order_records', currency: 'USD',
+        ...(today ? { window: 'through-today', asOf: '2026-12-01T01:00:00.000Z' } : {}),
+        recordedOrders: 1, recordedAmountMinor: 1750, paidOrders: null, undatedOrders: 0,
+        netSource: invalid ? 'stripe_live' : 'stripe_test', netCollectedMinor: period === 7 ? -250 : today ? 500 : 0,
+        daily, csvExport: { filename: 'orders.csv', csv: 'fixture' } } }
+    })
+    const values = () => Array.from(document.querySelectorAll('.reportKpis dd'), item => item.textContent)
+    const usd = new Intl.NumberFormat(copy.locale, { style: 'currency', currency: 'USD' })
+    try {
+      render(<MemoryRouter initialEntries={['/' + copy.locale + '/reporting']}><Routes><Route path="/:locale/reporting" element={<ReportingPage/>}/></Routes></MemoryRouter>)
+      await waitFor(() => assert.equal(values()[0], '5'))
+      fireEvent.click(screen.getByRole('button', { name: copy.tab }))
+      await screen.findByText(usd.format(17.5))
+      assert.deepEqual(values(), ['1', usd.format(17.5), usd.format(-2.5)])
+      assert.ok(screen.getByText(copy.hint))
+      const change = (value: string) => fireEvent.change(screen.getByLabelText(copy.period), { target: { value } })
+      change('1')
+      await screen.findByText(usd.format(0))
+      assert.deepEqual(values(), ['1', usd.format(17.5), usd.format(0)])
+      change('today')
+      await screen.findByText('REPORTING_INVALID_RESPONSE')
+      assert.deepEqual(values(), [])
+      invalid = true
+      change('7')
+      await screen.findByText('REPORTING_INVALID_RESPONSE')
+      assert.deepEqual(values(), [])
+    } finally {
+      server.restore()
+      cleanup()
+    }
+  }
+})
+
+test('test net preserves cents across signed safe integer amounts', () => {
+  const { usdMinor } = reportingI18n('zh-CN')
+  assert.ok(usdMinor(-1).startsWith('-'))
+  assert.ok(usdMinor(-1).endsWith('0.01'))
+  assert.ok(usdMinor(Number.MAX_SAFE_INTEGER - 1).endsWith('90,071,992,547,409.90'))
 })

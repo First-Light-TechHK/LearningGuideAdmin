@@ -129,6 +129,8 @@ export const HELPDESK_QA_SOURCE = Symbol('HELPDESK_QA_SOURCE');
 
 /** 已发布 FAQ 的只读来源（实现归 BackOffice）。 */
 export interface HelpdeskQaSource {
+  /** 同一次推荐的检索、热门和日志共用一版。无版本的来源可省略。 */
+  forTurn?(): HelpdeskQaSource;
   /** 候选检索（全文 + 关键词 + 中文双字 + 同类加权）；没有匹配返回空数组。 */
   findCandidates(search: HelpdeskQaSearch): Promise<HelpdeskQaCandidate[]>;
   /** 按 id 取一条已发布 FAQ 的该语言版本（score 为 0）；没有或已归档返回 null。 */

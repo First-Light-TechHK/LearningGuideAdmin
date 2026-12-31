@@ -104,7 +104,7 @@ export type Exhibit = {
 
 export type Reading = { id?: string; type: string; title: string; author: string | null; whyRecommended: string | null; language?: string; sortOrder?: number };
 export type Question = { id?: string; code: string; question: string; referenceAnswer: string | null; enabled?: boolean };
-export type ApplicationQuestion = { id: string; question: string; referenceAnswer: string; assessmentCriteria?: string };
+export type ApplicationQuestion = { id: string; question: string; referenceAnswer: string; assessmentCriteria?: string; gradingPolicy?: 'per-question-v1' };
 export type ApplicationTest = { questions?: ApplicationQuestion[]; scenario: string; referenceAnswer: string | null; assessmentCriteria?: string | null; enabled?: boolean };
 
 type LessonUnderstanding = Pick<Lesson, "questions" | "applicationTest" | "knowledgeListVersion">;
@@ -114,6 +114,8 @@ export type Lesson = {
   id: string;
   code: string;
   sortOrder: number;
+  /** 显示序号：非 Sandbox 取 sortOrder；Sandbox 取按 Lesson ID 派生的有效 Lesson Number。 */
+  lessonNumber?: number;
   localizations: LessonLocalization[];
   exhibits: Exhibit[];
   readings: Reading[];
@@ -281,6 +283,8 @@ export type PreviewLesson = {
   id: string;
   code: string;
   index: number;
+  /** Sandbox 下按 Lesson Number 展示；旧数据/非 Sandbox 缺省时回退 index。 */
+  lessonNumber?: number;
   title: string;
   description: string | null;
   videoAssetId: string | null;
@@ -444,6 +448,8 @@ export type BannerLocalizedEntry = {
 
 export type DiscoveryBanner = {
   enabled: boolean;
+  /** Null until first publication, absent on older servers. */
+  publishedEnabled?: boolean | null;
   courseId: string | null;
   localized: Record<string, BannerLocalizedEntry> | null;
   publishedAt: string | null;
@@ -457,6 +463,22 @@ export type DiscoveryBanner = {
     trialEnabled: boolean;
     coverUrl: string | null;
   } | null;
+};
+
+export type HomepageSlide = {
+  title: string;
+  text: string;
+  cta: string;
+  href: string;
+};
+
+export type HomepageSlides = Record<'en-GB' | 'zh-CN', HomepageSlide[]>;
+
+export type HomepageBanners = {
+  enabled: boolean;
+  slides: HomepageSlides;
+  publishedAt: string | null;
+  publishedBy: string | null;
 };
 
 export function strings(value: unknown): string[] {

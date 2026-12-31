@@ -8,7 +8,23 @@ import { knowledgeApi } from '../src/api/knowledge'
 import { buildAccess, WorkspaceAccessContext } from '../src/backoffice/lib/workspaceAccessState'
 import { CourseTree } from '../src/components/knowledge/CourseTree'
 import { App } from '../src/components/ui'
-import { localDraftKey, useKnowledgeStore } from '../src/stores/knowledgeStore'
+import { useKnowledgeStore } from '../src/stores/knowledgeStore'
+import {
+  clearEmployeeKnowledgeDrafts, latestLocalDraft, persistLocalDraft,
+} from '../src/stores/knowledgeDraftStorage'
+
+const employee = 'clear-files-editor'
+const otherEmployee = 'clear-files-other'
+const version = { workspaceStamp: 'workspace', pageStamp: 'a'.repeat(64) }
+const draftData = { ...version, title: 'Draft', contentMd: 'draft', sectionTags: {} }
+
+function seedDraft(pageId: string, owner = employee) {
+  persistLocalDraft(owner, pageId, draftData)
+  const checkpoint = latestLocalDraft(owner, { ...version, pageId })
+  assert.ok(checkpoint)
+  assert.deepEqual(checkpoint.contents, draftData)
+  return checkpoint.key
+}
 
 const initial = useKnowledgeStore.getState()
 const originalClear = knowledgeApi.clearCoursePages
@@ -22,7 +38,8 @@ afterEach(() => {
   useKnowledgeStore.setState(initial, true)
   knowledgeApi.clearCoursePages = originalClear
   knowledgeApi.getCourse = originalDetail
-  for (const id of [page.id, emptyPage.id, 'other-page']) localStorage.removeItem(localDraftKey(id))
+  clearEmployeeKnowledgeDrafts(employee)
+  clearEmployeeKnowledgeDrafts(otherEmployee)
 })
 
 async function openCourseMenu(pages = [page, emptyPage], keyword = '') {
@@ -62,13 +79,17 @@ test('clears every draft page once after both confirmations, even under a search
   const clear = await openCourseMenu([page, emptyPage], 'Markdown page')
   act(() => {
     useKnowledgeStore.setState({
+      draftEmployeeId: employee,
       selectedCourseId: course.id,
       selectedPageId: page.id,
       draft: { pageId: page.id, title: page.title, contentMd: page.contentMd, sectionTags: {}, saveState: 'dirty' },
       lastPageIdByCourse: { course: page.id, other: 'other-page' },
     })
   })
-  for (const id of [page.id, emptyPage.id, 'other-page']) localStorage.setItem(localDraftKey(id), 'draft')
+  const pageKey = seedDraft(page.id)
+  const emptyKey = seedDraft(emptyPage.id)
+  const otherKey = seedDraft('other-page')
+  const otherEmployeeKey = seedDraft(page.id, otherEmployee)
   const calls: [string, string[]][] = []
   let resolveDelete!: (result: { deletedPageIds: string[] }) => void
   const pending = new Promise<{ deletedPageIds: string[] }>((resolve) => { resolveDelete = resolve })
@@ -98,9 +119,10 @@ test('clears every draft page once after both confirmations, even under a search
   assert.equal(state.selectedPageId, null)
   assert.equal(state.draft, null)
   assert.deepEqual(state.lastPageIdByCourse, { other: 'other-page' })
-  assert.equal(localStorage.getItem(localDraftKey(page.id)), null)
-  assert.equal(localStorage.getItem(localDraftKey(emptyPage.id)), null)
-  assert.equal(localStorage.getItem(localDraftKey('other-page')), 'draft')
+  assert.equal(localStorage.getItem(pageKey), null)
+  assert.equal(localStorage.getItem(emptyKey), null)
+  assert.equal(localStorage.getItem(otherKey), JSON.stringify(draftData))
+  assert.equal(localStorage.getItem(otherEmployeeKey), JSON.stringify(draftData))
 })
 
 test('disables clearing an empty course', async () => {
@@ -112,7 +134,8 @@ test('disables clearing an empty course', async () => {
 
 test('refreshes the course on a conflict and keeps the local draft', async () => {
   useKnowledgeStore.setState({ details: { course: { ...course, pages: [page] } } })
-  localStorage.setItem(localDraftKey(page.id), 'draft')
+  useKnowledgeStore.setState({ draftEmployeeId: employee })
+  const pageKey = seedDraft(page.id)
   knowledgeApi.clearCoursePages = async () => {
     throw Object.assign(new Error('Course pages have changed'), { code: 'CONFLICT' })
   }
@@ -120,5 +143,5 @@ test('refreshes the course on a conflict and keeps the local draft', async () =>
 
   await assert.rejects(useKnowledgeStore.getState().clearCoursePages(course.id, [page.id]), /Course pages have changed/)
   assert.deepEqual(useKnowledgeStore.getState().details.course.pages, [page, emptyPage])
-  assert.equal(localStorage.getItem(localDraftKey(page.id)), 'draft')
+  assert.equal(localStorage.getItem(pageKey), JSON.stringify(draftData))
 })

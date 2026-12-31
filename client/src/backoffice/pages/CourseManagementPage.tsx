@@ -11,12 +11,12 @@ import { Pagination } from '../components/Pagination';
 import { usePageSize } from '../components/paginationState';
 import { boRequest, postJson } from '../lib/api'
 import { requestPublication } from '../lib/coursePublication'
-import { cachedAccountFeatures, cachedCapabilities } from '../lib/capabilities'
+import { cachedAccountFeatures, cachedCapabilities, cachedCustomLessonNumberingEnabled } from '../lib/capabilities'
 import { useCoursePermissions } from '../lib/coursePermissions'
 import { categoryLabel } from '../lib/categoryLabel'
 import { courseErrorText, courseFailureNotice, type CourseFailure } from '../lib/courseErrors'
 import { createCourseBody } from '../lib/courseRequests'
-import { uploadCoursePackage, waitForImportJob } from '../lib/packageUpload'
+import { cancelImportJob, uploadCoursePackage, waitForImportJob } from '../lib/packageUpload'
 import { uploadFileWithProgress } from '../lib/upload'
 import { getMessages, t } from '../lib/i18n/messages'
 import type { Locale } from '../lib/i18n/config'
@@ -188,16 +188,29 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   }, [])
 
   // 创建对话框打开时向服务器要"下一个 Course ID"（只看不占，真正的编号在创建时分配）。
+  // Sandbox 按所选分类的前缀预览，并在分类变化时重新读取；非 Sandbox 仍只读一次全局编号。
+  const customNumbering = cachedCustomLessonNumberingEnabled()
+  const nextCodeCategory = customNumbering ? createCategoryId : ''
   useEffect(() => {
     if (!showCreate) return
+    if (customNumbering && !nextCodeCategory) return
     let cancelled = false
-    void boRequest<{ code: string }>('/api/backoffice/courses/next-code').then((result) => {
+    const query = customNumbering && nextCodeCategory
+      ? `?categoryId=${encodeURIComponent(nextCodeCategory)}`
+      : ''
+    void boRequest<{ code: string }>(`/api/backoffice/courses/next-code${query}`).then((result) => {
       if (!cancelled) setNextCode(result.success ? result.data.code : '')
     })
     return () => {
       cancelled = true
     }
-  }, [showCreate])
+  }, [showCreate, customNumbering, nextCodeCategory])
+  // Sandbox 未选分类时不请求下一编号，也不应显示“加载中…”作为永久状态。
+  const createCourseIdPreview = nextCode !== null
+    ? (nextCode || t(locale, 'course.ui.createCourseIdUnavailable'))
+    : (customNumbering && !nextCodeCategory
+      ? courseText(locale, 'course.list.selectCategory')
+      : t(locale, 'course.ui.createCourseIdLoading'))
 
   const categories = useMemo(() => {
     const map = new Map<string, string>()
@@ -446,8 +459,13 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
       setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.restoreFailed'), result))
       return
     }
-    await boRequest(`/api/backoffice/courses/import/${importJob.jobId}/cancel`, { method: 'POST' })
+    const failure = await cancelImportJob(importJob.jobId)
     setBusy(false)
+    if (failure) {
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.restoreCancelFailed'), failure))
+      setImportJob({ ...importJob, conflict: { ...conflict, archived: false } })
+      return
+    }
     openCourse(conflict.existingCourseId)
   }
 
@@ -488,8 +506,12 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
   async function ignoreImport() {
     if (!importJob) return
     setBusy(true)
-    await boRequest(`/api/backoffice/courses/import/${importJob.jobId}/cancel`, { method: 'POST' })
+    const failure = await cancelImportJob(importJob.jobId)
     setBusy(false)
+    if (failure) {
+      setMessage(courseFailureNotice(locale, courseText(locale, 'course.list.importCancelFailed'), failure))
+      return
+    }
     setImportJob(null)
     setConfirmNotice(null)
     if (fileRef.current) fileRef.current.value = ''
@@ -620,9 +642,9 @@ function CourseManagementInner({ locale }: { locale: ReturnType<typeof useLocale
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleEnglish')} *<input name="titleEn" required autoFocus style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.courseTitleChinese')} *<input name="titleZh" required style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }} /></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{t(locale, 'course.ui.createCourseId')}<input data-testid="create-course-id" readOnly aria-readonly="true" value={nextCode === null ? t(locale, 'course.ui.createCourseIdLoading') : nextCode || t(locale, 'course.ui.createCourseIdUnavailable')} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', background: '#F5F7FA', boxSizing: 'border-box' }} /></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{t(locale, 'course.ui.createCourseId')}<input data-testid="create-course-id" readOnly aria-readonly="true" value={createCourseIdPreview} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8', background: '#F5F7FA', boxSizing: 'border-box' }} /></label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.learningMode')}<select value={createMode} onChange={(e) => setCreateMode(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="VIDEO_ONLY">{courseText(locale, 'course.list.videoOnly')}</option><option value="TEXT_ONLY">{courseText(locale, 'course.list.textOnly')}</option><option value="VIDEO_AND_TEXT">{courseText(locale, 'course.list.videoText')}</option></select></label>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.category')} *<select required value={createCategoryId} onChange={(e) => setCreateCategoryId(e.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="">{courseText(locale, 'course.list.selectCategory')}</option>{catalogCategories.map((cat) => <option key={cat.id} value={cat.id}>{categoryLabel(locale, cat.name)}</option>)}</select></label>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>{courseText(locale, 'course.list.category')} *<select required value={createCategoryId} onChange={(e) => { setCreateCategoryId(e.target.value); if (customNumbering) setNextCode(null); }} style={{ display: 'block', width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: '1px solid #D5DCE8' }}><option value="">{courseText(locale, 'course.list.selectCategory')}</option>{catalogCategories.map((cat) => <option key={cat.id} value={cat.id}>{categoryLabel(locale, cat.name)}</option>)}</select></label>
             </div>
             <fieldset style={{ border: '1px solid #D5DCE8', borderRadius: 8, padding: 12, marginTop: 14 }}>
               <legend style={{ fontSize: 13, fontWeight: 600, padding: '0 4px' }}>{courseText(locale, 'course.list.learningLanguages')} *</legend>

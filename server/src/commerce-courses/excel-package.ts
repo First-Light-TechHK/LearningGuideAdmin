@@ -2,12 +2,19 @@
 import JSZip from 'jszip';
 import {
   validApplicationQuestionId,
-  validQuestionCriteria,
+  perQuestionRows,
   type ApplicationQuestionRow,
 } from './application-questions';
+import {
+  applicationColumn,
+  applicationHeaderError,
+  applicationText,
+  parseApplicationCriteria,
+} from './application-sheet';
 import * as XLSX from 'xlsx';
 import { PACKAGE_FORMAT, PACKAGE_FORMAT_VERSION } from './contracts/manifest';
-import { convertDocxToHtml } from './docx-to-html';
+import { convertDocxToHtml, type DocxHtmlResult } from './docx-to-html';
+import { sameTextHeading, sectionPrefix, stampLearningPoints, headingText } from './text-structure';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
 import { duplicateTargetColumn, lessonResolver } from './lesson-import-target';
 import { normalizeHeader } from './sheet-table';
@@ -273,14 +280,18 @@ type ApplicationImportRow = {
 };
 
 const applicationHeader =
-  /^(questionid|questionorder|questioncriteria|usedefault)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/;
+  /^(questionid|questionorder|questioncriteria|markingcriteria|assessmentcriteria|usedefault)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/;
 
-function applicationFields(headers: string[], fail: RowFailure) {
+function applicationFields(
+  headers: string[],
+  fail: RowFailure,
+  bilingual = false,
+) {
   const columns = new Map<string, number>();
-  headers.forEach((header, index) => {
-    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const names = headers.map((header, index) => {
+    const key = applicationColumn(header);
     const match = applicationHeader.exec(key);
-    if (!match) return;
+    if (!match) return key;
     const language = !match[2]
       ? ''
       : /^(zhcn|zh|chinese|中文)$/.test(match[2])
@@ -289,17 +300,27 @@ function applicationFields(headers: string[], fail: RowFailure) {
     const name = match[1] + language;
     if (columns.has(name)) throw fail('重复列 ' + header);
     columns.set(name, index);
+    return name;
   });
-  return (row: string[], locale: 'en' | 'zh') => {
+  const error = applicationHeaderError(names, bilingual);
+  if (error) throw fail(error);
+  const marking = names.some((key) => /^markingcriteria(en|zh)?$/.test(key));
+  return (row: string[], locale: 'en' | 'zh', bilingualRow?: number) => {
     const field = (name: string) =>
       row[columns.get(name + locale) ?? -1] ||
       row[columns.get(name) ?? -1] ||
       '';
+    if (bilingualRow && row[columns.get('markingcriteria') ?? -1])
+      throw new Error(
+        'Application test row ' +
+          bilingualRow +
+          ': use separate Marking criteria (EN) and (ZH) columns.',
+      );
     return {
-      id: field('questionid'),
-      order: field('questionorder'),
-      override: field('questioncriteria'),
-      mode: field('usedefault').toLowerCase(),
+      id: field('questionid').trim(),
+      order: field('questionorder').trim(),
+      override: field(marking ? 'markingcriteria' : 'questioncriteria'),
+      mode: field('usedefault').trim().toLowerCase(),
     };
   };
 }
@@ -312,24 +333,14 @@ function readApplicationRows(rows: ApplicationImportRow[]) {
     const { question, referenceAnswer, override, mode, order } = row;
     if (!question) continue;
     const at = 'Application test row ' + row.rowNumber;
-    const shared = row.assessmentCriteria;
-    if (shared && assessmentCriteria && shared !== assessmentCriteria)
-      throw new Error(
-        at +
-          ': conflicting Assessment criteria. Use Question criteria for each override.',
-      );
-    if (shared) assessmentCriteria = shared;
-    if (
-      !validQuestionCriteria(override || undefined) ||
-      !validQuestionCriteria(assessmentCriteria) ||
-      (mode &&
-        (override
-          ? !['no', '否'].includes(mode)
-          : !['yes', '是'].includes(mode)))
-    )
-      throw new Error(
-        at + ': invalid Question criteria or Use default selection',
-      );
+    const parsed = parseApplicationCriteria(
+      row.assessmentCriteria ?? '',
+      assessmentCriteria,
+      override,
+      mode,
+    );
+    if (parsed.error) throw new Error(at + ': ' + parsed.error);
+    assessmentCriteria = parsed.shared;
     const id = row.id || randomUUID();
     if (!validApplicationQuestionId(id) || questions.some((q) => q.id === id))
       throw new Error(at + ': invalid or duplicate Question ID');
@@ -360,19 +371,23 @@ function readApplicationRows(rows: ApplicationImportRow[]) {
     enabled: true,
     scenario: questions[0].question,
     referenceAnswer: questions[0].referenceAnswer,
-    assessmentCriteria,
-    questions,
+    questions: perQuestionRows({ questions, assessmentCriteria }),
   };
 }
 
 function parseApplications(rows: unknown[][]) {
+  const headers = (rows[0] ?? []).map(cell);
   const fields = applicationFields(
-    (rows[0] ?? []).map(cell),
-    (message) => new Error(message),
+    headers,
+    (reason) => new Error('Application test row 1: ' + reason),
   );
+  const names = headers.map(applicationColumn);
+  const shared = names.indexOf('assessmentcriteria');
+  const legacy =
+    shared < 0 && !headers[3] && !names.includes('markingcriteria');
   const groups = new Map<number, ApplicationImportRow[]>();
   for (const [index, raw] of rows.slice(1).entries()) {
-    const row = raw.map(cell);
+    const row = raw.map(applicationText);
     const match = /Lesson\s+(\d+)/i.exec(row[0]);
     if (!match || !row[1]) continue;
     const lesson = Number(match[1]);
@@ -381,7 +396,7 @@ function parseApplications(rows: unknown[][]) {
       rowNumber: index + 2,
       question: row[1],
       referenceAnswer: row[2] || '',
-      assessmentCriteria: row[3] || undefined,
+      assessmentCriteria: row[legacy ? 3 : shared] || undefined,
       ...fields(row, 'en'),
     });
     groups.set(lesson, group);
@@ -558,6 +573,7 @@ interface NewLesson {
   titleZh: string;
   descEn: string;
   descZh: string;
+  textColumns: Set<string>;
   points: NewLessonRow[];
 }
 
@@ -576,6 +592,7 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
         titleZh: '',
         descEn: '',
         descZh: '',
+        textColumns: new Set(),
         points: [],
       };
       out.push(cur);
@@ -603,8 +620,15 @@ function parseNewLessons(rows: unknown[][]): NewLesson[] {
       continue;
     }
     // 学习点表头：["#","Text mode title – EN", ...]
-    if (first === '#' && cell(row[1]).toLowerCase().includes('text mode'))
+    if (first === '#' && cell(row[1]).toLowerCase().includes('text mode')) {
+      // Only explicit text columns describe Word headings. Rows may also
+      // contain video-only markers, independent of the document structure.
+      if (/^text mode title\s*[-–—]\s*(en|english)$/i.test(cell(row[1])))
+        cur.textColumns.add('en-GB');
+      if (/^text mode title\s*[-–—]\s*(中文|zh|zh-cn|chinese)$/i.test(cell(row[2])))
+        cur.textColumns.add('zh-CN');
       continue;
+    }
     if (/^\d+(\.\d+)?$/.test(first)) {
       cur.points.push({
         code: first,
@@ -786,7 +810,9 @@ function assessmentColumns(
     zh: { question: -1, referenceAnswer: -1, assessmentCriteria: -1 },
   };
   headers.forEach((header, index) => {
-    const key = header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const key = application
+      ? applicationColumn(header)
+      : header.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const match =
       /^(question|referenceanswer|answer|assessmentcriteria)(engb|en|english|英文|zhcn|zh|chinese|中文)?$/.exec(
         key,
@@ -882,16 +908,85 @@ function groupLessonRows<T>(
   });
   const parse = columns(headers, failAt(headerIndex));
   for (let index = headerIndex + 1; index < rows.length; index++) {
-    const row = rows[index].map(cell);
+    const row = rows[index].map(
+      name === 'Application test' ? applicationText : cell,
+    );
     if (!row.some((value, column) => value && !metadata.has(column))) continue;
     const fail = failAt(index);
-    const target = resolve(row[course] || '', row[id] || '', row[label] || '');
+    const target = resolve(cell(row[course]), cell(row[id]), cell(row[label]));
     if ('error' in target) throw fail(target.error);
     const group = groups.get(target.code) ?? [];
     group.push(parse(row, fail, index + 1));
     groups.set(target.code, group);
   }
   return groups;
+}
+
+/** In Lesson N a relative section k can also be written as N.k. Never
+ * shorten two fully qualified numbers to their last component. */
+function sameWorkbookHeading(word: string, excel: string, lessonNo: number) {
+  if (sameTextHeading(word, excel)) return true;
+  const qualify = (title: string) => {
+    const number = sectionPrefix(title)?.number;
+    return number && !number.includes('.') ? `${lessonNo}.${title}` : title;
+  };
+  return sameTextHeading(qualify(word), qualify(headingText(excel)));
+}
+
+// One complete title column must agree with one interpretation of its DOCX.
+// A per-row fallback could hide a reordered or edited outline.
+function checkWorkbookHeadings(
+  doc: DocxHtmlResult,
+  expected: string[],
+  lessonNo: number,
+  lang: string,
+) {
+  if (!expected.length) return;
+  const headings = doc.sourceHeadingTitles ?? [];
+  const mismatch = (title: string, i: number) =>
+    !title || !expected[i] || !sameWorkbookHeading(title, expected[i], lessonNo);
+  const index = headings.findIndex(mismatch);
+  if (index < 0 && headings.length === expected.length) return;
+  const legacy = doc.legacySourceHeadingTitles;
+  if (legacy?.length === expected.length && !legacy.some(mismatch)) return;
+  const i = index < 0 ? headings.length : index;
+  throw new Error(
+    `Lesson ${lessonNo} ${lang} 第 ${i + 1} 个文本学习点不一致：Excel「${expected[i] ?? '缺失'}」，DOCX「${headings[i] ?? '缺失'}」`,
+  );
+}
+
+// Only these raw converters generate the HTML and LP rows from the same
+// ordered H1s. Bind that identity before packaging if title matching is
+// ambiguous. Never infer IDs from spreadsheet fallback rows or external HTML.
+function rawLessonText(doc: DocxHtmlResult | null, prefix: string, fallback: string[] = []) {
+  const rows = doc?.headings.length
+    ? doc.headings
+    : fallback.map(title => ({ code: '', title }));
+  const source = doc?.sourceHeadingTitles;
+  const legacy = doc?.legacySourceHeadingTitles;
+  const authored = doc?.headings.length && source && source.length === rows.length;
+  let numbers = rows.map((row, i) => row.code || String(i + 1));
+  // Keep an old ID only when a native H1 retained its full source text.
+  // A comparable prefix need not have produced a code. Promoted paragraphs
+  // already consumed their printed number and keep their ordinal identity.
+  if (authored && legacy?.every(Boolean)) {
+    const prior = legacy.map((title, i) => {
+      if (rows[i].code || rows[i].title !== source[i]) return numbers[i];
+      return sectionPrefix(title)?.docxCode ?? numbers[i];
+    });
+    if (new Set(prior).size === rows.length) numbers = prior;
+  }
+  const learningPoints: PackageTextLearningPoint[] = rows.map((row, i) => ({
+    code: prefix + numbers[i],
+    heading: row.title,
+    level: 1,
+  }));
+  const html = doc?.html ?? '';
+  const bind = authored && (legacy || new Set(rows.map(r => r.title)).size < rows.length);
+  return {
+    html: bind ? stampLearningPoints(html, learningPoints.map(p => p.code)) : html,
+    learningPoints,
+  };
 }
 
 async function buildNewTemplatePackage(
@@ -1045,13 +1140,31 @@ async function buildNewTemplatePackage(
         defaultContentLanguage,
         true,
       );
-      const fields = applicationFields(headers, fail);
+      const fields = applicationFields(headers, fail, true);
+      // Only the original bilingual layout reserves untitled G/H for shared criteria.
+      const legacyLayout = !headers.some((header) =>
+        /^(markingcriteria|assessmentcriteria)/.test(applicationColumn(header)),
+      );
       return (row, failRow, rowNumber) => {
         const { en, zh } = parse(row, failRow);
-        return {
-          en: { ...en, ...fields(row, 'en'), rowNumber },
-          zh: { ...zh, ...fields(row, 'zh'), rowNumber },
+        const localized = (locale: 'en' | 'zh', copy: typeof en) => {
+          const metadata = fields(
+            row,
+            locale,
+            en.question && zh.question ? rowNumber : undefined,
+          );
+          const legacy = locale === 'en' ? 6 : 7;
+          return {
+            ...copy,
+            ...metadata,
+            rowNumber,
+            assessmentCriteria:
+              legacyLayout && !headers[legacy]
+                ? row[legacy]
+                : copy.assessmentCriteria,
+          };
         };
+        return { en: localized('en', en), zh: localized('zh', zh) };
       };
     },
   );
@@ -1061,25 +1174,26 @@ async function buildNewTemplatePackage(
     const lessonId = def.id;
     const localized: Record<string, PackageLesson['localized'][string]> = {};
 
-    // 文本正文：优先同目录 docx
-    const docx = findMedia(
-      media,
-      (n) =>
-        isDocxName(n) &&
-        lessonNameMatch(n, lessonId, def.no) &&
-        isZhName(n) === false,
-    );
-    const converted = docx
-      ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
-      : null;
-    const html = converted?.html ?? '';
-    if (!docx) warnings.push(`Lesson ${def.no} 缺少文本课件 DOCX`);
-    if (converted)
-      for (const message of converted.warnings)
-        warnings.push(`Lesson ${def.no} 文本课件：${message}`);
-
     for (const lang of languages) {
       const isZh = lang === 'zh-CN';
+      const docx = findMedia(
+        media,
+        (name) => isDocxName(name) && lessonNameMatch(name, lessonId, def.no) &&
+          isZhName(name) === isZh,
+      );
+      const converted = docx
+        ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
+        : null;
+      if (!docx && lang === defaultContentLanguage && learningMode !== 'VIDEO_ONLY')
+        warnings.push(`Lesson ${def.no} 缺少文本课件 DOCX (${lang})`);
+      for (const message of converted?.warnings ?? [])
+        warnings.push(`Lesson ${def.no} ${lang} 文本课件：${message}`);
+
+      if (converted && learningMode !== 'VIDEO_ONLY' && def.textColumns.has(lang)) {
+        const expected = def.points.map((p) => isZh ? p.textZh : p.textEn).filter(Boolean);
+        checkWorkbookHeadings(converted, expected, def.no, lang);
+      }
+
       const title =
         (isZh ? def.titleZh || def.titleEn : def.titleEn) || `Lesson ${def.no}`;
       if (isZh && !def.titleZh)
@@ -1115,24 +1229,16 @@ async function buildNewTemplatePackage(
         warnings.push(`Lesson ${def.no} 缺少 ${lang} 视频文件`);
       }
 
-      const textLps: PackageTextLearningPoint[] = converted?.headings.length
-        ? converted.headings.map((heading, index) => ({
-            code: `T-${heading.code || index + 1}`,
-            heading: heading.title,
-            level: 1,
-          }))
-        : defsTextPoints(def.points, isZh).map((p) => ({
-            code: `T-${p.code}`,
-            heading: p.title,
-            level: 1,
-          }));
+      // A missing translation must remain missing: the Portal uses the
+      // effective material language to decide where progress is recorded.
+      const text = converted?.html ? rawLessonText(converted, 'T-') : null;
 
       localized[lang] = {
         title,
         description:
           (isZh ? def.descZh || def.descEn : def.descEn) || undefined,
         video,
-        text: html ? { html, learningPoints: textLps } : null,
+        text,
       };
     }
 
@@ -1305,19 +1411,6 @@ function defsVideoPoints(
   return out;
 }
 
-function defsTextPoints(
-  points: NewLessonRow[],
-  isZh: boolean,
-): { code: string; title: string }[] {
-  const out: { code: string; title: string }[] = [];
-  for (const p of points) {
-    const title = isZh ? p.textZh || p.textEn : p.textEn;
-    if (!title) continue;
-    out.push({ code: p.code, title });
-  }
-  return out;
-}
-
 function extOf(name: string): string {
   const m = /\.([a-z0-9]+)$/i.exec(name);
   return m ? '.' + m[1].toLowerCase() : '.bin';
@@ -1419,7 +1512,6 @@ async function buildLegacyPackage(
     const converted = docx
       ? await convertDocxToHtml(docx.bytes, RAW_DOCX_OPTIONS)
       : null;
-    const html = converted?.html ?? '';
     if (!docx) warnings.push(`Lesson ${lesson.no} 缺少文本课件 DOCX`);
     if (converted)
       for (const message of converted.warnings)
@@ -1486,18 +1578,6 @@ async function buildLegacyPackage(
       });
     }
 
-    const textLearningPoints: PackageTextLearningPoint[] = converted?.headings
-      .length
-      ? converted.headings.map((heading, i) => ({
-          code: `T-${lesson.no}.${heading.code || i + 1}`,
-          heading: heading.title,
-          level: 1,
-        }))
-      : lesson.textLps.map((heading, i) => ({
-          code: `T-${lesson.no}.${i + 1}`,
-          heading,
-          level: 1,
-        }));
     const videoLearningPoints: PackageVideoLearningPoint[] = video
       ? lesson.videoLps.map((lp, i) => ({
           code: `V-${lesson.no}.${i + 1}`,
@@ -1516,7 +1596,7 @@ async function buildLegacyPackage(
             exhibitTriggers: [],
           }
         : null,
-      text: { html, learningPoints: textLearningPoints },
+      text: rawLessonText(converted, `T-${lesson.no}.`, lesson.textLps),
     };
     warnTimesBeyondVideo(lesson.no, LANG, loc.video, warnings);
     const qs: PackageKnowledgeQuestion[] = knowledge.get(lesson.no) || [];
@@ -1536,7 +1616,6 @@ async function buildLegacyPackage(
             questions: appTest.questions,
             scenario: appTest.scenario,
             referenceAnswer: appTest.referenceAnswer,
-            assessmentCriteria: appTest.assessmentCriteria,
           }
         : undefined,
     });

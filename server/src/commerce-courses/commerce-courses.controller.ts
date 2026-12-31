@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -44,16 +45,28 @@ import {
   CourseAuthoringService,
 } from './course-authoring.service';
 import { MediaUploadService } from './media-upload.service';
+import { requireUploadAccess } from './upload-policy';
 import { PortalPreviewService } from './portal-preview.service';
 import { PortalProjectionService } from './portal-projection.service';
 import { sendMedia } from './media-stream';
 import { CourseStorageService } from './storage.service';
 import type { LegacyRevision } from './course-write';
 import { StudySaveService } from './study-save.service';
-import { DraftRevisionInterceptor, DraftRevision, etagFor } from './draft-revision';
+import {
+  DraftRevisionInterceptor,
+  DraftRevision,
+  etagFor,
+  parseIfMatch,
+} from './draft-revision';
+import { customLessonNumberingEnabled } from './lesson-numbering';
 import { SandboxMaintenanceGuard } from './sandbox-maintenance.guard';
 import { SandboxLockReleaseInterceptor } from './sandbox-lock-release.interceptor';
 import type { BackofficeRequest } from '../backoffice/nest/request-context';
+
+function uploadInteger(value: unknown): number {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+}
 
 function actor(request: BackofficeRequest): string | null {
   return request.employee?.employeeId ?? null;
@@ -127,8 +140,8 @@ export class CommerceCoursesController {
 
   /** 创建对话框显示的下一个 Course ID（只看不占）。需声明在 :id 之前；GET 属 VIEW。 */
   @Get('next-code')
-  nextCode() {
-    return this.courses.nextCode();
+  nextCode(@Query('categoryId') categoryId?: string) {
+    return this.courses.nextCode(categoryId);
   }
 
   @Get('categories')
@@ -353,7 +366,11 @@ export class CommerceCoursesController {
   @Post(':id/lessons')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(201)
-  createLesson(@Param('id') id: string, @Body() body: LessonCreateBody, @DraftRevision() revision: LegacyRevision) {
+  createLesson(
+    @Param('id') id: string,
+    @Body() body: LessonCreateBody,
+    @DraftRevision() revision: LegacyRevision,
+  ) {
     return this.courses.createLesson(id, body, revision);
   }
 
@@ -378,7 +395,13 @@ export class CommerceCoursesController {
     @Body() body: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
-    const result = await this.study.save(id, lessonId, actor(request), ifMatch, body);
+    const result = await this.study.save(
+      id,
+      lessonId,
+      actor(request),
+      ifMatch,
+      body,
+    );
     response.setHeader('ETag', etagFor(result.revision));
     return result;
   }
@@ -391,14 +414,33 @@ export class CommerceCoursesController {
     @Param('lessonId') lessonId: string,
     @Body() body: LessonUpdateBody,
     @DraftRevision() revision: LegacyRevision,
+    @Headers('if-match') ifMatch?: string,
   ) {
+    // An explicit code-only edit must carry the revision of the displayed draft.
+    // Legacy title/description forms may echo an old code, never use it to rename.
+    if (
+      !customLessonNumberingEnabled() &&
+      body && Object.keys(body).length === 1 && Object.hasOwn(body, 'code')
+    ) {
+      if (!Number.isSafeInteger(parseIfMatch(ifMatch))) {
+        throw new BadRequestException({
+          code: 'VALIDATION_ERROR',
+          message: 'Editing a lesson code requires the current draft revision.',
+        });
+      }
+      return this.courses.updateLessonCode(id, lessonId, body.code, revision);
+    }
     return this.courses.updateLesson(id, lessonId, body, revision);
   }
 
   @Delete(':id/lessons/:lessonId')
   @UseInterceptors(DraftRevisionInterceptor)
   @HttpCode(200)
-  deleteLesson(@Param('id') id: string, @Param('lessonId') lessonId: string, @DraftRevision() revision: LegacyRevision) {
+  deleteLesson(
+    @Param('id') id: string,
+    @Param('lessonId') lessonId: string,
+    @DraftRevision() revision: LegacyRevision,
+  ) {
     return this.courses.deleteLesson(id, lessonId, revision);
   }
 
@@ -422,6 +464,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Body() body: { fileName?: string; bytesTotal?: number },
   ) {
+    requireUploadAccess(this.config, true);
     return this.mediaUploads.createSession(
       id,
       body ?? {},
@@ -435,6 +478,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
+    requireUploadAccess(this.config);
     return this.mediaUploads.status(id, sessionId, uploadOwner(request));
   }
 
@@ -448,6 +492,7 @@ export class CommerceCoursesController {
     @Query('index') index: string | undefined,
     @UploadedFile() file: { buffer: Buffer } | undefined,
   ) {
+    requireUploadAccess(this.config);
     return this.mediaUploads.appendChunk(
       id,
       sessionId,
@@ -464,6 +509,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
+    requireUploadAccess(this.config);
     return this.mediaUploads.complete(id, sessionId, uploadOwner(request));
   }
 
@@ -474,6 +520,7 @@ export class CommerceCoursesController {
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
   ) {
+    requireUploadAccess(this.config);
     return this.mediaUploads.cancel(id, sessionId, uploadOwner(request));
   }
 
@@ -491,7 +538,10 @@ export class CommerceCoursesController {
 
   @Delete(':id/cover')
   @HttpCode(200)
-  deleteCover(@Param('id') id: string, @DraftRevision() revision: LegacyRevision) {
+  deleteCover(
+    @Param('id') id: string,
+    @DraftRevision() revision: LegacyRevision,
+  ) {
     return this.authoring.deleteCover(id, revision);
   }
 
@@ -509,10 +559,20 @@ export class CommerceCoursesController {
   setLessonVideoSegments(
     @Param('id') id: string,
     @Param('lessonId') lessonId: string,
-    @Body() body: { language?: unknown; expectedVideoRevision?: unknown; segments?: unknown },
+    @Body()
+    body: {
+      language?: unknown;
+      expectedVideoRevision?: unknown;
+      segments?: unknown;
+    },
     @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.setLessonVideoSegments(id, lessonId, body ?? {}, revision);
+    return this.authoring.setLessonVideoSegments(
+      id,
+      lessonId,
+      body ?? {},
+      revision,
+    );
   }
 
   @Put(':id/lessons/:lessonId/video')
@@ -609,7 +669,12 @@ export class CommerceCoursesController {
     },
     @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.reorderExhibits(id, lessonId, body.exhibitIds, revision);
+    return this.authoring.reorderExhibits(
+      id,
+      lessonId,
+      body.exhibitIds,
+      revision,
+    );
   }
 
   @Put(':id/lessons/:lessonId/exhibits/:exhibitId')
@@ -628,7 +693,13 @@ export class CommerceCoursesController {
     },
     @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.authoring.updateExhibit(id, lessonId, exhibitId, body, revision);
+    return this.authoring.updateExhibit(
+      id,
+      lessonId,
+      exhibitId,
+      body,
+      revision,
+    );
   }
 
   @Delete(':id/lessons/:lessonId/exhibits/:exhibitId')
@@ -669,7 +740,9 @@ export class CommerceCoursesController {
   }
 
   @Post(':id/docx')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 64 * 1024 * 1024 } }))
+  @UseInterceptors(
+    FileInterceptor('file', { limits: { fileSize: 64 * 1024 * 1024 } }),
+  )
   parseDocx(
     @Param('id') courseId: string,
     @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined,
@@ -693,7 +766,10 @@ export class CommerceCoursesController {
   @Get(':id/readings/template')
   async readingsTemplate(@Param('id') id: string, @Res() res: Response) {
     const workbook = await this.authoring.downloadReadingTemplate(id);
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
     res.setHeader(
       'Content-Disposition',
       'attachment; filename="readings-template.xlsx"',
@@ -808,7 +884,11 @@ export class CommerceCoursesController {
 
   @Post(':id/delete-draft')
   @HttpCode(200)
-  deleteDraft(@Param('id') id: string, @Req() request: BackofficeRequest, @DraftRevision() revision: LegacyRevision) {
+  deleteDraft(
+    @Param('id') id: string,
+    @Req() request: BackofficeRequest,
+    @DraftRevision() revision: LegacyRevision,
+  ) {
     return this.publishing.deleteDraft(id, actor(request), revision);
   }
 
@@ -865,7 +945,12 @@ export class CommerceCoursesController {
     @Req() request: BackofficeRequest,
     @DraftRevision() revision: LegacyRevision,
   ) {
-    return this.publishing.restore(id, body.versionId, actor(request), revision);
+    return this.publishing.restore(
+      id,
+      body.versionId,
+      actor(request),
+      revision,
+    );
   }
 
   // ===== Trial（不生成版本，PRD §14）=====
@@ -973,7 +1058,7 @@ export class CommerceCoursesController {
       this.jobs.createRawUploadSession(
         {
           name: body?.fileName || 'raw.zip',
-          bytesTotal: Number(body?.bytesTotal) || 0,
+          bytesTotal: uploadInteger(body?.bytesTotal),
         },
         actor(request),
         idempotencyKey,
@@ -993,7 +1078,7 @@ export class CommerceCoursesController {
       throw new PackageError('INVALID_INPUT', 400, 'No chunk uploaded.');
     }
     return wrap(() =>
-      this.jobs.appendRawChunk(jobId, Number(chunkIndex), file.buffer),
+      this.jobs.appendRawChunk(jobId, uploadInteger(chunkIndex), file.buffer),
     );
   }
 
@@ -1018,7 +1103,7 @@ export class CommerceCoursesController {
       this.jobs.createPackageUploadSession(
         {
           name: body?.fileName || 'package.zip',
-          bytesTotal: Number(body?.bytesTotal) || 0,
+          bytesTotal: uploadInteger(body?.bytesTotal),
         },
         actor(request),
         idempotencyKey,
@@ -1039,7 +1124,7 @@ export class CommerceCoursesController {
       throw new PackageError('INVALID_INPUT', 400, 'No chunk uploaded.');
     }
     return wrap(() =>
-      this.jobs.appendPackageChunk(jobId, Number(chunkIndex), file.buffer),
+      this.jobs.appendPackageChunk(jobId, uploadInteger(chunkIndex), file.buffer),
     );
   }
 

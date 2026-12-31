@@ -100,6 +100,134 @@ test('links and unlinks a selected image without removing the image', () => {
   assert.match(changes.at(-1) ?? '', /<img /)
 })
 
+test('restores editor focus without scrolling after toolbar commands, exhibit linking and picker cancel', () => {
+  const originalExec = document.execCommand
+  const originalFocus = HTMLElement.prototype.focus
+  const focusCalls: Array<{ target: HTMLElement; preventScroll: boolean | undefined }> = []
+  document.execCommand = (() => true) as typeof document.execCommand
+  HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+    focusCalls.push({ target: this, preventScroll: options?.preventScroll })
+    return originalFocus.call(this, options)
+  }
+  try {
+    render(
+      <TextEditor
+        locale="en-GB"
+        courseId="course"
+        language="en-GB"
+        value={'<p><img src="/api/backoffice/courses/course/media/picture" alt="Picture"></p>'}
+        exhibits={[{ id: 'exhibit-1', code: 'E001', type: 'IMAGE', media: null, thumbnail: null, localized: { 'en-GB': { title: 'Diagram' } } }]}
+        onChange={() => {}}
+        onImportDocx={async () => null}
+        onNotice={() => {}}
+      />,
+    )
+    const editor = screen.getByTestId('text-editor')
+    const editorFocusCalls = () => focusCalls.filter((call) => call.target === editor)
+    const linkButton = screen.getByRole('button', { name: 'Link exhibit' })
+
+    fireEvent.click(screen.getByTestId('text-editor-h1'))
+    assert.equal(editorFocusCalls().length, 1)
+    assert.equal(editorFocusCalls()[0].preventScroll, true, 'toolbar commands must focus the editor without scrolling')
+
+    fireEvent.click(editor.querySelector('img')!)
+    fireEvent.click(linkButton)
+    fireEvent.click(screen.getByRole('button', { name: /Diagram/ }))
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.ok(editorFocusCalls().length >= 2, 'linking must return focus to the editor while restoring the selection')
+    assert.ok(
+      editorFocusCalls().every((call) => call.preventScroll === true),
+      'linking an exhibit must restore focus without scrolling',
+    )
+    assert.equal(document.activeElement, linkButton, 'closing the picker returns focus to its trigger button')
+
+    // Reopening the picker on the linked image and dismissing it with Escape
+    // returns focus to the trigger button without scrolling or collapsing the selection.
+    fireEvent.click(editor.querySelector('img')!)
+    fireEvent.click(linkButton)
+    assert.equal(screen.getByRole('dialog').contains(document.activeElement), true)
+    const beforeCancel = editorFocusCalls().length
+    fireEvent.keyDown(document, { key: 'Escape' })
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.equal(document.activeElement, linkButton, 'cancelling the picker returns focus to the Link exhibit button')
+    assert.equal(editorFocusCalls().length, beforeCancel, 'cancelling the picker must not re-focus the editor')
+    const triggerFocusCalls = focusCalls.filter((call) => call.target === linkButton)
+    assert.ok(triggerFocusCalls.length >= 1, 'cancelling the picker must focus the trigger button')
+    assert.equal(triggerFocusCalls.at(-1)?.preventScroll, true, 'cancelling the picker must return focus without scrolling')
+  } finally {
+    HTMLElement.prototype.focus = originalFocus
+    document.execCommand = originalExec
+  }
+})
+
+test('cancelling the exhibit picker keeps the selected text and does not move the caret to the top', () => {
+  const originalFocus = HTMLElement.prototype.focus
+  const originalAddRange = Selection.prototype.addRange
+  const focusCalls: Array<{ target: HTMLElement; preventScroll: boolean | undefined }> = []
+  const order: Array<{ kind: 'focus' | 'addRange'; target?: HTMLElement }> = []
+  HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+    focusCalls.push({ target: this, preventScroll: options?.preventScroll })
+    order.push({ kind: 'focus', target: this })
+    return originalFocus.call(this, options)
+  }
+  Selection.prototype.addRange = function (this: Selection, range: Range) {
+    originalAddRange.call(this, range)
+    order.push({ kind: 'addRange' })
+  }
+  try {
+    const value = '<h1>Lesson title</h1><p>First paragraph.</p><p>Middle phrase here.</p>'
+    render(
+      <TextEditor
+        locale="en-GB"
+        courseId="course"
+        language="en-GB"
+        value={value}
+        exhibits={[{ id: 'exhibit-1', code: 'E001', type: 'VIDEO', media: null, thumbnail: null, localized: { 'en-GB': { title: 'Video' } } }]}
+        onChange={() => {}}
+        onImportDocx={async () => null}
+        onNotice={() => {}}
+      />,
+    )
+    const editor = screen.getByTestId('text-editor')
+    const textNode = editor.querySelectorAll('p')[1].firstChild as Text
+    editor.focus({ preventScroll: true })
+    const range = document.createRange()
+    range.setStart(textNode, 7)
+    range.setEnd(textNode, 13)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    assert.equal(selection.toString(), 'phrase')
+
+    const linkButton = screen.getByRole('button', { name: 'Link exhibit' })
+    fireEvent.click(linkButton)
+    assert.ok(screen.getByRole('dialog'))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.equal(document.activeElement, linkButton, 'focus must return to the trigger button instead of the editor')
+    assert.equal(editor.innerHTML, value, 'cancelling the picker must not edit the lesson text')
+    const restored = window.getSelection()!
+    assert.equal(restored.rangeCount, 1)
+    const restoredRange = restored.getRangeAt(0)
+    assert.equal(restoredRange.toString(), 'phrase')
+    assert.equal(restoredRange.startContainer, textNode)
+    assert.equal(restoredRange.startOffset, 7)
+    assert.equal(restoredRange.endContainer, textNode)
+    assert.equal(restoredRange.endOffset, 13)
+    assert.equal(editor.querySelector('h1')!.contains(restoredRange.startContainer), false, 'the selection must not collapse into the first heading')
+    assert.equal(focusCalls.filter((call) => call.target === linkButton).at(-1)?.preventScroll, true, 'the trigger must regain focus without scrolling')
+    const lastAddRange = order.map((entry) => entry.kind).lastIndexOf('addRange')
+    assert.ok(lastAddRange >= 0, 'the cached range must be restored to the selection')
+    assert.ok(
+      order.slice(lastAddRange + 1).some((entry) => entry.kind === 'focus' && entry.target === linkButton),
+      'the trigger must regain focus after the range is restored, because Chromium moves focus into the contenteditable on addRange',
+    )
+  } finally {
+    HTMLElement.prototype.focus = originalFocus
+    Selection.prototype.addRange = originalAddRange
+  }
+})
+
 test('shows conversion warnings after loading a Word draft and never claims a clean import', async () => {
   const notices: string[] = []
   const { container } = render(<TextEditor locale="zh-CN" value="<p>Original</p>" language="zh-CN" exhibits={[]}

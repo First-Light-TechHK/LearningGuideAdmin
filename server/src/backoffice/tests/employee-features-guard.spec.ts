@@ -246,6 +246,57 @@ describe('BackofficeAccessGuard: account feature grants', () => {
       .expect(403);
     expect(portalFetch).toHaveBeenCalledTimes(2);
     await request(server())
+      .post('/api/orders/order-test/sync')
+      .set('Cookie', as('COURSE_CREATOR'))
+      .expect(403);
+    expect(portalFetch).toHaveBeenCalledTimes(2);
+    portalFetch.mockResolvedValueOnce(
+      Response.json({ state: 'queued' }, { status: 202 }),
+    );
+    await request(server())
+      .post('/api/orders/order-test/sync')
+      .set('Cookie', as('ADMIN'))
+      .send({ operatorId: 'forged', status: 'paid' })
+      .expect(202);
+    expect(portalFetch).toHaveBeenLastCalledWith(
+      'http://portal.example.test/api/integration/orders/order-test/sync',
+      expect.objectContaining({
+        method: 'POST',
+        body: '{"operatorId":"emp-ADMIN"}',
+      }),
+    );
+    // A malformed success cannot be reported to the employee as a queued job.
+    await request(server())
+      .post('/api/orders/order-test/sync')
+      .set('Cookie', as('ADMIN'))
+      .expect(502);
+    for (const [code, status] of [
+      ['order_not_found', 404],
+      ['sync_conflict', 409],
+      ['sync_rate_limited', 429],
+      ['orders_unavailable', 503],
+    ] as const) {
+      portalFetch.mockResolvedValueOnce(Response.json({ code }, { status }));
+      await request(server())
+        .post('/api/orders/order-test/sync')
+        .set('Cookie', as('ADMIN'))
+        .expect(status);
+    }
+    for (const suffix of [
+      '?version=2&orderStatus=pending&orderType=upgrade&syncStatus=retry&issuesOnly=true&dateBasis=created',
+      '/order-test?version=2',
+      '/reconciliation/issues?page=2&pageSize=10',
+    ]) {
+      await request(server())
+        .get('/api/orders' + suffix + '&operatorId=forged')
+        .set('Cookie', as('COURSE_CREATOR'))
+        .expect(200);
+      expect(portalFetch).toHaveBeenLastCalledWith(
+        'http://portal.example.test/api/integration/orders' + suffix,
+        expect.objectContaining({ method: 'GET' }),
+      );
+    }
+    await request(server())
       .post('/api/orders/order-test/refund-preview')
       .set('Cookie', as('COURSE_CREATOR'))
       .expect(403);
@@ -271,6 +322,84 @@ describe('BackofficeAccessGuard: account feature grants', () => {
         body: JSON.stringify({ operatorId: 'emp-ADMIN', revision }),
       }),
     );
+  });
+
+  it('requires an order editor, a valid review revision and the matching order for historical payment decisions', async () => {
+    app = await createApp(undefined);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      PORTAL_ORDERS_BASE_URL: 'http://portal.example.test',
+      PORTAL_ORDERS_TOKEN: 'order-transport-test-token',
+    });
+    const portal = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected Portal request'));
+    const url = '/api/orders/order-test/resolve-payment';
+    const revision = 'b'.repeat(64);
+    const action = 'accept_historical';
+    await request(server()).post(url).send({ action, revision }).expect(401);
+    await request(server())
+      .post(url)
+      .set('Cookie', as('COURSE_CREATOR'))
+      .send({ action, revision })
+      .expect(403);
+    for (const invalid of [
+      { action: 'charge', revision },
+      { action, revision: 'stale' },
+      { action, revision: [revision] },
+    ]) {
+      await request(server())
+        .post(url)
+        .set('Cookie', as('ADMIN'))
+        .send(invalid)
+        .expect(400);
+    }
+    expect(portal).not.toHaveBeenCalled();
+    for (const decision of [action, 'verify_refund']) {
+      const evidence =
+        decision === action
+          ? { historicalPaymentAcceptedAt: '2026-12-29T08:15:00Z' }
+          : { orderStatus: 'refunded' };
+      portal.mockResolvedValueOnce(
+        Response.json({ order: { id: 'order-test', ...evidence } }),
+      );
+      await request(server())
+        .post(url)
+        .set('Cookie', as('ADMIN'))
+        .send({ action: decision, revision, operatorId: 'forged', amount: 0 })
+        .expect(200);
+      expect(portal).toHaveBeenLastCalledWith(
+        'http://portal.example.test/api/integration/orders/order-test/resolve-payment',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            operatorId: 'emp-ADMIN',
+            revision,
+            action: decision,
+          }),
+        }),
+      );
+    }
+    for (const order of [
+      { id: 'other', historicalPaymentAcceptedAt: '2026-12-29T08:15:00Z' },
+      { id: 'order-test' },
+      { id: 'order-test', historicalPaymentAcceptedAt: 'invalid' },
+    ]) {
+      portal.mockResolvedValueOnce(Response.json({ order }));
+      await request(server())
+        .post(url)
+        .set('Cookie', as('ADMIN'))
+        .send({ action, revision })
+        .expect(502);
+    }
+    portal.mockResolvedValueOnce(
+      Response.json({ code: 'sync_conflict' }, { status: 409 }),
+    );
+    await request(server())
+      .post(url)
+      .set('Cookie', as('ADMIN'))
+      .send({ action, revision })
+      .expect(409);
   });
 
   it('returns the approved course categories to order readers without course access', async () => {

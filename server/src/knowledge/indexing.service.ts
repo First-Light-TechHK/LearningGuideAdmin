@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmbeddingService } from '../ai/embedding/embedding.service';
 import { isApplicationAssessmentPage } from '../ks/contract/knowledge-client';
@@ -36,7 +37,7 @@ export class IndexingService {
 
   /**
    * 为指定 Release 构建向量索引。
-   * 幂等：先删除该 Release 的旧 chunks，再重新写入。
+   * 同一 Release 内按出处和位置更新分块，提交前旧索引仍可读。
    */
   indexRelease(releaseId: string): Promise<void> {
     const running = this.running.get(releaseId);
@@ -71,8 +72,8 @@ export class IndexingService {
       }
 
       const snapshot = release.snapshotData as unknown as SnapshotData;
-      const pages = snapshot?.pages ?? [];
-      if (pages.length === 0) {
+      const pages = snapshot?.pages;
+      if (!Array.isArray(pages)) {
         this.failed.add(releaseId);
         this.logger.warn(`索引失败 ${context} stage=${stage}：版本无页面`);
         return;
@@ -81,7 +82,8 @@ export class IndexingService {
       // 1. 分块
       stage = 'chunking';
       const allChunks: Array<{
-        pageId: string;
+        pageId: string | null;
+        pageOrder: number;
         pageTitle: string;
         heading: string | null;
         content: string;
@@ -90,14 +92,18 @@ export class IndexingService {
       }> = [];
 
       let order = 0;
+      const nextPageOrder = new Map<string | null, number>();
       for (const page of pages) {
         if (isApplicationAssessmentPage(page.title)) continue;
         const content = page.contentMd?.trim();
         if (!content) continue;
         const chunks = this.chunking.chunkPage(page.title, content, order);
+        const pageId = page.id || null;
+        let pageOrder = nextPageOrder.get(pageId) ?? 0;
         for (const c of chunks) {
           allChunks.push({
-            pageId: page.id,
+            pageId,
+            pageOrder: pageOrder++,
             pageTitle: c.pageTitle,
             heading: c.heading,
             content: c.content,
@@ -105,65 +111,106 @@ export class IndexingService {
             tokenCount: c.tokenCount,
           });
         }
+        nextPageOrder.set(pageId, pageOrder);
         order += chunks.length;
-      }
-
-      if (allChunks.length === 0) {
-        this.failed.add(releaseId);
-        this.logger.warn(`索引失败 ${context} stage=${stage}：分块结果为空`);
-        return;
       }
 
       // 2. 批量 embedding
       stage = 'embedding';
-      const texts = allChunks.map((c) => c.content);
-      const embeddings = await this.embedding.embedTexts(texts, releaseId);
+      // Only the text is embedded. Each source still owns its original row and order.
+      const texts = [...new Set(allChunks.map((c) => c.content))];
+      const embeddings = texts.length
+        ? await this.embedding.embedTexts(texts, releaseId)
+        : [];
+      const byText = new Map<string, string>();
+      for (const [i, text] of texts.entries()) {
+        const vector = embeddings[i];
+        if (vector?.length !== 1536 || !vector.every(Number.isFinite)) {
+          throw new Error('Missing or invalid chunk embedding');
+        }
+        byText.set(text, JSON.stringify(vector));
+      }
 
-      // 3. 写入数据库（先删旧的，保证幂等）
-      // Prisma 交互式事务默认 5s 超时；长文本课程（Modeling life 74k 字符）
-      // 的分块插入会超过它并被回滚，导致检索长期为空。显式放大超时。
+      const chunks = allChunks.map((chunk) => ({
+        ...chunk,
+        embedding: byText.get(chunk.content)!,
+      }));
+
       stage = 'database';
-      await this.prisma.$transaction(
+      const applied = await this.prisma.$transaction(
         async (tx) => {
-          // 串行化不同进程对同一版本的替换，避免空索引被同时写入两遍。
-          const releaseRows = await tx.$queryRaw<{ id: string }[]>`
-            SELECT id FROM "Release" WHERE id = ${releaseId} FOR UPDATE
+          // Validate the same page snapshot again after taking the release lock.
+          const [release] = await tx.$queryRaw<{ samePages: boolean }[]>`
+            SELECT ("snapshotData"->'pages' = ${JSON.stringify(pages)}::jsonb) AS "samePages"
+            FROM "Release" WHERE id = ${releaseId} FOR UPDATE
           `;
-          if (!releaseRows.length) return;
-          await tx.knowledgeChunk.deleteMany({ where: { releaseId } });
+          if (!release) return false;
+          if (!release.samePages) throw new Error('Release pages changed during indexing');
 
-          // 用 $queryRaw 批量插入向量（Prisma 不支持 vector 类型参数）
-          // 分批插入。单条向量 1536 维 ≈ 18KB SQL 文本，100 条一批在
-          // db.t4g.micro 上会超过 5s 事务上限（2026-10-28 实测），故降为 20。
+          if (chunks.length === 0) {
+            await tx.knowledgeChunk.deleteMany({ where: { releaseId } });
+            return true;
+          }
+          // Recover the page-local position from existing global order. Earlier
+          // pages can change order without changing this source or its projection.
+          type Source = { pageId: string | null; pageOrder: number };
+          const current = await tx.$queryRaw<(Source & { id: string })[]>`
+            SELECT id, "pageId",
+              (dense_rank() OVER (PARTITION BY "pageId" ORDER BY "sortOrder") - 1)::integer AS "pageOrder"
+            FROM "KnowledgeChunk" WHERE "releaseId" = ${releaseId}
+            ORDER BY id
+          `;
+          const identity = ({ pageId, pageOrder }: Source) =>
+            JSON.stringify([pageId, pageOrder]);
+          const bySource = new Map(current.map((chunk) => [identity(chunk), chunk.id]));
+          const retained = new Set<string>();
+
           const batchSize = 20;
-          for (let i = 0; i < allChunks.length; i += batchSize) {
+          for (let i = 0; i < chunks.length; i += batchSize) {
             writeBatch = i / batchSize + 1;
-            const batch = allChunks.slice(i, i + batchSize);
-            const batchEmbeddings = embeddings.slice(i, i + batchSize);
-
-            const values = batch
-              .map((c, idx) => {
-                const vec = `[${batchEmbeddings[idx].join(',')}]`;
-                const pageId = c.pageId
-                  ? `'${c.pageId.replace(/'/g, "''")}'`
-                  : 'NULL';
-                const heading = c.heading
-                  ? `'${c.heading.replace(/'/g, "''")}'`
-                  : 'NULL';
-                return `(gen_random_uuid(), '${releaseId}', ${pageId}, '${c.pageTitle.replace(/'/g, "''")}', ${heading}, '${c.content.replace(/'/g, "''")}', '${vec}'::vector(1536), ${c.sortOrder}, ${c.tokenCount}, now())`;
-              })
-              .join(',');
-
-            await tx.$executeRawUnsafe(`
-            INSERT INTO "KnowledgeChunk"
-            ("id", "releaseId", "pageId", "pageTitle", "heading", "content", "embedding", "sortOrder", "tokenCount", "createdAt")
-            VALUES ${values}
-          `);
+            const values = chunks.slice(i, i + batchSize).map((chunk) => {
+              const id = bySource.get(identity(chunk)) ?? null;
+              if (id) retained.add(id);
+              return Prisma.sql`(COALESCE(${id}::text, gen_random_uuid()::text),
+                ${releaseId}, ${chunk.pageId}, ${chunk.pageTitle}, ${chunk.heading},
+                ${chunk.content}, ${chunk.embedding}::vector(1536),
+                ${chunk.sortOrder}::integer, ${chunk.tokenCount}::integer, now())`;
+            });
+            await tx.$executeRaw(Prisma.sql`
+              INSERT INTO "KnowledgeChunk" AS existing
+                (id, "releaseId", "pageId", "pageTitle", heading, content, embedding,
+                 "sortOrder", "tokenCount", "createdAt")
+              VALUES ${Prisma.join(values)}
+              ON CONFLICT (id) DO UPDATE SET
+                "pageTitle" = EXCLUDED."pageTitle", heading = EXCLUDED.heading,
+                content = EXCLUDED.content, embedding = EXCLUDED.embedding,
+                "tokenCount" = EXCLUDED."tokenCount", "sortOrder" = EXCLUDED."sortOrder",
+                "searchTextEn" = CASE WHEN existing.content = EXCLUDED.content
+                                      THEN existing."searchTextEn" END
+              WHERE existing."releaseId" = EXCLUDED."releaseId"
+                AND (existing."pageTitle", existing.heading, existing.content,
+                     existing.embedding, existing."tokenCount", existing."sortOrder")
+                IS DISTINCT FROM
+                    (EXCLUDED."pageTitle", EXCLUDED.heading, EXCLUDED.content,
+                     EXCLUDED.embedding, EXCLUDED."tokenCount", EXCLUDED."sortOrder")
+            `);
           }
           writeBatch = undefined;
+          const stale = current.filter(({ id }) => !retained.has(id)).map(({ id }) => id);
+          if (stale.length) {
+            await tx.$executeRaw`DELETE FROM "KnowledgeChunk"
+              WHERE "releaseId" = ${releaseId} AND id = ANY(${stale}::text[])`;
+          }
+          return true;
         },
         { timeout: 120_000, maxWait: 15_000 },
       );
+      if (!applied) return;
+      if (chunks.length === 0) {
+        this.failed.add(releaseId);
+        this.logger.warn(`索引失败 ${context} stage=chunking：分块结果为空`);
+        return;
+      }
 
       const elapsed = Date.now() - startedAt;
       this.logger.log(

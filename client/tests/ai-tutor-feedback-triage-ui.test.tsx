@@ -20,7 +20,7 @@ function mount(options: { canEdit?: boolean; disabled?: boolean; state?: TriageS
 }
 function choose(name: string, label: string) {
   fireEvent.mouseDown(screen.getByRole('combobox', { name }))
-  fireEvent.click(screen.getByText(label, { selector: '.ant-select-item-option-content' }))
+  fireEvent.click(screen.getByText(label, { selector: '.ant-select-item-option-content > span' }))
 }
 
 test('VIEW renders history without write fields or buttons', () => {

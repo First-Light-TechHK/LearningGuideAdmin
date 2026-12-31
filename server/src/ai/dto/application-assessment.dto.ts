@@ -83,6 +83,7 @@ export class AssessmentStepDto extends ApplicationAssessmentDto {
 export class ApplicationTutorDto extends ApplicationAssessmentDto {
   @IsOptional() @IsIn(['zh-CN', 'en-GB']) uiLocale?: 'zh-CN' | 'en-GB';
   @IsOptional() @IsIn(['socratic.v2']) dialogueVersion?: 'socratic.v2';
+  @IsOptional() @IsString() @MaxLength(16000) coursewareContext?: string;
   @IsOptional() @IsObject() teaching?: Record<string, unknown>;
   @IsOptional()
   @IsObject()

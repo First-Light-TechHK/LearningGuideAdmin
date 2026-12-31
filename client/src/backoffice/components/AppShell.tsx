@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../../stores/workspaceSession";
 import { Link, useLocation } from "react-router-dom";
 
@@ -57,6 +57,7 @@ const MENU_LABEL: Record<MenuKey, string> = {
 };
 
 export type ShellEmployee = {
+  employeeId: string;
   displayName: string;
   loginEmail: string;
   role: EmployeeRole;
@@ -124,9 +125,17 @@ export function AppShell({
     });
   }
 
+  // ShellRoute 按员工身份挂载外壳。旧外壳迟到的退出回执不能清空新员工的工作区。
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
   async function signOut() {
     await boFetch("/api/auth/sign-out", { method: "POST" });
-    clearEmployeeWorkspace();
+    if (!active.current) return;
+    clearEmployeeWorkspace(employee.employeeId);
     router.replace(`/${locale}/sign-in`);
     router.refresh();
   }

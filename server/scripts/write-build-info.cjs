@@ -48,7 +48,12 @@ let gitCommit = null;
 let dirty = false;
 try {
   gitCommit = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {encoding:'utf8', stdio:['ignore','pipe','ignore']}).trim();
-} catch { /* Source archives and Docker builds may omit .git. */ }
+} catch (error) {
+  // The normal checkout builds from server/. A source archive has no Git marker.
+  if (supplied && (fs.existsSync(path.resolve('.git')) || fs.existsSync(path.resolve('../.git')))) {
+    throw new Error('BUILD_COMMIT requires a verifiable Git checkout', { cause: error });
+  }
+}
 if (gitCommit) {
   // Fail closed if worktree status cannot be established, including untracked source.
   dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], {encoding:'utf8', stdio:['ignore','pipe','ignore']}).trim().length > 0;

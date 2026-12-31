@@ -1,5 +1,6 @@
 import { professorCredit } from './course-credits';
 import { snapshotAssetIds } from './content-hash';
+import { packageApplication } from './application-questions';
 import { courseImage, imageSources, mapImageSources } from './inline-images';
 import { invalidPackageImage, packageImageDigest } from './package-images';
 import JSZip from 'jszip';
@@ -28,16 +29,9 @@ type AggregateLesson = CourseAggregate['lessons'][number];
 function packageUnderstanding(understanding: SnapshotUnderstanding): Pick<PackageLesson, 'knowledgeTest' | 'applicationTest'> {
   const questions = understanding.questions.filter(question => question.enabled)
     .map(({ code, question, referenceAnswer }) => ({ code, question, referenceAnswer: referenceAnswer ?? undefined }));
-  const applicationTest = understanding.applicationTest
-    ? {
-        ...understanding.applicationTest,
-        referenceAnswer:
-          understanding.applicationTest.referenceAnswer ?? undefined,
-      }
-    : undefined;
   return {
     knowledgeTest: { enabled: questions.length > 0, questions },
-    applicationTest,
+    applicationTest: packageApplication(understanding.applicationTest),
   };
 }
 
@@ -390,16 +384,7 @@ export async function buildCoursePackageFromSnapshot(
                 referenceAnswer: question.referenceAnswer ?? undefined,
               })),
           },
-          applicationTest: lesson.applicationTest
-            ? {
-                ...(lesson.applicationTest.questions != null ? { questions: lesson.applicationTest.questions } : {}),
-                enabled: lesson.applicationTest.enabled,
-                scenario: lesson.applicationTest.scenario,
-                assessmentCriteria: lesson.applicationTest.assessmentCriteria,
-                referenceAnswer:
-                  lesson.applicationTest.referenceAnswer ?? undefined,
-              }
-            : undefined,
+          applicationTest: packageApplication(lesson.applicationTest),
         };
       }),
   );

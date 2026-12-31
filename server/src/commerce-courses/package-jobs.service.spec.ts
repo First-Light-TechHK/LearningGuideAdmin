@@ -1,4 +1,6 @@
 import { ArgumentsHost, Logger } from '@nestjs/common';
+import { promises as fs } from 'node:fs';
+import * as heavyTasks from './heavy-tasks';
 import { AllExceptionsFilter } from '../common/filters/all-exceptions.filter';
 import {
   assertExportSelectorBody,
@@ -142,6 +144,7 @@ describe('PackageJobsService — 课程包分块会话（> 200 MB）', () => {
     const config = {
       packageMaxBytes: 8 * GB,
       packageDirectUploadBytes: 200 * MB,
+      jobStaleMs: 60000,
     };
     const svc = new PackageJobsService(
       prisma as never,
@@ -189,6 +192,7 @@ describe('PackageJobsService — 课程包分块会话（> 200 MB）', () => {
     const { svc, prisma } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING',
       bytesTotal: 10,
       requestId: null,
@@ -205,6 +209,7 @@ describe('PackageJobsService — 课程包分块会话（> 200 MB）', () => {
     const { svc, prisma, storage } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING_PACKAGE',
       bytesTotal: 10,
       requestId: null,
@@ -245,9 +250,13 @@ describe('PackageJobsService.getJob — 课程编号冲突', () => {
     });
     expect(importer.importPackage).not.toHaveBeenCalled();
     expect(importer.importIntoExistingCourse).not.toHaveBeenCalled();
-    expect(updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
-      data: { status: 'AWAITING_CONFIRM', progress: 100 },
-    }));
+    expect(updateMany).toHaveBeenCalledTimes(2);
+    const claim = updateMany.mock.calls[0][0];
+    expect(claim.data.lockedBy).toEqual(expect.any(String));
+    expect(updateMany).toHaveBeenLastCalledWith({
+      where: { id: 'job', kind: 'IMPORT', status: 'IMPORTING', lockedBy: claim.data.lockedBy },
+      data: { status: 'AWAITING_CONFIRM', progress: 100, lockedBy: null, lockedAt: null, heartbeatAt: null },
+    });
   });
 
   it.each([
@@ -297,81 +306,48 @@ describe('PackageJobsService.getJob — 课程编号冲突', () => {
 describe('PackageJobsService — 分块拼包后直接校验（不做 Excel 转换）', () => {
   it('assembles chunks, hashes the package and starts validation', async () => {
     const job = {
-      id: 'j1',
-      kind: 'IMPORT',
-      status: 'VALIDATING',
-      stage: 'UPLOADING_PACKAGE',
-      progress: 0,
-      error: null,
-      courseId: null,
-      sourceVersionId: null,
-      fileLabel: null,
-      manifest: null,
-      report: null,
-      conflicts: null,
-      bytesTotal: 6 * MB,
-      requestId: null,
+      id: 'j1', kind: 'IMPORT', status: 'VALIDATING', stage: 'UPLOADING_PACKAGE',
+      progress: 0, error: null, courseId: null, manifest: null, report: null, conflicts: null,
+      storageKey: null, bytesTotal: 6 * MB, requestId: null, lockedBy: null as string | null,
     };
     const prisma = {
+      $queryRaw: jest.fn(async () => {
+        if (job.lockedBy || job.stage !== 'PACKAGE_QUEUED') return [];
+        job.lockedBy = 'process-lease';
+        return [{ ...job }];
+      }),
+      $executeRaw: jest.fn().mockResolvedValue(1),
       coursePackageJob: {
-        findUnique: jest.fn().mockResolvedValue(job),
+        findUnique: jest.fn(async () => ({ ...job })),
         create: jest.fn(),
-        update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn(async ({ data }) => { Object.assign(job, data); return { count: 1 }; }),
       },
     };
     const storage = {
       stagingKey: (jobId: string, name: string) => `${jobId}/${name}`,
-      putStaging: jest.fn(),
-      hasStaging: jest.fn().mockResolvedValue(true),
-      getStaging: jest.fn().mockResolvedValue(Buffer.from('abc')),
-      removeStaging: jest.fn().mockResolvedValue(undefined),
+      putStaging: jest.fn(), hasStaging: jest.fn().mockResolvedValue(true),
+      getStaging: jest.fn().mockResolvedValueOnce(Buffer.alloc(5 * MB)).mockResolvedValueOnce(Buffer.alloc(MB)),
     };
-    const config = {
-      packageMaxBytes: 8 * GB,
-      packageDirectUploadBytes: 200 * MB,
-    };
-    const svc = new PackageJobsService(
-      prisma as never,
-      storage as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      config as never,
-    );
-    let validationStarted!: () => void;
-    const validationReached = new Promise<void>((resolve) => {
-      validationStarted = resolve;
+    const config = { packageMaxBytes: 8 * GB, packageDirectUploadBytes: 200 * MB, jobStaleMs: 60000 };
+    const svc = new PackageJobsService(prisma as never, storage as never, {} as never, {} as never, {} as never, {} as never, config as never);
+    const validate = jest.spyOn(heavyTasks, 'runImportWorker').mockImplementation(async (kind, input) => {
+      expect(kind).toBe('inspect');
+      expect((await fs.stat((input as { packagePath: string }).packagePath)).size).toBe(6 * MB);
+      return { manifest: { course: { code: 'TEST' } }, files: [], report: { errors: [], warnings: [] } } as never;
     });
-    const validate = jest.fn(() => {
-      validationStarted();
-      return Promise.resolve();
-    });
-    svc['runValidationFromFile'] = validate;
-    await svc.completePackageUpload('j1');
-    await validationReached;
-    expect(storage.getStaging).toHaveBeenCalledTimes(2);
-    expect(validate).toHaveBeenCalledWith(
-      'j1',
-      expect.stringContaining('package.zip'),
-    );
-    const updates = prisma.coursePackageJob.update.mock.calls.map(
-      (call) =>
-        (
-          call as unknown as [
-            {
-              data: {
-                stage?: string;
-                packageHash?: string;
-                bytesTotal?: number;
-              };
-            },
-          ]
-        )[0].data,
-    );
-    const update = updates.find((row) => row.stage === 'VALIDATING');
-    expect(update?.packageHash).toMatch(/^[a-f0-9]{64}$/);
-    expect(update?.bytesTotal).toBe(6 * MB);
+    const owned = jest.spyOn(svc, 'runQueuedImport');
+    try {
+      await svc.completePackageUpload('j1');
+      await owned.mock.results[0].value;
+      expect(storage.getStaging).toHaveBeenCalledTimes(2);
+      expect(validate).toHaveBeenCalledTimes(1);
+      expect(job).toMatchObject({ status: 'AWAITING_CONFIRM', bytesTotal: 6 * MB,
+        packageHash: expect.stringMatching(/^[a-f0-9]{64}$/), storageKey: 'j1/validation/process-lease/__manifest.json' });
+      expect(prisma.coursePackageJob.create).not.toHaveBeenCalled();
+    } finally {
+      validate.mockRestore();
+      owned.mockRestore();
+    }
   });
 });
 
@@ -464,6 +440,7 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
 
   function make() {
     const prisma = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
       coursePackageJob: {
         findUnique: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({}),
@@ -480,6 +457,7 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     const config = {
       packageMaxBytes: 8 * GB,
       packageDirectUploadBytes: 200 * MB,
+      jobStaleMs: 60000,
     };
     const svc = new PackageJobsService(
       prisma as never,
@@ -539,6 +517,16 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     jest.restoreAllMocks();
   });
 
+  it('keeps the stored direct input immutable on an acknowledged retry', async () => {
+    const { svc, storage } = make();
+    storage.putStaging.mockRejectedValue(Object.assign(new Error('already exists'), { code: 'EEXIST' }));
+    storage.getStaging.mockResolvedValue(Buffer.from('original'));
+    await expect(svc['writeStaging']('job/package.zip', Buffer.from('original'))).resolves.toBeUndefined();
+    await expect(svc['writeStaging']('job/package.zip', Buffer.from('different'))).rejects.toMatchObject({ httpStatus: 409 });
+    expect(storage.putStaging).toHaveBeenNthCalledWith(1, 'job/package.zip', Buffer.from('original'), true);
+    expect(storage.putStaging).toHaveBeenNthCalledWith(2, 'job/package.zip', Buffer.from('different'), true);
+  });
+
   it('把课程包直传 putStaging 的 S3 故障映射为 503 + STORAGE_UNAVAILABLE（不再 500 服务器内部错误）', async () => {
     const { svc, storage } = make();
     const storageError = noSuchBucket();
@@ -579,8 +567,9 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     const { svc, prisma, storage } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING',
-      bytesTotal: 10,
+      bytesTotal: 5,
       requestId: null,
     });
     storage.putStaging.mockRejectedValue(noSuchBucket());
@@ -614,6 +603,7 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     const { svc, prisma, storage } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING',
       bytesTotal: 10,
       requestId: null,
@@ -631,6 +621,7 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     const { svc, prisma, storage } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING_PACKAGE',
       bytesTotal: 10,
       requestId: null,
@@ -648,6 +639,7 @@ describe('PackageJobsService — staging 存储故障（导入同步链路）', 
     const { svc, prisma, storage } = make();
     prisma.coursePackageJob.findUnique.mockResolvedValue({
       id: 'j1',
+      status: 'VALIDATING',
       stage: 'UPLOADING',
       bytesTotal: 10,
       requestId: null,

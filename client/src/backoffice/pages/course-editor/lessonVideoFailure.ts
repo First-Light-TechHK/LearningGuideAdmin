@@ -2,6 +2,7 @@ import { courseErrorText, courseFailureReference, type CourseFailure } from '../
 import { courseText } from '../../lib/i18n/courseText';
 
 const reasons = {
+  UPLOAD_MAINTENANCE: 'course.lessonVideo.uploadMaintenance',
   UPLOAD_SESSION_NOT_FOUND: 'course.lessonVideo.sessionMissing',
   UPLOAD_INCOMPLETE: 'course.lessonVideo.incomplete',
   MEDIA_TOO_LARGE: 'course.lessonVideo.limitExceeded',

@@ -1357,7 +1357,7 @@ body.tableColResizing {
   align-items: center;
   justify-content: flex-start;
   padding: 96px 20px 64px;
-  background: #0b1220 url("/portal/auth-library.jpg") 50% 50% / cover no-repeat;
+  background: #0b1220 url("/portal/auth-library.png") 50% 50% / cover no-repeat;
 }
 
 /* 设计稿：Above Card Content 424 宽、内部间距 10 */

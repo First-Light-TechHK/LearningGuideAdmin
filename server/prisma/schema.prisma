@@ -24,6 +24,7 @@ model User {
 
 // 第一层：课程 (Course)
 model Course {
+  referencePreviews ReferencePreview[]
   id               String   @id @default(uuid())
   title            String
   description      String?
@@ -89,13 +90,32 @@ model Page {
 }
 
 model KnowledgeImageAsset {
-  id        String   @id @default(uuid()) @db.Uuid
-  courseId  String
-  storageKey String @unique
-  createdAt DateTime @default(now())
+  id         String                    @id @default(uuid()) @db.Uuid
+  courseId   String
+  storageKey String                    @unique
+  objectKey  String?                   @unique
+  createdAt  DateTime                  @default(now())
+  references KnowledgeImageReference[]
 
   @@index([createdAt])
   @@index([courseId])
+}
+
+model KnowledgeImageReference {
+  ownerType  String
+  ownerId    String
+  storageKey String
+  asset      KnowledgeImageAsset @relation(fields: [storageKey], references: [storageKey], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([ownerType, ownerId, storageKey])
+  @@index([storageKey])
+}
+
+model KnowledgeImageReclaim {
+  objectKey String   @id
+  queuedAt  DateTime @default(now())
+
+  @@index([queuedAt, objectKey])
 }
 
 // 全局 Tag 词库（2026-10-16 方案 B 轻量版：用户输入新 tag 自动沉淀，颜色自动分配）
@@ -1115,6 +1135,7 @@ model CommerceCourse {
   lessons       Lesson[]
   versions      CourseVersion[]
   media         CourseMediaAsset[]            @relation("CourseMedia")
+  mediaUploads  MediaUploadSession[]
   trialRows     TrialSetting[]
   authors       CommerceCourseAuthor[]
   plans         CoursePlan[]
@@ -1186,6 +1207,7 @@ model Lesson {
   sortOrder          Int
   legacySectionId    String?
   legacySectionTitle String?
+  courseware         Json           @default("{}")
   archivedAt         DateTime?
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
@@ -1200,6 +1222,28 @@ model Lesson {
 
   @@unique([courseId, code])
   @@index([courseId, sortOrder])
+}
+
+model Courseware {
+  id        String              @id
+  versions  CoursewareVersion[]
+}
+
+model CoursewareVersion {
+  id           String     @id @default(uuid())
+  coursewareId String
+  courseware   Courseware @relation(fields: [coursewareId], references: [id])
+  label        String
+  status       String     @default("DRAFT")
+  manifest     Json
+  files        Json
+  sha256       String
+  createdAt    DateTime   @default(now())
+  archivedAt   DateTime?
+  withdrawnAt  DateTime?
+  deletedAt    DateTime?
+
+  @@unique([coursewareId, label])
 }
 
 model LessonLocalization {
@@ -1408,6 +1452,30 @@ model CourseVersion {
   @@index([courseId, wentLiveAt])
 }
 
+/// Only the manifest is stored here. Bytes live in the existing private staging store.
+model MediaUploadSession {
+  id         String         @id @default(uuid())
+  courseId   String
+  course     CommerceCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  owner      String
+  fileName   String
+  bytesTotal Int
+  mimeType   String
+  maxBytes   Int
+  chunkKeys  String[]
+  pendingKeys String[]      @default([])
+  leaseUntil DateTime?
+  assetId    String?
+  phase      String         @default("UPLOADING")
+  revision   Int            @default(0)
+  expiresAt  DateTime
+  stagingWrites Int      @default(0)
+  stagingWriteUntil DateTime?
+
+  @@index([expiresAt])
+  @@index([courseId])
+}
+
 model CourseMediaAsset {
   id           String          @id @default(uuid())
   courseId     String
@@ -1524,21 +1592,37 @@ model PopularCourseEntry {
 }
 
 model DiscoveryBanner {
-  id          String   @id @default("singleton")
-  enabled     Boolean  @default(false)
-  courseId    String?
-  localized   Json?
-  publishedAt DateTime?
-  publishedBy String?  @db.Uuid
-  updatedAt   DateTime @updatedAt
+  id                 String    @id @default("singleton")
+  enabled            Boolean   @default(false)
+  courseId           String?
+  localized          Json?
+  publishedEnabled   Boolean   @default(false)
+  publishedCourseId  String?
+  publishedLocalized Json?
+  publishedAt        DateTime?
+  publishedBy        String?   @db.Uuid
+  updatedAt          DateTime  @updatedAt
 }
 
 /** Popular Courses 运营位的发布状态（与 Discovery Banner 各自 Publish）。 */
 model PopularCoursesState {
-  id          String   @id @default("singleton")
-  publishedAt DateTime?
-  publishedBy String?  @db.Uuid
-  updatedAt   DateTime @updatedAt
+  id             String    @id @default("singleton")
+  publishedItems Json?
+  publishedAt    DateTime?
+  publishedBy    String?   @db.Uuid
+  updatedAt      DateTime  @updatedAt
+}
+
+/** 首页轮播 Banner 运营位（singleton）：固定 3 个槽位，working 与已发布快照分离。 */
+model HomepageBanner {
+  id               String    @id @default("singleton")
+  enabled          Boolean   @default(false)
+  slides           Json?
+  publishedEnabled Boolean   @default(false)
+  publishedSlides  Json?
+  publishedAt      DateTime?
+  publishedBy      String?   @db.Uuid
+  updatedAt        DateTime  @updatedAt
 }
 
 model CoursePackageJob {
@@ -1571,8 +1655,20 @@ model CoursePackageJob {
   createdAt       DateTime               @default(now())
   updatedAt       DateTime               @updatedAt
 
+  stagingWrites CoursePackageStagingWrite[]
+
   @@index([kind, status, createdAt])
   @@index([actorEmployeeId, createdAt])
+}
+
+model CoursePackageStagingWrite {
+  id        String           @id
+  jobId     String
+  job       CoursePackageJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  key       String
+  createdAt DateTime         @default(now())
+
+  @@index([jobId])
 }
 
 /// Sandbox 课程内容重置作业（Sandbox 专项，docs/sandbox/partitioning.md §4）：
@@ -1648,4 +1744,49 @@ model AiEvaluationTask {
   @@index([owner, createdAt(sort: Desc)], map: "ai_evaluation_tasks_owner_created")
   @@unique([owner, submissionKey], map: "ai_evaluation_tasks_submission")
   @@map("ai_evaluation_tasks")
+}
+
+/// Transactional validator for the complete enrolled catalogue. Maintained by PostgreSQL.
+model PortalCatalogueRevision {
+  slot     BigInt @id @default(autoincrement())
+  revision String @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+}
+
+model ReferencePreview {
+  token      String   @id
+  courseId   String
+  employeeId String
+  assets     String[]
+  equations  Json
+  expiresAt  DateTime @default(dbgenerated("(now() + '24:00:00'::interval)")) @db.Timestamptz(6)
+  course     Course   @relation(fields: [courseId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([expiresAt], map: "ReferencePreview_expiry")
+  @@index([courseId], map: "ReferencePreview_course")
+}
+
+model AiEvaluationSession {
+  id         String    @id
+  owner      String
+  config     Json
+  snapshot   Json
+  expiresAt  DateTime  @default(dbgenerated("(now() + '00:30:00'::interval)")) @db.Timestamptz(6) @map("expires_at")
+  lease      String?
+  leaseUntil DateTime? @db.Timestamptz(6) @map("lease_until")
+
+  @@index([expiresAt], map: "ai_evaluation_sessions_expiry")
+  @@map("ai_evaluation_sessions")
+}
+
+model AiTutorFeedback {
+  id          String   @id @db.Uuid
+  dedupeKey   String   @unique @map("dedupe_key")
+  courseId    String   @map("course_id")
+  record      Json
+  review      Json?
+  revision    Int      @default(0)
+  submittedAt DateTime @default(now()) @map("submitted_at") @db.Timestamptz(6)
+
+  @@index([courseId, submittedAt(sort: Desc)], map: "ai_tutor_feedback_course_time_idx")
+  @@map("ai_tutor_feedback")
 }

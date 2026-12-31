@@ -24,6 +24,9 @@ export interface LlmStreamOptions {
   connectionTimeoutMs?: number;
   firstTokenTimeoutMs?: number;
   idleTimeoutMs?: number;
+  // Opt-in constraint for the Socratic classifier only. No change to
+  // structured assessment, teaching generation or stream deadlines.
+  socraticSchema?: Record<string, unknown>;
   onEvent?: (event: Exclude<LlmStreamEvent, { type: 'delta' }>) => void;
 }
 
@@ -45,6 +48,8 @@ export interface LlmStructuredOptions extends Pick<
 export interface LlmStructuredResult {
   content: string;
   finishReason: string | null;
+  /** Explicit provider safety refusal, without exposing its text. */
+  providerRefusal?: true;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;

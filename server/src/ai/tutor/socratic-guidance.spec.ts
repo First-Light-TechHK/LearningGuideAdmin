@@ -107,6 +107,65 @@ it('never uses unsupported explanations or leaks course answers through the open
     ),
   ).toMatchObject({ state: prompted, log: { action: 'decision_unavailable' } });
 });
+it('keeps controls out of hints and permits a known experiment only after conclusion', () => {
+  const courseware = { referenceId: 'lab', inputs: { n: 10 } };
+  const input = {
+    message: first,
+    zh: true,
+    knowledge,
+    coursewareContext: JSON.stringify({
+      candidates: [
+        {
+          referenceId: 'lab',
+          title: 'Lab',
+          teachingNotes: 'other',
+          guide: 'Adjust n',
+          inputs: {
+            n: {
+              type: 'number',
+              label: 'n',
+              meaning: 'Count',
+              min: 1,
+              max: 10,
+            },
+          },
+        },
+      ],
+    }),
+  };
+  const raw = JSON.stringify({
+    kind: 'hint',
+    question,
+    explanation: source,
+    source,
+    resolved: true,
+    courseware,
+  });
+  expect(guidedReply({ ...input, state, raw }).text).toBe(
+    '我们把这一步拆小一点。\n\n' + question,
+  );
+  expect(guidedReply({ ...input, state: prompted, raw }).text).toBe(
+    source + '<courseware>' + JSON.stringify(courseware) + '</courseware>',
+  );
+  for (const invalid of [
+    { ...courseware, inputs: { n: 11 } },
+    { ...courseware, inputs: { invalid: 2 } },
+    { ...courseware, targetInstanceId: 'lab' },
+    { targetInstanceId: 'lab', inputs: { n: 1 } },
+  ]) {
+    const unsafe = JSON.stringify({
+      ...(JSON.parse(raw) as Record<string, unknown>),
+      courseware: invalid,
+    });
+    expect(guidedReply({ ...input, state: prompted, raw: unsafe }).text).toBe(
+      source,
+    );
+  }
+  expect(
+    guidedReply({ ...input, state: prompted, raw: raw.replace('lab', 'other') })
+      .text,
+  ).toBe(source);
+});
 
 it('recaps only previously delivered conclusions, never arbitrary model claims', () => {
   const prior = '读数可以改变。';

@@ -1,11 +1,16 @@
 import { exhibitWindowIssues } from './exhibit-windows';
 import { overviewProblem } from './course-overview';
+import { packageTextIssues } from './package-text';
 import {
-  validApplicationQuestionId,
+  questionTestData,
   validQuestionCriteria,
 } from './application-questions';
 import { exhibitCodeKey, lessonNumber } from './code-allocator';
-import { packageVideos, packageVideoLearningPoints, packageVideoTriggers } from './contracts/manifest';
+import {
+  packageVideos,
+  packageVideoLearningPoints,
+  packageVideoTriggers,
+} from './contracts/manifest';
 import type {
   PackageCourse,
   PackageLesson,
@@ -34,6 +39,8 @@ export function validateCourseContent(
     warnings.push({ level: 'warning', code, message, path });
 
   const languages = course.learningLanguages ?? [];
+  const defaultLanguage = course.defaultContentLanguage ?? languages[0] ?? 'en-GB';
+  const validationLanguages = [...new Set([defaultLanguage, ...languages])];
   const structureErrors: PackageValidationIssue[] = [];
 
   for (const [language, copy] of Object.entries(course.localized ?? {})) {
@@ -54,22 +61,30 @@ export function validateCourseContent(
   // 课程级
   if (!course.cover)
     warn('COURSE_COVER_MISSING', 'course has no cover', 'course.cover');
-  for (const lang of languages) {
+  for (const lang of validationLanguages) {
     const loc = course.localized?.[lang];
     if (!loc) {
-      warn(
-        'COURSE_LOCALIZATION_MISSING',
-        `missing localization for ${lang}`,
-        `course.localized.${lang}`,
-      );
+      if (lang === defaultLanguage) {
+        err(
+          'COURSE_LOCALIZATION_MISSING',
+          `missing default localization for ${lang}`,
+          `course.localized.${lang}`,
+        );
+      } else {
+        warn(
+          'COURSE_LOCALIZATION_MISSING',
+          `missing localization for ${lang}`,
+          `course.localized.${lang}`,
+        );
+      }
       continue;
     }
-    if (!loc.title || !loc.title.trim())
-      err(
-        'COURSE_TITLE_MISSING',
-        `course title empty (${lang})`,
-        `course.localized.${lang}.title`,
-      );
+    if (!loc.title || !loc.title.trim()) {
+      const message = `course title empty (${lang})`;
+      const path = `course.localized.${lang}.title`;
+      if (lang === defaultLanguage) err('COURSE_TITLE_MISSING', message, path);
+      else warn('COURSE_TITLE_MISSING', message, path);
+    }
     if (!loc.shortDescription?.trim())
       warn('COURSE_SHORT_DESC_MISSING', `short description missing (${lang})`);
     if (
@@ -108,11 +123,17 @@ export function validateCourseContent(
         exhibitOwners.set(key, lesson.code);
       }
     }
-    validateLesson(lesson, languages, course.learningMode, {
-      err,
-      warn,
-      structureErrors,
-    });
+    validateLesson(
+      lesson,
+      validationLanguages,
+      course.learningMode,
+      defaultLanguage,
+      {
+        err,
+        warn,
+        structureErrors,
+      },
+    );
   }
   if (course.trial?.enabled) {
     const knownLessons = new Set((course.lessons ?? []).map((l) => l.code));
@@ -152,6 +173,8 @@ export function validateCourseContent(
 
 /** Design §17.4：这些错误在 Import 阶段就阻断（而不是等到发布）。 */
 const IMPORT_BLOCKING_CODES = new Set([
+  'TEXT_LP_HEADING_MISMATCH',
+  'LEARNING_POINT_CODE_INVALID',
   'LEARNING_POINT_TIME_BEYOND_VIDEO',
   'COURSE_OVERVIEW_TOO_LONG',
   'COURSE_OVERVIEW_INVALID',
@@ -174,13 +197,17 @@ function validateLesson(
   lesson: PackageLesson,
   languages: string[],
   mode: string,
+  defaultLanguage: string,
   out: {
     err: (code: string, message: string, path?: string) => void;
     warn: (code: string, message: string, path?: string) => void;
     structureErrors: PackageValidationIssue[];
   },
 ) {
-  const seenLp = new Map<string, Set<string>>();
+  for (const issue of packageTextIssues(lesson)) {
+    const report = issue.level === 'error' ? out.err : out.warn;
+    report(issue.code, issue.message, issue.path);
+  }
   const exhibits = lesson.exhibits ?? [];
   const exhibitCodes = new Set(exhibits.map((e) => e.code));
   for (const ex of exhibits) {
@@ -204,29 +231,37 @@ function validateLesson(
   const needsText = mode === 'TEXT_ONLY' || mode === 'VIDEO_AND_TEXT';
 
   for (const lang of languages) {
+    const isDefault = lang === defaultLanguage;
     const loc = lesson.localized?.[lang];
     if (!loc) {
-      out.warn(
-        'LESSON_LOCALIZATION_MISSING',
-        `lesson ${lesson.code} missing localization ${lang}`,
-        `lessons.${lesson.code}.localized.${lang}`,
-      );
+      if (isDefault) {
+        out.err(
+          'LESSON_LOCALIZATION_MISSING',
+          `lesson ${lesson.code} missing localization ${lang}`,
+          `lessons.${lesson.code}.localized.${lang}`,
+        );
+      } else {
+        out.warn(
+          'LESSON_LOCALIZATION_MISSING',
+          `lesson ${lesson.code} missing localization ${lang}`,
+          `lessons.${lesson.code}.localized.${lang}`,
+        );
+      }
       continue;
     }
-    if (!loc.title?.trim())
-      out.err(
-        'LESSON_TITLE_MISSING',
-        `lesson ${lesson.code} title empty (${lang})`,
-        `lessons.${lesson.code}.localized.${lang}.title`,
-      );
+    if (!loc.title?.trim()) {
+      const message = `lesson ${lesson.code} title empty (${lang})`;
+      const path = `lessons.${lesson.code}.localized.${lang}.title`;
+      if (isDefault) out.err('LESSON_TITLE_MISSING', message, path);
+      else out.warn('LESSON_TITLE_MISSING', message, path);
+    }
 
     if (needsVideo) {
       if (!packageVideos(loc).length) {
-        out.err(
-          'LESSON_VIDEO_MISSING',
-          `lesson ${lesson.code} requires a video (${lang})`,
-          `lessons.${lesson.code}.localized.${lang}.video`,
-        );
+        const message = `lesson ${lesson.code} requires a video (${lang})`;
+        const path = `lessons.${lesson.code}.localized.${lang}.video`;
+        if (isDefault) out.err('LESSON_VIDEO_MISSING', message, path);
+        else out.warn('LESSON_VIDEO_MISSING', message, path);
       } else {
         const segments = new Map(loc.videoSegments?.map((segment) => [segment.id, segment]));
         const durationFor = (segmentId?: string) => segmentId
@@ -302,50 +337,44 @@ function validateLesson(
       }
     }
 
-    if (needsText) {
-      if (!loc.text?.html?.trim()) {
-        out.err(
-          'LESSON_TEXT_MISSING',
-          `lesson ${lesson.code} requires text (${lang})`,
-          `lessons.${lesson.code}.localized.${lang}.text`,
-        );
-      } else if (
-        !loc.text.learningPoints ||
-        loc.text.learningPoints.length === 0
-      ) {
-        out.warn(
-          'LESSON_TEXT_NO_LP',
-          `lesson ${lesson.code} text has no learning points (${lang})`,
-          `lessons.${lesson.code}.localized.${lang}.text`,
-        );
-      }
+    if (needsText && (typeof loc.text?.html !== 'string' || !loc.text.html.trim())) {
+      const message = `lesson ${lesson.code} requires text (${lang})`;
+      const path = `lessons.${lesson.code}.localized.${lang}.text`;
+      if (isDefault) out.err('LESSON_TEXT_MISSING', message, path);
+      else out.warn('LESSON_TEXT_MISSING', message, path);
     }
-
-    seenLp.set(lang, new Set());
   }
 
-  if (
-    lesson.applicationTest?.assessmentCriteria != null &&
-    typeof lesson.applicationTest.assessmentCriteria !== 'string'
-  ) {
-    out.err(
-      'UNDERSTANDING_INVALID',
-      'Invalid assessment criteria.',
-      'lessons.' + lesson.code + '.applicationTest',
-    );
-  }
-  for (const test of [lesson.applicationTest, ...Object.values(lesson.understandingByLanguage ?? {}).map(v => v?.applicationTest)]) {
-    if (test?.questions !== undefined && (!Array.isArray(test.questions) ||
-        test.questions.some(
-          (q) =>
-            !q ||
-            !validApplicationQuestionId(q.id) ||
-            typeof q.question !== 'string' ||
-            typeof q.referenceAnswer !== 'string' ||
-            !validQuestionCriteria(q.assessmentCriteria),
-        ) ||
-      new Set(test.questions.map(q => q.id)).size !== test.questions.length)) {
-      out.err('UNDERSTANDING_INVALID', 'Invalid application questions.', 'lessons.' + lesson.code + '.applicationTest');
+  for (const [key, test] of [
+    ['applicationTest', lesson.applicationTest] as const,
+    ...Object.entries(lesson.understandingByLanguage ?? {}).map(
+      ([language, v]) =>
+        [
+          'understandingByLanguage.' + language + '.applicationTest',
+          v?.applicationTest,
+        ] as const,
+    ),
+  ]) {
+    if (test == null) continue;
+    try {
+      if (typeof test.scenario !== 'string')
+        throw new Error('Invalid application scenario');
+      // Package rows distinguish omitted legacy overrides from invalid explicit values.
+      if (
+        test.questions !== undefined &&
+        (!Array.isArray(test.questions) ||
+          test.questions.some(
+            (row) => !validQuestionCriteria(row?.assessmentCriteria),
+          ))
+      )
+        throw new Error('Invalid application questions');
+      questionTestData(test);
+    } catch {
+      out.err(
+        'UNDERSTANDING_INVALID',
+        'Invalid application questions.',
+        'lessons.' + lesson.code + '.' + key,
+      );
     }
   }
   for (const [language, variant] of Object.entries(

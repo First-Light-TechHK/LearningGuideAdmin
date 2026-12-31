@@ -14,6 +14,7 @@ export type RouteAccess =
   | { kind: 'public' }
   /** Portal 学员端经服务间密钥调用（X-API-Key），不走员工会话。 */
   | { kind: 'service' }
+  | { kind: 'coursewareProjection' }
   /** KS 内部接口（/api/ks/**），只给 Agent 用：Bearer KS_SERVICE_TOKEN。 */
   | { kind: 'internal' }
   /**
@@ -21,6 +22,7 @@ export type RouteAccess =
    * 明确豁免员工登录，只认 Bearer ADMIN_HELPDESK_TOKEN（为空 503，错 401，problem+json）。
    */
   | { kind: 'helpdeskIntegration' }
+  | { kind: 'tutorFeedbackIntegration' }
   /** 只要求登录（会话、改密、语言偏好）。 */
   | { kind: 'signedIn' }
   /** 其余 /api/admin/**：PRD §3.3 仅 Admin。 */
@@ -93,6 +95,7 @@ function actionFor(method: string, segments: string[]): ActionKind {
   )
     return 'EDIT_EXISTING';
   if (first === 'ai') {
+    if (second === 'feedback' && method === 'PATCH') return 'EDIT_EXISTING';
     if (
       method === 'PATCH' &&
       second === 'evaluation' &&
@@ -227,10 +230,20 @@ export function routeAccess(method: string, path: string): RouteAccess {
       : { kind: 'signedIn' };
   }
   if (first === 'user') return { kind: 'service' };
+  if (first === 'portal' && second === 'v1' && segments[2] === 'courseware')
+    return { kind: 'coursewareProjection' };
   if (first === 'portal') return { kind: 'service' };
   if (first === 'ks') return { kind: 'internal' };
   if (first === 'integration' && second === 'helpdesk')
     return { kind: 'helpdeskIntegration' };
+  if (
+    first === 'integration' &&
+    second === 'ai-tutor' &&
+    segments[2] === 'feedback' &&
+    segments.length === 3 &&
+    verb === 'POST'
+  )
+    return { kind: 'tutorFeedbackIntegration' };
   if (first === 'session' || first === 'preferences')
     return { kind: 'signedIn' };
   if (first === 'admin') {
@@ -280,6 +293,19 @@ export function routeAccess(method: string, path: string): RouteAccess {
       action: verb === 'GET' || verb === 'HEAD' ? 'VIEW' : 'PUBLISH',
     };
   }
+  if (first === 'courseware') {
+    return {
+      kind: 'menu',
+      menus: ['knowledge'],
+      action: ['publish', 'withdraw', 'archive', 'unarchive'].includes(
+        segments[2],
+      )
+        ? 'PUBLISH'
+        : actionFor(verb, segments),
+    };
+  }
+  if (first === 'courseware-preview' && (verb === 'GET' || verb === 'HEAD'))
+    return { kind: 'public' };
   if (first === 'backoffice') {
     // 环境标识是所有后台页面的公共信息
     if (second === 'environment') return { kind: 'signedIn' };

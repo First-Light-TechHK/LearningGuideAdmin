@@ -16,6 +16,7 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
       create: jest.fn(),
       createMany: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     page: {
       findMany: jest.fn(),
@@ -23,6 +24,7 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
       update: jest.fn(),
     },
     $transaction: jest.fn(),
+    $executeRaw: jest.fn(),
   };
 
   let service: SyncService;
@@ -42,6 +44,7 @@ describe('SyncService — 课程 ID 映射表同步（2026-10-26）', () => {
     jest.clearAllMocks();
     mockPrisma.page.findMany.mockResolvedValue([]);
     mockPrisma.course.update.mockResolvedValue({});
+    mockPrisma.course.updateMany.mockResolvedValue({ count: 0 });
     mockPrisma.page.create.mockResolvedValue({});
     mockPrisma.page.update.mockResolvedValue({});
     // 事务直接以同一 mock 作为 tx 执行回调

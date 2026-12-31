@@ -157,6 +157,96 @@ test('unscoped default-language trial cutoff issue opens previously chosen langu
   const actual = { en: screen.getByTestId('trial-lang-en-GB').getAttribute('aria-pressed'), zh: screen.getByTestId('trial-lang-zh-CN').getAttribute('aria-pressed'), field: document.activeElement?.getAttribute('data-issue-field'), value: document.activeElement?.value }
   assert.deepEqual(actual, { en: 'true', zh: 'false', field: 'trial.cutoff.video', value: '' })
 })
+test('recognition rows keep an imported numbered heading verbatim when it moves to another position', async () => {
+  const course = reviewFixture()
+  const [first, second] = course.lessons
+  const intro = '<h1 data-lp="T7"><b>Intro</b>duction</h1><p>Body</p><h2>Detail</h2>'
+  const conclusion = '<h1 data-lp="T2">1.2 Conclusion</h1><p>Wrap up</p>'
+  const numbers = '<h1 data-lp="T9">2026 Outlook</h1><h1 data-lp="T10">3.14 radians</h1>'
+  textLoc(first, 'en-GB').textHtml = intro + conclusion + numbers
+  textLoc(second, 'zh-CN').textHtml = '<h1 data-lp="T7">第二课主题</h1><p>正文</p>'
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + first.id + '/study'
+  server.on('PUT', path, call => acceptStudy(course, call))
+  await openContent()
+  const labels = () => screen.getAllByTestId('text-point-label').map(label => label.textContent)
+  assert.deepEqual(labels(), ['1.1 Introduction', '1.2 Conclusion', '1.3 2026 Outlook', '3.14 radians'])
+
+  input(conclusion + intro + numbers)
+  assert.deepEqual(labels(), ['1.2 Conclusion', '1.2 Introduction', '1.3 2026 Outlook', '3.14 radians'])
+  assert.equal(screen.getAllByTestId('text-point')[0].querySelector('[data-testid="text-point-position"]')?.textContent, '1.1')
+  assert.deepEqual(screen.getAllByTestId('text-point-code').map(code => code.textContent), ['T2', 'T7', 'T9', 'T10'])
+  assert.equal(text().querySelector('h1[data-lp="T2"]')?.outerHTML, '<h1 data-lp="T2">1.2 Conclusion</h1>')
+
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(() => assert.equal(server.callsTo('PUT', path)[0]?.body.patch.textHtml, conclusion + intro + numbers))
+  fireEvent.click(screen.getByRole('button', { name: /^2\. / }))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+  assert.deepEqual(labels(), ['2.1 第二课主题'])
+})
+
+test('recognition controls locate, rename and demote the exact H1 through the existing study save', async () => {
+  const course = reviewFixture()
+  const [lesson, second] = course.lessons
+  const first = '<h1 data-lp="T7" id="first-anchor"><em>Shared</em> title</h1><p>Keep this body.</p>'
+  const duplicate = '<h1 data-lp="T2"><em>Shared</em> title</h1><p>Second body.</p>'
+  textLoc(lesson, 'en-GB').textHtml = first + duplicate
+  textLoc(second, 'en-GB').textHtml = '<h1 data-lp="T2">Another lesson</h1><p>Keep.</p>'
+  const base = renderEditor(course)
+  const path = base + '/lessons/' + lesson.id + '/study'
+  server.on('PUT', path, call => acceptStudy(course, call))
+  await openContent()
+  const rows = () => screen.getAllByTestId('text-point')
+  const target = (code: string) => text().querySelector('h1[data-lp="' + code + '"]')!
+  const editor = text()
+  assert.ok(rows()[0].compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING)
+
+  fireEvent.click(within(rows()[1]).getByTestId('text-point-jump'))
+  assert.ok(document.activeElement === editor, 'locating a point should focus the editor')
+  assert.ok(scrolled.at(-1) === target('T2'), 'locating a duplicate title should scroll its own H1')
+  assert.ok(target('T2').contains(window.getSelection()?.anchorNode ?? null))
+  assert.equal(editor.innerHTML, first + duplicate)
+
+  fireEvent.click(within(rows()[1]).getByTestId('text-point-edit'))
+  const title = screen.getByTestId('text-point-title-input')
+  fireEvent.change(title, { target: { value: 'Shared heading & <draft>' } })
+  assert.equal(target('T2').textContent, 'Shared title')
+  fireEvent.click(screen.getByTestId('text-point-apply'))
+  assert.equal(target('T2').innerHTML, '<em>Shared</em> heading &amp; &lt;draft&gt;')
+  assert.equal(target('T7').innerHTML, '<em>Shared</em> title')
+  assert.equal(within(rows()[1]).getByTestId('text-point-code').textContent, 'T2')
+  assert.equal(server.callsTo('PUT', path).length, 0)
+
+  fireEvent.click(within(rows()[0]).getByTestId('text-point-demote'))
+  assert.equal(rows().length, 1)
+  assert.equal(within(rows()[0]).getByTestId('text-point-label').textContent, '1.1 Shared heading & <draft>')
+  assert.equal(editor.querySelector('#first-anchor')?.outerHTML, '<h2 id="first-anchor"><em>Shared</em> title</h2>')
+  assert.equal(editor.querySelector('#first-anchor')?.nextElementSibling?.textContent, 'Keep this body.')
+  assert.equal(target('T2').getAttribute('data-lp'), 'T2')
+
+  fireEvent.keyDown(editor, { key: 'z', ctrlKey: true })
+  assert.equal(target('T7').id, 'first-anchor')
+  assert.equal(rows().length, 2)
+  fireEvent.keyDown(editor, { key: 'z', ctrlKey: true, shiftKey: true })
+  assert.equal(editor.querySelector('h2#first-anchor')?.hasAttribute('data-lp'), false)
+  assert.equal(rows().length, 1)
+
+  const expected = '<h2 id="first-anchor"><em>Shared</em> title</h2><p>Keep this body.</p>' +
+    '<h1 data-lp="T2"><em>Shared</em> heading &amp; &lt;draft&gt;</h1><p>Second body.</p>'
+  fireEvent.click(screen.getByTestId('save-study'))
+  await waitFor(() => assert.equal(server.callsTo('PUT', path)[0]?.body.patch.textHtml, expected))
+  await waitFor(() => assert.equal(screen.getByTestId('save-study').disabled, true))
+  assert.equal(textLoc(lesson, 'en-GB').textHtml, expected)
+  assert.equal(editor.innerHTML, expected)
+
+  fireEvent.click(within(rows()[0]).getByTestId('text-point-edit'))
+  fireEvent.change(screen.getByTestId('text-point-title-input'), { target: { value: 'Do not carry this draft' } })
+  fireEvent.click(screen.getByRole('button', { name: /^2\. / }))
+  assert.equal(screen.queryByTestId('text-point-title-input'), null)
+  assert.equal(target('T2').textContent, 'Another lesson')
+  assert.equal(server.callsTo('PUT', path).length, 1)
+})
+
 test('T2 problem selects its heading without adding editor markup', async () => {
   const course = fixture()
   const lesson = course.lessons[0]
@@ -785,4 +875,25 @@ test('an ignored old course read cannot switch lesson or language or clear a new
   assert.equal(call.ifMatch, '"r8"')
   assert.equal(call.body.language, 'zh-CN')
   assert.deepEqual(call.body.patch, {titleEn: 'Lesson two draft'})
+})
+
+test('learning point display follows lesson and H1 order without writing display numbers into the editor', async () => {
+  const course = reviewFixture()
+  const [first, second] = course.lessons
+  textLoc(first, 'en-GB').textHtml = '<h1 data-lp="T7"><b>Intro</b>duction</h1><p>Body</p><h2>Extra</h2><h1 data-lp="T2">1.2 Conclusion</h1><p>Wrap up</p>'
+  textLoc(second, 'en-GB').textHtml = '<h1>Next</h1><p>Body</p>'
+  textLoc(second, 'zh-CN').textHtml = '<h1 data-lp="T3">第二课主题</h1><p>正文</p>'
+  renderEditor(course)
+  await openContent()
+  const labels = () => screen.getAllByTestId('text-point-label').map(label => label.textContent)
+  assert.deepEqual(labels(), ['1.1 Introduction', '1.2 Conclusion'])
+  assert.deepEqual(screen.getAllByTestId('text-point-code').map(code => code.textContent), ['T7', 'T2'])
+  assert.equal(text().querySelector('h1[data-lp="T7"]')?.textContent, 'Introduction')
+  input('<h1 data-lp="T2">Conclusion</h1><p>Wrap up</p><h1 data-lp="T7">Introduction</h1><p>Body</p>')
+  assert.deepEqual(labels(), ['1.1 Conclusion', '1.2 Introduction'])
+  assert.deepEqual([...text().querySelectorAll('h1')].map(node => node.getAttribute('data-lp')), ['T2', 'T7'])
+  fireEvent.click(screen.getByRole('button', { name: /^2\. / }))
+  assert.deepEqual(labels(), ['2.1 Next'])
+  fireEvent.change(screen.getByRole('combobox', { name: 'Content language' }), { target: { value: 'zh-CN' } })
+  assert.deepEqual(labels(), ['2.1 第二课主题'])
 })

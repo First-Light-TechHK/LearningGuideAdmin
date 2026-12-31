@@ -20,6 +20,7 @@ export function uploadFileWithProgress<T>(
   onProgress?: (pct: number, loaded: number, total: number) => void,
   opts?: {
     field?: string
+    fields?: Record<string, string>
     method?: 'POST' | 'PUT'
     signal?: AbortSignal
     timeoutMs?: number
@@ -88,6 +89,7 @@ export function uploadFileWithProgress<T>(
     opts?.signal?.addEventListener('abort', onSignalAbort, { once: true })
     const form = new FormData()
     form.append(opts?.field ?? 'file', file)
+    for (const [key, value] of Object.entries(opts?.fields ?? {})) form.append(key, value)
     xhr.onloadend = () => opts?.signal?.removeEventListener('abort', onSignalAbort)
     xhr.send(form)
   })
@@ -114,8 +116,18 @@ export function formatBytes(bytes: number | null | undefined): string {
 
 export type ChunkedUploadResult<T> =
   | { success: true; data: T }
-  | { success: false; cancelled: true }
+  | { success: false; cancelled: true; sessionId: string; confirmation: Promise<boolean> }
   | { success: false; cancelled?: false; failure: ApiFailure; stage: 'start' | 'chunk' | 'complete'; resumeSessionId?: string }
+
+// Older servers acknowledge unknown sessions as cancelled. A transport
+// abort or a bare HTTP 200 cannot confirm server-side cleanup.
+export async function cancelMediaUpload(courseId: string, sessionId: string): Promise<boolean> {
+  const result = await boRequest<{ cancelled: boolean; cleanupConfirmed?: boolean }>(
+    `/api/backoffice/courses/${courseId}/media/sessions/${sessionId}`,
+    { method: 'DELETE', signal: AbortSignal.timeout(10_000) },
+  )
+  return result.success && result.data?.cancelled === true && result.data.cleanupConfirmed === true
+}
 
 export interface ChunkedUploadCallbacks {
   /** 分块上传进度（附带整体已传字节，用于显示 MB 与剩余时间） */
@@ -171,15 +183,13 @@ export async function uploadMediaInChunks<T extends { id: string }>(
   const total = file.size
   let sent = 0
 
-  const cleanup = () => {
-    void boRequest(`${base}/sessions/${sessionId}`, { method: 'DELETE' })
-  }
+  const stopped = () => ({
+    success: false, cancelled: true, sessionId,
+    confirmation: cancelMediaUpload(courseId, sessionId),
+  } as const)
 
   for (let index = 0; sent < total; index++) {
-    if (signal?.aborted) {
-      cleanup()
-      return { success: false, cancelled: true }
-    }
+    if (signal?.aborted) return stopped()
     const start = index * chunkSize
     const blob = file.slice(start, Math.min(start + chunkSize, total))
     let attempt = 0
@@ -203,10 +213,8 @@ export async function uploadMediaInChunks<T extends { id: string }>(
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 600 * attempt))
     }
     if (!chunkResult.success) {
-      cleanup()
-      if (chunkResult.error === 'ABORTED') {
-        return { success: false, cancelled: true }
-      }
+      if (chunkResult.error === 'ABORTED') return stopped()
+      void cancelMediaUpload(courseId, sessionId)
       const { error, status, requestId, details } = chunkResult
       return {
         success: false, stage: 'chunk',
@@ -220,9 +228,6 @@ export async function uploadMediaInChunks<T extends { id: string }>(
     callbacks?.onProgress?.({ pct: Math.min(99, Math.round((sent / total) * 100)), loaded: sent, total })
   }
 
-  if (signal?.aborted) {
-    cleanup()
-    return { success: false, cancelled: true }
-  }
+  if (signal?.aborted) return stopped()
   return complete(sessionId)
 }

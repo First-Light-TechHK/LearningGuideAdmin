@@ -396,6 +396,8 @@ export class SandboxResetService {
       if (scope.staging) {
         await this.progress(jobId, 'STAGING', 35);
         await this.storage.clearStagingRoot();
+        // Completed mappings are receipts, not staging data.
+        await this.prisma.mediaUploadSession.deleteMany({ where: { phase: { not: 'DONE' } } });
         report.staging = 'cleared';
       }
 
@@ -473,9 +475,25 @@ export class SandboxResetService {
         result.popularEntries = (
           await tx.popularCourseEntry.deleteMany({})
         ).count;
+        // 已发布快照同样属于课程运营数据：清空后 Portal 回到未发布状态。
+        await tx.popularCoursesState.updateMany({
+          data: {
+            publishedItems: Prisma.DbNull,
+            publishedAt: null,
+            publishedBy: null,
+          },
+        });
         result.bannersCleared = (
           await tx.discoveryBanner.updateMany({
-            data: { courseId: null, enabled: false },
+            data: {
+              courseId: null,
+              enabled: false,
+              publishedEnabled: false,
+              publishedCourseId: null,
+              publishedLocalized: Prisma.DbNull,
+              publishedAt: null,
+              publishedBy: null,
+            },
           })
         ).count;
         // 课程级价格随课程消失；分类/全部套餐（courseId 为空）保留。

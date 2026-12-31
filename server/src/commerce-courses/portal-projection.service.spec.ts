@@ -1,6 +1,7 @@
 import { PortalProjectionService } from './portal-projection.service';
 import { computeCompleteness } from './completeness';
-import { snapshotToCompletenessInput, type VersionSnapshot } from './version-snapshot';
+import { captureVersionSnapshot, snapshotToCompletenessInput, type VersionSnapshot } from './version-snapshot';
+import { parseTextStructure } from './text-structure';
 
 function buildSnapshot(
   overrides?: Partial<VersionSnapshot['course']>,
@@ -176,6 +177,7 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
     const lesson = detail!.sections[0].lessons[0] as any;
     expect(detail).toMatchObject({ title: 'Workplace Communication', titlesByLanguage: { 'en-GB': 'Workplace Communication', 'zh-CN': '职场沟通' } });
     expect(lesson).toMatchObject({ title: 'Lesson 1 EN', titlesByLanguage: { 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' } });
+    expect(lesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
     expect(lesson.contents[0].url).toContain('asset-video-en');
     expect(lesson.trial.videoCutoffSeconds).toBe(4);
     expect(lesson.mediaByLanguage['en-GB']).toMatchObject({
@@ -186,15 +188,115 @@ describe('PortalProjectionService provides and video learning points (BUG-0403, 
       durationSeconds: 390, videoCutoffSeconds: 3, textCutoffLearningPointId: 'lp-zh',
     });
     expect(lesson.mediaByLanguage['zh-CN'].contents[0].url).toContain('asset-video-zh');
-    const englishText = lesson.mediaByLanguage['en-GB'].contents.find((item: { type: string }) => item.type === 'text');
-    const chineseText = lesson.mediaByLanguage['zh-CN'].contents.find((item: { type: string }) => item.type === 'text');
-    expect(englishText.html).toContain('Paid EN');
-    expect(englishText.previewHtml).toBe('<h1 data-lp="T1">Intro</h1><p>Public EN</p>');
-    expect(chineseText.html).toContain('付费内容');
-    expect(chineseText.previewHtml).toBe('<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p><h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>');
+    const englishTexts = lesson.mediaByLanguage['en-GB'].contents.filter((item: { type: string }) => item.type === 'text');
+    const chineseTexts = lesson.mediaByLanguage['zh-CN'].contents.filter((item: { type: string }) => item.type === 'text');
+    expect(englishTexts).toEqual([
+      {
+        id: 'L001-text-T1',
+        title: 'First',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T1">Intro</h1><p>Public EN</p>',
+        previewHtml: '<h1 data-lp="T1">Intro</h1><p>Public EN</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-2',
+        title: 'Outro',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T2">Outro</h1><p>Paid EN</p>',
+        previewHtml: '',
+        nodes: [],
+      },
+    ]);
+    expect(chineseTexts).toEqual([
+      {
+        id: 'L001-text-1',
+        title: '第一节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p>',
+        previewHtml: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-T2-ZH',
+        title: '第二节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>',
+        previewHtml: '<h1 data-lp="T2-ZH">第二节</h1><p>中文二</p>',
+        nodes: [],
+      },
+      {
+        id: 'L001-text-3',
+        title: '第三节',
+        type: 'text',
+        mode: 'lecture',
+        html: '<h1 data-lp="T3-ZH">第三节</h1><p>付费内容</p>',
+        previewHtml: '',
+        nodes: [],
+      },
+    ]);
+    // cut-off content must never appear in any previewHtml value
+    const previews = [...englishTexts, ...chineseTexts].map((item: { previewHtml?: string }) => item.previewHtml ?? '');
+    expect(previews.join('')).not.toContain('Paid EN');
+    expect(previews.join('')).not.toContain('付费内容');
     snapshot.course.learningLanguages = ['en-GB'];
     const singleLanguageDetail = await service.getCourseById('course-uuid-1');
-    expect((singleLanguageDetail!.sections[0].lessons[0] as any).mediaByLanguage).not.toHaveProperty('zh-CN');
+    const singleLanguageLesson = singleLanguageDetail!.sections[0].lessons[0] as any;
+    // BUG-0477：标题/摘要的本地化映射不按 learningLanguages 过滤；仅 mediaByLanguage 按启用语言裁剪。
+    expect(singleLanguageLesson.titlesByLanguage).toEqual({ 'en-GB': 'Lesson 1 EN', 'zh-CN': '第 1 课' });
+    expect(singleLanguageLesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
+    expect(singleLanguageLesson.summariesByLanguage['zh-CN']).toBe('中文简介');
+    expect(singleLanguageLesson.summary).toBe('Summary');
+    expect(singleLanguageLesson.mediaByLanguage).not.toHaveProperty('zh-CN');
+  });
+
+  it('projects summariesByLanguage from all lesson localizations and omits null or blank descriptions (BUG-0477)', async () => {
+    const snapshot = buildSnapshot({ learningLanguages: ['en-GB'] });
+    snapshot.visibleStudyLessonIds = ['lesson-1'];
+    snapshot.course.lessons[0].localizations = [
+      {
+        language: 'en-GB', title: 'Lesson 1 EN', description: '  Summary  ',
+        videoAssetId: 'asset-video-en', videoDurationSeconds: 434,
+        textHtml: '<p>Body</p>', textLearningPoints: [],
+      },
+      {
+        language: 'zh-CN', title: '第 1 课', description: '中文简介',
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+      {
+        language: 'fr-FR', title: 'Leçon 1', description: null,
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+      {
+        language: 'de-DE', title: 'Lektion 1', description: '   ',
+        videoAssetId: null, videoDurationSeconds: null,
+        textHtml: null, textLearningPoints: [],
+      },
+    ];
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'C012', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        trialEnabled: false, trialRows: [], plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lesson = detail!.sections[0].lessons[0] as any;
+    expect(lesson.summary).toBe('  Summary  ');
+    expect(lesson.summariesByLanguage).toEqual({ 'en-GB': 'Summary', 'zh-CN': '中文简介' });
+    expect(lesson.mediaByLanguage).not.toHaveProperty('zh-CN');
+    expect(lesson.mediaByLanguage).not.toHaveProperty('fr-FR');
   });
 
   it('projects localized course information only from the published version, including custom item removals', async () => {
@@ -532,6 +634,27 @@ describe('published Study & Exploration visibility', () => {
     expect(preview?.sections[0].lessons.map((lesson) => lesson.id)).toEqual([incomplete.id, complete.id]);
   });
 
+  it('lists trial lesson IDs from the same publication as the projected syllabus', async () => {
+    const { service, row, snapshot, complete, incomplete } = legacyProjectionFixture();
+    snapshot.visibleStudyLessonIds = [complete.id];
+    Object.assign(row, {
+      trialEnabled: true,
+      trialRows: [complete.id, incomplete.id, 'draft-only'].map((lessonId) => ({
+        lessonId,
+        status: 'READY',
+      })),
+    });
+
+    const current = await service.getCourseById(row.id);
+    expect(current?.trial).toEqual({ enabled: true, lessonIds: [complete.id] });
+    expect(current?.sections[0].lessons.map(({ id, isPublic }) => ({ id, isPublic })))
+      .toEqual([{ id: complete.id, isPublic: true }]);
+
+    const preview = await service.getPreviewCourse(row.id, row.liveVersionId);
+    expect(preview?.trial.lessonIds).toEqual([complete.id, incomplete.id]);
+    expect(preview?.sections[0].lessons.map(({ id }) => id)).toEqual([incomplete.id, complete.id]);
+  });
+
   it.each([
     'long lesson title',
     'long exhibit source',
@@ -604,5 +727,339 @@ describe('published Study & Exploration visibility', () => {
     const publish = computeCompleteness(snapshotToCompletenessInput(snapshot, { trialEnabled: false, trialRows: [] }));
     expect(publish.canPublish).toBe(false);
     expect(publish.issues.filter(issue => issue.code === 'DELIVERY_TEXT_INVALID')).toHaveLength(3);
+  });
+});
+
+describe('course fonts through published projection and snapshots', () => {
+  const html =
+    '<h1 data-lp="T1"><span data-font="albert-sans">Intro</span></h1>' +
+    '<p data-font="jost">Public <strong>body</strong></p>' +
+    '<h1 data-lp="T2">Outro</h1>' +
+    '<p><span data-font="default">Paid</span></p>';
+
+  it('projects contents.html and the trial preview slice with data-font intact', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].localizations[0].textHtml = html;
+    snapshot.course.lessons[0].learningPoints.push(
+      { language: 'en-GB', code: 'T1', title: 'Intro', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 2 },
+      { language: 'en-GB', code: 'T2', title: 'Outro', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 3 },
+    );
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'C012', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        localizations: snapshot.course.localizations, trialEnabled: true,
+        lessons: [{ id: 'lesson-1', learningPoints: [
+          { id: 'lp-t1', language: 'en-GB', code: 'T1' },
+          { id: 'lp-t2', language: 'en-GB', code: 'T2' },
+        ] }],
+        trialRows: [{ lessonId: 'lesson-1', status: 'READY', videoCutoffSeconds: 4,
+          textCutoffLearningPointId: 'lp-t1', confirmedTextCutoffCode: 'T1',
+          videoCutoffByLanguage: { 'en-GB': 4 }, textCutoffByLanguage: { 'en-GB': 'lp-t1' } }],
+        plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const service = new PortalProjectionService(prisma as never);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lesson = detail!.sections[0].lessons[0] as any;
+    // BUG-0471：文字按 H1 拆成多条 text content；BUG-0475：两条都保留 data-font，试用切片只放行已开放的学习点。
+    const opening =
+      '<h1 data-lp="T1"><span data-font="albert-sans">Intro</span></h1>' +
+      '<p data-font="jost">Public <strong>body</strong></p>';
+    const closing = '<h1 data-lp="T2">Outro</h1><p><span data-font="default">Paid</span></p>';
+    const texts = lesson.mediaByLanguage['en-GB'].contents.filter((item: { type: string }) => item.type === 'text');
+    expect(texts).toEqual([
+      { id: 'L001-text-T1', title: 'Intro', type: 'text', mode: 'lecture', html: opening, previewHtml: opening, nodes: [] },
+      { id: 'L001-text-T2', title: 'Outro', type: 'text', mode: 'lecture', html: closing, previewHtml: '', nodes: [] },
+    ]);
+    expect(lesson.mediaByLanguage['en-GB'].textCutoffCode).toBe('T1');
+    expect(parseTextStructure(html).map(({ code, title }) => ({ code, title }))).toEqual([
+      { code: 'T1', title: 'Intro' },
+      { code: 'T2', title: 'Outro' },
+    ]);
+  });
+
+  it('captures data-font text verbatim in version snapshots', async () => {
+    const captured = await captureVersionSnapshot({
+      commerceCourse: {
+        findUnique: async () => ({
+          code: 'C012', slug: 'workplace-communication', categoryId: 'cat-1', coverAssetId: null,
+          learningMode: 'TEXT_ONLY', defaultContentLanguage: 'en-GB', learningLanguages: ['en-GB'],
+          localizations: [],
+          lessons: [{
+            id: 'lesson-1', code: 'L001', sortOrder: 1,
+            localizations: [{
+              language: 'en-GB', title: 'Lesson 1', description: null,
+              videoAssetId: null, videoDurationSeconds: null, textHtml: html,
+              textLearningPoints: null, videoSegments: [],
+            }],
+            exhibits: [], learningPoints: [], triggers: [], readings: [], questions: [], applicationTests: [],
+          }],
+        }),
+      },
+    } as never, 'course-uuid-1');
+    expect(captured.course.lessons[0].localizations[0].textHtml).toBe(html);
+  });
+});
+
+describe('PortalProjectionService lesson numbers (BUG-0470)', () => {
+  const previousAppEnv = process.env.APP_ENV;
+  afterEach(() => {
+    if (previousAppEnv === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previousAppEnv;
+  });
+
+  function projectionFixture(lessons: VersionSnapshot['course']['lessons']) {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons = lessons;
+    const prisma = {
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue({
+        id: 'course-uuid-1', slug: 'workplace-communication', code: 'S001', subtitle: null,
+        level: null, tags: [], referencePrice: 0, discount: 0, liveStatus: 'ONLINE',
+        archivedAt: null, liveVersionId: 'ver-1', category: null, cover: null,
+        localizations: snapshot.course.localizations, trialEnabled: false,
+        lessons: [], trialRows: [], plans: [],
+      }) },
+      courseVersion: { findUnique: jest.fn().mockResolvedValue({ courseId: 'course-uuid-1', snapshotData: snapshot }) },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    return new PortalProjectionService(prisma as never);
+  }
+
+  it('projects effective lessonNumber derived from each lesson code in Sandbox', async () => {
+    process.env.APP_ENV = 'SANDBOX';
+    const baseLesson = buildSnapshot().course.lessons[0];
+    const service = projectionFixture([
+      { ...structuredClone(baseLesson), id: 'lesson-1', code: 'S001-L01', sortOrder: 1 },
+      {
+        ...structuredClone(baseLesson),
+        id: 'lesson-3',
+        code: 'S001-L03',
+        sortOrder: 3,
+        localizations: [{ ...structuredClone(baseLesson.localizations[0]), title: 'Lesson 3 EN' }],
+      },
+    ]);
+    const detail = await service.getCourseById('course-uuid-1');
+    expect(detail!.sections[0].lessons.map((lesson) => [lesson.id, lesson.lessonNumber])).toEqual([
+      ['lesson-1', 1],
+      ['lesson-3', 3],
+    ]);
+  });
+
+  it('omits lessonNumber outside Sandbox so reordered or compacted Production lessons keep index-based numbering', async () => {
+    process.env.APP_ENV = 'DEV';
+    const baseLesson = buildSnapshot().course.lessons[0];
+    const service = projectionFixture([
+      { ...structuredClone(baseLesson), id: 'lesson-1', code: 'L001', sortOrder: 1 },
+      { ...structuredClone(baseLesson), id: 'lesson-3', code: 'L003', sortOrder: 2 },
+    ]);
+    const detail = await service.getCourseById('course-uuid-1');
+    const lessons = detail!.sections[0].lessons;
+    expect(lessons.map((lesson) => lesson.id)).toEqual(['lesson-1', 'lesson-3']);
+    expect(lessons.map((lesson) => Object.prototype.hasOwnProperty.call(lesson, 'lessonNumber'))).toEqual([false, false]);
+  });
+});
+
+describe('content fallback in the live projection', () => {
+  function serviceFor(
+    snapshot: VersionSnapshot,
+    trialRows: Array<Record<string, unknown>> = [],
+    lessonRows: Array<Record<string, unknown>> = [],
+  ) {
+    const row = {
+      id: 'course', slug: 'course', code: 'C012', subtitle: null, level: null, tags: [],
+      referencePrice: 0, discount: 0, liveStatus: 'ONLINE', archivedAt: null, liveVersionId: 'v1',
+      category: null, cover: null, localizations: snapshot.course.localizations,
+      trialEnabled: trialRows.length > 0, trialRows, plans: [], lessons: lessonRows,
+    };
+    return new PortalProjectionService({
+      commerceCourse: { findUnique: jest.fn().mockResolvedValue(row) },
+      courseVersion: {
+        findUnique: jest.fn().mockResolvedValue({ courseId: 'course', snapshotData: snapshot }),
+      },
+      courseCatalogueEntry: { findUnique: jest.fn().mockResolvedValue(null) },
+      courseMediaAsset: { findFirst: jest.fn().mockResolvedValue(null) },
+    } as never);
+  }
+
+  it('always includes the default content language variant even when learningLanguages omits it', async () => {
+    const snapshot = buildSnapshot({ learningLanguages: ['zh-CN'] });
+    snapshot.course.lessons[0].localizations.push({
+      language: 'zh-CN', title: '第 1 课', description: '中文简介',
+      videoAssetId: 'asset-video-zh', videoDurationSeconds: 100,
+      textHtml: null, textLearningPoints: [],
+    });
+    const detail = await serviceFor(snapshot).getCourseById('course');
+    const media = (detail!.sections[0].lessons[0] as any).mediaByLanguage;
+    expect(media['en-GB']).toBeDefined();
+    expect(media['en-GB'].contents[0].url).toContain('asset-video-en');
+    expect(media['zh-CN']).toBeDefined();
+    expect(media['zh-CN'].contents[0].url).toContain('asset-video-zh');
+  });
+
+  it('maps missing or null non-default trial cutoffs into the target language LP space', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].learningPoints = [
+      { language: 'en-GB', code: 'T1', title: 'Intro', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 0 },
+      { language: 'en-GB', code: 'T2', title: 'Next', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 1 },
+      { language: 'zh-CN', code: 'T1-ZH', title: '第一节', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 0 },
+      { language: 'zh-CN', code: 'T2-ZH', title: '第二节', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 1 },
+      { language: 'zh-CN', code: 'T3-ZH', title: '第三节', source: 'TEXT', timeSeconds: null, anchorHeading: null, sortOrder: 2 },
+    ];
+    snapshot.course.lessons[0].localizations[0].textHtml =
+      '<h1 data-lp="T1">Intro</h1><p>English one</p><h1 data-lp="T2">Next</h1><p>English two</p><h1 data-lp="T3">Last</h1><p>English three</p>';
+    snapshot.course.lessons[0].localizations.push({
+      language: 'zh-CN', title: '第 1 课', description: '中文简介',
+      videoAssetId: null, videoDurationSeconds: null,
+      textHtml: '<h1 data-lp="T1-ZH">第一节</h1><p>中文一</p><h1 data-lp="T2-ZH">第二节</h1><p>中文二</p><h1 data-lp="T3-ZH">第三节</h1><p>中文三</p>',
+      textLearningPoints: [],
+    });
+    const lessonRow = {
+      id: 'lesson-1',
+      learningPoints: [
+        { id: 'lp-en', language: 'en-GB', code: 'T1' },
+        { id: 'lp-en-t2', language: 'en-GB', code: 'T2' },
+        { id: 'lp-zh-t2', language: 'zh-CN', code: 'T2-ZH' },
+      ],
+    };
+    for (const zhCutoff of [undefined, null] as const) {
+      const trialRow = {
+        lessonId: 'lesson-1', status: 'READY', confirmedTextCutoffCode: 'T2',
+        videoCutoffByLanguage: { 'en-GB': 30 },
+        textCutoffByLanguage: zhCutoff === undefined
+          ? { 'en-GB': 'lp-en-t2' }
+          : { 'en-GB': 'lp-en-t2', 'zh-CN': zhCutoff },
+      };
+      const detail = await serviceFor(snapshot, [trialRow], [lessonRow]).getCourseById('course');
+      const lesson = detail!.sections[0].lessons[0] as any;
+      expect(lesson.trial).toMatchObject({
+        videoCutoffSeconds: 30,
+        textCutoffLearningPointId: 'lp-en-t2',
+        textCutoffCode: 'T2',
+      });
+      expect(lesson.mediaByLanguage['en-GB']).toMatchObject({
+        videoCutoffSeconds: 30, textCutoffLearningPointId: 'lp-en-t2', textCutoffCode: 'T2',
+      });
+      expect(lesson.mediaByLanguage['zh-CN']).toMatchObject({
+        videoCutoffSeconds: 30, textCutoffLearningPointId: 'lp-zh-t2', textCutoffCode: 'T2-ZH',
+      });
+      // BUG-0471：文字按 H1 拆成多条 text content；试看切片逐条给出，只放行到截止学习点（含）。
+      const chinesePreviews = lesson.mediaByLanguage['zh-CN'].contents
+        .filter((item: { type: string }) => item.type === 'text')
+        .map((item: { previewHtml: string }) => item.previewHtml);
+      expect(chinesePreviews).toHaveLength(3);
+      expect(chinesePreviews[0]).toContain('第一节');
+      expect(chinesePreviews[0]).not.toContain('第二节');
+      expect(chinesePreviews[1]).toContain('第二节');
+      expect(chinesePreviews[2]).toBe('');
+      expect(chinesePreviews.join('')).not.toContain('中文三');
+    }
+
+    const noTextSnapshot = buildSnapshot();
+    noTextSnapshot.course.lessons[0].learningPoints.push({
+      language: 'en-GB', code: 'T1', title: 'Intro', source: 'TEXT',
+      timeSeconds: null, anchorHeading: null, sortOrder: 2,
+    });
+    noTextSnapshot.course.lessons[0].localizations.push({
+      language: 'zh-CN', title: '第 1 课', description: '中文简介',
+      videoAssetId: null, videoDurationSeconds: null, textHtml: null, textLearningPoints: [],
+    });
+    const noTextTrial = {
+      lessonId: 'lesson-1', status: 'READY', confirmedTextCutoffCode: 'T1',
+      videoCutoffByLanguage: { 'en-GB': 30 },
+      textCutoffByLanguage: { 'en-GB': 'lp-en' },
+    };
+    const noText = await serviceFor(noTextSnapshot, [noTextTrial], [lessonRow]).getCourseById('course');
+    const noTextLesson = noText!.sections[0].lessons[0] as any;
+    expect(noTextLesson.trial).toMatchObject({
+      videoCutoffSeconds: 30,
+      textCutoffLearningPointId: 'lp-en',
+      textCutoffCode: 'T1',
+    });
+    expect(noTextLesson.mediaByLanguage['en-GB']).toMatchObject({
+      videoCutoffSeconds: 30, textCutoffLearningPointId: 'lp-en', textCutoffCode: 'T1',
+    });
+    // A language with no text content cannot reuse the default language's LP identity.
+    expect(noTextLesson.mediaByLanguage['zh-CN']).toMatchObject({
+      videoCutoffSeconds: 30, textCutoffLearningPointId: null, textCutoffCode: null,
+    });
+
+    Object.assign(noTextTrial, {
+      videoCutoffByLanguage: { 'en-GB': null },
+      textCutoffByLanguage: { 'en-GB': null },
+    });
+    const cleared = await serviceFor(noTextSnapshot, [noTextTrial], [lessonRow]).getCourseById('course');
+    const clearedLesson = cleared!.sections[0].lessons[0] as any;
+    expect(clearedLesson.trial?.videoCutoffSeconds ?? null).toBeNull();
+    expect(clearedLesson.mediaByLanguage['zh-CN'].videoCutoffSeconds).toBeNull();
+    expect(clearedLesson.mediaByLanguage['zh-CN'].textCutoffLearningPointId).toBeNull();
+  });
+
+  it('falls back missing or invalid assessment subpackages to the default definition independently', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].questions = [
+      { code: 'K-EN', question: 'English question?', referenceAnswer: 'English answer.', sortOrder: 0, enabled: true },
+    ];
+    snapshot.course.lessons[0].applicationTest = {
+      scenario: 'English scenario', referenceAnswer: 'English scenario answer', enabled: true,
+    };
+    snapshot.course.lessons[0].understandingByLanguage = {
+      'zh-CN': {
+        questions: [{ code: 'K-ZH', question: '中文问题？', referenceAnswer: '中文答案。', sortOrder: 0, enabled: true }],
+        applicationTest: { scenario: '', referenceAnswer: '', enabled: true },
+      },
+    };
+    const detail = await serviceFor(snapshot).getCourseById('course');
+    const assessments = (detail!.sections[0].lessons[0] as any).assessmentByLanguage;
+    expect(assessments['en-GB'].knowledge.map((item: any) => item.id)).toEqual(['K-EN']);
+    expect(assessments['en-GB'].application).toMatchObject({
+      paragraphs: ['English scenario'], reference: ['English scenario answer'],
+    });
+    expect(assessments['zh-CN'].knowledge.map((item: any) => item.id)).toEqual(['K-ZH']);
+    expect(assessments['zh-CN'].application).toMatchObject({
+      paragraphs: ['English scenario'], reference: ['English scenario answer'],
+    });
+    expect(assessments['zh-CN'].application.revision).toBe(assessments['en-GB'].application.revision);
+
+    snapshot.course.lessons[0].understandingByLanguage!['zh-CN'] = {
+      questions: [],
+      applicationTest: { scenario: '中文情境', referenceAnswer: '中文答案', enabled: true },
+    };
+    const second = await serviceFor(snapshot).getCourseById('course');
+    const secondAssessments = (second!.sections[0].lessons[0] as any).assessmentByLanguage;
+    expect(secondAssessments['zh-CN'].knowledge.map((item: any) => item.id)).toEqual(['K-EN']);
+    expect(secondAssessments['zh-CN'].application).toMatchObject({
+      paragraphs: ['中文情境'], reference: ['中文答案'],
+    });
+    expect(secondAssessments['zh-CN'].application.revision).not.toBe(
+      secondAssessments['en-GB'].application.revision,
+    );
+
+    snapshot.course.lessons[0].questions = [];
+    snapshot.course.lessons[0].applicationTest = null;
+    snapshot.course.lessons[0].understandingByLanguage = {};
+    const none = await serviceFor(snapshot).getCourseById('course');
+    expect((none!.sections[0].lessons[0] as any).assessmentByLanguage).toBeUndefined();
+  });
+
+  it('still surfaces a fallback across requested languages when only one language authored the assessment', async () => {
+    const snapshot = buildSnapshot();
+    snapshot.course.lessons[0].questions = [];
+    snapshot.course.lessons[0].applicationTest = null;
+    snapshot.course.lessons[0].understandingByLanguage = {
+      'zh-CN': {
+        questions: [{ code: 'K-ZH', question: '中文问题？', referenceAnswer: '中文答案。', sortOrder: 0, enabled: true }],
+        applicationTest: { scenario: '中文情境', referenceAnswer: '中文答案', enabled: true },
+      },
+    };
+    const detail = await serviceFor(snapshot).getCourseById('course');
+    const assessments = (detail!.sections[0].lessons[0] as any).assessmentByLanguage;
+    expect(assessments['en-GB'].knowledge.map((item: any) => item.id)).toEqual(['K-ZH']);
+    expect(assessments['en-GB'].application).toMatchObject({ paragraphs: ['中文情境'] });
   });
 });

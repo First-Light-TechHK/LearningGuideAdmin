@@ -25,6 +25,155 @@ const release: KnowledgeRelease = {
 };
 
 describe('母版式 Release 上下文', () => {
+  describe('supplemental Wiki retrieval for a selected image', () => {
+    const marker = '[The crossing](refobj:crossing)';
+    const place = 'Where were they rescued?';
+    const direction = 'Which way were they heading?';
+    const query = 'The crossing — ' + place + ' ' + direction;
+    const passage =
+      marker +
+      '\n\nThey headed towards the French coast. They were rescued in the town of Dover.';
+    const speed = 'exact speed of the boat';
+    const chunk = (content: string, tokenCount = 30) => ({
+      content,
+      tokenCount,
+      pageTitle: 'Voyage',
+      heading: null,
+      score: 1,
+    });
+    async function lookup(
+      primary: ReturnType<typeof chunk>[],
+      gaps: string[],
+      withImage = true,
+      part = place + ' ' + direction,
+    ) {
+      const retrieveChunks = jest
+        .fn()
+        .mockResolvedValueOnce(primary)
+        .mockResolvedValue([chunk('Additional evidence')]);
+      const result = await buildTutorContext(
+        {
+          retrieveChunks,
+          imageFocus: withImage
+            ? {
+                id: 'crossing',
+                names: ['The crossing'],
+                part,
+              }
+            : undefined,
+        },
+        {
+          ...release,
+          pages: [{ title: 'Voyage', contentMd: 'x'.repeat(26000) }],
+        },
+        query,
+        [],
+        'wiki',
+        [],
+        gaps,
+      );
+      return {
+        calls: retrieveChunks.mock.calls.map((args: string[]) => args[1]),
+        passages: result.passages,
+      };
+    }
+
+    it('uses attached assertions, retaining the passage and both facts', async () => {
+      const result = await lookup(
+        [chunk('Introduction'), chunk(passage)],
+        ['The crossing', 'where they were rescued'],
+      );
+      expect(result.calls).toEqual([query]);
+      expect(result.passages).toContain(passage);
+    });
+
+    it('keeps a focused search when only the entire measurement was marked missing', async () => {
+      const part = 'the exact speed of the boat in miles per hour.';
+      const result = await lookup(
+        [chunk(passage)],
+        ['The crossing'],
+        true,
+        part,
+      );
+      expect(result.calls).toEqual([query, part]);
+    });
+
+    it('recognises a shared subject and a repeated preposition in the published paragraph', async () => {
+      const body =
+        marker +
+        '\n\nThey left the harbour at 4:00 a.m. in a boat, and headed towards the French coast. Later they were rescued in in the town of Dover.';
+      const result = await lookup([chunk(body)], [place, direction]);
+      expect(result.calls).toEqual([query]);
+    });
+
+    it('skips a supported gap but keeps a missing measurement and its evidence', async () => {
+      const result = await lookup([chunk(passage)], [place, speed]);
+      expect(result.calls).toEqual([query, speed]);
+      expect(result.passages).toEqual(
+        expect.arrayContaining([passage, 'Additional evidence']),
+      );
+    });
+
+    it('looks for a missing second fact even if the first was answered', async () => {
+      const result = await lookup(
+        [chunk(marker + '\n\nThey were rescued in Dover.')],
+        [place, direction],
+      );
+      expect(result.calls).toEqual([query, direction]);
+    });
+
+    it('retains the linked answer even if an earlier gap needs more evidence', async () => {
+      const result = await lookup(
+        [
+          ...Array.from({ length: 5 }, (_, i) => chunk('Distractor ' + i)),
+          chunk(passage),
+        ],
+        [speed, place],
+      );
+      expect(result.calls).toEqual([query, speed]);
+      expect(result.passages).toContain(passage);
+      expect(result.passages).toContain('Additional evidence');
+    });
+
+    it('does not transfer direction from a different actor', async () => {
+      const body = marker + '\n\nThey watched as he headed towards Paris.';
+      expect((await lookup([chunk(body)], [direction])).calls).toEqual([
+        query,
+        direction,
+      ]);
+    });
+
+    it.each([
+      marker + '\n\nThey were rescued in 1900.',
+      marker + '\n\nThey were rescued in June.',
+      marker + '\n\nThey were rescued at Christmas.',
+      marker + '\n\nThey were not rescued in Dover.',
+      marker + '\n\nIt was unclear whether they were rescued in Dover.',
+      marker + '\n\nWhere were they rescued?',
+      marker + '\n\nHe was rescued in Dover.',
+      marker + '\n\nThey were rescued in a storm.',
+      marker + '\n\nThey were rescued.\n\nThe next stop was Dover.',
+      marker + '\n\n[Next](refobj:other)\n\nThey were rescued in Dover.',
+      passage.replace('refobj:crossing', 'refobj:other'),
+    ])('keeps the lookup without an attached answer in %s', async (body) => {
+      expect((await lookup([chunk(body)], [place])).calls).toEqual([
+        query,
+        place,
+      ]);
+    });
+
+    it('does not rely on oversized evidence or change ordinary Lecture', async () => {
+      expect((await lookup([chunk(passage, 8001)], [place])).calls).toEqual([
+        query,
+        place,
+      ]);
+      expect((await lookup([chunk(passage)], [place], false)).calls).toEqual([
+        query,
+        place,
+      ]);
+    });
+  });
+
   it.each([
     ["What's the difference between a basin and a ridge?", 'basin', 'ridge'],
     ['流域和山脊有什么区别？', '流域', '山脊'],
@@ -42,7 +191,7 @@ describe('母版式 Release 上下文', () => {
         Promise.resolve([chunk(q === second ? second : first)]),
       );
       const result = await buildTutorContext(
-        { retrieveChunks: search } as unknown as KnowledgeClient,
+        { retrieveChunks: search },
         {
           ...release,
           pages: [{ title: 'Book', contentMd: 'x'.repeat(25000) }],
@@ -75,11 +224,7 @@ describe('母版式 Release 上下文', () => {
         ...release,
         pages: [{ title: 'book', contentMd: 'x'.repeat(25000) }],
       };
-      await buildTutorContext(
-        { retrieveChunks } as unknown as KnowledgeClient,
-        large,
-        query,
-      );
+      await buildTutorContext({ retrieveChunks }, large, query);
       expect(retrieveChunks).toHaveBeenCalledWith(
         'r1',
         expect.stringContaining('Sensitive dependence on initial conditions'),
@@ -113,7 +258,7 @@ describe('母版式 Release 上下文', () => {
   it('小包包含全部正文及来源层级，不依赖 embedding 检索', async () => {
     const retrieveChunks = jest.fn();
     const result = await buildTutorContext(
-      { retrieveChunks } as unknown as KnowledgeClient,
+      { retrieveChunks },
       release,
       'What is a state?',
     );
@@ -195,7 +340,7 @@ describe('母版式 Release 上下文', () => {
       },
     ]);
     const result = await buildTutorContext(
-      { retrieveChunks } as unknown as KnowledgeClient,
+      { retrieveChunks },
       {
         ...release,
         pages: [{ title: 'Lesson 1', contentMd: 'x'.repeat(25000) }],

@@ -1,9 +1,11 @@
 import { useSearchParams } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEmployee } from '../backoffice/employeeSession'
 import { Alert, Button, Spin } from '../components/ui'
 import { useKText } from '../components/knowledge/i18n'
 import { EmptyPageEditor, PageEditor } from '../components/knowledge/PageEditor'
 import { PublishPanel } from '../components/knowledge/PublishPanel'
+import { CoursewarePanel } from '../components/knowledge/CoursewarePanel'
 import { TeachingCardsPanel } from '../components/knowledge/TeachingCardsPanel'
 import type { KnowledgeTabKey } from '../components/knowledge/KnowledgeTabBar'
 import { useKnowledgeStore } from '../stores/knowledgeStore'
@@ -16,6 +18,10 @@ import { useWorkspace } from '../stores/workspaceSession'
  */
 export function KnowledgeSystem({ tab }: { tab: KnowledgeTabKey }) {
   const loadCourses = useKnowledgeStore((s) => s.loadCourses)
+  const { employeeId } = useEmployee()
+  useLayoutEffect(() => {
+    useKnowledgeStore.setState({ draftEmployeeId: employeeId })
+  }, [employeeId])
 
   useEffect(() => {
     void loadCourses()
@@ -23,7 +29,7 @@ export function KnowledgeSystem({ tab }: { tab: KnowledgeTabKey }) {
 
   return (
     <div style={{ height: '100%', minHeight: 0 }}>
-      {tab === 'publish' ? <PublishPanel /> : tab === 'teaching' ? <TeachingCardsPanel /> : <PageWorkspace />}
+      {tab === 'courseware' ? <CoursewarePanel /> : tab === 'publish' ? <PublishPanel /> : tab === 'teaching' ? <TeachingCardsPanel /> : <PageWorkspace />}
     </div>
   )
 }

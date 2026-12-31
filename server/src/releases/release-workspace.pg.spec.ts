@@ -120,7 +120,12 @@ const url = process.env.RELEASE_WORKSPACE_TEST_DATABASE_URL;
           false,
         ),
       ).toEqual({ blockers: [] });
-      await pages.update(page.id, { title: 'Edited' });
+      const sourcePage = await pages.findOne(page.id);
+      await expect(
+        pages.update(page.id, { title: 'Unversioned edit' }, stampV1),
+      ).rejects.toThrow(ConflictException);
+      expect(await pages.findOne(page.id)).toEqual(sourcePage);
+      await pages.update(page.id, { title: 'Edited' }, stampV1, sourcePage.editStamp);
       const v2 = await releases.publish(courseId, { revisionNotes: 'V2' });
       await db.course.update({
         where: { id: courseId },
@@ -155,8 +160,9 @@ const url = process.env.RELEASE_WORKSPACE_TEST_DATABASE_URL;
         ),
       ).rejects.toThrow(ConflictException);
       await expect(
-        pages.update(page.id, { title: 'Stale save' }, stampV1),
+        pages.update(page.id, { title: 'Stale save' }, stampV1, sourcePage.editStamp),
       ).rejects.toThrow(ConflictException);
+      expect(await pages.findOne(page.id)).toEqual(sourcePage);
       const v3 = await releases.publish(courseId, { revisionNotes: 'V3' });
       const first = v1.snapshotData as Prisma.JsonObject;
       const third = v3.snapshotData as Prisma.JsonObject;

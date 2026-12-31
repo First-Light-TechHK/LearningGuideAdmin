@@ -21,6 +21,7 @@ const failure = (status: number, code: string) => Response.json(
 
 async function video({
   locale = 'en-GB',
+  stop,
   chunkStatus = 200,
   replace = false,
   complete = () => ok({ id: 'asset' }),
@@ -28,6 +29,7 @@ async function video({
   reload = async () => true,
 }: {
   locale?: string
+  stop?: () => Promise<Response>
   chunkStatus?: number
   replace?: boolean
   complete?: () => Response | Promise<Response>
@@ -48,7 +50,9 @@ async function video({
     onloadend!: () => void
     open() {}
     getResponseHeader(key: string) { return key === 'x-request-id' ? 'trace-chunk-123' : null }
-    send() { calls.transfer++; this.onload(); this.onloadend() }
+    onabort!: () => void
+    abort() { this.onabort(); this.onloadend() }
+    send() { calls.transfer++; if (!stop || calls.transfer > 1) { this.onload(); this.onloadend() } }
   }
   Object.defineProperty(globalThis, 'XMLHttpRequest', { configurable: true, value: UploadRequest })
   globalThis.fetch = async (url, opts) => {
@@ -61,7 +65,7 @@ async function video({
       calls.complete++
       return complete()
     }
-    if (opts?.method === 'DELETE') return ok({})
+    if (opts?.method === 'DELETE') return stop ? stop() : ok({})
     if (path.endsWith('/video-segments?language=zh-CN') || path.endsWith('/video-segments?language=en-GB')) {
       calls.reads++
       return ok(current)
@@ -184,5 +188,60 @@ for (const [lesson, language] of [['another', 'en-GB'], ['l', 'zh-CN']]) {
     assert.equal(calls.reload, 0)
     assert.ok(!screen.queryByTestId('lesson-video-upload'))
     assert.ok(!screen.queryByTestId('lesson-video-row'))
+  })
+}
+
+for (const [locale, stopLabel, checking, unconfirmed, retryCleanup, cancelled] of [
+  ['zh-CN', '取消上传', '正在确认服务器', '服务器尚未确认清理', '重试清理', '已取消'],
+  ['en-GB', 'Cancel upload', 'Checking server', 'Server cleanup is unconfirmed', 'Retry cleanup', 'Cancelled'],
+]) {
+  test('a stopped transfer keeps a distinct cleanup retry in ' + locale, async () => {
+    let resolve!: (reply: Response) => void
+    const first = new Promise<Response>(done => { resolve = done })
+    let attempts = 0
+    const { calls } = await video({ locale, stop: async () => {
+      attempts++
+      if (attempts === 1) return first
+      if (attempts === 2) return ok({ cancelled: true })
+      if (attempts === 3) return ok({ cancelled: true, cleanupConfirmed: false })
+      return ok({ cancelled: true, cleanupConfirmed: true })
+    } })
+    await waitFor(() => assert.equal(calls.transfer, 1))
+    fireEvent.click(await screen.findByRole('button', { name: stopLabel }))
+    await waitFor(() => assert.ok(report().includes(checking)))
+    assert.ok(!report().includes(cancelled))
+    await act(async () => { resolve(failure(503, 'UPLOAD_ROUTE_UNAVAILABLE')); await first })
+    for (let n = 1; n <= 3; n++) {
+      await waitFor(() => assert.ok(report().includes(unconfirmed)))
+      assert.equal(attempts, n)
+      fireEvent.click(await screen.findByRole('button', { name: retryCleanup }))
+    }
+    await waitFor(() => assert.ok(report().includes(cancelled)))
+    assert.deepEqual([attempts, calls.init, calls.transfer, calls.complete, calls.bind], [4, 1, 1, 0, 0])
+  })
+}
+
+test('late cleanup of the previous upload cannot overwrite a successful restart', async () => {
+  let resolve!: (reply: Response) => void
+  const first = new Promise<Response>(done => { resolve = done })
+  const { calls } = await video({ stop: () => first })
+  await waitFor(() => assert.equal(calls.transfer, 1))
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel upload' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Upload again' }))
+  await screen.findByTestId('lesson-video-row')
+  await act(async () => { resolve(failure(503, 'UPLOAD_ROUTE_UNAVAILABLE')); await first })
+  assert.ok(!screen.queryByTestId('lesson-video-upload'))
+  assert.deepEqual([calls.init, calls.transfer, calls.complete, calls.bind], [2, 2, 1, 1])
+})
+
+for (const [locale, notice] of [
+  ['zh-CN', '视频上传正在维护'],
+  ['en-GB', 'Video upload is paused for maintenance'],
+]) {
+  test('explains paused uploads and preserves the confirmation handle in ' + locale, async () => {
+    const { calls } = await video({ locale, complete: () => failure(503, 'UPLOAD_MAINTENANCE') })
+    await waitFor(() => assert.ok(report().includes(notice)))
+    assert.ok(!report().includes('private stack'))
+    assert.deepEqual([calls.init, calls.transfer, calls.complete, calls.bind], [1, 1, 1, 0])
   })
 }

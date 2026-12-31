@@ -155,23 +155,33 @@ export function Modal({
   title,
   children,
   onClose,
+  closeDisabled = false,
+  returnFocusTo,
   width = 560,
 }: {
   title: string;
   children: React.ReactNode;
   onClose: () => void;
+  closeDisabled?: boolean;
+  /** Element to focus when the dialog closes; defaults to the element focused when it opened. */
+  returnFocusTo?: HTMLElement | null;
   width?: number;
 }) {
   const locale = useLocale();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  // Captured on mount: the dialog is conditionally rendered, so the trigger is
+  // already known when it opens and should not change while it stays open.
+  const returnFocusRef = useRef(returnFocusTo);
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
   useEffect(() => {
     const dialog = dialogRef.current;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // A toolbar button that keeps the editor selection with preventDefault leaves
+    // focus in the contenteditable editor, so callers can name the real trigger.
+    const opener = returnFocusRef.current ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const focusable = () =>
       Array.from(
         dialog?.querySelectorAll<HTMLElement>(
@@ -207,7 +217,9 @@ export function Modal({
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
-      if (opener && opener.isConnected) opener.focus();
+      // Return focus without scrolling: the opener (e.g. the text editor) may be
+      // far down a long page inside a scrollable container.
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
     };
   }, []);
   return (
@@ -228,7 +240,7 @@ export function Modal({
       >
         <div className="modalHead">
           <div className="modalTitle" id={titleId}>{title}</div>
-          <button type="button" className="modalClose" onClick={onClose} aria-label={t(locale, 'common.close')}>
+          <button type="button" className="modalClose" disabled={closeDisabled} onClick={onClose} aria-label={t(locale, 'common.close')}>
             ×
           </button>
         </div>

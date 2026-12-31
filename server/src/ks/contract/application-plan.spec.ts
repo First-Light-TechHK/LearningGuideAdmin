@@ -66,6 +66,32 @@ it('keeps published course scoring independent of KS plans and associated cards'
   }
 });
 
+it('isolates the per-question policy from legacy and KS plans in both locales', () => {
+  const course = { ...input, courseVersionId: 'v1' };
+  const legacy = applicationReference(release, input.question, {});
+  const current = { ...legacy, gradingPolicy: 'per-question-v1' as const };
+  const old = planFor(course, legacy);
+  expect(old.dimensions).toHaveLength(6);
+  const whole = planFor(course, current);
+  expect(whole).toMatchObject({
+    source: 'ai',
+    dimensions: [{ key: 'd1', name: '整体作答评价' }],
+    goals: old.goals,
+  });
+  expect(planFor(course, legacy)).toBe(old);
+  expect(planFor(course, current)).toBe(whole);
+  expect(planFor({ ...course, locale: 'en-GB' }, current).dimensions).toEqual([
+    { key: 'd1', name: 'Overall assessment' },
+  ]);
+  expect(planFor(input, current, release).dimensions).toHaveLength(6);
+  expect(
+    planFor(course, { ...current, assessmentCriteria: '[理由] 说明依据' }),
+  ).toMatchObject({
+    source: 'criteria',
+    dimensions: [{ key: 'c1', name: '理由' }],
+  });
+});
+
 it('resolves the same subject-specific fallback with and without a published plan', () => {
   const binding = applicationReference(release, input.question, {});
   const stored = compileApplicationPlans(release.courseId, [page]);

@@ -1,3 +1,4 @@
+import { acceptingWork } from '../common/runtime-lifecycle';
 import {
   KNOWLEDGE_CLIENT,
   type KnowledgeClient,
@@ -16,6 +17,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { EvaluationSessions } from './evaluation-sessions';
 import { randomUUID } from 'node:crypto';
 import type { Pool, QueryResultRow } from 'pg';
 export interface EvaluationDatabase {
@@ -88,27 +90,32 @@ const unpack = (row: Row): EvaluationTask => ({
 export class EvaluationService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
+  private running?: Promise<void>;
   private active?: AbortController;
+  readonly sessions: EvaluationSessions;
   private readonly logger = new Logger(EvaluationService.name);
   constructor(
     @Inject('EVALUATION_DB') private readonly db: EvaluationDatabase,
     private readonly chat: AiChatService,
     private readonly configs: AiConfigService,
     @Inject(KNOWLEDGE_CLIENT) private readonly knowledge: KnowledgeClient,
-  ) {}
+  ) {
+    this.sessions = new EvaluationSessions(db);
+  }
 
   onModuleInit() {
     this.schedule();
   }
-  onModuleDestroy() {
+  async onModuleDestroy() {
     this.closed = true;
     clearTimeout(this.timer);
     this.active?.abort();
+    await this.running;
   }
   private schedule() {
     if (this.closed) return;
     this.timer = setTimeout(() => {
-      void this.tick()
+      this.running = this.tick()
         .catch((e: unknown) =>
           this.logger.error(
             e instanceof Error ? e.message : 'Evaluation worker failed',
@@ -311,6 +318,8 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
     return rows.length > 0;
   }
   private async tick() {
+    const stopping = () => this.closed || !acceptingWork();
+    if (stopping()) return;
     const connection = await this.db.pool().connect();
     let locked = false;
     let disconnected = false;
@@ -320,18 +329,20 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
     };
     connection.on('error', lost);
     try {
+      if (stopping()) return;
       const lock = await connection.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock(731002001) AS locked',
       );
       locked = lock.rows[0].locked;
-      if (!locked) return;
+      if (!locked || stopping()) return;
       await this.db.query(
         "DELETE FROM ai_evaluation_tasks WHERE created_at < now()-interval '30 days' AND status NOT IN ('running','stopping')",
       );
+      if (stopping()) return;
       const rows = await this.db.query<Row>(
         "SELECT id,owner,status,payload FROM ai_evaluation_tasks WHERE status IN ('queued','running','stopping') ORDER BY created_at LIMIT 1",
       );
-      if (!rows[0]) return;
+      if (!rows[0] || stopping()) return;
       const task = unpack(rows[0]);
       const expected = task.status;
       if (expected === 'stopping') {
@@ -354,8 +365,9 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
         const waitMs = 3100 - (Date.now() - lastDispatch);
         if (waitMs > 0)
           await new Promise((resolve) => setTimeout(resolve, waitMs));
-        if (this.closed || disconnected) return;
+        if (stopping() || disconnected) return;
         if ((await this.get(task.owner, task.id)).status !== 'running') break;
+        if (stopping() || disconnected) return;
         if (result.status !== 'pending') continue;
         const previous = task.results.filter(
           (r) =>
@@ -371,6 +383,15 @@ export class EvaluationService implements OnModuleInit, OnModuleDestroy {
         }
         result.status = 'running';
         if (!(await this.save(task, 'running'))) break;
+        if (stopping() || disconnected) {
+          // The provider was never called. Avoid marking the pending turn
+          // as interrupted on takeover. Never write after losing the lock.
+          if (!disconnected) {
+            result.status = 'pending';
+            await this.save(task, 'running');
+          }
+          return;
+        }
         lastDispatch = Date.now();
         const controller = new AbortController();
         this.active = controller;

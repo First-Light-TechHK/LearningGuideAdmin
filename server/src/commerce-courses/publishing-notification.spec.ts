@@ -13,6 +13,7 @@ const LIVE_VERSION_ID = 'version-9';
 type Fake = {
   onlineCount: number;
   missingVersion?: boolean;
+  unavailableCourseware?: boolean;
   archivedAt?: Date;
   publishedCategoryId?: string | null;
   lastPublishDetail: unknown;
@@ -29,6 +30,7 @@ function buildService(fake: Fake): PublishingService {
     categoryId: fake.publishedCategoryId === undefined ? 'live-category' : fake.publishedCategoryId,
   };
   const tx = {
+    discoveryBanner: { updateMany: jest.fn() },
     $queryRaw: jest.fn()
       .mockResolvedValueOnce([{ id: COURSE_ID }]) // Target row lock.
       .mockResolvedValueOnce([published])
@@ -58,6 +60,15 @@ function buildService(fake: Fake): PublishingService {
       ),
     },
     courseVersion: {
+      findUnique: jest.fn().mockResolvedValue({
+        snapshotData: {
+          course: {
+            lessons: fake.unavailableCourseware
+              ? [{ courseware: { items: [{ versionId: 'withdrawn' }] } }]
+              : [],
+          },
+        },
+      }),
       findFirst: jest.fn(({ where }: { where: { id: string; courseId: string } }) => {
         if (fake.missingVersion || where.id !== LIVE_VERSION_ID || where.courseId !== COURSE_ID) return null;
         return {
@@ -143,6 +154,15 @@ describe('COURSE_NEW_LAUNCH hook on the first ONLINE', () => {
   it('requires an archived course to be restored before it can go online', async () => {
     await expect(goOnline({ archivedAt: new Date(0) })).rejects.toMatchObject({
       response: { code: 'COURSE_ARCHIVED' },
+    });
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('blocks unavailable courseware before sending a launch notification', async () => {
+    await expect(
+      goOnline({ unavailableCourseware: true }),
+    ).rejects.toMatchObject({
+      response: { code: 'COURSEWARE_REFERENCE_UNAVAILABLE' },
     });
     expect(fetchStub).not.toHaveBeenCalled();
   });

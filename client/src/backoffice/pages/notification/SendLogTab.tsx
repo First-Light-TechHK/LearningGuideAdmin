@@ -4,7 +4,6 @@ import { CloseIcon, SearchIcon } from '../../components/icons'
 import { Pagination } from '../../components/Pagination'
 import { IN_APP_LOG_STATUSES } from '../../contracts/notifications'
 import type {
-  NotificationBroadcast,
   NotificationLogStatus,
   NotificationTemplate,
   SendLogDetailResponse,
@@ -64,7 +63,6 @@ export function SendLogTab({
   templates,
 }: {
   templates: NotificationTemplate[]
-  broadcasts: NotificationBroadcast[]
 }) {
   const locale = useLocale()
   const initialRange = defaultSendLogRange()

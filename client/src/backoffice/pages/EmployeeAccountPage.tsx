@@ -68,6 +68,9 @@ function isEmployeeFeatures(value: unknown): value is EmployeeFeatures {
 /** 行操作菜单改用 fixed 定位渲染到 body，避免被可滚动的表格容器裁切。 */
 type OpenMenu = {
   employee: EmployeeListItem;
+  anchor: HTMLButtonElement;
+  anchorTop: number;
+  anchorRight: number;
   top: number;
   left: number;
 };
@@ -108,6 +111,9 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
   const [openMenu, setOpenMenu] = useState<OpenMenu | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const featureRequest = useRef(0);
+  const listRequest = useRef(0);
+  const listLoader = useRef<(() => Promise<void>) | null>(null);
   const employeeTable = useResizableColumns({
     // Total 840 so Last Login and Actions stay whole inside the wall at 1280 wide.
     storageKey: "employee-list-v2",
@@ -116,10 +122,12 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
 
   /** 功能权限只在编辑既有账号时加载（新建还没有 employeeId）；失败走页面既有错误码机制。 */
   const loadEmployeeFeatures = useCallback((employeeId: string) => {
+    const request = ++featureRequest.current;
     setFeatureEditor({ kind: "loading" });
     setErrorCode(null);
-    return boRequest<EmployeeFeatures>(`/api/admin/employees/${employeeId}/features`).then((result) => {
-      if (result.success && isEmployeeFeatures(result.data)) {
+    return boRequest<EmployeeFeatures>(`/api/admin/employees/${employeeId}/features`, { cache: "no-store" }).then((result) => {
+      if (request !== featureRequest.current) return;
+      if (result.success && isEmployeeFeatures(result.data) && result.data.employeeId === employeeId) {
         setFeatureEditor({
           kind: "ready",
           data: result.data,
@@ -134,6 +142,7 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
   }, []);
 
   function openCreateEditor() {
+    featureRequest.current++;
     setFeatureEditor({ kind: "idle" });
     setEditor({ mode: "create", email: "", role: "", accountStatus: "ACTIVE" });
   }
@@ -150,38 +159,35 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
   }
 
   function closeEditor() {
+    featureRequest.current++;
     setEditor(null);
     setFeatureEditor({ kind: "idle" });
   }
 
-  const fetchLoad = useCallback(() => {
+  const fetchLoad = useCallback(async () => {
+    const request = ++listRequest.current;
     const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
     if (appliedFilters.email.trim() !== "") params.set("email", appliedFilters.email.trim());
     if (appliedFilters.role !== "") params.set("role", appliedFilters.role);
     if (appliedFilters.status !== "") params.set("status", appliedFilters.status);
 
-    return boFetch(`/api/admin/employees?${params.toString()}`)
-      .then(async (response) => {
-        const payload = (await response.json()) as {
-          success: boolean;
-          data: EmployeeListResult | null;
-          error: ErrorCode | null;
-        };
-        if (!payload.success || !payload.data) {
-          setErrorCode(payload.error ?? "INTERNAL_ERROR");
-          return;
-        }
+    const result = await boRequest<EmployeeListResult>(`/api/admin/employees?${params.toString()}`, {
+      cache: "no-store",
+    });
+    if (request !== listRequest.current) return;
+    setLoading(false);
+    if (!result.success || !result.data) {
+      setErrorCode(result.success ? "INTERNAL_ERROR" : result.error);
+      return;
+    }
 
-        // 筛选/删除后总数变少时，把越界的页码拉回最后一页，避免停在空白页
-        const lastPage = Math.max(1, Math.ceil(payload.data.total / payload.data.pageSize));
-        if (page > lastPage) {
-          setPage(lastPage);
-          return;
-        }
-        setData(payload.data);
-      })
-      .catch(() => setErrorCode("INTERNAL_ERROR"))
-      .finally(() => setLoading(false));
+    // 筛选/删除后总数变少时，把越界的页码拉回最后一页，避免停在空白页。
+    const lastPage = Math.max(1, Math.ceil(result.data.total / result.data.pageSize));
+    if (page > lastPage) {
+      setPage(lastPage);
+      return;
+    }
+    setData(result.data);
   }, [appliedFilters, page, pageSize]);
 
   const [loadSource, setLoadSource] = useState(() => ({ appliedFilters, page, pageSize }));
@@ -197,26 +203,38 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
   const load = useCallback(() => {
     setLoading(true);
     setErrorCode(null);
-    return fetchLoad();
-  }, [fetchLoad]);
+    return listLoader.current?.();
+  }, []);
   useEffect(() => {
+    // 变更回执重新读当前筛选条件，而不是操作发出时的旧列表。
+    listLoader.current = fetchLoad;
     void fetchLoad();
+    return () => {
+      listLoader.current = null;
+      listRequest.current++;
+    };
   }, [fetchLoad]);
 
-  // 表格/页面滚动或窗口变化时关闭行菜单，避免 fixed 菜单停在旧位置
+  // 触发按钮移位或窗口变化时关闭行菜单，避免 fixed 菜单停在旧位置。
   useEffect(() => {
     if (!openMenu) return;
     const close = () => setOpenMenu(null);
+    const { anchor, anchorTop, anchorRight } = openMenu;
+    const closeIfMoved = () => {
+      // 按钮已滚入视野后，浏览器仍可能收到打开菜单前排队的滚动事件。
+      const current = anchor.getBoundingClientRect();
+      if (!anchor.isConnected || current.top !== anchorTop || current.right !== anchorRight) close();
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") close();
     };
     window.addEventListener("resize", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", closeIfMoved, true);
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
       window.removeEventListener("resize", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", closeIfMoved, true);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [openMenu]);
@@ -251,7 +269,8 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
       return;
     }
 
-    const rect = event.currentTarget.getBoundingClientRect();
+    const anchor = event.currentTarget;
+    const rect = anchor.getBoundingClientRect();
     // 编辑 + （已验证：重置密码 / 未验证：重发激活）
     const itemCount = 2;
     // .rowMenu: padding 4*2 + 32px/项 + 2px 间距
@@ -266,18 +285,19 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
       Math.max(margin, rect.right - ROW_MENU_WIDTH),
       window.innerWidth - ROW_MENU_WIDTH - margin
     );
-    setOpenMenu({ employee, top, left });
+    setOpenMenu({ employee, anchor, anchorTop: rect.top, anchorRight: rect.right, top, left });
   }
 
   async function submitEditor(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editor) return;
+    if (!editor || submitting || (editor.mode === "edit" && featureEditor.kind === "loading")) return;
     if (editor.role === "") {
       setErrorCode("INVALID_INPUT");
       return;
     }
     setSubmitting(true);
     setErrorCode(null);
+    let refreshSession = false;
 
     try {
       const isCreate = editor.mode === "create";
@@ -306,33 +326,31 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
         return;
       }
 
-      // 功能权限随账号一起保存：账号 PATCH 成功后再替换式 PUT（服务端按目录只留显式开关）。
-      // 失败时保留抽屉打开并复用既有错误提示；再次保存是幂等的。
+      refreshSession = !isCreate;
       if (!isCreate && featureEditor.kind === "ready") {
-        const featureResponse = await boRequest<EmployeeFeatures>(
-          `/api/admin/employees/${editor.employee.employeeId}/features`,
-          {
-            method: "PUT",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(featureGrantsPayload(featureEditor.draft, featureEditor.data.catalog)),
+        const { data: features, draft } = featureEditor;
+        const previous = featureDraftFromFeatures(features);
+        // 只有显式开关改过才发全量 PUT，避免账号编辑覆盖他人刚保存的开关。
+        if (features.catalog.some(({ key }) => draft[key] !== previous[key])) {
+          const featureResponse = await boRequest<EmployeeFeatures>(
+            `/api/admin/employees/${editor.employee.employeeId}/features`,
+            {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(featureGrantsPayload(draft, features.catalog)),
+            }
+          );
+          if (!featureResponse.success) {
+            // PATCH 已提交。刷新列表并保留草稿，让下一次保存继续提交开关。
+            if (payload.data?.manualLink) {
+              setManualLink(payload.data.manualLink);
+              setLinkCopied(false);
+            }
+            await listLoader.current?.();
+            setErrorCode(featureResponse.error);
+            return;
           }
-        );
-        if (!featureResponse.success) {
-          setErrorCode(featureResponse.error);
-          setFeatureEditor({ kind: "error", error: featureResponse.error });
-          return;
         }
-        if (isEmployeeFeatures(featureResponse.data)) {
-          setFeatureEditor({
-            kind: "ready",
-            data: featureResponse.data,
-            draft: featureDraftFromFeatures(featureResponse.data),
-          });
-        } else {
-          await loadEmployeeFeatures(editor.employee.employeeId);
-        }
-        // 角色/开关可能改的是当前登录账号：让外壳重读会话，菜单与子导航立即跟随生效结果
-        notifySessionChanged();
       }
 
       setManualLink(payload.data?.manualLink ?? null);
@@ -355,6 +373,7 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
     } catch {
       setErrorCode("INTERNAL_ERROR");
     } finally {
+      if (refreshSession) notifySessionChanged();
       setSubmitting(false);
     }
   }
@@ -512,7 +531,7 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
         </div>
       ) : null}
 
-      <div className="tableWrap" onScroll={() => setOpenMenu(null)}>
+      <div className="tableWrap">
         <table className="table" style={employeeTable.tableStyle}>
           {employeeTable.colGroup}
           <thead>
@@ -657,6 +676,7 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
               </div>              <button
                 type="button"
                 className="modalClose"
+                disabled={submitting}
                 onClick={closeEditor}
                 aria-label={t(locale, "common.close")}
                 title={t(locale, "common.close")}
@@ -801,7 +821,7 @@ export function EmployeeAccountClient({ locale }: { locale: Locale }) {
             </div>
 
             <div className="modalFooter">
-              <button type="button" className="button buttonGhost" onClick={closeEditor}>
+              <button type="button" className="button buttonGhost" disabled={submitting} onClick={closeEditor}>
                 {t(locale, "common.cancel")}
               </button>
               <button
